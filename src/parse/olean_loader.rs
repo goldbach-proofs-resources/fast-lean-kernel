@@ -2,11 +2,13 @@
 use super::olean::load_olean_into_arena;
 use crate::arena::intern::GlobalArena;
 use crate::types::{Decl, DeclId, ExprId, ExprTag, KernelError, LevelId, NameId};
+use rustc_hash::FxHashMap;
 use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, KernelError>;
@@ -73,37 +75,333 @@ impl OleanSearchPath {
         self.roots.push(root.into())
     }
     pub fn resolve(&self, module: &str) -> Result<PathBuf> {
-        let mut relative = PathBuf::new();
-        for part in module.split('.') {
-            check_component(part)?;
-            relative.push(part)
-        }
-        relative.set_extension("olean");
+        let (parent_rel, leaf) = split_module_path(module)?;
+        let relative = if parent_rel.as_os_str().is_empty() {
+            PathBuf::from(&leaf)
+        } else {
+            parent_rel.join(&leaf)
+        };
         for root in &self.roots {
-            let candidate = root.join(&relative);
-            let path = match fs::canonicalize(&candidate) {
-                Ok(p) => p,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(context(&candidate.display().to_string(), io_error(e))),
+            if let Some(path) = resolve_candidate_fallback(root, &relative)? {
+                return Ok(path);
+            }
+        }
+        Err(KernelError::new(
+            "olean_missing_module",
+            format!("cannot find module {module} on the search path"),
+        ))
+    }
+}
+
+fn split_module_path(module: &str) -> Result<(PathBuf, String)> {
+    let mut parts = module.split('.').peekable();
+    let mut parent = PathBuf::new();
+    let mut leaf = String::new();
+    while let Some(part) = parts.next() {
+        check_component(part)?;
+        if parts.peek().is_some() {
+            parent.push(part);
+        } else {
+            leaf.reserve(part.len() + 6);
+            leaf.push_str(part);
+            leaf.push_str(".olean");
+        }
+    }
+    Ok((parent, leaf))
+}
+
+fn resolve_candidate_fallback(root: &Path, relative: &Path) -> Result<Option<PathBuf>> {
+    let candidate = root.join(relative);
+    let path = match fs::canonicalize(&candidate) {
+        Ok(p) => p,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(context(&candidate.display().to_string(), io_error(e))),
+    };
+    let canonical_root = fs::canonicalize(root).map_err(io_error)?;
+    if !path.starts_with(&canonical_root) {
+        return Err(KernelError::new(
+            "olean_path_escape",
+            format!(
+                "{} resolves outside {}",
+                candidate.display(),
+                canonical_root.display()
+            ),
+        ));
+    }
+    if !fs::metadata(&path).map_err(io_error)?.is_file() {
+        return Err(KernelError::new(
+            "olean_io",
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    Ok(Some(path))
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn read_pinned_fd(fd: &Path, file_len: u64) -> Result<Vec<u8>> {
+    let len = usize::try_from(file_len).map_err(|_| format_error("module length overflow"))?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(len)
+        .map_err(|_| format_error("module too large"))?;
+    bytes.resize(len, 0);
+    let mut file = File::open(fd).map_err(io_error)?;
+    file.read_exact(&mut bytes).map_err(io_error)?;
+    if file.read(&mut [0]).map_err(io_error)? != 0 {
+        return Err(KernelError::new("olean_io", "module grew during read"));
+    }
+    Ok(bytes)
+}
+
+enum RootState {
+    Canonical(PathBuf),
+    Missing,
+    Fallback,
+}
+
+#[derive(Clone)]
+enum DirState {
+    /// Verified canonical directory strictly contained within its canonical root.
+    Inside(PathBuf),
+    /// Directory does not exist under this search root.
+    Missing,
+    /// Escaping symlink, non-directory, or I/O error: defer to exact fallback canonicalize.
+    Fallback,
+}
+
+/// Per-closure directory canonicalization cache.
+///
+/// Caches validated parent directories inside each search root while still strictly
+/// validating every leaf file (using Linux `O_PATH` + `/proc/self/fd` when available,
+/// or per-leaf `symlink_metadata` + `canonicalize` fallback) so symlink escapes and
+/// directory-swap races are never bypassed.
+pub(super) struct ResolveCache<'a> {
+    search: &'a OleanSearchPath,
+    roots: Vec<RootState>,
+    dirs: Vec<RwLock<FxHashMap<PathBuf, DirState>>>,
+}
+
+impl<'a> ResolveCache<'a> {
+    pub(super) fn new(search: &'a OleanSearchPath) -> Self {
+        let mut roots = Vec::with_capacity(search.roots.len());
+        let mut dirs = Vec::with_capacity(search.roots.len());
+        for root in &search.roots {
+            let state = match fs::canonicalize(root) {
+                Ok(p) if fs::metadata(&p).is_ok_and(|m| m.is_dir()) => RootState::Canonical(p),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => RootState::Missing,
+                _ => RootState::Fallback,
             };
-            let canonical_root = fs::canonicalize(root).map_err(io_error)?;
-            if !path.starts_with(&canonical_root) {
-                return Err(KernelError::new(
-                    "olean_path_escape",
-                    format!(
-                        "{} resolves outside {}",
-                        candidate.display(),
-                        canonical_root.display()
-                    ),
-                ));
+            roots.push(state);
+            dirs.push(RwLock::new(FxHashMap::default()));
+        }
+        Self {
+            search,
+            roots,
+            dirs,
+        }
+    }
+
+    fn cached_parent(&self, root_idx: usize, canonical_root: &Path, parent_rel: &Path) -> DirState {
+        if parent_rel.as_os_str().is_empty() {
+            return DirState::Inside(canonical_root.to_path_buf());
+        }
+        if let Some(hit) = self.dirs[root_idx]
+            .read()
+            .expect("directory cache")
+            .get(parent_rel)
+            .cloned()
+        {
+            return hit;
+        }
+        let base_dir = match parent_rel.parent() {
+            Some(grandparent) if !grandparent.as_os_str().is_empty() => {
+                match self.cached_parent(root_idx, canonical_root, grandparent) {
+                    DirState::Inside(dir) => dir,
+                    state @ (DirState::Missing | DirState::Fallback) => {
+                        self.dirs[root_idx]
+                            .write()
+                            .expect("directory cache")
+                            .entry(parent_rel.to_path_buf())
+                            .or_insert_with(|| state.clone());
+                        return state;
+                    }
+                }
             }
-            if !fs::metadata(&path).map_err(io_error)?.is_file() {
-                return Err(KernelError::new(
-                    "olean_io",
-                    format!("{} is not a regular file", path.display()),
-                ));
+            _ => canonical_root.to_path_buf(),
+        };
+        let Some(component) = parent_rel.file_name() else {
+            return DirState::Fallback;
+        };
+        let dir_candidate = base_dir.join(component);
+        let state = match fs::canonicalize(&dir_candidate) {
+            Ok(canonical_dir)
+                if canonical_dir.starts_with(canonical_root)
+                    && fs::metadata(&canonical_dir).is_ok_and(|m| m.is_dir()) =>
+            {
+                DirState::Inside(canonical_dir)
             }
-            return Ok(path);
+            Err(e) if e.kind() == io::ErrorKind::NotFound => DirState::Missing,
+            _ => DirState::Fallback,
+        };
+        self.dirs[root_idx]
+            .write()
+            .expect("directory cache")
+            .entry(parent_rel.to_path_buf())
+            .or_insert_with(|| state.clone());
+        state
+    }
+
+    pub(super) fn resolve(&self, module: &str) -> Result<PathBuf> {
+        self.resolve_impl(module, false).map(|(path, _)| path)
+    }
+
+    pub(super) fn resolve_and_read(&self, module: &str) -> Result<(PathBuf, Vec<u8>)> {
+        self.resolve_impl(module, true)
+    }
+
+    fn resolve_impl(&self, module: &str, read_bytes: bool) -> Result<(PathBuf, Vec<u8>)> {
+        let (parent_rel, leaf) = split_module_path(module)?;
+        for (root_idx, root) in self.search.roots.iter().enumerate() {
+            let canonical_root = match &self.roots[root_idx] {
+                RootState::Missing => continue,
+                RootState::Fallback => {
+                    let relative = if parent_rel.as_os_str().is_empty() {
+                        PathBuf::from(&leaf)
+                    } else {
+                        parent_rel.join(&leaf)
+                    };
+                    if let Some(path) = resolve_candidate_fallback(root, &relative)? {
+                        let bytes = if read_bytes {
+                            fs::read(&path).map_err(io_error)?
+                        } else {
+                            Vec::new()
+                        };
+                        return Ok((path, bytes));
+                    }
+                    continue;
+                }
+                RootState::Canonical(p) => p,
+            };
+            let canonical_dir = match self.cached_parent(root_idx, canonical_root, &parent_rel) {
+                DirState::Missing => continue,
+                DirState::Fallback => {
+                    let relative = parent_rel.join(&leaf);
+                    if let Some(path) = resolve_candidate_fallback(root, &relative)? {
+                        let bytes = if read_bytes {
+                            fs::read(&path).map_err(io_error)?
+                        } else {
+                            Vec::new()
+                        };
+                        return Ok((path, bytes));
+                    }
+                    continue;
+                }
+                DirState::Inside(dir) => dir,
+            };
+            let leaf_path = canonical_dir.join(&leaf);
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            {
+                use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+                const O_PATH: i32 = 0o10000000;
+                match fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(O_PATH)
+                    .open(&leaf_path)
+                {
+                    Ok(handle) => {
+                        let fd = PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()));
+                        if let Ok(resolved) = fs::read_link(&fd) {
+                            if !resolved.starts_with(canonical_root) {
+                                let candidate = root.join(&parent_rel).join(&leaf);
+                                return Err(KernelError::new(
+                                    "olean_path_escape",
+                                    format!(
+                                        "{} resolves outside {}",
+                                        candidate.display(),
+                                        canonical_root.display()
+                                    ),
+                                ));
+                            }
+                            let meta = handle.metadata().map_err(io_error)?;
+                            if !meta.is_file() {
+                                return Err(KernelError::new(
+                                    "olean_io",
+                                    format!("{} is not a regular file", resolved.display()),
+                                ));
+                            }
+                            let bytes = if read_bytes {
+                                read_pinned_fd(&fd, meta.len())?
+                            } else {
+                                Vec::new()
+                            };
+                            return Ok((resolved, bytes));
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        let candidate = root.join(&parent_rel).join(&leaf);
+                        return Err(context(&candidate.display().to_string(), io_error(e)));
+                    }
+                }
+            }
+            let meta = match fs::symlink_metadata(&leaf_path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    let candidate = root.join(&parent_rel).join(&leaf);
+                    return Err(context(&candidate.display().to_string(), io_error(e)));
+                }
+            };
+            let resolved = if meta.file_type().is_symlink() {
+                let relative = if parent_rel.as_os_str().is_empty() {
+                    PathBuf::from(&leaf)
+                } else {
+                    parent_rel.join(&leaf)
+                };
+                match resolve_candidate_fallback(root, &relative)? {
+                    Some(p) => p,
+                    None => continue,
+                }
+            } else {
+                if !meta.file_type().is_file() {
+                    return Err(KernelError::new(
+                        "olean_io",
+                        format!("{} is not a regular file", leaf_path.display()),
+                    ));
+                }
+                #[cfg(unix)]
+                {
+                    leaf_path
+                }
+                #[cfg(not(unix))]
+                {
+                    let p = fs::canonicalize(&leaf_path).map_err(io_error)?;
+                    if !p.starts_with(canonical_root) {
+                        let candidate = root.join(&parent_rel).join(&leaf);
+                        return Err(KernelError::new(
+                            "olean_path_escape",
+                            format!(
+                                "{} resolves outside {}",
+                                candidate.display(),
+                                canonical_root.display()
+                            ),
+                        ));
+                    }
+                    p
+                }
+            };
+            let bytes = if read_bytes {
+                fs::read(&resolved).map_err(io_error)?
+            } else {
+                Vec::new()
+            };
+            return Ok((resolved, bytes));
         }
         Err(KernelError::new(
             "olean_missing_module",
@@ -318,8 +616,8 @@ struct Module {
     path: PathBuf,
     meta: Metadata,
 }
-fn discover(name: &str, search: &OleanSearchPath) -> Result<Module> {
-    let path = search.resolve(name)?;
+fn discover(name: &str, cache: &ResolveCache<'_>) -> Result<Module> {
+    let path = cache.resolve(name)?;
     let file = File::open(&path).map_err(io_error)?;
     let len = file.metadata().map_err(io_error)?.len();
     Ok(Module {
@@ -334,6 +632,7 @@ fn plan(
     entries: &[impl AsRef<str>],
     options: LoadOptions,
 ) -> Result<Vec<Module>> {
+    let cache = ResolveCache::new(search);
     let mut entries = entries.iter();
     let mut order = Vec::new();
     let mut active = HashSet::new();
@@ -371,7 +670,7 @@ fn plan(
                 .join(" -> ");
             return Err(KernelError::new("olean_import_cycle", cycle));
         }
-        let module = discover(&name, search).map_err(|e| match stack.last() {
+        let module = discover(&name, &cache).map_err(|e| match stack.last() {
             Some((parent, _)) => context(&format!("{} imports {name}", parent.name), e),
             None => context(&name, e),
         })?;
@@ -407,13 +706,15 @@ pub fn load_module_closure(
     let mut total_bytes = 0u64;
     let mut constants = 0;
     let mut load_order = Vec::with_capacity(order.len());
+    let load_cache = ResolveCache::new(search);
     for module in order {
         let name = &module.name;
-        let path = search.resolve(name)?;
+        let (path, b) = load_cache
+            .resolve_and_read(name)
+            .map_err(|e| if e.code == "olean_io" { context(name, e) } else { e })?;
         if path != module.path {
             return Err(KernelError::new("olean_module_changed", name));
         }
-        let b = fs::read(path).map_err(|e| context(name, io_error(e)))?;
         if metadata(Cursor::new(b.as_slice()), b.len() as u64).map_err(|e| context(name, e))?
             != module.meta
         {
@@ -456,9 +757,23 @@ fn decl_type(d: &Decl) -> ExprId {
         Decl::Recursor(v) => v.ty,
     }
 }
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(super) enum PropCheck {
+    IsProp,
+    NotProp,
+    UnknownHead,
+}
+
+#[derive(Copy, Clone, Debug)]
+pub(super) struct DeferredPropCheck {
+    pub(super) name: NameId,
+    pub(super) ty: ExprId,
+    pub(super) module: usize,
+}
+
 // Lean.Environment.subsumesInfo checks axioms with isPropCheap. A repeated
 // safe header for a hidden definition is not by itself evidence of proof irrelevance.
-fn is_prop_cheap(a: &GlobalArena, ty: ExprId, before: usize) -> bool {
+pub(super) fn check_prop_cheap(a: &GlobalArena, ty: ExprId, before: usize) -> PropCheck {
     let mut head = a.get_expr(ty);
     while head.tag == ExprTag::ForallE {
         head = a.get_expr(ExprId(head.b));
@@ -469,22 +784,36 @@ fn is_prop_cheap(a: &GlobalArena, ty: ExprId, before: usize) -> bool {
         head = a.get_expr(ExprId(head.a));
     }
     if head.tag != ExprTag::Const {
-        return false;
+        return PropCheck::NotProp;
     }
     let Some(id) = a.get_decl_id(NameId(head.a)) else {
-        return false;
+        return PropCheck::UnknownHead;
     };
     if id.0 as usize >= before {
-        return false;
+        return PropCheck::UnknownHead;
     }
     let mut pred = a.get_expr(decl_type(a.get_decl(id)));
     for _ in 0..argc {
         if pred.tag != ExprTag::ForallE {
-            return false;
+            return PropCheck::NotProp;
         }
         pred = a.get_expr(ExprId(pred.b));
     }
-    pred.tag == ExprTag::Sort && LevelId(pred.a) == LevelId::ZERO
+    if pred.tag == ExprTag::Sort && LevelId(pred.a) == LevelId::ZERO {
+        PropCheck::IsProp
+    } else {
+        PropCheck::NotProp
+    }
+}
+
+fn is_prop_cheap(a: &GlobalArena, ty: ExprId, before: usize) -> bool {
+    check_prop_cheap(a, ty, before) == PropCheck::IsProp
+}
+
+fn origin_of(origins: &[(u32, usize)], idx: usize) -> usize {
+    let pos = origins.partition_point(|&(start, _)| (start as usize) <= idx);
+    debug_assert!(pos > 0);
+    origins[pos - 1].1
 }
 fn subsumes(a: &GlobalArena, first: &Decl, second: &Decl, before: usize) -> bool {
     if decl_type(first) != decl_type(second) {
@@ -581,6 +910,127 @@ pub(super) fn merge_reexports(a: &mut GlobalArena, start: usize, first_block: us
     Ok(())
 }
 
+/// Associative re-export reconciliation for contiguous sub-range merges.
+///
+/// Matches `merge_reexports` identically while preserving exact originating module
+/// indices and deferring `isPropCheap` checks whose head predicate has not yet appeared
+/// in a non-prefix sub-range `[l..r)` with `l > 0`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn merge_reexports_range(
+    a: &mut GlobalArena,
+    start: usize,
+    first_block: usize,
+    dst_is_global_prefix: bool,
+    dst_origins: &mut Vec<(u32, usize)>,
+    src_origins: &[(u32, usize)],
+    deferred: &mut Vec<DeferredPropCheck>,
+    upgraded_from_axiom: &mut Vec<DeferredPropCheck>,
+) -> std::result::Result<(), (usize, KernelError)> {
+    let end = a.num_decls();
+    if (start..end).all(|i| a.get_decl_id(a.decls[i].name()) == Some(DeclId(i as u32))) {
+        dst_origins.reserve(src_origins.len());
+        for &(off, module) in src_origins {
+            dst_origins.push((off + start as u32, module));
+        }
+        return Ok(());
+    }
+    let mut boundaries = Vec::with_capacity(end - start + 1);
+    let mut write = start;
+    for read in start..end {
+        boundaries.push(write as u32);
+        let name = a.decls[read].name();
+        let read_mod = origin_of(src_origins, read - start);
+        let first = a
+            .get_decl_id(name)
+            .ok_or_else(|| (read_mod, format_error("missing declaration index")))?
+            .0 as usize;
+        if first == read {
+            a.decls.swap(read, write);
+            a.decl_meta.swap(read, write);
+            a.decl_by_name.insert(name, DeclId(write as u32));
+            write += 1;
+        } else if subsumes(a, &a.decls[read], &a.decls[first], read) {
+            if !dst_is_global_prefix
+                && matches!(a.decls[first], Decl::Axiom { .. })
+                && matches!(a.decls[read], Decl::Theorem { .. })
+            {
+                let first_mod = if first < start {
+                    origin_of(dst_origins, first)
+                } else {
+                    origin_of(src_origins, first - start)
+                };
+                upgraded_from_axiom.push(DeferredPropCheck {
+                    name,
+                    ty: decl_type(&a.decls[first]),
+                    module: first_mod,
+                });
+            }
+            a.decls.swap(first, read);
+            a.decl_meta.swap(first, read);
+        } else if !subsumes(a, &a.decls[first], &a.decls[read], read) {
+            let defer_axiom = !dst_is_global_prefix
+                && decl_type(&a.decls[first]) == decl_type(&a.decls[read])
+                && matches!(
+                    (&a.decls[first], &a.decls[read]),
+                    (
+                        Decl::Axiom {
+                            level_params: p,
+                            is_unsafe: x,
+                            ty,
+                            ..
+                        },
+                        Decl::Axiom {
+                            level_params: q,
+                            is_unsafe: y,
+                            ..
+                        },
+                    ) if p == q
+                        && x == y
+                        && check_prop_cheap(a, *ty, read) == PropCheck::UnknownHead
+                );
+            if defer_axiom {
+                deferred.push(DeferredPropCheck {
+                    name,
+                    ty: decl_type(&a.decls[read]),
+                    module: read_mod,
+                });
+            } else {
+                return Err((
+                    read_mod,
+                    KernelError::new("olean_duplicate_constant", a.format_name(name)),
+                ));
+            }
+        }
+    }
+    boundaries.push(write as u32);
+    a.decls.truncate(write);
+    a.decl_meta.truncate(write);
+    for span in &mut a.inductive_blocks[first_block..] {
+        for edge in [
+            &mut span.types_start,
+            &mut span.types_end,
+            &mut span.ctors_start,
+            &mut span.ctors_end,
+            &mut span.recs_start,
+            &mut span.recs_end,
+        ] {
+            *edge = boundaries[*edge as usize - start];
+        }
+    }
+    let src_len = (end - start) as u32;
+    for (idx, &(off, module)) in src_origins.iter().enumerate() {
+        let next_off = src_origins
+            .get(idx + 1)
+            .map_or(src_len, |&(next, _)| next);
+        let new_start = boundaries[off as usize];
+        let new_end = boundaries[next_off as usize];
+        if new_start < new_end {
+            dst_origins.push((new_start, module));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -643,7 +1093,7 @@ mod tests {
         b[120 + 4] = 56;
         b[120 + 6] = 5;
         b[128..136].copy_from_slice(&(base + 96).to_le_bytes());
-        for field in b[136..168].chunks_exact_mut(8) {
+        for field in b[136..168].as_chunks_mut::<8>().0 {
             field.copy_from_slice(&(base + 4096).to_le_bytes())
         }
         assert!(metadata(Cursor::new(b), 1 << 30)

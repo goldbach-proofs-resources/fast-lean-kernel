@@ -330,3 +330,483 @@ fn shared_region_upgrade_checks_the_declaration_signature() {
         }
     }
 }
+
+struct OleanWriter {
+    base: u64,
+    bytes: Vec<u8>,
+}
+
+impl OleanWriter {
+    fn new(base: u64) -> Self {
+        let mut bytes = vec![0; 96];
+        bytes[..6].copy_from_slice(b"olean\x02");
+        bytes[7..13].copy_from_slice(b"4.36.0");
+        bytes[40..80].fill(b'a');
+        bytes[80..88].copy_from_slice(&base.to_le_bytes());
+        Self { base, bytes }
+    }
+    fn at(&self) -> u64 {
+        self.base + self.bytes.len() as u64
+    }
+    fn object(&mut self, tag: u8, other: u8, size: u16, words: &[u64], tail: &[u8]) -> u64 {
+        let addr = self.at();
+        self.bytes.extend([0; 4]);
+        self.bytes.extend(size.to_le_bytes());
+        self.bytes.extend([other, tag]);
+        for w in words {
+            self.bytes.extend(w.to_le_bytes());
+        }
+        self.bytes.extend(tail);
+        self.bytes.resize(self.bytes.len().next_multiple_of(8), 0);
+        addr
+    }
+    fn ctor(&mut self, tag: u8, fields: &[u64], tail: &[u8]) -> u64 {
+        self.object(
+            tag,
+            fields.len() as u8,
+            (8 + 8 * fields.len() + tail.len()).next_multiple_of(8) as u16,
+            fields,
+            tail,
+        )
+    }
+    fn array(&mut self, fields: &[u64]) -> u64 {
+        let n = fields.len() as u64;
+        let mut words = vec![n, n];
+        words.extend(fields);
+        self.object(246, 0, 1, &words, &[])
+    }
+    fn name(&mut self, s: &str) -> u64 {
+        let mut p = 1;
+        for comp in s.split('.') {
+            let mut text = comp.as_bytes().to_vec();
+            text.push(0);
+            let n = text.len() as u64;
+            let string = self.object(249, 0, 1, &[n, n, comp.chars().count() as u64], &text);
+            p = self.ctor(1, &[p, string], &[0; 8]);
+        }
+        p
+    }
+    fn level_succ(&mut self, u: u64) -> u64 {
+        self.ctor(1, &[u], &[0; 8])
+    }
+    fn expr_sort(&mut self, lvl: u64) -> u64 {
+        self.ctor(3, &[lvl], &[0; 8])
+    }
+    fn expr_const(&mut self, name: u64) -> u64 {
+        self.ctor(4, &[name, 1], &[0; 8])
+    }
+    fn expr_bvar(&mut self, idx: u64) -> u64 {
+        self.ctor(0, &[(idx << 1) | 1], &[0; 8])
+    }
+    fn expr_lam(&mut self, binder: u64, ty: u64, body: u64) -> u64 {
+        self.ctor(6, &[binder, ty, body], &[0; 9])
+    }
+    fn axiom_info(&mut self, name: u64, ty: u64) -> u64 {
+        let common = self.ctor(0, &[name, 1, ty], &[]);
+        let val = self.ctor(0, &[common], &[0]);
+        self.ctor(0, &[val], &[])
+    }
+    fn def_info(&mut self, name: u64, ty: u64, body: u64) -> u64 {
+        let common = self.ctor(0, &[name, 1, ty], &[]);
+        let all = self.ctor(1, &[name, 1], &[]);
+        // hints = 3 (Abbrev), safety = 1 (Safe)
+        let val = self.ctor(0, &[common, body, 3, all], &[1]);
+        self.ctor(1, &[val], &[])
+    }
+    fn thm_info(&mut self, name: u64, ty: u64, body: u64) -> u64 {
+        let common = self.ctor(0, &[name, 1, ty], &[]);
+        let all = self.ctor(1, &[name, 1], &[]);
+        let val = self.ctor(0, &[common, body, all], &[]);
+        self.ctor(2, &[val], &[])
+    }
+    fn finish(mut self, imports: &[&str], entries: &[(u64, u64)]) -> Vec<u8> {
+        let imp_objs: Vec<_> = imports
+            .iter()
+            .map(|s| {
+                let n = self.name(s);
+                self.ctor(0, &[n], &[0, 1, 0])
+            })
+            .collect();
+        let imports = self.array(&imp_objs);
+        let names: Vec<_> = entries.iter().map(|&(n, _)| n).collect();
+        let infos: Vec<_> = entries.iter().map(|&(_, c)| c).collect();
+        let names = self.array(&names);
+        let infos = self.array(&infos);
+        let empty = self.array(&[]);
+        let root = self.ctor(0, &[imports, names, infos, empty, empty], &[1]);
+        self.bytes[88..96].copy_from_slice(&root.to_le_bytes());
+        self.bytes
+    }
+}
+
+fn write_module_file(root: &std::path::Path, module: &str, ext: &str, bytes: &[u8]) -> PathBuf {
+    let mut path = root.to_owned();
+    for seg in module.split('.') {
+        path.push(seg);
+    }
+    path.set_extension(ext);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, bytes).unwrap();
+    path
+}
+
+fn simple_module(imports: &[&str], decl_name: &str) -> Vec<u8> {
+    let mut w = OleanWriter::new(0x10000);
+    let n = w.name(decl_name);
+    let prop = w.expr_sort(1);
+    let ax = w.axiom_info(n, prop);
+    w.finish(imports, &[(n, ax)])
+}
+
+#[cfg(unix)]
+#[test]
+fn directory_cache_still_blocks_leaf_and_subdir_symlink_escapes() {
+    use fast_lean_kernel::parse::{
+        olean_fast::load_module_closure_parallel, olean_loader::load_module_closure,
+    };
+
+    let root1 = TempDir::new();
+    let root2 = TempDir::new();
+    let outside = TempDir::new();
+
+    // Multi-root lookup where root1 misses `Sub/` (cached Missing) and root2 serves it.
+    write_module_file(&root2.0, "Sub.GoodB", "olean", &simple_module(&[], "gb"));
+    write_module_file(
+        &root2.0,
+        "Sub.GoodC",
+        "olean",
+        &simple_module(&["Sub.GoodB"], "gc"),
+    );
+    let multi = OleanSearchPath::new([&root1.0, &root2.0]);
+    let (arena, summary) =
+        load_module_closure_with_private(&multi, &["Sub.GoodC"], LoadOptions::default(), 4)
+            .unwrap();
+    assert_eq!(summary.load_order, ["Sub.GoodB", "Sub.GoodC"]);
+    assert_eq!(arena.num_decls(), 2);
+
+    // Populate `root2/Sub/` with valid modules plus a leaf symlink escaping outside `root2`.
+    let secret = write_module_file(&outside.0, "Secret", "olean", &simple_module(&[], "sec"));
+    std::os::unix::fs::symlink(&secret, root2.0.join("Sub").join("EscapeLeaf.olean")).unwrap();
+    write_module_file(
+        &root2.0,
+        "Sub.GoodA",
+        "olean",
+        &simple_module(&["Sub.GoodB", "Sub.EscapeLeaf"], "ga"),
+    );
+
+    let search = OleanSearchPath::new([&root2.0]);
+    for err in [
+        load_module_closure(&search, &["Sub.GoodA"], LoadOptions::default()).unwrap_err(),
+        load_module_closure_parallel(&search, &["Sub.GoodA"], LoadOptions::default(), 4)
+            .unwrap_err(),
+        load_module_closure_with_private(&search, &["Sub.GoodA"], LoadOptions::default(), 4)
+            .unwrap_err(),
+    ] {
+        assert_eq!(err.code, "olean_path_escape", "{err}");
+    }
+
+    // Escaping nested directory symlink inside an already-valid cached parent `Sub/`.
+    std::os::unix::fs::symlink(&outside.0, root2.0.join("Sub").join("EscapeDir")).unwrap();
+    write_module_file(
+        &root2.0,
+        "Sub.UseEscapeDir",
+        "olean",
+        &simple_module(&["Sub.GoodB", "Sub.EscapeDir.Secret"], "ued"),
+    );
+    for err in [
+        load_module_closure(&search, &["Sub.UseEscapeDir"], LoadOptions::default()).unwrap_err(),
+        load_module_closure_parallel(&search, &["Sub.UseEscapeDir"], LoadOptions::default(), 4)
+            .unwrap_err(),
+        load_module_closure_with_private(&search, &["Sub.UseEscapeDir"], LoadOptions::default(), 4)
+            .unwrap_err(),
+    ] {
+        assert_eq!(err.code, "olean_path_escape", "{err}");
+    }
+
+    // Escaping `.olean.private` sidecar inside an already-cached valid parent directory.
+    let outside_priv = outside.0.join("evil.olean.private");
+    fs::write(&outside_priv, empty(2, 0x40000).0).unwrap();
+    std::os::unix::fs::symlink(&outside_priv, root2.0.join("Sub").join("GoodC.olean.private"))
+        .unwrap();
+    let err =
+        load_module_closure_with_private(&search, &["Sub.GoodC"], LoadOptions::default(), 4)
+            .unwrap_err();
+    assert_eq!(err.code, "olean_path_escape", "{err}");
+}
+
+#[test]
+fn parallel_range_merge_is_deterministic_and_preserves_reexport_semantics() {
+    use fast_lean_kernel::parse::{
+        olean_fast::load_module_closure_parallel, olean_loader::load_module_closure,
+    };
+
+    let dir = TempDir::new();
+    let search = OleanSearchPath::new([&dir.0]);
+
+    // M0 defines Prop predicate `P : Prop` and non-Prop type `T : Type` (`Sort 1`).
+    {
+        let mut w = OleanWriter::new(0x10000);
+        let p = w.name("P");
+        let t = w.name("T");
+        let prop = w.expr_sort(1);
+        let l1 = w.level_succ(1);
+        let type0 = w.expr_sort(l1);
+        let ax_p = w.axiom_info(p, prop);
+        let ax_t = w.axiom_info(t, type0);
+        let bytes = w.finish(&[], &[(p, ax_p), (t, ax_t)]);
+        write_module_file(&dir.0, "Pkg.M0", "olean", &bytes);
+    }
+
+    // Build a 24-module chain Pkg.M1 .. Pkg.M23 across multiple chunks/sub-ranges:
+    // - M8, M12, M16 re-export identical `Axiom h_prop : P` (deferred isPropCheap check!)
+    // - M6 declares `Axiom h_upg : P`, M14 upgrades it to `Theorem h_upg : P`
+    // - Even modules include `.olean.private` upgrading a stub definition + adding a private decl
+    let n_mods = 24usize;
+    for i in 1..n_mods {
+        let prev = format!("Pkg.M{}", i - 1);
+        let name = format!("Pkg.M{i}");
+        let mut w = OleanWriter::new(0x10000);
+        let mut entries = Vec::new();
+        let own = w.name(&format!("d_{i}"));
+        let prop = w.expr_sort(1);
+        let own_ax = w.axiom_info(own, prop);
+        entries.push((own, own_ax));
+
+        let p_name = w.name("P");
+        let p_const = w.expr_const(p_name);
+        if matches!(i, 8 | 12 | 16) {
+            let h = w.name("h_prop");
+            let ax = w.axiom_info(h, p_const);
+            entries.push((h, ax));
+        }
+        if i == 6 {
+            let h = w.name("h_upg");
+            let ax = w.axiom_info(h, p_const);
+            entries.push((h, ax));
+        }
+        if i == 14 {
+            let h = w.name("h_upg");
+            let b0 = w.expr_bvar(0);
+            let th = w.thm_info(h, p_const, b0);
+            entries.push((h, th));
+        }
+        let pub_bytes = w.finish(&[prev.as_str()], &entries);
+        write_module_file(&dir.0, &name, "olean", &pub_bytes);
+
+        if i % 2 == 0 {
+            let mut pw = OleanWriter::new(0x40000);
+            let own_p = pw.name(&format!("d_{i}"));
+            let prop_p = pw.expr_sort(1);
+            let b0 = pw.expr_bvar(0);
+            let x = pw.name("x");
+            let body = pw.expr_lam(x, prop_p, b0);
+            let own_def = pw.def_info(own_p, prop_p, body);
+            let priv_only = pw.name(&format!("priv_{i}"));
+            let priv_def = pw.def_info(priv_only, prop_p, body);
+            let mut pentries = vec![(own_p, own_def), (priv_only, priv_def)];
+            let p_name_p = pw.name("P");
+            let p_const_p = pw.expr_const(p_name_p);
+            if matches!(i, 8 | 12 | 16) {
+                let h = pw.name("h_prop");
+                let ax = pw.axiom_info(h, p_const_p);
+                pentries.push((h, ax));
+            }
+            if i == 6 {
+                let h = pw.name("h_upg");
+                let ax = pw.axiom_info(h, p_const_p);
+                pentries.push((h, ax));
+            }
+            if i == 14 {
+                let h = pw.name("h_upg");
+                let b0_p = pw.expr_bvar(0);
+                let th = pw.thm_info(h, p_const_p, b0_p);
+                pentries.push((h, th));
+            }
+            let priv_bytes = pw.finish(&[prev.as_str()], &pentries);
+            write_module_file(&dir.0, &name, "olean.private", &priv_bytes);
+        }
+    }
+
+    let entry = format!("Pkg.M{}", n_mods - 1);
+    let (base_arena, base_sum) =
+        load_module_closure_with_private(&search, &[entry.as_str()], LoadOptions::default(), 1)
+            .unwrap();
+    assert_eq!(base_sum.modules, n_mods);
+    assert_eq!(base_sum.private_files_loaded, 11);
+    assert_eq!(base_sum.upgraded_stubs, 11);
+
+    let upg_id = base_arena
+        .get_decl_id(base_arena.lookup_name_path(&["h_upg"]).unwrap())
+        .unwrap();
+    assert!(matches!(
+        base_arena.get_decl(upg_id),
+        fast_lean_kernel::types::Decl::Theorem { .. }
+    ));
+
+    for threads in [2, 4, 8] {
+        let (arena, sum) = load_module_closure_with_private(
+            &search,
+            &[entry.as_str()],
+            LoadOptions::default(),
+            threads,
+        )
+        .unwrap();
+        assert_eq!(sum.load_order, base_sum.load_order);
+        assert_eq!(
+            (
+                sum.modules,
+                sum.constants,
+                sum.unique_constants,
+                sum.upgraded_stubs,
+                sum.private_files_loaded,
+                sum.total_bytes
+            ),
+            (
+                base_sum.modules,
+                base_sum.constants,
+                base_sum.unique_constants,
+                base_sum.upgraded_stubs,
+                base_sum.private_files_loaded,
+                base_sum.total_bytes
+            )
+        );
+        assert_eq!(arena.names, base_arena.names);
+        assert_eq!(arena.levels, base_arena.levels);
+        assert_eq!(arena.expr_hot, base_arena.expr_hot);
+        assert_eq!(arena.cold_binders, base_arena.cold_binders);
+        assert_eq!(arena.cold_levels, base_arena.cold_levels);
+        assert_eq!(arena.decl_meta, base_arena.decl_meta);
+        assert_eq!(arena.decl_by_name, base_arena.decl_by_name);
+        assert_eq!(arena.inductive_blocks, base_arena.inductive_blocks);
+        let report = compare_common_decls(&base_arena, &arena).unwrap();
+        assert_eq!((report.lhs_only, report.rhs_only), (0, 0));
+        assert_eq!(report.matched_decls, base_arena.num_decls());
+    }
+
+    // Verify public parallel loader also matches serial bit-for-bit on the same 24-module chain.
+    let (pub_serial, pub_s_sum) =
+        load_module_closure(&search, &[entry.as_str()], LoadOptions::default()).unwrap();
+    for threads in [1, 4, 8] {
+        let (pub_par, pub_p_sum) = load_module_closure_parallel(
+            &search,
+            &[entry.as_str()],
+            LoadOptions::default(),
+            threads,
+        )
+        .unwrap();
+        assert_eq!(pub_p_sum.load_order, pub_s_sum.load_order);
+        assert_eq!(pub_par.names, pub_serial.names);
+        assert_eq!(pub_par.levels, pub_serial.levels);
+        assert_eq!(pub_par.expr_hot, pub_serial.expr_hot);
+        assert_eq!(pub_par.decl_meta, pub_serial.decl_meta);
+        assert_eq!(pub_par.decl_by_name, pub_serial.decl_by_name);
+    }
+
+    // Negative test 1: deferred non-Prop Axiom duplicate in later non-prefix modules must fail
+    // with the exact same error code and module attribution across all thread counts.
+    {
+        let mut w = OleanWriter::new(0x10000);
+        let t = w.name("T");
+        let t_const = w.expr_const(t);
+        let bad = w.name("bad_nonprop");
+        let ax = w.axiom_info(bad, t_const);
+        let b10 = w.finish(&["Pkg.M9"], &[(bad, ax)]);
+        write_module_file(&dir.0, "Pkg.Bad10", "olean", &b10);
+
+        let mut w2 = OleanWriter::new(0x10000);
+        let t2 = w2.name("T");
+        let t_const2 = w2.expr_const(t2);
+        let bad2 = w2.name("bad_nonprop");
+        let ax2 = w2.axiom_info(bad2, t_const2);
+        let b15 = w2.finish(&["Pkg.Bad10"], &[(bad2, ax2)]);
+        write_module_file(&dir.0, "Pkg.Bad15", "olean", &b15);
+
+        let serial_err =
+            load_module_closure_with_private(&search, &["Pkg.Bad15"], LoadOptions::default(), 1)
+                .unwrap_err();
+        assert_eq!(serial_err.code, "olean_duplicate_constant");
+        assert!(serial_err.detail.contains("Pkg.Bad15"), "{serial_err}");
+        for threads in [2, 4, 8] {
+            let par_err = load_module_closure_with_private(
+                &search,
+                &["Pkg.Bad15"],
+                LoadOptions::default(),
+                threads,
+            )
+            .unwrap_err();
+            assert_eq!(
+                (par_err.code, par_err.detail),
+                (serial_err.code, serial_err.detail.clone())
+            );
+        }
+    }
+
+    // Negative test 2: Axiom (early) + Axiom (later) + Theorem (even later) on a non-Prop type `T`
+    // must still be rejected at the second Axiom rather than silently upgraded by the later Theorem.
+    {
+        let mut w1 = OleanWriter::new(0x10000);
+        let t1 = w1.name("T");
+        let t_const1 = w1.expr_const(t1);
+        let trap1 = w1.name("trap_nonprop");
+        let ax1 = w1.axiom_info(trap1, t_const1);
+        write_module_file(
+            &dir.0,
+            "Pkg.TrapA",
+            "olean",
+            &w1.finish(&["Pkg.M0"], &[(trap1, ax1)]),
+        );
+        let mut prev = "Pkg.TrapA".to_string();
+        for k in 0..8 {
+            let cur = format!("Pkg.Pad{k}");
+            write_module_file(
+                &dir.0,
+                &cur,
+                "olean",
+                &simple_module(&[prev.as_str()], &format!("pad_{k}")),
+            );
+            prev = cur;
+        }
+        let mut w2 = OleanWriter::new(0x10000);
+        let t2 = w2.name("T");
+        let t_const2 = w2.expr_const(t2);
+        let trap2 = w2.name("trap_nonprop");
+        let ax2 = w2.axiom_info(trap2, t_const2);
+        write_module_file(
+            &dir.0,
+            "Pkg.TrapB",
+            "olean",
+            &w2.finish(&[prev.as_str()], &[(trap2, ax2)]),
+        );
+        let mut w3 = OleanWriter::new(0x10000);
+        let t3 = w3.name("T");
+        let t_const3 = w3.expr_const(t3);
+        let trap3 = w3.name("trap_nonprop");
+        let b0 = w3.expr_bvar(0);
+        let th3 = w3.thm_info(trap3, t_const3, b0);
+        write_module_file(
+            &dir.0,
+            "Pkg.TrapC",
+            "olean",
+            &w3.finish(&["Pkg.TrapB"], &[(trap3, th3)]),
+        );
+
+        let serial_err =
+            load_module_closure_with_private(&search, &["Pkg.TrapC"], LoadOptions::default(), 1)
+                .unwrap_err();
+        assert_eq!(serial_err.code, "olean_duplicate_constant");
+        assert!(serial_err.detail.contains("Pkg.TrapB"), "{serial_err}");
+        for threads in [2, 4, 8] {
+            let par_err = load_module_closure_with_private(
+                &search,
+                &["Pkg.TrapC"],
+                LoadOptions::default(),
+                threads,
+            )
+            .unwrap_err();
+            assert_eq!(
+                (par_err.code, par_err.detail),
+                (serial_err.code, serial_err.detail.clone())
+            );
+        }
+    }
+}

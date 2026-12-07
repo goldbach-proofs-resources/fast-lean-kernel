@@ -2,17 +2,17 @@
 use super::{
     equiv::compare_common_decls,
     olean::{load_olean_into_arena, lower_private_parts},
-    olean_fast::{discover, merge, postorder, Buffered, Remap},
-    olean_loader::{context, metadata, LoadOptions, ModuleClosureSummary, OleanSearchPath},
+    olean_fast::{discover, load_and_merge_ranges, postorder, Buffered, DecodedShard, Remap},
+    olean_loader::{
+        metadata, LoadOptions, ModuleClosureSummary, OleanSearchPath, ResolveCache,
+    },
 };
 use crate::{arena::intern::GlobalArena, types::*};
 use std::{
-    collections::HashMap,
     fs,
     io::{self, Cursor},
     ops::Deref,
     path::{Path, PathBuf},
-    sync::Mutex,
     thread,
     time::Instant,
 };
@@ -214,19 +214,12 @@ pub(super) fn reconcile(public: &mut GlobalArena, mut private: GlobalArena) -> R
     Ok(count)
 }
 
-struct Shard {
-    arena: GlobalArena,
-    bytes: u64,
-    constants: usize,
-    upgrades: usize,
-    has_private: bool,
-}
-fn load_parts(file: Buffered, path: &Path) -> Result<Shard> {
-    if let Some(private) = sibling(path, "olean.private")? {
-        let server = sibling(path, "olean.server")?;
+fn load_parts(file: Buffered) -> Result<DecodedShard> {
+    if let Some(private) = sibling(&file.path, "olean.private")? {
+        let server = sibling(&file.path, "olean.server")?;
         let (arena, constants, upgrades) =
             lower_private_parts(&file.bytes, server.as_deref(), &private)?;
-        Ok(Shard {
+        Ok(DecodedShard {
             arena,
             constants,
             upgrades,
@@ -236,7 +229,7 @@ fn load_parts(file: Buffered, path: &Path) -> Result<Shard> {
     } else {
         let mut arena = GlobalArena::new();
         let stats = load_olean_into_arena(&file.bytes, &mut arena)?;
-        Ok(Shard {
+        Ok(DecodedShard {
             arena,
             constants: stats.constants,
             upgrades: 0,
@@ -260,154 +253,68 @@ pub fn load_module_closure_with_private(
     } else {
         num_threads
     };
-    let paths = Mutex::new(HashMap::<String, PathBuf>::new());
+    let cache = ResolveCache::new(search);
     let mut files = discover(entries, threads, |name| {
-        let path = search.resolve(name)?;
-        let bytes = fs::read(&path).map_err(io_error)?;
+        let (path, bytes) = cache.resolve_and_read(name)?;
         let meta = metadata(Cursor::new(&bytes), bytes.len() as u64)?;
-        paths
-            .lock()
-            .expect("loader paths")
-            .insert(name.to_owned(), path);
-        Ok(Buffered { bytes, meta })
+        Ok(Buffered { path, bytes, meta })
     });
-    let paths = paths.into_inner().expect("loader paths");
     let load_order = postorder(&files, entries, options)?;
     let loading = Instant::now();
-    let public_bytes = files
-        .values()
-        .filter_map(|f| f.as_ref().ok())
-        .map(|f| f.bytes.len())
-        .sum::<usize>();
-    // Seed the interning table once instead of repeatedly rebuilding it on the
-    // ordered merge thread. Cap the speculative reservation for sparse inputs.
-    let estimate = (public_bytes / 14).min(8 << 20);
-    let mut arena = if load_order.len() > 1 {
-        Some(GlobalArena::with_capacity(
-            public_bytes / 1024,
-            0,
-            estimate,
-            public_bytes / 2048,
-        ))
-    } else {
-        None
-    };
-    let mut total_bytes = 0u64;
-    let mut private_files_loaded = 0;
-    let mut upgraded_stubs = 0;
-    let mut constants = 0;
-    let jobs = load_order
-        .iter()
-        .map(|name| {
-            Ok((
-                name,
-                files.remove(name).expect("discovered module")?,
-                &paths[name],
-            ))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let read = |(name, file, path): (&String, Buffered, &PathBuf)| {
-        load_parts(file, path).map_err(|e| context(name, e))
-    };
-    let mut install = |name: &str, shard: Shard| -> Result<()> {
-        total_bytes = total_bytes
-            .checked_add(shard.bytes)
-            .ok_or_else(|| invalid("closure size overflow"))?;
-        private_files_loaded += usize::from(shard.has_private);
-        upgraded_stubs += shard.upgrades;
-        constants += shard.constants;
-        match &mut arena {
-            Some(dst) => merge(dst, shard.arena).map_err(|e| context(name, e))?,
-            None => arena = Some(shard.arena),
-        }
-        Ok(())
-    };
-    if threads <= 1 || jobs.len() <= 1 {
-        for job in jobs {
-            install(job.0, read(job)?)?;
-        }
-    } else {
-        use std::{
-            collections::VecDeque,
-            sync::mpsc::{sync_channel, SyncSender},
-        };
-        let workers = (threads - 1).min(jobs.len());
-        let window = workers.saturating_mul(3).min(jobs.len());
-        let (submit, work) = sync_channel::<(_, SyncSender<Result<Shard>>)>(window);
-        let work = Mutex::new(work);
-        thread::scope(|scope| -> Result<()> {
-            let worker = || loop {
-                let job = work.lock().expect("decode queue").recv();
-                let Ok((job, tx)) = job else { break };
-                if tx.send(read(job)).is_err() {
-                    break;
-                }
-            };
-            let mut spawned = 0;
-            for _ in 0..workers {
-                if thread::Builder::new().spawn_scoped(scope, worker).is_err() {
-                    break;
-                }
-                spawned += 1;
-            }
-            // Own the sender here so errors and normal completion both wake idle workers.
-            let submit = submit;
-            if spawned == 0 {
-                for job in jobs {
-                    install(job.0, read(job)?)?
-                }
-            } else {
-                let mut jobs = jobs.into_iter();
-                let mut pending = VecDeque::with_capacity(window);
-                loop {
-                    while pending.len() < window {
-                        let Some(job) = jobs.next() else { break };
-                        let (tx, rx) = sync_channel(1);
-                        pending.push_back((job.0, rx));
-                        submit
-                            .send((job, tx))
-                            .map_err(|_| invalid("decoder exited"))?;
-                    }
-                    let Some((name, rx)) = pending.pop_front() else {
-                        break;
-                    };
-                    let result = match rx.try_recv() {
-                        Ok(done) => done,
-                        Err(_) => {
-                            // If the next ordered result is still decoding, let the
-                            // merge thread help with one already-submitted module.
-                            let stolen = work.try_lock().ok().and_then(|q| q.try_recv().ok());
-                            if let Some((job, tx)) = stolen {
-                                let _ = tx.send(read(job));
-                            }
-                            rx.recv().expect("decoder exited")
-                        }
-                    };
-                    install(name, result?)?;
-                }
-            }
-            Ok(())
-        })?;
+    let mut public_bytes = 0usize;
+    let mut jobs = Vec::with_capacity(load_order.len());
+    for name in &load_order {
+        let file = files.remove(name).expect("discovered module")?;
+        public_bytes = public_bytes.saturating_add(file.bytes.len());
+        jobs.push(file);
     }
-    let arena = arena.unwrap_or_else(GlobalArena::new);
+    drop(files);
+
+    let merged = load_and_merge_ranges(
+        &load_order,
+        jobs,
+        threads,
+        |file| file.bytes.len().max(4096),
+        |_idx, file| load_parts(file),
+        |has_private| {
+            if has_private {
+                let exprs_cap = (public_bytes / 20 + public_bytes.min(100_000_000) / 50)
+                    .min(64 << 20);
+                (
+                    (public_bytes / 180).min(8 << 20),
+                    load_order.len().clamp(64, 8192),
+                    exprs_cap,
+                    (public_bytes / 1700).min(2 << 20),
+                )
+            } else {
+                (
+                    (public_bytes / 512).min(4 << 20),
+                    load_order.len().clamp(64, 4096),
+                    (public_bytes / 48).min(16 << 20),
+                    (public_bytes / 1600).min(2 << 20),
+                )
+            }
+        },
+    )?;
+
     let end = Instant::now();
     let base = ModuleClosureSummary {
         modules: load_order.len(),
         load_order,
-        total_bytes,
-        constants,
-        unique_constants: arena.num_decls(),
-        expr_nodes: arena.num_exprs(),
+        total_bytes: merged.total_bytes,
+        constants: merged.constants,
+        unique_constants: merged.arena.num_decls(),
+        expr_nodes: merged.arena.num_exprs(),
         discovery_time: loading - start,
         loading_time: end - loading,
         elapsed: end - start,
     };
     Ok((
-        arena,
+        merged.arena,
         PrivateClosureSummary {
             base,
-            upgraded_stubs,
-            private_files_loaded,
+            upgraded_stubs: merged.upgrades,
+            private_files_loaded: merged.private_files,
         },
     ))
 }
