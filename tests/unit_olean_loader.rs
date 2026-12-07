@@ -1,0 +1,268 @@
+use fast_lean_kernel::parse::olean_loader::{load_module_closure, LoadOptions, OleanSearchPath};
+#[test]
+#[ignore = "requires the Lean 4.36.0 public library; set LEAN_INIT_LIB"]
+fn installed_init() {
+    let root = std::env::var_os("LEAN_INIT_LIB").expect("set LEAN_INIT_LIB");
+    let (arena, s) = load_module_closure(
+        &OleanSearchPath::new([root]),
+        &["Init"],
+        LoadOptions::default(),
+    )
+    .unwrap();
+    eprintln!("modules={} constants={} expressions={} bytes={} blocks={} discovery={:?} load={:?} elapsed={:?}",s.modules,s.constants,s.expr_nodes,s.total_bytes,arena.inductive_blocks.len(),s.discovery_time,s.loading_time,s.elapsed);
+    assert_eq!(s.load_order.last().unwrap(), "Init"); // Counts from an independent traversal with Lean 4.36.0 readModuleData.
+    assert_eq!(
+        (s.modules, s.constants, s.unique_constants, s.total_bytes),
+        (668, 52_191, 52_084, 93_854_384)
+    );
+    assert_eq!(arena.num_decls(), s.unique_constants);
+    assert_eq!(arena.num_exprs(), s.expr_nodes);
+    assert!(s.expr_nodes > 48_724);
+    for (i, d) in arena.decls.iter().enumerate() {
+        assert_eq!(arena.get_decl_id(d.name()).unwrap().0 as usize, i);
+    }
+    use fast_lean_kernel::types::Decl;
+    for b in &arena.inductive_blocks {
+        for d in b.types_start..b.types_end {
+            assert!(matches!(arena.decls[d as usize], Decl::Inductive(_)))
+        }
+        for d in b.ctors_start..b.ctors_end {
+            assert!(matches!(arena.decls[d as usize], Decl::Constructor(_)))
+        }
+        for d in b.recs_start..b.recs_end {
+            assert!(matches!(arena.decls[d as usize], Decl::Recursor(_)))
+        }
+    }
+}
+
+use fast_lean_kernel::types::KernelError;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+struct Directory(PathBuf);
+impl Directory {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        loop {
+            let p = std::env::temp_dir().join(format!(
+                "flk-loader-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&p) {
+                Ok(()) => return Self(p),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+}
+impl Drop for Directory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+const BASE: u64 = 0x40000;
+struct FileBuilder(Vec<u8>);
+impl FileBuilder {
+    fn new() -> Self {
+        let mut b = vec![0; 96];
+        b[..6].copy_from_slice(b"olean\x02");
+        b[7..13].copy_from_slice(b"4.36.0");
+        b[40..80].fill(b'a');
+        b[80..88].copy_from_slice(&BASE.to_le_bytes());
+        Self(b)
+    }
+    fn at(&self) -> u64 {
+        BASE + self.0.len() as u64
+    }
+    fn ctor(&mut self, tag: u8, fields: &[u64], scalars: &[u8]) -> u64 {
+        let at = self.at();
+        let n = (8 + fields.len() * 8 + scalars.len()).next_multiple_of(8);
+        self.0
+            .extend([0, 0, 0, 0, n as u8, 0, fields.len() as u8, tag]);
+        for &p in fields {
+            self.0.extend(p.to_le_bytes())
+        }
+        self.0.extend(scalars);
+        self.0.resize(self.0.len().next_multiple_of(8), 0);
+        at
+    }
+    fn string(&mut self, s: &str) -> u64 {
+        let at = self.at();
+        self.0.extend([0, 0, 0, 0, 1, 0, 0, 249]);
+        let n = s.len() as u64 + 1;
+        for k in [n, n, s.chars().count() as u64] {
+            self.0.extend(k.to_le_bytes())
+        }
+        self.0.extend(s.as_bytes());
+        self.0.push(0);
+        self.0.resize(self.0.len().next_multiple_of(8), 0);
+        at
+    }
+    fn name(&mut self, segs: impl IntoIterator<Item = impl AsRef<str>>) -> u64 {
+        let mut p = 1;
+        for seg in segs {
+            let s = self.string(seg.as_ref());
+            p = self.ctor(1, &[p, s], &[0; 8]);
+        }
+        p
+    }
+    fn array(&mut self, fields: &[u64]) -> u64 {
+        let p = self.at();
+        let n = fields.len() as u64;
+        self.0.extend([0, 0, 0, 0, 1, 0, 0, 246]);
+        self.0.extend(n.to_le_bytes());
+        self.0.extend(n.to_le_bytes());
+        for &v in fields {
+            self.0.extend(v.to_le_bytes())
+        }
+        p
+    }
+    fn build(imports: &[&str], constant: &str) -> Vec<u8> {
+        let mut b = Self::new();
+        let mut items = Vec::new();
+        for imp in imports {
+            let n = b.name(imp.split('.'));
+            items.push(b.ctor(0, &[n], &[0, 1, 0]));
+        }
+        let imports = b.array(&items);
+        let name = b.name([constant]);
+        let sort = b.ctor(3, &[1], &[0; 8]);
+        let common = b.ctor(0, &[name, 1, sort], &[]);
+        let val = b.ctor(0, &[common], &[0]);
+        let wrapper = b.ctor(0, &[val], &[]);
+        let names = b.array(&[name]);
+        let constants = b.array(&[wrapper]);
+        let empty = b.array(&[]);
+        let root = b.ctor(0, &[imports, names, constants, empty, empty], &[1]);
+        b.0[88..96].copy_from_slice(&root.to_le_bytes());
+        b.0
+    }
+}
+fn put(root: &Path, name: &str, imports: &[&str], constant: &str) -> PathBuf {
+    let mut p = root.to_owned();
+    for seg in name.split('.') {
+        p.push(seg)
+    }
+    p.set_extension("olean");
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(&p, FileBuilder::build(imports, constant)).unwrap();
+    p
+}
+fn failure(root: &Path, entry: &str) -> KernelError {
+    load_module_closure(
+        &OleanSearchPath::new([root]),
+        &[entry],
+        LoadOptions::default(),
+    )
+    .unwrap_err()
+}
+#[test]
+fn diamond_and_multiple_entries_load_each_module_once() {
+    let dir = Directory::new();
+    let other = Directory::new();
+    let leaf = put(&other.0, "Lib.Base", &[], "base");
+    put(&dir.0, "Root", &["Left", "Right", "Left"], "r");
+    put(&dir.0, "Left", &["Lib.Base"], "l");
+    put(&dir.0, "Right", &["Lib.Base"], "rr");
+    put(&other.0, "Left", &["Missing"], "shadowed");
+    let search = OleanSearchPath::new([&dir.0, &other.0]);
+    assert_eq!(
+        search.resolve("Lib.Base").unwrap(),
+        fs::canonicalize(&leaf).unwrap()
+    );
+    let (a, s) = load_module_closure(
+        &search,
+        &["Left", "Root", "Root", "Lib.Base"],
+        LoadOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(s.load_order, ["Lib.Base", "Left", "Right", "Root"]);
+    assert_eq!(s.modules, 4);
+    assert_eq!((a.num_decls(), s.constants, s.expr_nodes), (4, 4, 1));
+    assert_eq!(
+        s.total_bytes,
+        s.load_order
+            .iter()
+            .map(|n| fs::metadata(search.resolve(n).unwrap()).unwrap().len())
+            .sum::<u64>()
+    );
+}
+#[test]
+fn missing_cycle_and_conflicting_constant() {
+    let dir = Directory::new();
+    put(&dir.0, "App", &["B"], "app");
+    put(&dir.0, "B", &["Lost"], "b");
+    let e = failure(&dir.0, "App");
+    assert_eq!(e.code, "olean_missing_module");
+    assert!(e.detail.contains("B imports Lost"));
+    put(&dir.0, "Lost", &["B"], "lost");
+    let e = failure(&dir.0, "App");
+    assert_eq!(e.code, "olean_import_cycle");
+    assert_eq!(e.detail, "B -> Lost -> B");
+    put(&dir.0, "Lost", &[], "app");
+    let e = failure(&dir.0, "App");
+    assert_eq!(e.code, "olean_duplicate_constant");
+    assert!(e.detail.contains("App"));
+}
+#[test]
+fn strict_identity_checks_both_version_and_hash() {
+    let dir = Directory::new();
+    put(&dir.0, "A", &["B"], "a");
+    let p = put(&dir.0, "B", &[], "b");
+    let original = fs::read(&p).unwrap();
+    for (index, value) in [(12, b'1'), (79, b'b')] {
+        let mut b = original.clone();
+        b[index] = value;
+        fs::write(&p, b).unwrap();
+        assert_eq!(failure(&dir.0, "A").code, "olean_toolchain_mismatch");
+        let (_, s) = load_module_closure(
+            &OleanSearchPath::new([&dir.0]),
+            &["A"],
+            LoadOptions {
+                strict_toolchain: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(s.modules, 2);
+    }
+}
+#[test]
+fn invalid_paths_and_import_components_are_rejected() {
+    let d = Directory::new();
+    let search = OleanSearchPath::new([&d.0]);
+    for name in [
+        "",
+        "A..B",
+        ".Private",
+        "A.",
+        "../Escape",
+        "a/b",
+        "a\\b",
+        "C:foo",
+        "a\0b",
+        "A.NUL",
+    ] {
+        assert_eq!(
+            search.resolve(name).unwrap_err().code,
+            "olean_module_name",
+            "{name:?}"
+        );
+    }
+    put(&d.0, "App", &["A/Outside"], "app");
+    assert_eq!(failure(&d.0, "App").code, "olean_module_name");
+}
+#[cfg(unix)]
+#[test]
+fn symlink_cannot_resolve_outside_root() {
+    let d = Directory::new();
+    let outside = Directory::new();
+    put(&outside.0, "Secret", &[], "s");
+    std::os::unix::fs::symlink(&outside.0, d.0.join("Alias")).unwrap();
+    assert_eq!(failure(&d.0, "Alias.Secret").code, "olean_path_escape");
+}
