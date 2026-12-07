@@ -702,15 +702,13 @@ impl Compact<'_> {
             // Most expression IDs have four to six digits. Decode the first
             // four together when available, with a range check in each byte.
             let mut used = 1;
-            if let Some(chunk) = rest.get(..3) {
-                if let [a @ b'0'..=b'9', b @ b'0'..=b'9', c @ b'0'..=b'9'] = *chunk {
-                    value = value * 1000
-                        + u64::from(a - b'0') * 100
-                        + u64::from(b - b'0') * 10
-                        + u64::from(c - b'0');
-                    self.0 = &rest[3..];
-                    used = 4;
-                }
+            if let [a @ b'0'..=b'9', b @ b'0'..=b'9', c @ b'0'..=b'9', tail @ ..] = rest {
+                value = value * 1000
+                    + u64::from(a - b'0') * 100
+                    + u64::from(b - b'0') * 10
+                    + u64::from(c - b'0');
+                self.0 = tail;
+                used = 4;
             }
             // Nineteen decimal digits always fit in a u64. A twentieth digit
             // cannot match the delimiter and falls back to checked parsing.
