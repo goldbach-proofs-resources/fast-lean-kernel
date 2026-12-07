@@ -14,7 +14,807 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 
 use num_bigint::BigUint;
-use num_traits::{ToPrimitive, Zero};
+use num_traits::{One, ToPrimitive, Zero};
+
+/// Lookup table of `10^k` for `k in 0..=19` (all fit in `u64`).
+const POW10_U64: [u64; 20] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+    10_000_000_000,
+    100_000_000_000,
+    1_000_000_000_000,
+    10_000_000_000_000,
+    100_000_000_000_000,
+    1_000_000_000_000_000,
+    10_000_000_000_000_000,
+    100_000_000_000_000_000,
+    1_000_000_000_000_000_000,
+    10_000_000_000_000_000_000,
+];
+
+/// Validate and parse 8 ASCII decimal digits simultaneously via SWAR (zero `unsafe`).
+#[inline(always)]
+fn parse_8_digits_swar(chunk: [u8; 8]) -> Option<u64> {
+    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+    let raw = u64::from_le_bytes(chunk);
+    // All 8 bytes lie in 0x30..=0x39 iff:
+    // - none has bit 7 set (`raw & HIGH_BITS == 0`),
+    // - none exceeds 0x39 (`(raw + 0x46..) & HIGH_BITS == 0`, no cross-lane carry when < 0x80),
+    // - none is below 0x30 (`((raw | HIGH_BITS) - 0x30..) & HIGH_BITS == HIGH_BITS`, no borrow).
+    let invalid = (raw
+        | raw.wrapping_add(0x4646_4646_4646_4646)
+        | !(raw | HIGH_BITS).wrapping_sub(0x3030_3030_3030_3030))
+        & HIGH_BITS;
+    if invalid != 0 {
+        return None;
+    }
+    let val = raw - 0x3030_3030_3030_3030;
+    let val = (val * 10 + (val >> 8)) & 0x00FF_00FF_00FF_00FF;
+    let val = (val * 100 + (val >> 16)) & 0x0000_FFFF_0000_FFFF;
+    Some(((val as u32) as u64) * 10_000 + (val >> 32))
+}
+
+/// Validate and parse 4 ASCII decimal digits simultaneously via SWAR (zero `unsafe`).
+#[inline(always)]
+fn parse_4_digits_swar(chunk: [u8; 4]) -> Option<u64> {
+    const HIGH_BITS: u32 = 0x8080_8080;
+    let raw = u32::from_le_bytes(chunk);
+    let invalid = (raw
+        | raw.wrapping_add(0x4646_4646)
+        | !(raw | HIGH_BITS).wrapping_sub(0x3030_3030))
+        & HIGH_BITS;
+    if invalid != 0 {
+        return None;
+    }
+    let val = raw - 0x3030_3030;
+    let val = (val * 10 + (val >> 8)) & 0x00FF_00FF;
+    Some(((val as u16) as u64) * 100 + (val >> 16) as u64)
+}
+
+/// Branchless parser for an exact 19-byte ASCII decimal chunk (`< 10^19 < u64::MAX`).
+#[inline(always)]
+fn parse_19_digits_exact(bytes: &[u8]) -> Option<u64> {
+    debug_assert_eq!(bytes.len(), 19);
+    let c0: [u8; 8] = bytes[0..8].try_into().unwrap();
+    let c1: [u8; 8] = bytes[8..16].try_into().unwrap();
+    let v0 = parse_8_digits_swar(c0)?;
+    let v1 = parse_8_digits_swar(c1)?;
+    let d16 = bytes[16].wrapping_sub(b'0');
+    let d17 = bytes[17].wrapping_sub(b'0');
+    let d18 = bytes[18].wrapping_sub(b'0');
+    if d16 > 9 || d17 > 9 || d18 > 9 {
+        return None;
+    }
+    let tail = (d16 as u64) * 100 + (d17 as u64) * 10 + (d18 as u64);
+    Some((v0 * 100_000_000 + v1) * 1_000 + tail)
+}
+
+/// Parse `1..=19` ASCII decimal digits into `u64` with SWAR 8/4-digit acceleration.
+/// Caller must ensure `bytes.len() <= 19` so `acc` can never overflow `u64`.
+#[inline]
+fn parse_u64_up_to_19(mut bytes: &[u8]) -> Option<u64> {
+    if bytes.len() == 19 {
+        return parse_19_digits_exact(bytes);
+    }
+    let mut acc: u64 = 0;
+    while let Some((chunk, rest)) = bytes.split_first_chunk::<8>() {
+        let v = parse_8_digits_swar(*chunk)?;
+        acc = acc * 100_000_000 + v;
+        bytes = rest;
+    }
+    if let Some((chunk, rest)) = bytes.split_first_chunk::<4>() {
+        let v = parse_4_digits_swar(*chunk)?;
+        acc = acc * 10_000 + v;
+        bytes = rest;
+    }
+    for &b in bytes {
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        acc = acc * 10 + d as u64;
+    }
+    Some(acc)
+}
+
+/// Fast, zero-allocation conversion of a `BigUint` to `u128` when it fits in `<= 2` 64-bit limbs.
+#[inline(always)]
+fn big_to_u128(b: &BigUint) -> Option<u128> {
+    let mut it = b.iter_u64_digits();
+    match it.len() {
+        2 => {
+            let lo = it.next().unwrap();
+            let hi = it.next().unwrap();
+            Some((lo as u128) | ((hi as u128) << 64))
+        }
+        0 => Some(0),
+        1 => Some(it.next().unwrap() as u128),
+        _ => None,
+    }
+}
+
+/// Extract `(a >> s) as u64` with zero heap allocation.
+/// Caller must guarantee `a.bits() - s <= 64` (i.e., `a >> s <= u64::MAX`).
+#[inline(always)]
+fn big_shr_to_u64(a: &BigUint, s: u64) -> u64 {
+    let word = (s / 64) as usize;
+    let bit = (s % 64) as u32;
+    let mut it = a.iter_u64_digits();
+    let lo = it.nth(word).unwrap_or(0);
+    if bit == 0 {
+        lo
+    } else {
+        let hi = it.next().unwrap_or(0);
+        (lo >> bit) | (hi << (64 - bit))
+    }
+}
+
+/// Extract `(a >> s) as u128` with zero heap allocation.
+/// Caller must guarantee `a.bits() - s <= 128` (i.e., `a >> s <= u128::MAX`).
+#[inline(always)]
+fn big_shr_to_u128(a: &BigUint, s: u64) -> u128 {
+    let word = (s / 64) as usize;
+    let bit = (s % 64) as u32;
+    let mut it = a.iter_u64_digits();
+    let d0 = it.nth(word).unwrap_or(0);
+    let d1 = it.next().unwrap_or(0);
+    if bit == 0 {
+        (d0 as u128) | ((d1 as u128) << 64)
+    } else {
+        let d2 = it.next().unwrap_or(0);
+        let lo = (d0 >> bit) | (d1 << (64 - bit));
+        let hi = (d1 >> bit) | (d2 << (64 - bit));
+        (lo as u128) | ((hi as u128) << 64)
+    }
+}
+
+/// Zero-allocation exact remainder `a % b` for `a: &BigUint`, `b: u64` (`b > 0`).
+///
+/// Avoids `num-bigint`'s `BigUint % u64` path which clones `a` on the heap to compute
+/// and immediately discard the full quotient. Uses:
+/// - 1-instruction bitmask for power-of-two `b`,
+/// - direct `u128` remainder for 2-limb `BigUint`,
+/// - `num-bigint`'s zero-alloc `Rem<u32> for &BigUint` (`rem_digit`) when `b <= u32::MAX`,
+/// - normalized Möller–Granlund 2-by-1 reciprocal reduction (zero `unsafe`, zero heap alloc)
+///   for multi-limb `a` and `b > u32::MAX`.
+#[inline]
+fn big_rem_u64(a: &BigUint, b: u64) -> u64 {
+    debug_assert!(b != 0);
+    if b == 1 {
+        return 0;
+    }
+    if b.is_power_of_two() {
+        return a.iter_u64_digits().next().unwrap_or(0) & (b - 1);
+    }
+    if let Some(a128) = big_to_u128(a) {
+        return (a128 % (b as u128)) as u64;
+    }
+    if b <= u32::MAX as u64 {
+        return (a % (b as u32)).to_u64().unwrap_or(0);
+    }
+    big_rem_u64_preinv(a, b)
+}
+
+/// Möller–Granlund (2011) Algorithm 4 normalized 2-by-1 reciprocal remainder step.
+#[inline(always)]
+fn rem_2by1_preinv(u1: u64, u0: u64, dn: u64, v: u64) -> u64 {
+    debug_assert!(u1 < dn);
+    let q = (u1 as u128) * (v as u128) + (((u1 as u128) << 64) | (u0 as u128));
+    let q1 = ((q >> 64) as u64).wrapping_add(1);
+    let mut r = u0.wrapping_sub(q1.wrapping_mul(dn));
+    if r > (q as u64) {
+        r = r.wrapping_add(dn);
+    }
+    if r >= dn {
+        r = r.wrapping_sub(dn);
+    }
+    r
+}
+
+/// Möller–Granlund (2011) Algorithm 4 normalized 2-by-1 reciprocal remainder:
+/// computes `a % b` over 64-bit limbs with ONE reciprocal division and 2 `u128`
+/// multiplies per limb (zero heap allocations, zero `unsafe`).
+fn big_rem_u64_preinv(a: &BigUint, b: u64) -> u64 {
+    debug_assert!(b > u32::MAX as u64);
+    let lz = b.leading_zeros();
+    let dn = b << lz; // normalized divisor: MSB is 1 (dn >= 2^63)
+
+    // Reciprocal v = floor((2^128 - 1) / dn) - 2^64 = floor(((!dn) << 64 | u64::MAX) / dn).
+    let v = ((((!dn) as u128) << 64) | (u64::MAX as u128)) / (dn as u128);
+    let v = v as u64;
+
+    let mut rem: u64 = 0;
+    if lz == 0 {
+        for d in a.iter_u64_digits().rev() {
+            rem = rem_2by1_preinv(rem, d, dn, v);
+        }
+        rem
+    } else {
+        // Shift `a` left by `lz` bits on the fly while streaming limbs MSB -> LSB.
+        let rshift = 64 - lz;
+        let mut it = a.iter_u64_digits().rev();
+        if let Some(mut prev) = it.next() {
+            // Top `lz` bits of the most-significant limb are strictly < 2^lz <= 2^63 <= dn.
+            rem = prev >> rshift;
+            for d in it {
+                let shifted = (prev << lz) | (d >> rshift);
+                rem = rem_2by1_preinv(rem, shifted, dn, v);
+                prev = d;
+            }
+            rem = rem_2by1_preinv(rem, prev << lz, dn, v);
+        }
+        rem >> lz
+    }
+}
+
+/// Zero-allocation exact remainder `limbs % b` on a little-endian `u64` limb slice (`b > 0`).
+#[inline]
+fn limbs_rem_u64(limbs: &[u64], b: u64) -> u64 {
+    debug_assert!(b != 0);
+    if b == 1 || limbs.is_empty() {
+        return 0;
+    }
+    if b.is_power_of_two() {
+        return limbs[0] & (b - 1);
+    }
+    if limbs.len() == 1 {
+        return limbs[0] % b;
+    }
+    if limbs.len() == 2 {
+        let v = (limbs[0] as u128) | ((limbs[1] as u128) << 64);
+        return (v % (b as u128)) as u64;
+    }
+    let lz = b.leading_zeros();
+    let dn = b << lz;
+    let v = ((((!dn) as u128) << 64) | (u64::MAX as u128)) / (dn as u128);
+    let v = v as u64;
+    let mut rem: u64 = 0;
+    if lz == 0 {
+        for &d in limbs.iter().rev() {
+            rem = rem_2by1_preinv(rem, d, dn, v);
+        }
+        rem
+    } else {
+        let rshift = 64 - lz;
+        let mut it = limbs.iter().rev();
+        if let Some(&first) = it.next() {
+            let mut prev = first;
+            rem = prev >> rshift;
+            for &d in it {
+                let shifted = (prev << lz) | (d >> rshift);
+                rem = rem_2by1_preinv(rem, shifted, dn, v);
+                prev = d;
+            }
+            rem = rem_2by1_preinv(rem, prev << lz, dn, v);
+        }
+        rem >> lz
+    }
+}
+
+/// Binary GCD (Stein's algorithm) on `u128` registers with parallel `sub`/`tzcnt`
+/// and instant drop-in to `gcd_u64`.
+#[inline]
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    if a == 0 {
+        return b;
+    }
+    if b == 0 {
+        return a;
+    }
+    let shift = (a | b).trailing_zeros();
+    a >>= a.trailing_zeros();
+    b >>= b.trailing_zeros();
+    while a != b {
+        if (a | b) <= u64::MAX as u128 {
+            return (gcd_u64(a as u64, b as u64) as u128) << shift;
+        }
+        let d1 = a.wrapping_sub(b);
+        let d2 = b.wrapping_sub(a);
+        let tz = d1.trailing_zeros();
+        let diff = if a > b { d1 } else { d2 };
+        a = a.min(b);
+        b = diff >> tz;
+    }
+    a << shift
+}
+
+/// Hybrid `u128 -> BigUint` binary exponentiation for `base_u64 >= 3, exp >= 2`
+/// followed by a left shift of `shift` bits (handling even bases `a = odd * 2^k`).
+fn pow_odd_u64_shifted(base_u64: u64, mut exp: u32, shift: usize) -> BigUint {
+    let mut base: u128 = base_u64 as u128;
+    let mut acc: u128 = 1;
+
+    loop {
+        if exp & 1 == 1 {
+            match acc.checked_mul(base) {
+                Some(next_acc) => acc = next_acc,
+                None => {
+                    let acc_big = BigUint::from(acc) * BigUint::from(base);
+                    let rem_exp = exp >> 1;
+                    let res = if rem_exp == 0 {
+                        acc_big
+                    } else {
+                        let b_big = BigUint::from(base);
+                        let b_sq = &b_big * &b_big;
+                        finish_pow_big(acc_big, b_sq, rem_exp)
+                    };
+                    return if shift == 0 { res } else { res << shift };
+                }
+            }
+        }
+        exp >>= 1;
+        if exp == 0 {
+            return if shift == 0 {
+                BigUint::from(acc)
+            } else if shift < 128 && (acc.leading_zeros() as usize) >= shift {
+                BigUint::from(acc << shift)
+            } else {
+                BigUint::from(acc) << shift
+            };
+        }
+        match base.checked_mul(base) {
+            Some(next_base) => base = next_base,
+            None => {
+                let b_big = BigUint::from(base);
+                let b_sq = &b_big * &b_big;
+                let res = finish_pow_big(BigUint::from(acc), b_sq, exp);
+                return if shift == 0 { res } else { res << shift };
+            }
+        }
+    }
+}
+
+/// Continue binary exponentiation `acc * base^exp` in `BigUint` (`exp >= 1`).
+fn finish_pow_big(mut acc: BigUint, mut base: BigUint, mut exp: u32) -> BigUint {
+    while exp > 1 {
+        if exp & 1 == 1 {
+            if acc.is_one() {
+                acc = base.clone();
+            } else {
+                acc *= &base;
+            }
+        }
+        exp >>= 1;
+        base = &base * &base;
+    }
+    if acc.is_one() {
+        base
+    } else {
+        acc * base
+    }
+}
+
+/// Compute `dst = u * cu - v * cv` in a single fused pass over little-endian `u64` limbs
+/// with zero heap allocation (caller guarantees `u * cu >= v * cv`).
+/// Returns the normalized limb length of `dst`.
+#[inline]
+fn limbs_lincomb_sub(dst: &mut [u64], u: &[u64], cu: u64, v: &[u64], cv: u64) -> usize {
+    let max_len = u.len().max(v.len());
+    let mut c_pos: u64 = 0;
+    let mut c_neg: u64 = 0;
+    let mut borrow: u64 = 0;
+
+    for (i, slot) in dst.iter_mut().enumerate().take(max_len) {
+        let ui = *u.get(i).unwrap_or(&0) as u128;
+        let vi = *v.get(i).unwrap_or(&0) as u128;
+        let p = ui * (cu as u128) + (c_pos as u128);
+        let q = vi * (cv as u128) + (c_neg as u128);
+        let p_lo = p as u64;
+        let q_lo = q as u64;
+        c_pos = (p >> 64) as u64;
+        c_neg = (q >> 64) as u64;
+
+        let (d1, b1) = p_lo.overflowing_sub(q_lo);
+        let (d2, b2) = d1.overflowing_sub(borrow);
+        *slot = d2;
+        borrow = (b1 as u64) + (b2 as u64);
+    }
+
+    let mut len = max_len;
+    let top = c_pos - c_neg - borrow;
+    if top != 0 {
+        dst[max_len] = top;
+        len = max_len + 1;
+    }
+    while len > 0 && dst[len - 1] == 0 {
+        len -= 1;
+    }
+    len
+}
+
+#[inline(always)]
+fn limbs_bit_len(limbs: &[u64]) -> u64 {
+    match limbs.last() {
+        None => 0,
+        Some(&top) => ((limbs.len() - 1) as u64) * 64 + (64 - top.leading_zeros()) as u64,
+    }
+}
+
+#[inline(always)]
+fn limbs_shr_to_u64(limbs: &[u64], s: u64) -> u64 {
+    let word = (s / 64) as usize;
+    let bit = (s % 64) as u32;
+    let lo = *limbs.get(word).unwrap_or(&0);
+    if bit == 0 {
+        lo
+    } else {
+        let hi = *limbs.get(word + 1).unwrap_or(&0);
+        (lo >> bit) | (hi << (64 - bit))
+    }
+}
+
+fn limbs_to_biguint(limbs: &[u64]) -> BigUint {
+    let mut u32_digits = Vec::with_capacity(limbs.len() * 2);
+    for &d in limbs {
+        u32_digits.push(d as u32);
+        u32_digits.push((d >> 32) as u32);
+    }
+    BigUint::new(u32_digits)
+}
+
+fn limbs_to_natval(limbs: &[u64]) -> NatVal {
+    match limbs {
+        [] => NatVal::ZERO,
+        [d0] => NatVal::Small(*d0),
+        [d0, d1] => NatVal::Big(BigUint::from((*d0 as u128) | ((*d1 as u128) << 64))),
+        _ => NatVal::Big(limbs_to_biguint(limbs)),
+    }
+}
+
+/// Core in-place Lehmer GCD over pre-allocated limb slices (stack `[u64; 9]` for `<= 512`-bit
+/// inputs, zero heap allocation inside the entire loop!).
+/// Caller guarantees `x[..x_len] >= y[..y_len] > 0`, normalized (top limb non-zero).
+fn gcd_limbs_in_place<'a>(
+    mut x: &'a mut [u64],
+    mut x_len: usize,
+    mut y: &'a mut [u64],
+    mut y_len: usize,
+    mut t1: &'a mut [u64],
+    mut t2: &'a mut [u64],
+) -> NatVal {
+    loop {
+        if y_len == 0 {
+            return limbs_to_natval(&x[..x_len]);
+        }
+        if y_len == 1 {
+            let yu = y[0];
+            return NatVal::Small(gcd_u64(yu, limbs_rem_u64(&x[..x_len], yu)));
+        }
+        if x_len <= 2 && y_len <= 2 {
+            let xu = (x[0] as u128) | ((x[1] as u128) << 64);
+            let yu = (y[0] as u128) | ((y[1] as u128) << 64);
+            return NatVal::from_u128(gcd_u128(xu, yu));
+        }
+
+        let x_bits = limbs_bit_len(&x[..x_len]);
+        let y_bits = limbs_bit_len(&y[..y_len]);
+
+        // Unbalanced sizes: 1 exact Euclidean reduction shrinks x_bits - y_bits immediately.
+        if x_bits - y_bits >= 32 {
+            let rem = limbs_to_biguint(&x[..x_len]) % limbs_to_biguint(&y[..y_len]);
+            let mut r_len = 0usize;
+            for d in rem.iter_u64_digits() {
+                t1[r_len] = d;
+                r_len += 1;
+            }
+            std::mem::swap(&mut x, &mut y);
+            x_len = y_len;
+            std::mem::swap(&mut y, &mut t1);
+            y_len = r_len;
+            continue;
+        }
+
+        // 63-bit Lehmer co-factor loop with single-division certification:
+        //   even == true  => X_cur = ca*x - cb*y, Y_cur = cd*y - cc*x
+        //   even == false => X_cur = cb*y - ca*x, Y_cur = cc*x - cd*y
+        let shift = x_bits - 63;
+        let mut xh = limbs_shr_to_u64(&x[..x_len], shift);
+        let mut yh = limbs_shr_to_u64(&y[..y_len], shift);
+
+        let mut ca: u64 = 1;
+        let mut cb: u64 = 0;
+        let mut cc: u64 = 0;
+        let mut cd: u64 = 1;
+        let mut even = true;
+
+        loop {
+            let q = if even {
+                if yh <= cc || xh < cb {
+                    break;
+                }
+                let q = (xh - cb) / (yh + cd);
+                let denom_hi = yh - cc;
+                if (xh + ca) - q * denom_hi >= denom_hi {
+                    break;
+                }
+                q
+            } else {
+                if yh <= cd || xh < ca {
+                    break;
+                }
+                let q = (xh - ca) / (yh + cc);
+                let denom_hi = yh - cd;
+                if (xh + cb) - q * denom_hi >= denom_hi {
+                    break;
+                }
+                q
+            };
+
+            let next_c = ca + q * cc;
+            let next_d = cb + q * cd;
+            ca = cc;
+            cb = cd;
+            cc = next_c;
+            cd = next_d;
+
+            let next_yh = xh - q * yh;
+            xh = yh;
+            yh = next_yh;
+            even = !even;
+        }
+
+        if cb == 0 {
+            // No Lehmer step certified; fall back to 1 exact Euclidean reduction.
+            let rem = limbs_to_biguint(&x[..x_len]) % limbs_to_biguint(&y[..y_len]);
+            let mut r_len = 0usize;
+            for d in rem.iter_u64_digits() {
+                t1[r_len] = d;
+                r_len += 1;
+            }
+            std::mem::swap(&mut x, &mut y);
+            x_len = y_len;
+            std::mem::swap(&mut y, &mut t1);
+            y_len = r_len;
+        } else if !even && ca == 0 {
+            // Single certified step (ca = 0, cb = 1, cc = 1, cd = q): (y, x - q*y).
+            let ny_len = limbs_lincomb_sub(t2, &x[..x_len], 1, &y[..y_len], cd);
+            std::mem::swap(&mut x, &mut y);
+            x_len = y_len;
+            std::mem::swap(&mut y, &mut t2);
+            y_len = ny_len;
+        } else {
+            let (nx_len, ny_len) = if even {
+                (
+                    limbs_lincomb_sub(t1, &x[..x_len], ca, &y[..y_len], cb),
+                    limbs_lincomb_sub(t2, &y[..y_len], cd, &x[..x_len], cc),
+                )
+            } else {
+                (
+                    limbs_lincomb_sub(t1, &y[..y_len], cb, &x[..x_len], ca),
+                    limbs_lincomb_sub(t2, &x[..x_len], cc, &y[..y_len], cd),
+                )
+            };
+            std::mem::swap(&mut x, &mut t1);
+            x_len = nx_len;
+            std::mem::swap(&mut y, &mut t2);
+            y_len = ny_len;
+        }
+    }
+}
+
+/// Fast `Big × Big` GCD using stack-allocated Lehmer co-factor acceleration (zero heap
+/// allocations for `<= 512`-bit inputs), single-step Euclidean reduction for unbalanced sizes,
+/// and instant `u64` / `u128` register drop-in.
+fn gcd_big_big(a: &BigUint, b: &BigUint) -> NatVal {
+    if let (Some(av), Some(bv)) = (big_to_u128(a), big_to_u128(b)) {
+        return NatVal::from_u128(gcd_u128(av, bv));
+    }
+
+    let (hi, lo) = match a.cmp(b) {
+        Ordering::Equal => return NatVal::Big(a.clone()),
+        Ordering::Greater => (a, b),
+        Ordering::Less => (b, a),
+    };
+
+    // If operand sizes are far apart, shrink `hi` by one exact `%` before entering Lehmer.
+    let y_owned: BigUint;
+    let (x_src, y_src): (&BigUint, &BigUint) = if hi.bits() - lo.bits() >= 32 {
+        let r = hi % lo;
+        if r.is_zero() {
+            return NatVal::Big(lo.clone());
+        }
+        if let Some(ru) = r.to_u64() {
+            return NatVal::Small(gcd_u64(ru, big_rem_u64(lo, ru)));
+        }
+        if let (Some(lu), Some(ru)) = (big_to_u128(lo), big_to_u128(&r)) {
+            return NatVal::from_u128(gcd_u128(lu, ru));
+        }
+        y_owned = r;
+        (lo, &y_owned)
+    } else {
+        (hi, lo)
+    };
+
+    let x_limbs_len = x_src.iter_u64_digits().len();
+    let y_limbs_len = y_src.iter_u64_digits().len();
+
+    // Stack-allocated fast path for all operands up to 512 bits (<= 8 u64 limbs): zero mallocs!
+    if x_limbs_len <= 8 {
+        let mut x_buf = [0u64; 9];
+        let mut y_buf = [0u64; 9];
+        let mut t1_buf = [0u64; 9];
+        let mut t2_buf = [0u64; 9];
+        for (dst, d) in x_buf.iter_mut().zip(x_src.iter_u64_digits()) {
+            *dst = d;
+        }
+        for (dst, d) in y_buf.iter_mut().zip(y_src.iter_u64_digits()) {
+            *dst = d;
+        }
+        gcd_limbs_in_place(
+            &mut x_buf,
+            x_limbs_len,
+            &mut y_buf,
+            y_limbs_len,
+            &mut t1_buf,
+            &mut t2_buf,
+        )
+    } else {
+        let cap = x_limbs_len + 1;
+        let mut x_buf = vec![0u64; cap];
+        let mut y_buf = vec![0u64; cap];
+        let mut t1_buf = vec![0u64; cap];
+        let mut t2_buf = vec![0u64; cap];
+        for (dst, d) in x_buf.iter_mut().zip(x_src.iter_u64_digits()) {
+            *dst = d;
+        }
+        for (dst, d) in y_buf.iter_mut().zip(y_src.iter_u64_digits()) {
+            *dst = d;
+        }
+        gcd_limbs_in_place(
+            &mut x_buf,
+            x_limbs_len,
+            &mut y_buf,
+            y_limbs_len,
+            &mut t1_buf,
+            &mut t2_buf,
+        )
+    }
+}
+
+#[inline]
+fn add_big_small(b: &BigUint, a: u64) -> NatVal {
+    if a == 0 {
+        return NatVal::Big(b.clone());
+    }
+    if let Some(bv) = big_to_u128(b) {
+        if let Some(s) = bv.checked_add(a as u128) {
+            return NatVal::Big(BigUint::from(s));
+        }
+    }
+    NatVal::Big(b + a)
+}
+
+#[inline]
+fn add_big_big(a: &BigUint, b: &BigUint) -> NatVal {
+    if let (Some(av), Some(bv)) = (big_to_u128(a), big_to_u128(b)) {
+        if let Some(s) = av.checked_add(bv) {
+            return NatVal::Big(BigUint::from(s));
+        }
+    }
+    NatVal::Big(a + b)
+}
+
+#[inline]
+fn sub_big_big(a: &BigUint, b: &BigUint) -> NatVal {
+    if let (Some(av), Some(bv)) = (big_to_u128(a), big_to_u128(b)) {
+        return NatVal::from_u128(av.saturating_sub(bv));
+    }
+    if a <= b {
+        NatVal::ZERO
+    } else {
+        NatVal::from_biguint(a - b)
+    }
+}
+
+#[inline]
+fn mul_big_small(b: &BigUint, a: u64) -> NatVal {
+    if a == 0 {
+        return NatVal::ZERO;
+    }
+    if a == 1 {
+        return NatVal::Big(b.clone());
+    }
+    if a.is_power_of_two() {
+        let shift = a.trailing_zeros();
+        if let Some(bv) = big_to_u128(b) {
+            if bv.leading_zeros() >= shift {
+                return NatVal::Big(BigUint::from(bv << shift));
+            }
+        }
+        return NatVal::Big(b << (shift as usize));
+    }
+    if let Some(bv) = big_to_u128(b) {
+        if let Some(p) = bv.checked_mul(a as u128) {
+            return NatVal::Big(BigUint::from(p));
+        }
+    }
+    NatVal::Big(b * a)
+}
+
+#[inline(never)]
+fn shift_left_u64_overflow(a: u64, s_u32: u32) -> NatVal {
+    if s_u32 < 128 && (a as u128).leading_zeros() >= s_u32 {
+        NatVal::Big(BigUint::from((a as u128) << s_u32))
+    } else {
+        let big = BigUint::from(a) << (s_u32 as usize);
+        debug_assert!(big.to_u64().is_none());
+        NatVal::Big(big)
+    }
+}
+
+#[inline(never)]
+fn shift_left_big_u32(a: &BigUint, s_u32: u32) -> NatVal {
+    if s_u32 < 64 {
+        if let Some(av) = big_to_u128(a) {
+            if av.leading_zeros() >= s_u32 {
+                return NatVal::Big(BigUint::from(av << s_u32));
+            }
+        }
+    }
+    let big = a << (s_u32 as usize);
+    debug_assert!(big.to_u64().is_none());
+    NatVal::Big(big)
+}
+
+/// Out-of-line `Big(a).checked_pow(e)` helper so `Small × Small` `checked_pow` stays register-only.
+#[inline(never)]
+fn pow_big_u32(a: &BigUint, e: u32) -> Option<NatVal> {
+    if e == 2 {
+        return Some(NatVal::Big(a * a));
+    }
+    let bits = a.bits();
+    if a.trailing_zeros() == Some(bits - 1) {
+        let shift = (bits - 1)
+            .checked_mul(e as u64)
+            .and_then(|s| usize::try_from(s).ok())?;
+        return Some(NatVal::Big(BigUint::ONE << shift));
+    }
+    let big = a.pow(e);
+    debug_assert!(big.to_u64().is_none());
+    Some(NatVal::Big(big))
+}
+
+/// Overflow path for `Small(a).checked_pow(e)` when `a^e > u64::MAX` (`a >= 2, e >= 2`).
+#[cold]
+#[inline(never)]
+fn pow_u64_overflow(a: u64, e: u32) -> Option<NatVal> {
+    if a.is_power_of_two() {
+        let shift = (a.trailing_zeros() as u64) * (e as u64);
+        if shift < 128 {
+            return Some(NatVal::Big(BigUint::from(1u128 << shift)));
+        }
+        let shift_usize = usize::try_from(shift).ok()?;
+        return Some(NatVal::Big(BigUint::ONE << shift_usize));
+    }
+    if e == 2 {
+        return Some(NatVal::Big(BigUint::from((a as u128) * (a as u128))));
+    }
+    if e == 3 {
+        let sq = (a as u128) * (a as u128);
+        return Some(match sq.checked_mul(a as u128) {
+            Some(cube) => NatVal::Big(BigUint::from(cube)),
+            None => NatVal::Big(BigUint::from(sq) * a),
+        });
+    }
+    let tz = a.trailing_zeros();
+    let odd = a >> tz;
+    let shift = if tz == 0 {
+        0usize
+    } else {
+        usize::try_from((tz as u64) * (e as u64)).ok()?
+    };
+    let big = pow_odd_u64_shifted(odd, e, shift);
+    debug_assert!(big.to_u64().is_none());
+    Some(NatVal::Big(big))
+}
 
 /// Natural number with inline `u64` fast-path and `BigUint` overflow fallback.
 ///
@@ -73,90 +873,98 @@ impl NatVal {
         }
     }
 
+    /// Parse an ASCII decimal string slice (e.g. `"0"`, `"18446744073709551616"`).
+    ///
+    /// Convenience wrapper over [`Self::from_decimal_bytes`].
+    #[inline]
+    pub fn from_decimal_str(s: &str) -> Option<Self> {
+        Self::from_decimal_bytes(s.as_bytes())
+    }
+
     /// Parse an ASCII decimal byte slice (e.g. `b"0"`, `b"18446744073709551616"`).
     ///
     /// Returns `None` on empty input or any non-ASCII-digit byte.
-    /// Fast-paths all `<= 19`-digit values in a single `u64` register with zero overflow checks,
-    /// handles 20-digit boundary against `u64::MAX`, and chunks longer inputs by `10^19`.
+    /// Fast-paths single digits, uses SWAR 8/4-digit chunk parsing for `<= 19`-digit `u64`
+    /// and `20..=38`-digit `u128` inputs, and accumulates longer inputs in-place by `10^19`.
     pub fn from_decimal_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.is_empty() {
+        let orig_len = bytes.len();
+        if orig_len == 0 {
             return None;
         }
-
-        // Skip leading ASCII zeros; if all bytes were '0', return 0.
-        let mut start = 0usize;
-        while start < bytes.len() && bytes[start] == b'0' {
-            start += 1;
+        // Ultra-hot single-digit fast path ("0".."9").
+        if orig_len == 1 {
+            let d = bytes[0].wrapping_sub(b'0');
+            return if d <= 9 {
+                Some(Self::Small(d as u64))
+            } else {
+                None
+            };
         }
-        if start == bytes.len() {
-            return Some(Self::ZERO);
-        }
 
-        let trimmed = &bytes[start..];
+        // Skip leading ASCII zeros; avoid loop entirely when first byte is non-'0'.
+        let trimmed = if bytes[0] != b'0' {
+            bytes
+        } else {
+            let mut start = 1usize;
+            while start < orig_len && bytes[start] == b'0' {
+                start += 1;
+            }
+            if start == orig_len {
+                return Some(Self::ZERO);
+            }
+            &bytes[start..]
+        };
+
         let len = trimmed.len();
 
         // <= 19 digits: strictly < 10^19 < u64::MAX, cannot overflow u64.
         if len <= 19 {
-            let mut acc: u64 = 0;
-            for &b in trimmed {
-                let d = b.wrapping_sub(b'0');
-                if d > 9 {
-                    return None;
-                }
-                acc = acc * 10 + d as u64;
-            }
-            return Some(Self::Small(acc));
+            return Some(Self::Small(parse_u64_up_to_19(trimmed)?));
         }
 
         // Exactly 20 digits: may fit in u64 (up to 18_446_744_073_709_551_615).
         if len == 20 {
-            let mut acc: u64 = 0;
-            for &b in &trimmed[..19] {
-                let d = b.wrapping_sub(b'0');
-                if d > 9 {
-                    return None;
-                }
-                acc = acc * 10 + d as u64;
-            }
+            let hi = parse_19_digits_exact(&trimmed[..19])?;
             let last = trimmed[19].wrapping_sub(b'0');
             if last > 9 {
                 return None;
             }
-            return match acc.checked_mul(10).and_then(|v| v.checked_add(last as u64)) {
+            return match hi.checked_mul(10).and_then(|v| v.checked_add(last as u64)) {
                 Some(v) => Some(Self::Small(v)),
-                None => Some(Self::Big(BigUint::from(acc) * 10u64 + (last as u64))),
+                None => Some(Self::Big(BigUint::from(
+                    (hi as u128) * 10 + (last as u128),
+                ))),
             };
         }
 
-        // > 20 significant digits: guaranteed > u64::MAX. Accumulate in 19-digit u64 chunks.
-        const POW10_19: u64 = 10_000_000_000_000_000_000;
-        let mut chunks = trimmed.chunks(19);
-        let first = chunks.next().unwrap();
-        let mut first_val: u64 = 0;
-        for &b in first {
-            let d = b.wrapping_sub(b'0');
-            if d > 9 {
-                return None;
-            }
-            first_val = first_val * 10 + d as u64;
+        // 21..=38 digits: guaranteed > u64::MAX and < 10^38 < u128::MAX.
+        // Pure u128 fast path with a single BigUint::from allocation.
+        if len <= 38 {
+            let hi = parse_19_digits_exact(&trimmed[..19])?;
+            let tail = &trimmed[19..];
+            let lo = parse_u64_up_to_19(tail)?;
+            let val = (hi as u128) * (POW10_U64[tail.len()] as u128) + (lo as u128);
+            return Some(Self::Big(BigUint::from(val)));
         }
-        let mut big = BigUint::from(first_val);
 
-        for chunk in chunks {
-            let mut chunk_val: u64 = 0;
-            for &b in chunk {
-                let d = b.wrapping_sub(b'0');
-                if d > 9 {
-                    return None;
-                }
-                chunk_val = chunk_val * 10 + d as u64;
-            }
-            let mul = if chunk.len() == 19 {
-                POW10_19
-            } else {
-                10u64.pow(chunk.len() as u32)
-            };
-            big = big * mul + chunk_val;
+        // >= 39 significant digits: seed with first 38 digits in u128, then accumulate
+        // remaining 19-digit chunks in-place using MulAssign<u64> + AddAssign<u64>.
+        let hi = parse_19_digits_exact(&trimmed[..19])?;
+        let mid = parse_19_digits_exact(&trimmed[19..38])?;
+        let seed = (hi as u128) * (POW10_U64[19] as u128) + (mid as u128);
+        let mut big = BigUint::from(seed);
+
+        let mut rest = &trimmed[38..];
+        while rest.len() >= 19 {
+            let chunk_val = parse_19_digits_exact(&rest[..19])?;
+            big *= POW10_U64[19];
+            big += chunk_val;
+            rest = &rest[19..];
+        }
+        if !rest.is_empty() {
+            let chunk_val = parse_u64_up_to_19(rest)?;
+            big *= POW10_U64[rest.len()];
+            big += chunk_val;
         }
 
         debug_assert!(big.to_u64().is_none());
@@ -190,7 +998,7 @@ impl NatVal {
     pub fn to_u128(&self) -> Option<u128> {
         match self {
             Self::Small(v) => Some(*v as u128),
-            Self::Big(b) => b.to_u128(),
+            Self::Big(b) => big_to_u128(b),
         }
     }
 
@@ -235,7 +1043,14 @@ impl NatVal {
                 Some(s) => Self::Small(s),
                 None => Self::Big(BigUint::from(u64::MAX as u128 + 1)),
             },
-            Self::Big(a) => Self::Big(a + 1u64),
+            Self::Big(a) => {
+                if let Some(v) = big_to_u128(a) {
+                    if let Some(s) = v.checked_add(1) {
+                        return Self::Big(BigUint::from(s));
+                    }
+                }
+                Self::Big(a + 1u64)
+            }
         }
     }
 
@@ -244,7 +1059,12 @@ impl NatVal {
     pub fn pred(&self) -> Self {
         match self {
             Self::Small(a) => Self::Small(a.saturating_sub(1)),
-            Self::Big(a) => Self::from_biguint(a - 1u64),
+            Self::Big(a) => {
+                if let Some(v) = big_to_u128(a) {
+                    return Self::from_u128(v - 1);
+                }
+                Self::from_biguint(a - 1u64)
+            }
         }
     }
 
@@ -256,11 +1076,8 @@ impl NatVal {
                 Some(s) => Self::Small(s),
                 None => Self::Big(BigUint::from(*a as u128 + *b as u128)),
             },
-            (Self::Small(0), Self::Big(b)) => Self::Big(b.clone()),
-            (Self::Big(a), Self::Small(0)) => Self::Big(a.clone()),
-            (Self::Small(a), Self::Big(b)) => Self::Big(b + *a),
-            (Self::Big(a), Self::Small(b)) => Self::Big(a + *b),
-            (Self::Big(a), Self::Big(b)) => Self::Big(a + b),
+            (Self::Small(a), Self::Big(b)) | (Self::Big(b), Self::Small(a)) => add_big_small(b, *a),
+            (Self::Big(a), Self::Big(b)) => add_big_big(a, b),
         }
     }
 
@@ -272,14 +1089,13 @@ impl NatVal {
             // Canonical invariant: Small <= u64::MAX < Big, so Small - Big == 0.
             (Self::Small(_), Self::Big(_)) => Self::ZERO,
             (Self::Big(a), Self::Small(0)) => Self::Big(a.clone()),
-            (Self::Big(a), Self::Small(b)) => Self::from_biguint(a - *b),
-            (Self::Big(a), Self::Big(b)) => {
-                if a <= b {
-                    Self::ZERO
-                } else {
-                    Self::from_biguint(a - b)
+            (Self::Big(a), Self::Small(b)) => {
+                if let Some(av) = big_to_u128(a) {
+                    return Self::from_u128(av - (*b as u128));
                 }
+                Self::from_biguint(a - *b)
             }
+            (Self::Big(a), Self::Big(b)) => sub_big_big(a, b),
         }
     }
 
@@ -295,11 +1111,7 @@ impl NatVal {
                     Self::Big(BigUint::from(prod))
                 }
             }
-            (Self::Small(0), Self::Big(_)) | (Self::Big(_), Self::Small(0)) => Self::ZERO,
-            (Self::Small(1), Self::Big(b)) => Self::Big(b.clone()),
-            (Self::Big(a), Self::Small(1)) => Self::Big(a.clone()),
-            (Self::Small(a), Self::Big(b)) => Self::Big(b * *a),
-            (Self::Big(a), Self::Small(b)) => Self::Big(a * *b),
+            (Self::Small(a), Self::Big(b)) | (Self::Big(b), Self::Small(a)) => mul_big_small(b, *a),
             (Self::Big(a), Self::Big(b)) => Self::Big(a * b),
         }
     }
@@ -313,8 +1125,31 @@ impl NatVal {
             // Canonical invariant: Small < Big, so Small / Big == 0.
             (Self::Small(_), Self::Big(_)) => Self::ZERO,
             (Self::Big(a), Self::Small(1)) => Self::Big(a.clone()),
-            (Self::Big(a), Self::Small(b)) => Self::from_biguint(a / *b),
+            (Self::Big(a), Self::Small(b)) => {
+                if b.is_power_of_two() {
+                    let s = b.trailing_zeros() as u64;
+                    let bits = a.bits();
+                    if bits - s <= 64 {
+                        return Self::Small(big_shr_to_u64(a, s));
+                    }
+                    if bits - s <= 128 {
+                        return Self::Big(BigUint::from(big_shr_to_u128(a, s)));
+                    }
+                    return Self::Big(a >> (s as usize));
+                }
+                if let Some(av) = big_to_u128(a) {
+                    return Self::from_u128(av / (*b as u128));
+                }
+                if *b <= u32::MAX as u64 {
+                    Self::from_biguint(a / (*b as u32))
+                } else {
+                    Self::from_biguint(a / *b)
+                }
+            }
             (Self::Big(a), Self::Big(b)) => {
+                if let (Some(av), Some(bv)) = (big_to_u128(a), big_to_u128(b)) {
+                    return Self::from_u128(av / bv);
+                }
                 if a < b {
                     Self::ZERO
                 } else {
@@ -334,8 +1169,12 @@ impl NatVal {
             // Canonical invariant: Small < Big, so Small % Big == Small.
             (Self::Small(a), Self::Big(_)) => Self::Small(*a),
             (Self::Big(_), Self::Small(1)) => Self::ZERO,
-            (Self::Big(a), Self::Small(b)) => Self::from_biguint(a % *b),
+            // Zero-allocation Big % Small fast path!
+            (Self::Big(a), Self::Small(b)) => Self::Small(big_rem_u64(a, *b)),
             (Self::Big(a), Self::Big(b)) => {
+                if let (Some(av), Some(bv)) = (big_to_u128(a), big_to_u128(b)) {
+                    return Self::from_u128(av % bv);
+                }
                 if a < b {
                     Self::Big(a.clone())
                 } else {
@@ -350,40 +1189,38 @@ impl NatVal {
     /// - `0 ^ e = 0` for all `e >= 1` (even huge `Big` exponents)
     /// - `1 ^ e = 1` for all `e` (even huge `Big` exponents)
     /// - For `self >= 2`, returns `None` if `exp > u32::MAX` (prevents OOM DoS in kernel).
+    #[inline]
     pub fn checked_pow(&self, exp: &Self) -> Option<Self> {
-        if exp.is_zero() {
-            return Some(Self::ONE);
-        }
-        if self.is_zero() {
-            return Some(Self::ZERO);
-        }
-        if self.is_one() {
-            return Some(Self::ONE);
-        }
-        if exp.is_one() {
-            return Some(self.clone());
-        }
-
-        let e_u64 = exp.to_u64()?;
-        let e = u32::try_from(e_u64).ok()?;
-
-        match self {
-            Self::Small(a) => {
+        match (self, exp) {
+            (Self::Small(a), Self::Small(e_u64)) => {
+                if *e_u64 == 0 || *a == 1 {
+                    return Some(Self::ONE);
+                }
+                if *a == 0 {
+                    return Some(Self::ZERO);
+                }
+                if *e_u64 == 1 {
+                    return Some(Self::Small(*a));
+                }
+                let e = u32::try_from(*e_u64).ok()?;
                 if *a == 2 && e < 64 {
                     return Some(Self::Small(1u64 << e));
                 }
                 if let Some(res) = a.checked_pow(e) {
                     return Some(Self::Small(res));
                 }
-                let big = BigUint::from(*a).pow(e);
-                debug_assert!(big.to_u64().is_none());
-                Some(Self::Big(big))
+                pow_u64_overflow(*a, e)
             }
-            Self::Big(a) => {
-                let big = a.pow(e);
-                debug_assert!(big.to_u64().is_none());
-                Some(Self::Big(big))
+            (Self::Small(0), Self::Big(_)) => Some(Self::ZERO),
+            (Self::Small(1), Self::Big(_)) => Some(Self::ONE),
+            (Self::Small(_), Self::Big(_)) => None,
+            (Self::Big(_), Self::Small(0)) => Some(Self::ONE),
+            (Self::Big(a), Self::Small(1)) => Some(Self::Big(a.clone())),
+            (Self::Big(a), Self::Small(e_u64)) => {
+                let e = u32::try_from(*e_u64).ok()?;
+                pow_big_u32(a, e)
             }
+            (Self::Big(_), Self::Big(_)) => None,
         }
     }
 
@@ -396,35 +1233,18 @@ impl NatVal {
             .expect("NatVal::pow: exponent exceeds u32::MAX for base >= 2")
     }
 
-    /// `Nat.gcd a b`: register-level Binary GCD (Stein's algorithm) for `u64`,
-    /// single-step Euclidean reduction to `u64` for mixed `Big`/`Small`,
-    /// and Euclidean loop with instant `u64` drop-in for `Big`/`Big`.
+    /// `Nat.gcd a b`: branchless Binary GCD (Stein's algorithm) for `u64`,
+    /// zero-allocation modular reduction + `gcd_u64` for mixed `Big`/`Small`,
+    /// `u128` Binary GCD for 65..=128-bit `Big`/`Big`, and Lehmer-accelerated
+    /// Euclidean GCD with instant `u64`/`u128` drop-in for larger `Big`/`Big`.
     pub fn gcd(&self, rhs: &Self) -> Self {
         match (self, rhs) {
             (Self::Small(a), Self::Small(b)) => Self::Small(gcd_u64(*a, *b)),
             (Self::Small(0), Self::Big(b)) => Self::Big(b.clone()),
             (Self::Big(a), Self::Small(0)) => Self::Big(a.clone()),
-            (Self::Small(a), Self::Big(b)) => {
-                let r = (b % *a).to_u64().expect("remainder < u64 fits in u64");
-                Self::Small(gcd_u64(*a, r))
-            }
-            (Self::Big(a), Self::Small(b)) => {
-                let r = (a % *b).to_u64().expect("remainder < u64 fits in u64");
-                Self::Small(gcd_u64(*b, r))
-            }
-            (Self::Big(a), Self::Big(b)) => {
-                let mut x = a.clone();
-                let mut y = b.clone();
-                while !y.is_zero() {
-                    if let (Some(xu), Some(yu)) = (x.to_u64(), y.to_u64()) {
-                        return Self::Small(gcd_u64(xu, yu));
-                    }
-                    let r = &x % &y;
-                    x = y;
-                    y = r;
-                }
-                Self::from_biguint(x)
-            }
+            (Self::Small(a), Self::Big(b)) => Self::Small(gcd_u64(*a, big_rem_u64(b, *a))),
+            (Self::Big(a), Self::Small(b)) => Self::Small(gcd_u64(*b, big_rem_u64(a, *b))),
+            (Self::Big(a), Self::Big(b)) => gcd_big_big(a, b),
         }
     }
 
@@ -442,8 +1262,8 @@ impl NatVal {
 
     /// `Nat.land a b` (bitwise AND).
     ///
-    /// Fast-paths `Small & Big` by masking only the least-significant 64-bit digit of `Big`
-    /// with zero heap allocation!
+    /// Fast-paths `Small & Big` by masking only the least-significant 64-bit digit of `Big`,
+    /// and demotes `Big & Big` to `Small` with zero heap allocation whenever all high limbs cancel.
     #[inline]
     pub fn land(&self, rhs: &Self) -> Self {
         match (self, rhs) {
@@ -452,7 +1272,18 @@ impl NatVal {
                 let lo = b.iter_u64_digits().next().unwrap_or(0);
                 Self::Small(*a & lo)
             }
-            (Self::Big(a), Self::Big(b)) => Self::from_biguint(a & b),
+            (Self::Big(a), Self::Big(b)) => {
+                if let (Some(av), Some(bv)) = (big_to_u128(a), big_to_u128(b)) {
+                    return Self::from_u128(av & bv);
+                }
+                let mut ia = a.iter_u64_digits();
+                let mut ib = b.iter_u64_digits();
+                let lo = ia.next().unwrap_or(0) & ib.next().unwrap_or(0);
+                if ia.zip(ib).all(|(da, db)| (da & db) == 0) {
+                    return Self::Small(lo);
+                }
+                Self::Big(a & b)
+            }
         }
     }
 
@@ -483,7 +1314,20 @@ impl NatVal {
             (Self::Small(a), Self::Big(b)) | (Self::Big(b), Self::Small(a)) => {
                 Self::Big(b ^ &BigUint::from(*a))
             }
-            (Self::Big(a), Self::Big(b)) => Self::from_biguint(a ^ b),
+            (Self::Big(a), Self::Big(b)) => {
+                if let (Some(av), Some(bv)) = (big_to_u128(a), big_to_u128(b)) {
+                    return Self::from_u128(av ^ bv);
+                }
+                let mut ia = a.iter_u64_digits();
+                let mut ib = b.iter_u64_digits();
+                if ia.len() == ib.len() {
+                    let lo = ia.next().unwrap_or(0) ^ ib.next().unwrap_or(0);
+                    if ia.eq(ib) {
+                        return Self::Small(lo);
+                    }
+                }
+                Self::from_biguint(a ^ b)
+            }
         }
     }
 
@@ -491,31 +1335,26 @@ impl NatVal {
     /// - `0 << anything = 0` (even for huge `Big` shifts)
     /// - `a << 0 = a`
     /// - For `self > 0`, returns `None` if `rhs > u32::MAX` (prevents OOM DoS in kernel).
+    #[inline]
     pub fn checked_shift_left(&self, rhs: &Self) -> Option<Self> {
-        if self.is_zero() {
-            return Some(Self::ZERO);
-        }
-        if rhs.is_zero() {
-            return Some(self.clone());
-        }
-        let s_u64 = rhs.to_u64()?;
-        let s_u32 = u32::try_from(s_u64).ok()?;
-
-        match self {
-            Self::Small(a) => {
+        match (self, rhs) {
+            (Self::Small(0), _) => Some(Self::ZERO),
+            (Self::Small(a), Self::Small(0)) => Some(Self::Small(*a)),
+            (Self::Small(a), Self::Small(s_u64)) => {
+                let s_u32 = u32::try_from(*s_u64).ok()?;
                 if s_u32 < 64 && a.leading_zeros() >= s_u32 {
                     Some(Self::Small(*a << s_u32))
                 } else {
-                    let big = BigUint::from(*a) << (s_u32 as usize);
-                    debug_assert!(big.to_u64().is_none());
-                    Some(Self::Big(big))
+                    Some(shift_left_u64_overflow(*a, s_u32))
                 }
             }
-            Self::Big(a) => {
-                let big = a << (s_u32 as usize);
-                debug_assert!(big.to_u64().is_none());
-                Some(Self::Big(big))
+            (Self::Small(_), Self::Big(_)) => None,
+            (Self::Big(a), Self::Small(0)) => Some(Self::Big(a.clone())),
+            (Self::Big(a), Self::Small(s_u64)) => {
+                let s_u32 = u32::try_from(*s_u64).ok()?;
+                Some(shift_left_big_u32(a, s_u32))
             }
+            (Self::Big(_), Self::Big(_)) => None,
         }
     }
 
@@ -544,10 +1383,16 @@ impl NatVal {
             }
             (Self::Small(_), Self::Big(_)) => Self::ZERO,
             (Self::Big(a), Self::Small(s)) => {
-                if *s >= a.bits() {
+                let bits = a.bits();
+                if *s >= bits {
                     Self::ZERO
+                } else if bits - *s <= 64 {
+                    // Zero-allocation direct extraction into Small(u64).
+                    Self::Small(big_shr_to_u64(a, *s))
+                } else if bits - *s <= 128 {
+                    Self::Big(BigUint::from(big_shr_to_u128(a, *s)))
                 } else {
-                    Self::from_biguint(a >> (*s as usize))
+                    Self::Big(a >> (*s as usize))
                 }
             }
             // BigUint::bits() returns u64, and rhs > u64::MAX >= a.bits(), so shift yields 0.
@@ -556,7 +1401,8 @@ impl NatVal {
     }
 }
 
-/// Binary GCD (Stein's algorithm) on `u64` registers — zero division instructions.
+/// Branchless Binary GCD (Stein's algorithm) on `u64` registers — zero division
+/// instructions, parallel `sub`/`tzcnt`, and bare `bsf`/`tzcnt` without zero-guard.
 #[inline]
 pub fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
     if a == 0 {
@@ -567,16 +1413,16 @@ pub fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
     }
     let shift = (a | b).trailing_zeros();
     a >>= a.trailing_zeros();
-    loop {
-        b >>= b.trailing_zeros();
-        if a > b {
-            std::mem::swap(&mut a, &mut b);
-        }
-        b -= a;
-        if b == 0 {
-            return a << shift;
-        }
+    b >>= b.trailing_zeros();
+    while a != b {
+        let d1 = a.wrapping_sub(b);
+        let d2 = b.wrapping_sub(a);
+        let tz = d1.trailing_zeros();
+        let diff = if a > b { d1 } else { d2 };
+        a = a.min(b);
+        b = diff >> tz;
     }
+    a << shift
 }
 
 impl PartialEq for NatVal {
