@@ -37,7 +37,7 @@ pub struct OleanHeader<'a> {
     pub base_addr: u64,
 }
 impl<'a> OleanHeader<'a> {
-    fn read(b: &'a [u8]) -> Result<(Self, usize)> {
+    pub(super) fn read(b: &'a [u8]) -> Result<(Self, usize)> {
         if b.get(..5) != Some(b"olean") {
             return Err(invalid("bad magic"));
         }
@@ -132,7 +132,7 @@ fn payload(b: &[u8], start: usize, count: usize, width: usize) -> Result<(&[u8],
         end,
     ))
 }
-fn decode<'a>(b: &'a [u8], addr: u64, h: OleanHeader<'_>) -> Result<(Object<'a>, usize)> {
+pub(super) fn decode<'a>(b: &'a [u8], addr: u64, h: OleanHeader<'_>) -> Result<(Object<'a>, usize)> {
     let head = fixed::<8>(b, 0)?;
     if head[..4] != [0; 4] {
         return Err(invalid("unexpected reference count"));

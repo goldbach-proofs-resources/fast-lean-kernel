@@ -19,7 +19,7 @@ use std::{
 type Result<T> = std::result::Result<T, KernelError>;
 
 // Only job acquisition is serialized. Reading, validation and decoding run outside the lock.
-fn parallel_map<T: Send, U: Send>(
+pub(super) fn parallel_map<T: Send, U: Send>(
     items: Vec<T>,
     threads: usize,
     work: impl Fn(T) -> U + Sync,
@@ -54,9 +54,9 @@ fn parallel_map<T: Send, U: Send>(
         result.into_iter().map(|(_, v)| v).collect()
     })
 }
-struct Buffered {
-    bytes: Vec<u8>,
-    meta: Metadata,
+pub(super) struct Buffered {
+    pub(super) bytes: Vec<u8>,
+    pub(super) meta: Metadata,
 }
 fn read(search: &OleanSearchPath, name: &str) -> Result<Buffered> {
     let bytes =
@@ -68,7 +68,7 @@ fn read(search: &OleanSearchPath, name: &str) -> Result<Buffered> {
 type Files = HashMap<String, Result<Buffered>>;
 // Discovery can complete out of order. Keep errors with the module so that
 // the DFS below reports the same dependency chain as the serial reader.
-fn discover(
+pub(super) fn discover(
     entries: &[impl AsRef<str>],
     threads: usize,
     read: impl Fn(&str) -> Result<Buffered> + Sync,
@@ -104,7 +104,7 @@ enum Visit<'a> {
     Enter(&'a str),
     Leave(&'a str),
 }
-fn postorder<'a>(
+pub(super) fn postorder<'a>(
     files: &'a Files,
     entries: &'a [impl AsRef<str>],
     options: LoadOptions,
@@ -169,13 +169,13 @@ fn postorder<'a>(
 // A worker's arena contains only validated, child-first interned nodes. Replaying
 // that insertion order gives the same handles and first-seen binder annotations
 // as interning the source directly into the shared arena.
-struct Remap {
+pub(super) struct Remap {
     names: Vec<NameId>,
     levels: Vec<LevelId>,
     exprs: Vec<ExprId>,
 }
 impl Remap {
-    fn new(src: &GlobalArena, dst: &mut GlobalArena) -> Self {
+    pub(super) fn new(src: &GlobalArena, dst: &mut GlobalArena) -> Self {
         let mut m = Self {
             names: Vec::with_capacity(src.num_names()),
             levels: Vec::with_capacity(src.num_levels()),
@@ -243,7 +243,7 @@ impl Remap {
         }
         m
     }
-    fn name(&self, n: NameId) -> NameId {
+    pub(super) fn name(&self, n: NameId) -> NameId {
         self.names[n.0 as usize]
     }
     fn level(&self, u: LevelId) -> LevelId {
@@ -262,7 +262,7 @@ impl Remap {
         self.names(params);
         *ty = self.expr(*ty)
     }
-    fn decl(&self, d: &mut Decl) {
+    pub(super) fn decl(&self, d: &mut Decl) {
         match d {
             Decl::Axiom {
                 name,
@@ -323,7 +323,7 @@ impl Remap {
         }
     }
 }
-fn merge(dst: &mut GlobalArena, src: GlobalArena) -> Result<()> {
+pub(super) fn merge(dst: &mut GlobalArena, src: GlobalArena) -> Result<()> {
     let start = dst.num_decls();
     if start
         .checked_add(src.num_decls())
