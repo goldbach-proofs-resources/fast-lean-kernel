@@ -43,7 +43,7 @@ pub struct DeclDag {
     stats: DagStats,
 }
 
-fn roots_of(decl: &Decl, stack: &mut Vec<ExprId>) {
+pub(super) fn roots_of(decl: &Decl, stack: &mut Vec<ExprId>) {
     match decl {
         Decl::Axiom { ty, .. } | Decl::Quot { ty, .. } => stack.push(*ty),
         Decl::Definition { ty, val, .. }
@@ -194,7 +194,7 @@ impl DeclDag {
 }
 
 pub struct ParallelDagExecutor {
-    num_threads: usize,
+    pub(super) num_threads: usize,
 }
 
 struct Run<'a> {
@@ -206,7 +206,7 @@ struct Run<'a> {
     cancelled: AtomicBool,
 }
 // If a callback unwinds, scoped peers must also leave their steal loops.
-struct CancelOnPanic<'a>(&'a AtomicBool);
+pub(super) struct CancelOnPanic<'a>(pub(super) &'a AtomicBool);
 impl Drop for CancelOnPanic<'_> {
     fn drop(&mut self) {
         if thread::panicking() {

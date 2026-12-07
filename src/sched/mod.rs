@@ -4,3 +4,5 @@ pub mod dag;
 pub use dag::{DagNode, DagStats, DeclDag, DuplicateName, ParallelDagExecutor};
 pub mod session_cache;
 pub use session_cache::{CacheStats, ClosedExprId, MonotonicSessionCache};
+pub mod weighted;
+pub use weighted::{compute_node_weights, WeightedDagStats, WeightedSchedule};
