@@ -1,8 +1,8 @@
 //! Load the public and private constant tables of each module as one environment.
 use super::{
     equiv::compare_common_decls,
-    olean::{decode, load_olean_into_arena, Object, OleanHeader},
-    olean_fast::{discover, merge, parallel_map, postorder, Buffered, Remap},
+    olean::{load_olean_into_arena, lower_private_parts},
+    olean_fast::{discover, merge, postorder, Buffered, Remap},
     olean_loader::{context, metadata, LoadOptions, ModuleClosureSummary, OleanSearchPath},
 };
 use crate::{arena::intern::GlobalArena, types::*};
@@ -42,6 +42,59 @@ impl Deref for PrivateClosureSummary {
 // A missing optional part is normal. A dangling link or an unreadable part is an error.
 fn sibling(public: &Path, extension: &str) -> Result<Option<Vec<u8>>> {
     let path = public.with_extension(extension);
+    // Linux O_PATH pins the referent without opening special files for I/O.
+    // procfs gives its resolved location and lets us read that same inode even
+    // if the directory entry changes between validation and opening for read.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        use std::{
+            io::Read,
+            os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+        };
+        const O_PATH: i32 = 0o10000000;
+        match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_PATH)
+            .open(&path)
+        {
+            Ok(handle) => {
+                let fd = PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()));
+                if let Ok(resolved) = fs::read_link(&fd) {
+                    if resolved.parent() != public.parent() {
+                        return Err(KernelError::new(
+                            "olean_path_escape",
+                            path.display().to_string(),
+                        ));
+                    }
+                    let meta = handle.metadata().map_err(io_error)?;
+                    if !meta.is_file() {
+                        return Err(KernelError::new(
+                            "olean_io",
+                            "sidecar is not a regular file",
+                        ));
+                    }
+                    let len = usize::try_from(meta.len())
+                        .map_err(|_| invalid("sidecar length overflow"))?;
+                    let mut bytes = Vec::new();
+                    bytes
+                        .try_reserve_exact(len)
+                        .map_err(|_| invalid("sidecar too large"))?;
+                    bytes.resize(len, 0);
+                    let mut file = fs::File::open(fd).map_err(io_error)?;
+                    file.read_exact(&mut bytes).map_err(io_error)?;
+                    if file.read(&mut [0]).map_err(io_error)? != 0 {
+                        return Err(KernelError::new("olean_io", "sidecar grew during read"));
+                    }
+                    return Ok(Some(bytes));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_error(e)),
+        }
+    }
     match fs::symlink_metadata(&path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(io_error(e)),
@@ -63,149 +116,29 @@ fn sibling(public: &Path, extension: &str) -> Result<Option<Vec<u8>>> {
     fs::read(resolved).map(Some).map_err(io_error)
 }
 
-struct Segment {
-    first: u64,
-    end: u64,
-    output: u64,
-}
-fn relocate(ptr: u64, segments: &[Segment]) -> Result<u64> {
-    if ptr & 1 != 0 {
-        return Ok(ptr);
-    }
-    for seg in segments {
-        if (seg.first..seg.end).contains(&ptr) {
-            return Ok(seg.output + (ptr - seg.first));
-        }
-    }
-    Err(invalid("pointer outside loaded compact regions"))
-}
-fn word(data: &[u8], at: usize) -> Result<u64> {
-    Ok(u64::from_le_bytes(
-        data.get(at..)
-            .and_then(|s| s.first_chunk().copied())
-            .ok_or_else(|| invalid("truncated region word"))?,
-    ))
-}
-fn put(data: &mut [u8], at: usize, v: u64) {
-    data[at..at + 8].copy_from_slice(&v.to_le_bytes())
-}
-
-// Lean's later compact regions can refer to objects in any earlier part, including
-// server data. Pack the segments without address gaps; only pointer slots and MPZ's
-// internal limb pointer need relocation. The ordinary validated reader then checks
-// object boundaries, cycles, ModuleData layout and each typed declaration.
-fn private_image(public: &[u8], server: Option<&[u8]>, private: &[u8]) -> Result<Vec<u8>> {
-    let (first, header_len) = OleanHeader::read(public)?;
-    let body = header_len + 8;
-    let mut out = public.to_vec();
-    let mut regions = vec![Segment {
-        first: first.base_addr + body as u64,
-        end: first.base_addr + public.len() as u64,
-        output: first.base_addr + body as u64,
-    }];
-    for part in server.into_iter().chain([private]) {
-        let (h, len) = OleanHeader::read(part)?;
-        if (h.format_version, h.flags, h.lean_version, h.git_hash)
-            != (
-                first.format_version,
-                first.flags,
-                first.lean_version,
-                first.git_hash,
-            )
-        {
-            return Err(KernelError::new(
-                "olean_toolchain_mismatch",
-                "incompatible compact-region headers in one module",
-            ));
-        }
-        let root = word(part, len)?;
-        let start = len + 8;
-        let begin = h.base_addr + start as u64;
-        let end = h.base_addr + part.len() as u64;
-        if regions.iter().any(|s| begin < s.end && s.first < end) {
-            return Err(invalid("overlapping compact regions"));
-        }
-        let out_start = out.len();
-        let output = first
-            .base_addr
-            .checked_add(out_start as u64)
-            .ok_or_else(|| invalid("packed address overflow"))?;
-        output
-            .checked_add((part.len() - start) as u64)
-            .ok_or_else(|| invalid("packed address overflow"))?;
-        regions.push(Segment {
-            first: begin,
-            end,
-            output,
-        });
-        out.extend_from_slice(&part[start..]);
-        let mut at = start;
-        while at < part.len() {
-            let (obj, used) = decode(&part[at..], h.base_addr + at as u64, h)?;
-            let pos = out_start + (at - start);
-            let fields = match obj {
-                Object::Ctor { fields, .. }
-                | Object::Thunk(fields)
-                | Object::RuntimeRef(fields) => Some((8, fields)),
-                Object::Array(fields) => Some((24, fields)),
-                Object::Mpz { .. } => {
-                    put(&mut out, pos + 16, output + (at - start) as u64 + 24);
-                    None
-                }
-                _ => None,
-            };
-            if let Some((offset, fields)) = fields {
-                for (i, p) in fields.iter().enumerate() {
-                    put(&mut out, pos + offset + 8 * i, relocate(p, &regions)?)
-                }
-            }
-            at = at
-                .checked_add(used)
-                .and_then(|v| v.checked_add(7))
-                .ok_or_else(|| invalid("region size overflow"))?
-                & !7;
-        }
-        if at != part.len() {
-            return Err(invalid("truncated region padding"));
-        }
-        put(&mut out, header_len, relocate(root, &regions)?);
-    }
-    Ok(out)
-}
-
-fn signature(d: &Decl) -> Option<Decl> {
-    let (name, level_params, ty, is_unsafe) = match d {
+pub(super) fn stub_signature(d: &Decl) -> Option<(ExprId, &[NameId], bool)> {
+    let (level_params, ty, is_unsafe) = match d {
         Decl::Theorem {
-            name,
-            level_params,
-            ty,
-            ..
-        } => (name, level_params, ty, false),
+            level_params, ty, ..
+        } => (level_params, ty, false),
         Decl::Definition {
-            name,
             level_params,
             ty,
             safety,
             ..
-        } => (name, level_params, ty, *safety != DefinitionSafety::Safe),
+        } => (level_params, ty, *safety != DefinitionSafety::Safe),
         Decl::Opaque {
-            name,
             level_params,
             ty,
             is_unsafe,
             ..
-        } => (name, level_params, ty, *is_unsafe),
+        } => (level_params, ty, *is_unsafe),
         _ => return None,
     };
-    Some(Decl::Axiom {
-        name: *name,
-        level_params: level_params.clone(),
-        ty: *ty,
-        is_unsafe,
-    })
+    Some((*ty, level_params, is_unsafe))
 }
 
-fn reconcile(public: &mut GlobalArena, mut private: GlobalArena) -> Result<usize> {
+pub(super) fn reconcile(public: &mut GlobalArena, mut private: GlobalArena) -> Result<usize> {
     let map = Remap::new(&private, public);
     let mut upgrades = Vec::new();
     // Compare each candidate's own signature in its own arena. Restore bodies only
@@ -215,7 +148,13 @@ fn reconcile(public: &mut GlobalArena, mut private: GlobalArena) -> Result<usize
             .get_decl_id(map.name(d.name()))
             .is_some_and(|id| matches!(public.get_decl(id), Decl::Axiom { .. }))
         {
-            if let Some(stub) = signature(d) {
+            if let Some((ty, params, is_unsafe)) = stub_signature(d) {
+                let stub = Decl::Axiom {
+                    name: d.name(),
+                    ty,
+                    level_params: params.into(),
+                    is_unsafe,
+                };
                 upgrades.push((index, std::mem::replace(d, stub)))
             }
         }
@@ -283,30 +222,28 @@ struct Shard {
     has_private: bool,
 }
 fn load_parts(file: Buffered, path: &Path) -> Result<Shard> {
-    let mut arena = GlobalArena::new();
-    load_olean_into_arena(&file.bytes, &mut arena)?;
-    let mut shard = Shard {
-        constants: arena.num_decls(),
-        arena,
-        bytes: file.bytes.len() as u64,
-        upgrades: 0,
-        has_private: false,
-    };
     if let Some(private) = sibling(path, "olean.private")? {
         let server = sibling(path, "olean.server")?;
-        let image = private_image(&file.bytes, server.as_deref(), &private)?;
-        let meta = metadata(Cursor::new(&image), image.len() as u64)?;
-        if file.meta.imports != meta.imports {
-            return Err(invalid("public and private import lists differ"));
-        }
-        let mut full = GlobalArena::new();
-        load_olean_into_arena(&image, &mut full)?;
-        shard.constants += full.num_decls();
-        shard.bytes += (private.len() + server.as_ref().map_or(0, Vec::len)) as u64;
-        shard.upgrades = reconcile(&mut shard.arena, full)?;
-        shard.has_private = true;
+        let (arena, constants, upgrades) =
+            lower_private_parts(&file.bytes, server.as_deref(), &private)?;
+        Ok(Shard {
+            arena,
+            constants,
+            upgrades,
+            has_private: true,
+            bytes: (file.bytes.len() + private.len() + server.as_ref().map_or(0, Vec::len)) as u64,
+        })
+    } else {
+        let mut arena = GlobalArena::new();
+        let stats = load_olean_into_arena(&file.bytes, &mut arena)?;
+        Ok(Shard {
+            arena,
+            constants: stats.constants,
+            upgrades: 0,
+            has_private: false,
+            bytes: file.bytes.len() as u64,
+        })
     }
-    Ok(shard)
 }
 
 /// Decode each module's related regions on one worker and merge modules in public import order.
@@ -337,33 +274,120 @@ pub fn load_module_closure_with_private(
     let paths = paths.into_inner().expect("loader paths");
     let load_order = postorder(&files, entries, options)?;
     let loading = Instant::now();
-    let mut arena = None;
-    let (mut total_bytes, mut private_files_loaded, mut upgraded_stubs, mut constants) =
-        (0u64, 0, 0, 0);
-    for batch in load_order.chunks(threads.saturating_mul(2)) {
-        let jobs = batch
-            .iter()
-            .map(|name| {
-                Ok((
-                    files.remove(name).expect("discovered module")?,
-                    &paths[name],
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let shards = parallel_map(jobs, threads, |(file, path)| load_parts(file, path));
-        for (name, shard) in batch.iter().zip(shards) {
-            let shard = shard.map_err(|e| context(name, e))?;
-            total_bytes = total_bytes
-                .checked_add(shard.bytes)
-                .ok_or_else(|| invalid("closure size overflow"))?;
-            private_files_loaded += usize::from(shard.has_private);
-            upgraded_stubs += shard.upgrades;
-            constants += shard.constants;
-            match &mut arena {
-                Some(dst) => merge(dst, shard.arena).map_err(|e| context(name, e))?,
-                None => arena = Some(shard.arena),
-            }
+    let public_bytes = files
+        .values()
+        .filter_map(|f| f.as_ref().ok())
+        .map(|f| f.bytes.len())
+        .sum::<usize>();
+    // Seed the interning table once instead of repeatedly rebuilding it on the
+    // ordered merge thread. Cap the speculative reservation for sparse inputs.
+    let estimate = (public_bytes / 14).min(8 << 20);
+    let mut arena = if load_order.len() > 1 {
+        Some(GlobalArena::with_capacity(
+            public_bytes / 1024,
+            0,
+            estimate,
+            public_bytes / 2048,
+        ))
+    } else {
+        None
+    };
+    let mut total_bytes = 0u64;
+    let mut private_files_loaded = 0;
+    let mut upgraded_stubs = 0;
+    let mut constants = 0;
+    let jobs = load_order
+        .iter()
+        .map(|name| {
+            Ok((
+                name,
+                files.remove(name).expect("discovered module")?,
+                &paths[name],
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let read = |(name, file, path): (&String, Buffered, &PathBuf)| {
+        load_parts(file, path).map_err(|e| context(name, e))
+    };
+    let mut install = |name: &str, shard: Shard| -> Result<()> {
+        total_bytes = total_bytes
+            .checked_add(shard.bytes)
+            .ok_or_else(|| invalid("closure size overflow"))?;
+        private_files_loaded += usize::from(shard.has_private);
+        upgraded_stubs += shard.upgrades;
+        constants += shard.constants;
+        match &mut arena {
+            Some(dst) => merge(dst, shard.arena).map_err(|e| context(name, e))?,
+            None => arena = Some(shard.arena),
         }
+        Ok(())
+    };
+    if threads <= 1 || jobs.len() <= 1 {
+        for job in jobs {
+            install(job.0, read(job)?)?;
+        }
+    } else {
+        use std::{
+            collections::VecDeque,
+            sync::mpsc::{sync_channel, SyncSender},
+        };
+        let workers = (threads - 1).min(jobs.len());
+        let window = workers.saturating_mul(3).min(jobs.len());
+        let (submit, work) = sync_channel::<(_, SyncSender<Result<Shard>>)>(window);
+        let work = Mutex::new(work);
+        thread::scope(|scope| -> Result<()> {
+            let worker = || loop {
+                let job = work.lock().expect("decode queue").recv();
+                let Ok((job, tx)) = job else { break };
+                if tx.send(read(job)).is_err() {
+                    break;
+                }
+            };
+            let mut spawned = 0;
+            for _ in 0..workers {
+                if thread::Builder::new().spawn_scoped(scope, worker).is_err() {
+                    break;
+                }
+                spawned += 1;
+            }
+            // Own the sender here so errors and normal completion both wake idle workers.
+            let submit = submit;
+            if spawned == 0 {
+                for job in jobs {
+                    install(job.0, read(job)?)?
+                }
+            } else {
+                let mut jobs = jobs.into_iter();
+                let mut pending = VecDeque::with_capacity(window);
+                loop {
+                    while pending.len() < window {
+                        let Some(job) = jobs.next() else { break };
+                        let (tx, rx) = sync_channel(1);
+                        pending.push_back((job.0, rx));
+                        submit
+                            .send((job, tx))
+                            .map_err(|_| invalid("decoder exited"))?;
+                    }
+                    let Some((name, rx)) = pending.pop_front() else {
+                        break;
+                    };
+                    let result = match rx.try_recv() {
+                        Ok(done) => done,
+                        Err(_) => {
+                            // If the next ordered result is still decoding, let the
+                            // merge thread help with one already-submitted module.
+                            let stolen = work.try_lock().ok().and_then(|q| q.try_recv().ok());
+                            if let Some((job, tx)) = stolen {
+                                let _ = tx.send(read(job));
+                            }
+                            rx.recv().expect("decoder exited")
+                        }
+                    };
+                    install(name, result?)?;
+                }
+            }
+            Ok(())
+        })?;
     }
     let arena = arena.unwrap_or_else(GlobalArena::new);
     let end = Instant::now();

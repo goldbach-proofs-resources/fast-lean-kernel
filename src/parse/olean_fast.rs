@@ -336,9 +336,15 @@ pub(super) fn merge(dst: &mut GlobalArena, src: GlobalArena) -> Result<()> {
     }
     let first_block = dst.inductive_blocks.len();
     let map = Remap::new(&src, dst);
+    // DeclMeta contains only binder arity and argument-use bits. Interning
+    // preserves the expression DAG, so these worker-computed values move intact.
+    dst.decl_meta.extend(src.decl_meta);
+    dst.decls.reserve(src.decls.len());
     for mut d in src.decls {
         map.decl(&mut d);
-        dst.push_decl(d);
+        let id = DeclId(dst.decls.len() as u32);
+        dst.decl_by_name.entry(d.name()).or_insert(id);
+        dst.decls.push(d);
     }
     for mut span in src.inductive_blocks {
         for edge in [

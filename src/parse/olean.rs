@@ -3,7 +3,8 @@ use crate::arena::intern::GlobalArena;
 use crate::types::*;
 use num_bigint::BigUint;
 use num_traits::ToPrimitive;
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use std::sync::Arc;
 
 type Result<T> = std::result::Result<T, KernelError>;
 fn invalid(reason: &str) -> KernelError {
@@ -132,7 +133,11 @@ fn payload(b: &[u8], start: usize, count: usize, width: usize) -> Result<(&[u8],
         end,
     ))
 }
-pub(super) fn decode<'a>(b: &'a [u8], addr: u64, h: OleanHeader<'_>) -> Result<(Object<'a>, usize)> {
+pub(super) fn decode<'a>(
+    b: &'a [u8],
+    addr: u64,
+    h: OleanHeader<'_>,
+) -> Result<(Object<'a>, usize)> {
     let head = fixed::<8>(b, 0)?;
     if head[..4] != [0; 4] {
         return Err(invalid("unexpected reference count"));
@@ -224,33 +229,162 @@ pub(super) fn decode<'a>(b: &'a [u8], addr: u64, h: OleanHeader<'_>) -> Result<(
 }
 
 #[derive(Debug)]
+struct Segment<'a> {
+    header: OleanHeader<'a>,
+    bytes: &'a [u8],
+    // Zero for payload/padding, 1 pending, 2 active, 3 fully validated.
+    state: Vec<u8>,
+}
+impl<'a> Segment<'a> {
+    #[inline]
+    fn index(&self, p: u64) -> Option<usize> {
+        let off = p.wrapping_sub(self.header.base_addr);
+        (off < self.bytes.len() as u64 && off & 7 == 0).then_some((off / 8) as usize)
+    }
+    fn object(&self, i: usize) -> Result<Object<'a>> {
+        Ok(decode(
+            &self.bytes[i * 8..],
+            self.header.base_addr + (i * 8) as u64,
+            self.header,
+        )?
+        .0)
+    }
+}
+
+#[derive(Debug, Default)]
+struct Regions<'a> {
+    parts: Vec<Segment<'a>>,
+}
+impl<'a> Regions<'a> {
+    #[inline]
+    fn object(&self, p: u64) -> Result<Object<'a>> {
+        if p & 1 != 0 {
+            return Ok(Object::Scalar(p >> 1));
+        }
+        for seg in &self.parts {
+            if let Some(i) = seg.index(p) {
+                if seg.state[i] != 3 {
+                    break;
+                }
+                return seg.object(i);
+            }
+        }
+        Err(invalid(
+            "pointer does not address an aligned object in a loaded region",
+        ))
+    }
+    fn push(&mut self, bytes: &'a [u8]) -> Result<u64> {
+        let (header, h) = OleanHeader::read(bytes)?;
+        if let Some(first) = self.parts.first().map(|s| s.header) {
+            if (
+                first.format_version,
+                first.flags,
+                first.lean_version,
+                first.git_hash,
+            ) != (
+                header.format_version,
+                header.flags,
+                header.lean_version,
+                header.git_hash,
+            ) {
+                return Err(KernelError::new(
+                    "olean_toolchain_mismatch",
+                    "incompatible compact-region headers in one module",
+                ));
+            }
+        }
+        if self.parts.iter().any(|s| {
+            header.base_addr < s.header.base_addr + s.bytes.len() as u64
+                && s.header.base_addr < header.base_addr + bytes.len() as u64
+        }) {
+            return Err(invalid("overlapping compact regions"));
+        }
+        let root = word(bytes, h)?;
+        let mut seg = Segment {
+            header,
+            bytes,
+            state: vec![0; bytes.len().div_ceil(8)],
+        };
+        let mut at = h + 8;
+        let mut pending = Vec::new();
+        while at < bytes.len() {
+            let (obj, n) = decode(&bytes[at..], header.base_addr + at as u64, header)?;
+            // Compaction normally emits children first. Finish these nodes in one
+            // pass; only forward edges need the explicit DFS below.
+            let mut ready = true;
+            for p in obj.fields().iter().filter(|p| p & 1 == 0) {
+                if let Some(j) = seg.index(p) {
+                    ready &= seg.state[j] == 3
+                } else if !self
+                    .parts
+                    .iter()
+                    .any(|s| s.index(p).is_some_and(|j| s.state[j] == 3))
+                {
+                    return Err(invalid("pointer outside validated compact regions"));
+                }
+            }
+            seg.state[at / 8] = if ready {
+                3
+            } else {
+                pending.push(at / 8);
+                1
+            };
+            at = at
+                .checked_add(n)
+                .and_then(|v| v.checked_add(7))
+                .ok_or_else(|| invalid("size overflow"))?
+                & !7;
+        }
+        if at != bytes.len() {
+            return Err(invalid("truncated object padding"));
+        }
+        let mut stack = Vec::new();
+        for i in pending {
+            if seg.state[i] == 3 {
+                continue;
+            }
+            seg.state[i] = 2;
+            stack.push((i, seg.object(i)?.fields().iter()));
+            while let Some((i, children)) = stack.last_mut() {
+                let Some(p) = children.next() else {
+                    seg.state[*i] = 3;
+                    stack.pop();
+                    continue;
+                };
+                if p & 1 != 0 {
+                    continue;
+                }
+                let Some(j) = seg.index(p) else { continue }; // earlier segments checked in scan
+                match seg.state[j] {
+                    3 => {}
+                    1 => {
+                        seg.state[j] = 2;
+                        stack.push((j, seg.object(j)?.fields().iter()))
+                    }
+                    2 => return Err(invalid("cycle in compact region")),
+                    _ => return Err(invalid("pointer does not address an object")),
+                }
+            }
+        }
+        self.parts.push(seg);
+        self.object(root)?;
+        Ok(root)
+    }
+}
+#[derive(Debug)]
 pub struct OleanModule<'a> {
     pub header: OleanHeader<'a>,
     pub imports: Fields<'a>,
     pub const_names: Fields<'a>,
     pub constants: Fields<'a>,
     pub extra_const_names: Fields<'a>,
-    bytes: &'a [u8],
-    starts: Vec<bool>,
+    regions: Arc<Regions<'a>>,
+    budget: usize,
     import_flags: usize,
 }
 impl<'a> OleanModule<'a> {
-    fn offset(&self, p: u64) -> Result<usize> {
-        let off = p
-            .checked_sub(self.header.base_addr)
-            .and_then(|o| usize::try_from(o).ok())
-            .ok_or_else(|| invalid("pointer outside region"))?;
-        if off % 8 != 0 || self.starts.get(off / 8) != Some(&true) {
-            return Err(invalid("pointer does not address an object"));
-        }
-        Ok(off)
-    }
     pub fn object(&self, p: u64) -> Result<Object<'a>> {
-        if p & 1 == 1 {
-            return Ok(Object::Scalar(p >> 1));
-        }
-        let off = self.offset(p)?;
-        Ok(decode(&self.bytes[off..], p, self.header)?.0)
+        self.regions.object(p)
     }
     fn ctor(&self, p: u64) -> Result<(u8, Fields<'a>, &'a [u8])> {
         match self.object(p)? {
@@ -300,64 +434,22 @@ impl<'a> OleanModule<'a> {
     }
 }
 pub fn parse_olean_bytes(bytes: &[u8]) -> Result<OleanModule<'_>> {
-    let (header, len) = OleanHeader::read(bytes)?;
-    let root = word(bytes, len)?;
+    let mut regions = Regions::default();
+    let root = regions.push(bytes)?;
+    module_view(Arc::new(regions), root, bytes.len())
+}
+fn module_view<'a>(regions: Arc<Regions<'a>>, root: u64, len: usize) -> Result<OleanModule<'a>> {
     let empty = Fields(&[]);
     let mut m = OleanModule {
-        header,
-        bytes,
-        starts: vec![false; bytes.len() / 8],
+        header: regions.parts[0].header,
+        regions,
+        budget: len.saturating_mul(16),
         import_flags: 0,
         imports: empty,
         const_names: empty,
         constants: empty,
         extra_const_names: empty,
     };
-    let mut at = len + 8;
-    while at < bytes.len() {
-        let (_, sz) = decode(&bytes[at..], header.base_addr + at as u64, header)?;
-        *m.starts
-            .get_mut(at / 8)
-            .ok_or_else(|| invalid("truncated object header"))? = true;
-        at = at
-            .checked_add(sz)
-            .and_then(|v| v.checked_add(7))
-            .ok_or_else(|| invalid("size overflow"))?
-            & !7;
-    }
-    if at != bytes.len() {
-        return Err(invalid("truncated object padding"));
-    }
-    // Three colours, and one cursor per active object, including shared arrays.
-    let mut color = vec![0u8; m.starts.len()];
-    for i in 0..m.starts.len() {
-        if !m.starts[i] || color[i] != 0 {
-            continue;
-        }
-        let mut stack = vec![(i, m.object(header.base_addr + (8 * i) as u64)?.fields(), 0)];
-        color[i] = 1;
-        while let Some((index, f, next)) = stack.last_mut() {
-            if *next == f.iter().len() {
-                color[*index] = 2;
-                stack.pop();
-                continue;
-            }
-            let child = f.at(*next)?;
-            *next += 1;
-            if child & 1 != 0 {
-                continue;
-            }
-            let j = m.offset(child)? / 8;
-            match color[j] {
-                1 => return Err(invalid("cycle in compact region")),
-                0 => {
-                    color[j] = 1;
-                    stack.push((j, m.object(child)?.fields(), 0))
-                }
-                _ => {}
-            }
-        }
-    }
     let (f, s) = m.record(root, 0, 5)?;
     // ModuleData gained the isModule scalar with Lean's module system.
     let import_flags = if s.is_empty() {
@@ -397,10 +489,69 @@ enum Role {
     Expr,
 }
 use Role::{Expr, Level, Name};
+// Serialized addresses are aligned and dense inside each segment. The common
+// case stores one typed handle at its word offset. Preserve arbitrary u32 IDs
+// and valid objects interpreted in more than one role in the overflow map.
+struct TypedIds {
+    segments: Vec<(u64, Vec<u32>)>,
+    overflow: HashMap<(Role, u64), u32>,
+}
+impl TypedIds {
+    fn new(m: &OleanModule<'_>) -> Self {
+        Self {
+            segments: m
+                .regions
+                .parts
+                .iter()
+                .map(|s| (s.header.base_addr, vec![0; s.state.len()]))
+                .collect(),
+            overflow: HashMap::default(),
+        }
+    }
+    #[inline]
+    fn get(&self, role: Role, ptr: u64) -> Option<u32> {
+        if ptr & 7 != 0 {
+            return (ptr == 1 && role != Expr).then_some(0);
+        }
+        for (base, slots) in &self.segments {
+            let i = ptr.wrapping_sub(*base) / 8;
+            if i < slots.len() as u64 {
+                let slot = slots[i as usize];
+                if slot == 0 {
+                    return None;
+                }
+                if slot & 3 == role as u32 + 1 {
+                    return Some(slot >> 2);
+                }
+                return self.overflow.get(&(role, ptr)).copied();
+            }
+        }
+        None
+    }
+    fn insert(&mut self, role: Role, ptr: u64, id: u32) {
+        for (base, slots) in &mut self.segments {
+            let i = ptr.wrapping_sub(*base) / 8;
+            if i < slots.len() as u64 {
+                let slot = &mut slots[i as usize];
+                if *slot == 0 && id <= u32::MAX >> 2 {
+                    *slot = (id << 2) | (role as u32 + 1);
+                } else {
+                    // A nonzero slot with tag zero designates overflow only.
+                    if *slot == 0 {
+                        *slot = 4
+                    }
+                    self.overflow.insert((role, ptr), id);
+                }
+                return;
+            }
+        }
+        unreachable!("only validated constructor pointers are memoized")
+    }
+}
 struct Lower<'a, 'b> {
     m: &'b OleanModule<'a>,
     arena: &'b mut GlobalArena,
-    ids: HashMap<(Role, u64), u32>,
+    ids: TypedIds,
     // Shared tails in compact lists expand into owned slices in the arena.
     remaining: usize,
 }
@@ -424,18 +575,16 @@ impl Lower<'_, '_> {
     }
     fn id(&self, r: Role, p: u64) -> Result<u32> {
         self.ids
-            .get(&(r, p))
-            .copied()
+            .get(r, p)
             .ok_or_else(|| invalid("typed child missing"))
     }
     fn ensure(&mut self, role: Role, ptr: u64) -> Result<u32> {
+        if let Some(id) = self.ids.get(role, ptr) {
+            return Ok(id);
+        }
         let mut stack = vec![(role, ptr, false)];
         while let Some((r, p, finish)) = stack.pop() {
-            if self.ids.contains_key(&(r, p)) {
-                continue;
-            }
-            if p == 1 && matches!(r, Name | Level) {
-                self.ids.insert((r, p), 0);
+            if self.ids.get(r, p).is_some() {
                 continue;
             }
             let (t, f, s) = self.m.ctor(p)?;
@@ -569,7 +718,7 @@ impl Lower<'_, '_> {
                 }
                 _ => return Err(invalid("unexpected constructor")),
             };
-            self.ids.insert((r, p), id);
+            self.ids.insert(r, p, id);
         }
         self.id(role, ptr)
     }
@@ -748,12 +897,23 @@ fn lower_module(m: &OleanModule<'_>, arena: &mut GlobalArena) -> Result<OleanSum
     let mut l = Lower {
         m,
         arena,
-        ids: HashMap::new(),
-        remaining: m.bytes.len().saturating_mul(16),
+        ids: TypedIds::new(m),
+        remaining: m.budget,
     };
+    read_header(&mut l, m)?;
+    let decls = decode_table(&mut l, m)?;
+    append_table(arena, decls)?;
+    Ok(OleanSummary {
+        constants: m.constants.iter().len(),
+        expr_nodes: arena.num_exprs() - before,
+        imports: m.imports.iter().len(),
+    })
+}
+fn read_header(l: &mut Lower<'_, '_>, m: &OleanModule<'_>) -> Result<Vec<NameId>> {
+    let mut imports = Vec::new();
     for import in m.imports.iter() {
         let (f, s) = m.record(import, 0, 1)?;
-        l.name(f.at(0)?)?;
+        imports.push(l.name(f.at(0)?)?);
         for i in 0..m.import_flags {
             flag(s, i)?;
         }
@@ -761,15 +921,25 @@ fn lower_module(m: &OleanModule<'_>, arena: &mut GlobalArena) -> Result<OleanSum
     for n in m.extra_const_names.iter() {
         l.name(n)?;
     }
+    Ok(imports)
+}
+fn decode_table(l: &mut Lower<'_, '_>, m: &OleanModule<'_>) -> Result<Vec<Decl>> {
     let mut decls = Vec::new();
-    let mut seen = HashSet::new();
-    let mut owners = HashMap::new();
+    let mut seen = HashSet::default();
+
     for (n, c) in m.const_names.iter().zip(m.constants.iter()) {
         let d = l.decl(c)?;
         if l.name(n)? != d.name() || !seen.insert(d.name()) {
             return Err(invalid("duplicate or mismatched module constant name"));
         }
-        if let Decl::Inductive(i) = &d {
+        decls.push(d);
+    }
+    Ok(decls)
+}
+fn append_table(arena: &mut GlobalArena, decls: Vec<Decl>) -> Result<()> {
+    let mut owners = HashMap::default();
+    for d in &decls {
+        if let Decl::Inductive(i) = d {
             let first = *i
                 .all
                 .first()
@@ -779,11 +949,10 @@ fn lower_module(m: &OleanModule<'_>, arena: &mut GlobalArena) -> Result<OleanSum
             }
             owners.insert(i.name, first);
         }
-        decls.push(d);
     }
     // Lean persists a name-indexed map. A constructor can precede its parent.
     let mut order = Vec::new();
-    let mut blocks = HashMap::<NameId, Block>::new();
+    let mut blocks = HashMap::<NameId, Block>::default();
     for d in decls {
         let member = match &d {
             Decl::Inductive(i) => i.name,
@@ -829,13 +998,155 @@ fn lower_module(m: &OleanModule<'_>, arena: &mut GlobalArena) -> Result<OleanSum
             }
         }
     }
-    Ok(OleanSummary {
-        constants: m.constants.iter().len(),
-        expr_nodes: arena.num_exprs() - before,
-        imports: m.imports.iter().len(),
-    })
+    Ok(())
 }
 
+/// Borrow both ModuleData roots, sharing the typed pointer cache and local arena.
+pub(super) fn lower_private_parts(
+    public: &[u8],
+    server: Option<&[u8]>,
+    private: &[u8],
+) -> Result<(GlobalArena, usize, usize)> {
+    let mut regions = Regions::default();
+    let public_root = regions.push(public)?;
+    if let Some(bytes) = server {
+        regions.push(bytes)?;
+    }
+    let root = regions.push(private)?;
+    let prefix = if regions.parts[0].header.format_version == 1 {
+        64
+    } else {
+        96
+    };
+    let len = regions.parts.iter().skip(1).fold(public.len(), |n, s| {
+        n.saturating_add(s.bytes.len() - prefix)
+    });
+    let regions = Arc::new(regions);
+    let public = module_view(regions.clone(), public_root, public.len())?;
+    let private = module_view(regions, root, len)?;
+    let constants = public.constants.iter().len() + private.constants.iter().len();
+    let mut arena = GlobalArena::new();
+    if let Some(upgrades) = lower_shared(&public, &private, &mut arena)? {
+        return Ok((arena, constants, upgrades));
+    }
+    // Distinct wire objects may encode equivalent declarations, or a block may
+    // be one-sided. Preserve the general semantic comparator for these cases.
+    drop(arena);
+    let mut arena = GlobalArena::new();
+    lower_module(&public, &mut arena)?;
+    let mut other = GlobalArena::new();
+    lower_module(&private, &mut other)?;
+    let upgrades = super::olean_private::reconcile(&mut arena, other)?;
+    Ok((arena, constants, upgrades))
+}
+
+fn lower_shared(
+    public: &OleanModule<'_>,
+    full: &OleanModule<'_>,
+    arena: &mut GlobalArena,
+) -> Result<Option<usize>> {
+    let mut l = Lower {
+        m: full,
+        arena,
+        ids: TypedIds::new(full),
+        remaining: public.budget,
+    };
+    let imports = read_header(&mut l, public)?;
+    let decls = decode_table(&mut l, public)?;
+    let mut pointers: HashMap<_, _> = decls
+        .iter()
+        .zip(public.constants.iter())
+        .map(|(d, p)| (d.name(), p))
+        .collect();
+    append_table(l.arena, decls)?;
+    l.remaining = full.budget;
+    if read_header(&mut l, full)? != imports {
+        return Err(invalid("public and private import lists differ"));
+    }
+    let mut seen = HashSet::default();
+    let mut additional = Vec::new();
+    let mut upgraded = 0;
+    for (n, p) in full.const_names.iter().zip(full.constants.iter()) {
+        let name = l.name(n)?;
+        if !seen.insert(name) {
+            return Err(invalid("duplicate private module constant name"));
+        }
+        let old = pointers.remove(&name);
+        if old == Some(p) {
+            continue;
+        }
+        let d = l.decl(p)?;
+        if name != d.name() {
+            return Err(invalid("mismatched private module constant name"));
+        }
+        if old.is_some() {
+            let id = l.arena.get_decl_id(name).expect("public declaration");
+            let Decl::Axiom {
+                ty,
+                level_params,
+                is_unsafe,
+                ..
+            } = l.arena.get_decl(id)
+            else {
+                return Ok(None);
+            };
+            let Some((new_ty, new_params, new_unsafe)) = super::olean_private::stub_signature(&d)
+            else {
+                return Ok(None);
+            };
+            let field = if level_params.as_ref() != new_params {
+                Some("level_params")
+            } else if ty != &new_ty
+                && !super::equiv::expr_alpha_equiv(l.arena, *ty, l.arena, new_ty)
+            {
+                Some("type")
+            } else if *is_unsafe != new_unsafe {
+                Some("is_unsafe")
+            } else {
+                None
+            };
+            if let Some(field) = field {
+                return Err(KernelError::new(
+                    "olean_private_conflict",
+                    format!(
+                        "{} / {field}: incompatible private signature",
+                        l.arena.format_name(name)
+                    ),
+                ));
+            }
+            l.arena.push_decl(d);
+            l.arena.decls.swap_remove(id.0 as usize);
+            l.arena.decl_meta.swap_remove(id.0 as usize);
+            upgraded += 1;
+        } else {
+            // New members linked to an existing group need the full partition check.
+            let shared = |n: NameId| l.arena.get_decl_id(n).is_some();
+            let overlaps = match &d {
+                Decl::Inductive(i) => i.all.iter().chain(&i.ctors).copied().any(shared),
+                Decl::Constructor(c) => shared(c.indep_ind),
+                Decl::Recursor(r) => r.all.iter().copied().any(shared),
+                _ => false,
+            };
+            if overlaps {
+                return Ok(None);
+            }
+            additional.push(d);
+        }
+    }
+    if pointers.keys().any(|n| {
+        matches!(
+            l.arena.get_decl_by_name(*n),
+            Some((
+                _,
+                Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_)
+            ))
+        )
+    }) {
+        return Ok(None);
+    }
+    append_table(l.arena, additional)?;
+    Ok(Some(upgraded))
+}
 #[cfg(test)]
 mod tests {
     use super::*;

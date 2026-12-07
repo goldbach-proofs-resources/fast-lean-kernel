@@ -205,3 +205,128 @@ fn rejects_sidecar_symlink_outside_module_directory() {
     .unwrap_err();
     assert_eq!(e.code, "olean_path_escape");
 }
+
+#[test]
+fn compact_region_boundaries_are_checked_before_lowering() {
+    let dir = TempDir::new();
+    let search = OleanSearchPath::new([&dir.0]);
+    let (public, root) = empty(2, 0x10000);
+    fs::write(dir.0.join("M.olean"), &public).unwrap();
+    let load = |private: &[u8]| {
+        fs::write(dir.0.join("M.olean.private"), private).unwrap();
+        load_module_closure_with_private(&search, &["M"], LoadOptions::default(), 2)
+    };
+    let base = 0x30000u64;
+    let mut private = header(2, base);
+    private[88..96].copy_from_slice(&root.to_le_bytes());
+    for p in [0x20000u64, root + 2, root + 8, 0x10000] {
+        private[88..96].copy_from_slice(&p.to_le_bytes());
+        assert_eq!(load(&private).unwrap_err().code, "olean_format");
+    }
+    private[88..96].copy_from_slice(&root.to_le_bytes());
+    private[80..88].copy_from_slice(&0x10058u64.to_le_bytes());
+    assert_eq!(load(&private).unwrap_err().code, "olean_format");
+    private[80..88].copy_from_slice(&base.to_le_bytes());
+    // MPZ payloads belong to their own compact object even when another
+    // segment has bytes at the encoded address.
+    private.extend([0, 0, 0, 0, 28, 0, 0, 250]);
+    private.extend(1i32.to_le_bytes());
+    private.extend(1i32.to_le_bytes());
+    private.extend((base + 96 + 24).to_le_bytes());
+    private.extend([0; 8]);
+    assert!(load(&private).is_ok());
+    assert_eq!(
+        load(&private[..private.len() - 1]).unwrap_err().code,
+        "olean_format"
+    );
+    private[112..120].copy_from_slice(&(root + 8).to_le_bytes());
+    assert_eq!(load(&private).unwrap_err().code, "olean_format");
+}
+#[test]
+#[ignore = "requires Lean 4.36.0"]
+fn installed_std() {
+    let (a, s) =
+        load_module_closure_with_private(&search(), &["Std"], LoadOptions::default(), 8).unwrap();
+    assert_eq!(
+        (
+            s.modules,
+            s.private_files_loaded,
+            s.unique_constants,
+            s.upgraded_stubs
+        ),
+        (994, 994, 111901, 57960)
+    );
+    assert_eq!(a.num_exprs(), 9795968);
+    eprintln!(
+        "Std modules={} unique={} upgrades={} exprs={} elapsed={:?}",
+        s.modules, s.unique_constants, s.upgraded_stubs, s.expr_nodes, s.elapsed
+    );
+}
+#[test]
+fn shared_region_upgrade_checks_the_declaration_signature() {
+    fn ctor(bytes: &mut Vec<u8>, base: u64, tag: u8, fields: &[u64], scalars: &[u8]) -> u64 {
+        let addr = base + bytes.len() as u64;
+        let size = (8 + fields.len() * 8 + scalars.len()).next_multiple_of(8);
+        bytes.extend([0, 0, 0, 0, size as u8, 0, fields.len() as u8, tag]);
+        for field in fields {
+            bytes.extend(field.to_le_bytes())
+        }
+        bytes.extend(scalars);
+        bytes.resize(bytes.len().next_multiple_of(8), 0);
+        addr
+    }
+    fn single(b: &mut Vec<u8>, base: u64, p: u64) -> u64 {
+        let addr = base + b.len() as u64;
+        b.extend([0, 0, 0, 0, 1, 0, 0, 246]);
+        for x in [1, 1, p] {
+            b.extend(x.to_le_bytes())
+        }
+        addr
+    }
+    let dir = TempDir::new();
+    let search = OleanSearchPath::new([&dir.0]);
+    let (pb, fb) = (0x10000u64, 0x40000u64);
+    let (mut public, root) = empty(2, pb);
+    let n = ctor(&mut public, pb, 2, &[1, 3], &[0; 8]);
+    let ty = ctor(&mut public, pb, 3, &[1], &[0; 8]);
+    let sig = ctor(&mut public, pb, 0, &[n, 1, ty], &[]);
+    let ax = ctor(&mut public, pb, 0, &[sig], &[0]);
+    let ax = ctor(&mut public, pb, 0, &[ax], &[]);
+    let names = single(&mut public, pb, n);
+    let constants = single(&mut public, pb, ax);
+    let offset = (root - pb) as usize;
+    public[offset + 16..offset + 24].copy_from_slice(&names.to_le_bytes());
+    public[offset + 24..offset + 32].copy_from_slice(&constants.to_le_bytes());
+    fs::write(dir.0.join("M.olean"), &public).unwrap();
+    for field in ["match", "type", "level_params"] {
+        let (mut private, root) = empty(2, fb);
+        let body = ctor(&mut private, fb, 0, &[1], &[0; 8]);
+        let list = ctor(&mut private, fb, 1, &[n, 1], &[]);
+        let params = if field == "level_params" { list } else { 1 };
+        let sig = ctor(
+            &mut private,
+            fb,
+            0,
+            &[n, params, if field == "type" { body } else { ty }],
+            &[],
+        );
+        let th = ctor(&mut private, fb, 0, &[sig, body, list], &[]);
+        let th = ctor(&mut private, fb, 2, &[th], &[]);
+        let constants = single(&mut private, fb, th);
+        let offset = (root - fb) as usize;
+        private[offset + 16..offset + 24].copy_from_slice(&names.to_le_bytes());
+        private[offset + 24..offset + 32].copy_from_slice(&constants.to_le_bytes());
+        fs::write(dir.0.join("M.olean.private"), private).unwrap();
+        let result = load_module_closure_with_private(&search, &["M"], LoadOptions::default(), 8);
+        if field == "match" {
+            assert_eq!(result.unwrap().1.upgraded_stubs, 1)
+        } else {
+            let err = result.unwrap_err();
+            assert_eq!(err.code, "olean_private_conflict");
+            assert!(
+                err.detail.contains("M:") && err.detail.contains(field),
+                "{err}"
+            );
+        }
+    }
+}
