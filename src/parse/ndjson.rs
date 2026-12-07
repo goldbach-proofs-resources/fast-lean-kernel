@@ -677,6 +677,85 @@ enum TopPayload {
     Expr(ExprId),
 }
 
+/// Cursor for the exporter's compact spelling. A mismatch restarts the whole
+/// line in JsonCursor, which handles other field orders, whitespace and escapes.
+struct Compact<'a>(&'a [u8]);
+
+impl Compact<'_> {
+    #[inline]
+    fn take(&mut self, literal: &[u8]) -> Option<()> {
+        self.0 = self.0.strip_prefix(literal)?;
+        Some(())
+    }
+
+    #[inline]
+    fn number(&mut self) -> Option<u64> {
+        let (&first, rest) = self.0.split_first()?;
+        let mut value = u64::from(first.checked_sub(b'0')?);
+        if value > 9 {
+            return None;
+        }
+        self.0 = rest;
+        // Leave a second digit after zero unmatched. The delimiter check then
+        // sends the line through the general parser for a leading-zero error.
+        if value != 0 {
+            // Nineteen decimal digits always fit in a u64. A twentieth digit
+            // cannot match the delimiter and falls back to checked parsing.
+            let mut digits = 0;
+            for &b in rest.iter().take(18) {
+                let d = b.wrapping_sub(b'0');
+                if d > 9 {
+                    break;
+                }
+                value = value * 10 + u64::from(d);
+                digits += 1;
+            }
+            self.0 = &rest[digits..];
+        }
+        Some(value)
+    }
+
+    fn binder(&mut self) -> Option<(BinderInfo, u64, u64, u64)> {
+        self.take(br#"{"binderInfo":""#)?;
+        let info = match self.0.first()? {
+            b'd' => {
+                self.take(b"default")?;
+                BinderInfo::Default
+            }
+            b's' => {
+                self.take(b"strictImplicit")?;
+                BinderInfo::StrictImplicit
+            }
+            b'i' if self.0.starts_with(b"implicit") => {
+                self.take(b"implicit")?;
+                BinderInfo::Implicit
+            }
+            b'i' => {
+                self.take(b"instImplicit")?;
+                BinderInfo::InstImplicit
+            }
+            _ => return None,
+        };
+        self.take(br#"","body":"#)?;
+        let body = self.number()?;
+        self.take(br#","name":"#)?;
+        let name = self.number()?;
+        self.take(br#","type":"#)?;
+        let ty = self.number()?;
+        self.take(b"}")?;
+        Some((info, body, name, ty))
+    }
+
+    #[inline]
+    fn end(&mut self) -> Option<()> {
+        self.take(b"}")?;
+        if !self.0.is_empty() {
+            self.take(b"\n")?;
+        }
+        Some(())
+    }
+}
+
 struct NdjsonParser {
     arena: GlobalArena,
     name_map: IdMap,
@@ -721,6 +800,147 @@ impl NdjsonParser {
     #[inline]
     fn get_expr(&self, ext: u64, line_no: usize) -> Result<ExprId, KernelError> {
         self.expr_map.get(ext, line_no).map(ExprId)
+    }
+
+    /// Consume exactly one compact record, including its terminator. Only
+    /// scratch storage can change before the complete spelling is recognized.
+    #[inline]
+    fn compact_line<'a>(
+        &mut self,
+        input: &'a [u8],
+        line: usize,
+    ) -> Option<Result<&'a [u8], KernelError>> {
+        let mut c = Compact(input);
+        let (id, expr) = match input.get(2)? {
+            b'a' => {
+                c.take(br#"{"app":{"arg":"#)?;
+                let arg = c.number()?;
+                c.take(br#","fn":"#)?;
+                let fun = c.number()?;
+                c.take(br#"},"ie":"#)?;
+                let id = c.number()?;
+                c.end()?;
+                let expr = self.get_expr(fun, line).and_then(|f| {
+                    let a = self.get_expr(arg, line)?;
+                    Ok(self.arena.intern_app(f, a))
+                });
+                (id, expr)
+            }
+            b'c' => {
+                c.take(br#"{"const":{"name":"#)?;
+                let name = c.number()?;
+                c.take(br#","us":["#)?;
+                self.levels_scratch.clear();
+                if !c.0.starts_with(b"]") {
+                    loop {
+                        let u = c.number()?;
+                        match self.get_level(u, line) {
+                            Ok(level) => self.levels_scratch.push(level),
+                            Err(e) => return Some(Err(e)),
+                        }
+                        if c.take(b",").is_none() {
+                            break;
+                        }
+                    }
+                }
+                c.take(br#"]},"ie":"#)?;
+                let id = c.number()?;
+                c.end()?;
+                (
+                    id,
+                    self.get_name(name, line)
+                        .map(|n| self.arena.intern_const(n, &self.levels_scratch)),
+                )
+            }
+            b'f' => {
+                c.take(br#"{"forallE":"#)?;
+                let binder = c.binder()?;
+                c.take(br#","ie":"#)?;
+                let id = c.number()?;
+                c.end()?;
+                (id, self.compact_binder(binder, false, line))
+            }
+            b'i' if input.starts_with(br#"{"ie":"#) => {
+                c.take(br#"{"ie":"#)?;
+                let id = c.number()?;
+                if c.take(br#","lam":"#).is_some() {
+                    let binder = c.binder()?;
+                    c.end()?;
+                    (id, self.compact_binder(binder, true, line))
+                } else {
+                    c.take(br#","sort":"#)?;
+                    let u = c.number()?;
+                    c.end()?;
+                    (
+                        id,
+                        self.get_level(u, line)
+                            .map(|l| self.arena.intern_sort(l)),
+                    )
+                }
+            }
+            b'b' => {
+                c.take(br#"{"bvar":"#)?;
+                let index = u32::try_from(c.number()?).ok()?;
+                c.take(br#","ie":"#)?;
+                let id = c.number()?;
+                c.end()?;
+                (id, Ok(self.arena.intern_bvar(index)))
+            }
+            b'i' => {
+                c.take(br#"{"in":"#)?;
+                let id = c.number()?;
+                if c.take(br#","num":{"i":"#).is_some() {
+                    let number = c.number()?;
+                    c.take(br#","pre":"#)?;
+                    let parent = c.number()?;
+                    c.take(b"}")?;
+                    c.end()?;
+                    return Some(self.get_name(parent, line).and_then(|parent| {
+                        let name = self.arena.intern_name_num(parent, number);
+                        self.name_map.set(id, name.0, line)?;
+                        Ok(c.0)
+                    }));
+                }
+                c.take(br#","str":{"pre":"#)?;
+                let pre = c.number()?;
+                c.take(br#","str":""#)?;
+                let end = memchr2(b'"', b'\\', c.0)?;
+                let raw = &c.0[..end];
+                if raw.iter().any(|&b| b < 0x20) {
+                    return None;
+                }
+                let name = std::str::from_utf8(raw).ok()?;
+                c.0 = &c.0[end..];
+                c.take(b"\"}")?;
+                c.end()?;
+                return Some(self.get_name(pre, line).and_then(|parent| {
+                    let name = self.arena.intern_name_str(parent, name);
+                    self.name_map.set(id, name.0, line)?;
+                    Ok(c.0)
+                }));
+            }
+            _ => return None,
+        };
+        Some(expr.and_then(|e| {
+            self.expr_map.set(id, e.0, line)?;
+            Ok(c.0)
+        }))
+    }
+
+    fn compact_binder(
+        &mut self,
+        (info, body, name, ty): (BinderInfo, u64, u64, u64),
+        lam: bool,
+        line: usize,
+    ) -> Result<ExprId, KernelError> {
+        let name = self.get_name(name, line)?;
+        let ty = self.get_expr(ty, line)?;
+        let body = self.get_expr(body, line)?;
+        Ok(if lam {
+            self.arena.intern_lam(name, ty, body, info)
+        } else {
+            self.arena.intern_forall(name, ty, body, info)
+        })
     }
 
     fn parse_line(&mut self, line: &[u8], line_no: usize) -> Result<(), KernelError> {
@@ -1773,6 +1993,10 @@ pub fn parse_ndjson(bytes: &[u8]) -> Result<GlobalArena, KernelError> {
     while offset < bytes.len() {
         line_no += 1;
         let rest = &bytes[offset..];
+        if let Some(result) = parser.compact_line(rest, line_no) {
+            offset = bytes.len() - result?.len();
+            continue;
+        }
         let (raw_line, next_offset) = match memchr(b'\n', rest) {
             Some(nl) => (&rest[..nl], offset + nl + 1),
             None => (rest, bytes.len()),
