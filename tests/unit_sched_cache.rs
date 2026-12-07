@@ -94,3 +94,146 @@ fn eight_workers_race_visibility_and_eviction() {
     assert!(s.evictions > 0);
     assert!(s.inserts - s.evictions <= 3 * 64 * 2);
 }
+
+fn synthetic_arena() -> GlobalArena {
+    let mut arena = GlobalArena::new();
+    for n in 0..4096 {
+        arena.intern_nat_u64(n);
+    }
+    arena
+}
+
+fn cache_workload(arena: &GlobalArena, threads: usize, ops: usize, capacity: usize) -> f64 {
+    let ids: Vec<_> = (0..arena.num_exprs())
+        .filter_map(|i| ClosedExprId::try_from_arena(arena, ExprId(i as u32)))
+        .take(4096)
+        .collect();
+    assert_eq!(ids.len(), 4096);
+    let cache = MonotonicSessionCache::new(arena, capacity);
+    for &id in &ids {
+        cache.insert_whnf(id, id, DeclId(5));
+    }
+    let barrier = std::sync::Barrier::new(threads + 1);
+    let now = std::thread::scope(|scope| {
+        for worker in 0..threads {
+            let (ids, cache, barrier) = (&ids, &cache, &barrier);
+            scope.spawn(move || {
+                let mut state = worker as u32 + 1;
+                barrier.wait();
+                for i in 0..ops {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let r = (state >> 16) as usize;
+                    // Half of requests share eight keys; the other half span 4096.
+                    let key = ids[if r & 1 == 0 {
+                        (r >> 1) % 8
+                    } else {
+                        (r >> 1) % ids.len()
+                    }];
+                    let decl = DeclId(5);
+                    if i % 10 == 0 {
+                        cache.insert_whnf(key, key, decl);
+                    } else {
+                        let current = if i % 10 == 1 { DeclId(4) } else { decl };
+                        if let Some(v) = cache.get_whnf(key, current) {
+                            assert_eq!(v, key);
+                            assert_eq!(current, decl);
+                        }
+                    }
+                }
+            });
+        }
+        let start = std::time::Instant::now();
+        barrier.wait();
+        start
+    });
+    let elapsed = now.elapsed().as_secs_f64();
+    let stats = cache.stats();
+    assert_eq!(
+        stats.hits + stats.misses,
+        (threads * (ops - ops / 10)) as u64
+    );
+    assert!(stats.inserts - stats.evictions <= (64 * capacity) as u64);
+    if capacity == 1 {
+        assert!(stats.evictions > 0);
+    } else {
+        assert!(stats.hits > stats.misses);
+    }
+    elapsed
+}
+
+#[test]
+fn concurrent_readers_and_fifo_eviction() {
+    for threads in [16, 32] {
+        cache_workload(&synthetic_arena(), threads, 4000, 1);
+    }
+}
+
+#[test]
+#[ignore = "release 90/10 cache benchmark; set LEAN_INIT_LIB to the full Lean 4.36.0 library"]
+fn bench_97_cache() {
+    use fast_lean_kernel::parse::{
+        olean_loader::{LoadOptions, OleanSearchPath},
+        olean_private::load_module_closure_with_private,
+    };
+    let search =
+        OleanSearchPath::new([std::env::var_os("LEAN_INIT_LIB").expect("set LEAN_INIT_LIB")]);
+    for module in ["synthetic", "Init", "Std"] {
+        let arena = if module == "synthetic" {
+            synthetic_arena()
+        } else {
+            load_module_closure_with_private(&search, &[module], LoadOptions::default(), 8)
+                .unwrap()
+                .0
+        };
+        for threads in [8, 16, 32] {
+            let ops = 100_000;
+            let mut times = Vec::new();
+            for round in 0..4 {
+                let elapsed = cache_workload(&arena, threads, ops, 128);
+                if round > 0 {
+                    times.push(elapsed);
+                }
+            }
+            times.sort_by(f64::total_cmp);
+            println!(
+                "CACHE {module} {threads} {:.3}",
+                threads as f64 * ops as f64 / times[1] / 1e6
+            );
+        }
+    }
+}
+
+#[test]
+fn a_warmed_memo_observes_replacement_eviction_and_table_identity() {
+    use rustc_hash::FxBuildHasher;
+    use std::hash::BuildHasher;
+    let mut arena = GlobalArena::new();
+    let exprs: Vec<_> = (0..128).map(|i| arena.intern_nat_u64(i)).collect();
+    let x = exprs[0];
+    let y = *exprs
+        .iter()
+        .skip(1)
+        .find(|&&k| FxBuildHasher.hash_one(k) % 64 == FxBuildHasher.hash_one(x) % 64)
+        .unwrap();
+    let [x, y] = [x, y].map(|id| ClosedExprId::try_from_arena(&arena, id).unwrap());
+    let cache = MonotonicSessionCache::new(&arena, 1);
+    cache.insert_whnf(x, x, DeclId(10));
+    assert_eq!(cache.get_whnf(x, DeclId(10)), Some(x));
+    std::thread::scope(|s| {
+        s.spawn(|| cache.insert_whnf(x, y, DeclId(5)))
+            .join()
+            .unwrap()
+    });
+    assert_eq!(cache.get_whnf(x, DeclId(5)), Some(y));
+    assert_eq!(cache.get_whnf(x, DeclId(4)), None);
+    assert_eq!(cache.get_infer_type(x, DeclId(10)), None);
+    let other = MonotonicSessionCache::new(&arena, 1);
+    assert_eq!(other.get_whnf(x, DeclId(10)), None);
+    std::thread::scope(|s| {
+        s.spawn(|| cache.insert_whnf(y, x, DeclId(0)))
+            .join()
+            .unwrap()
+    });
+    assert_eq!(cache.get_whnf(x, DeclId(10)), None);
+    assert_eq!(cache.stats().evictions, 1);
+}

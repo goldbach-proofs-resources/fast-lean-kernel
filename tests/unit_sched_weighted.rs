@@ -247,3 +247,109 @@ fn installed_init_end_to_end() {
     );
     eprintln!("modules={} declarations={} dag_nodes={} edges={} total_weight={} max_node_weight={} weighted_critical_path={} ideal_weighted_speedup={:.3} load={:?} dag={:?} weights={:?} execute_and_verify={:?} end_to_end={:?}",closure.modules,a.num_decls(),nodes.len(),dag.stats().edges,stats.total_weight,stats.max_node_weight,stats.weighted_critical_path,stats.ideal_weighted_speedup,loaded-start,graphed-loaded,weighted-graphed,end-weighted,end-start);
 }
+
+fn layered_arena(width: usize, layers: usize) -> GlobalArena {
+    let mut a = GlobalArena::new();
+    let sort = a.intern_sort(LevelId::ZERO);
+    let names: Vec<_> = (0..width * layers)
+        .map(|i| a.intern_name_num(NameId::ANONYMOUS, i as u64))
+        .collect();
+    for (i, &name) in names.iter().enumerate() {
+        let ty = if i < width {
+            sort
+        } else {
+            let base = (i / width - 1) * width;
+            let left = a.intern_const(names[i - width], &[]);
+            let right = a.intern_const(names[base + (i + 1) % width], &[]);
+            a.intern_app(left, right)
+        };
+        axiom(&mut a, name, ty);
+    }
+    a
+}
+
+#[test]
+fn layered_high_contention() {
+    let a = layered_arena(128, 16);
+    let dag = DeclDag::from_arena(&a);
+    let schedule = WeightedSchedule::from_arena(&a, &dag);
+    for threads in [16, 32] {
+        let executor = ParallelDagExecutor::new(threads);
+        assert_eq!(
+            executor.execute_weighted(&schedule, |i, _| if i == 745 { Err(i) } else { Ok(()) }),
+            Err(745)
+        );
+        #[cfg(panic = "unwind")]
+        assert!(
+            std::panic::catch_unwind(|| executor.execute_weighted::<()>(&schedule, |i, _| {
+                if i == 384 {
+                    panic!("cancel concurrent workers");
+                }
+                Ok(())
+            }))
+            .is_err()
+        );
+        let done: Vec<_> = dag.nodes().iter().map(|_| AtomicBool::new(false)).collect();
+        executor
+            .execute_weighted::<()>(&schedule, |i, node| {
+                assert!(node.predecessors.iter().all(|&p| done[p].load(Relaxed)));
+                assert!(!done[i].swap(true, Relaxed));
+                Ok(())
+            })
+            .unwrap();
+        assert!(done.iter().all(|d| d.load(Relaxed)));
+    }
+}
+
+#[test]
+#[ignore = "release microbenchmark; set LEAN_INIT_LIB to the full Lean 4.36.0 library"]
+fn bench_97_weighted() {
+    use fast_lean_kernel::parse::olean_private::load_module_closure_with_private;
+    use std::time::Duration;
+    let search =
+        OleanSearchPath::new([std::env::var_os("LEAN_INIT_LIB").expect("set LEAN_INIT_LIB")]);
+    for module in ["wide", "Init", "Std", "Lean"] {
+        let a = if module == "wide" {
+            layered_arena(1000, 50)
+        } else {
+            load_module_closure_with_private(&search, &[module], LoadOptions::default(), 8)
+                .unwrap()
+                .0
+        };
+        let dag = DeclDag::from_arena(&a);
+        let schedule = WeightedSchedule::from_arena(&a, &dag);
+        for micros in [0, 1] {
+            for threads in [1, 4, 8, 16, 32] {
+                let executor = ParallelDagExecutor::new(threads);
+                let mut samples = Vec::new();
+                for round in 0..4 {
+                    let start = Instant::now();
+                    executor
+                        .execute_weighted::<()>(&schedule, |_, _| {
+                            if micros != 0 {
+                                let until = Instant::now() + Duration::from_micros(micros);
+                                while Instant::now() < until {
+                                    std::hint::spin_loop();
+                                }
+                            }
+                            Ok(())
+                        })
+                        .unwrap();
+                    let elapsed = start.elapsed().as_secs_f64();
+                    if round > 0 {
+                        samples.push(elapsed);
+                    }
+                }
+                samples.sort_by(f64::total_cmp);
+                let t = samples[1];
+                println!(
+                    "DAG {module} {} {} {micros} {threads} {:.3} {:.0}",
+                    a.num_decls(),
+                    dag.nodes().len(),
+                    t * 1000.,
+                    dag.nodes().len() as f64 / t
+                );
+            }
+        }
+    }
+}

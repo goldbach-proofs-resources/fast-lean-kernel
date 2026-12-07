@@ -3,10 +3,14 @@ use crate::arena::intern::GlobalArena;
 use crate::types::{expr_flags::HAS_FVAR, DeclId, ExprId};
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use std::{
+    cell::Cell,
     collections::VecDeque,
     hash::{BuildHasher, Hash},
     sync::{
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{
+            AtomicU64, AtomicUsize,
+            Ordering::{Acquire, Relaxed, Release},
+        },
         RwLock,
     },
 };
@@ -46,106 +50,194 @@ pub struct CacheStats {
     pub evictions: u64,
 }
 
-struct Entry<V> {
+#[derive(Clone, Copy)]
+struct Entry {
     valid_from: DeclId,
-    value: V,
-}
-struct Entries<K, V> {
-    map: FxHashMap<K, Entry<V>>,
-    fifo: VecDeque<K>,
-}
-#[repr(align(64))]
-struct Shard<K, V> {
-    entries: RwLock<Entries<K, V>>,
-    hits: AtomicU64,
-    misses: AtomicU64,
-    inserts: AtomicU64,
-    evictions: AtomicU64,
+    value: ExprId,
 }
 
-struct Table<K, V> {
-    shards: Box<[Shard<K, V>]>,
+trait MemoKey: Copy + Eq + Hash {
+    fn bits(self) -> u64;
+}
+impl MemoKey for ExprId {
+    fn bits(self) -> u64 {
+        self.0.into()
+    }
+}
+impl MemoKey for (ExprId, ExprId) {
+    fn bits(self) -> u64 {
+        (u64::from(self.0 .0) << 32) | u64::from(self.1 .0)
+    }
+}
+
+// No borrowed data survives on a thread. A memo must match the exact key,
+// the lifetime-unique table ID, and the shard's current revision.
+#[derive(Clone, Copy)]
+struct Memo {
+    table: u64,
+    key: u64,
+    revision: u64,
+    entry: Entry,
+}
+const MEMOS: usize = 64;
+thread_local! {
+    static MEMO: [Cell<Option<Memo>>; MEMOS] = const { [const { Cell::new(None) }; MEMOS] };
+    static STRIPE: usize = {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        NEXT.fetch_add(1,Relaxed) % SHARDS
+    };
+}
+
+struct Entries<K> {
+    map: FxHashMap<K, Entry>,
+    fifo: VecDeque<K>,
+    inserts: u64,
+    evictions: u64,
+}
+#[repr(align(64))]
+struct Revision(AtomicU64);
+#[repr(align(64))]
+struct Shard<K> {
+    entries: RwLock<Entries<K>>,
+    revision: Revision,
+}
+#[derive(Default)]
+#[repr(align(64))]
+struct ReadStats {
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+struct Table<K> {
+    id: u64,
+    shards: Box<[Shard<K>]>,
+    readers: Box<[ReadStats]>,
     limit: usize,
 }
-impl<K: Copy + Eq + Hash, V: Copy> Table<K, V> {
+impl<K: MemoKey> Table<K> {
     fn new(limit: usize) -> Self {
+        static NEXT_TABLE: std::sync::Mutex<u64> = std::sync::Mutex::new(1);
+        // On exhaustion disable memoization for new tables, never reuse an ID.
+        let id = {
+            let mut next = NEXT_TABLE.lock().unwrap();
+            let id = *next;
+            if id != 0 {
+                *next = id.checked_add(1).unwrap_or(0);
+            }
+            id
+        };
         let shards = (0..SHARDS)
             .map(|_| Shard {
                 entries: RwLock::new(Entries {
                     map: FxHashMap::default(),
                     fifo: VecDeque::new(),
+                    inserts: 0,
+                    evictions: 0,
                 }),
-                hits: 0.into(),
-                misses: 0.into(),
-                inserts: 0.into(),
-                evictions: 0.into(),
+                revision: Revision(AtomicU64::new(0)),
             })
             .collect();
-        Self { shards, limit }
+        Self {
+            id,
+            shards,
+            readers: (0..SHARDS).map(|_| ReadStats::default()).collect(),
+            limit,
+        }
     }
-    fn shard(&self, key: K) -> &Shard<K, V> {
-        &self.shards[FxBuildHasher.hash_one(key) as usize % SHARDS]
-    }
-    fn get(&self, key: K, current: DeclId, same_arena: bool) -> Option<V> {
-        let shard = self.shard(key);
-        let value = if same_arena {
-            let entries = shard.entries.read().expect("session cache reader");
-            entries
-                .map
-                .get(&key)
-                .filter(|e| e.valid_from <= current)
-                .map(|e| e.value)
+    fn get(&self, key: K, current: DeclId, same_arena: bool) -> Option<ExprId> {
+        let value = if same_arena && self.limit != 0 {
+            let hash = FxBuildHasher.hash_one(key) as usize;
+            let shard = &self.shards[hash % SHARDS];
+            MEMO.with(|slots| {
+                let slot = &slots[hash % MEMOS];
+                if let Some(m) = slot.get() {
+                    if m.table == self.id
+                        && m.key == key.bits()
+                        && m.revision == shard.revision.0.load(Acquire)
+                    {
+                        return (m.entry.valid_from <= current).then_some(m.entry.value);
+                    }
+                }
+                let entries = shard.entries.read().expect("session cache reader");
+                let entry = *entries.map.get(&key)?;
+                // Capture the witness and revision under the same read lock.
+                let revision = shard.revision.0.load(Relaxed);
+                if self.id != 0 && revision != u64::MAX {
+                    slot.set(Some(Memo {
+                        table: self.id,
+                        key: key.bits(),
+                        revision,
+                        entry,
+                    }));
+                }
+                (entry.valid_from <= current).then_some(entry.value)
+            })
         } else {
             None
         };
-        if value.is_some() {
-            &shard.hits
-        } else {
-            &shard.misses
-        }
-        .fetch_add(1, Relaxed);
+        STRIPE.with(|&idx| {
+            let stats = &self.readers[idx];
+            if value.is_some() {
+                &stats.hits
+            } else {
+                &stats.misses
+            }
+            .fetch_add(1, Relaxed);
+        });
         value
     }
-    fn insert(&self, key: K, value: V, valid_from: DeclId) {
+    fn insert(&self, key: K, value: ExprId, valid_from: DeclId) {
         if self.limit == 0 {
             return;
         }
-        let shard = self.shard(key);
+        let shard = &self.shards[FxBuildHasher.hash_one(key) as usize % SHARDS];
         let mut entries = shard.entries.write().expect("session cache writer");
-        if let Some(old) = entries.map.get_mut(&key) {
-            // Keep witness and timestamp together: a later result cannot be backdated.
-            if valid_from < old.valid_from {
-                *old = Entry { valid_from, value }
+        let revised = if let Some(old) = entries.map.get_mut(&key) {
+            if valid_from >= old.valid_from {
+                return;
             }
-            return;
+            *old = Entry { valid_from, value };
+            true
+        } else {
+            let full = entries.map.len() == self.limit;
+            if full {
+                let oldest = entries
+                    .fifo
+                    .pop_front()
+                    .expect("full shard has an oldest entry");
+                entries.map.remove(&oldest);
+                entries.evictions += 1;
+            }
+            entries.map.insert(key, Entry { valid_from, value });
+            entries.fifo.push_back(key);
+            entries.inserts += 1;
+            full
+        };
+        if revised {
+            // Only positive lookups are memoized. An insertion without eviction
+            // leaves all existing witnesses valid. Saturation permanently disables hits.
+            let revision = shard.revision.0.load(Relaxed).saturating_add(1);
+            shard.revision.0.store(revision, Release);
         }
-        if entries.map.len() == self.limit {
-            let oldest = entries
-                .fifo
-                .pop_front()
-                .expect("full shard has an oldest entry");
-            entries.map.remove(&oldest);
-            shard.evictions.fetch_add(1, Relaxed);
-        }
-        entries.map.insert(key, Entry { valid_from, value });
-        entries.fifo.push_back(key);
-        shard.inserts.fetch_add(1, Relaxed);
     }
     fn add_stats(&self, s: &mut CacheStats) {
+        for stripe in &self.readers {
+            s.hits += stripe.hits.load(Relaxed);
+            s.misses += stripe.misses.load(Relaxed);
+        }
         for shard in &self.shards {
-            s.hits += shard.hits.load(Relaxed);
-            s.misses += shard.misses.load(Relaxed);
-            s.inserts += shard.inserts.load(Relaxed);
-            s.evictions += shard.evictions.load(Relaxed);
+            let entries = shard.entries.read().expect("session cache stats");
+            s.inserts += entries.inserts;
+            s.evictions += entries.evictions;
         }
     }
 }
 
 pub struct MonotonicSessionCache<'a> {
     arena: &'a GlobalArena,
-    whnf: Table<ExprId, ExprId>,
-    infer_type: Table<ExprId, ExprId>,
-    defeq_true: Table<(ExprId, ExprId), ()>,
+    whnf: Table<ExprId>,
+    infer_type: Table<ExprId>,
+    defeq_true: Table<(ExprId, ExprId)>,
 }
 impl<'a> MonotonicSessionCache<'a> {
     /// Each of the three tables has 64 independent, FIFO-bounded shards.
@@ -217,7 +309,7 @@ impl<'a> MonotonicSessionCache<'a> {
     pub fn insert_defeq_true(&self, a: ClosedExprId<'_>, b: ClosedExprId<'_>, valid_from: DeclId) {
         if self.owns(a) && self.owns(b) {
             self.defeq_true
-                .insert((a.id.min(b.id), a.id.max(b.id)), (), valid_from)
+                .insert((a.id.min(b.id), a.id.max(b.id)), a.id, valid_from)
         }
     }
     /// Per-counter relaxed snapshots; exact once workers have joined.
@@ -234,6 +326,6 @@ mod tests {
     use super::*;
     #[test]
     fn shards_are_cache_line_aligned() {
-        assert!(std::mem::align_of::<Shard<ExprId, ExprId>>() >= 64);
+        assert!(std::mem::align_of::<Shard<ExprId>>() >= 64);
     }
 }

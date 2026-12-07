@@ -4,14 +4,13 @@ use crate::{
     arena::intern::GlobalArena,
     types::{DeclId, ExprId, ExprTag},
 };
-use crossbeam_deque::{Injector, Steal};
 use rustc_hash::FxHashSet;
 use std::{
     cmp::Reverse,
     collections::BinaryHeap,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
-        Mutex,
+        Condvar, Mutex,
     },
     thread,
 };
@@ -112,29 +111,51 @@ impl<'a> WeightedSchedule<'a> {
 }
 
 type Priority = (u64, Reverse<usize>);
-// Finishing workers publish ready siblings as a single batch without taking the
-// selection lock. Every claim compares these batches with *all* waiting nodes,
-// including roots and work released by other workers. Ties go to the lower DAG ID.
+
+#[repr(align(64))]
+struct ReadyHeap(Mutex<BinaryHeap<Priority>>);
+
 struct Ready {
-    published: Injector<Vec<Priority>>,
-    waiting: Mutex<BinaryHeap<Priority>>,
+    heaps: Vec<ReadyHeap>,
+    sleep: Mutex<()>,
+    changed: Condvar,
 }
+
 impl Ready {
-    fn claim(&self) -> Option<usize> {
-        let mut waiting = self.waiting.lock().expect("weighted ready heap");
-        loop {
-            match self.published.steal() {
-                Steal::Success(batch) => waiting.extend(batch),
-                Steal::Retry => continue,
-                Steal::Empty => return waiting.pop().map(|(_, Reverse(i))| i),
+    fn take(&self, worker: usize) -> Option<usize> {
+        for offset in 0..self.heaps.len() {
+            let victim = (worker + offset) % self.heaps.len();
+            let mut heap = self.heaps[victim].0.lock().unwrap();
+            if let Some((_, Reverse(i))) = heap.pop() {
+                return Some(i);
             }
+        }
+        None
+    }
+
+    fn wake(&self, all: bool) {
+        // Pair publication with the second scan under this mutex. No heap lock
+        // is held here, so a worker scanning before it sleeps cannot deadlock.
+        let _gate = self.sleep.lock().unwrap();
+        if all {
+            self.changed.notify_all();
+        } else {
+            self.changed.notify_one();
         }
     }
 }
 
+// Also wake parked peers when an unwinding callback drops CancelOnPanic.
+struct WakeOnExit<'a>(&'a Ready);
+impl Drop for WakeOnExit<'_> {
+    fn drop(&mut self) {
+        self.0.wake(true);
+    }
+}
+
 impl ParallelDagExecutor {
-    /// Dispatch the greatest ready bottom level. Callbacks already running on
-    /// different workers can complete in any order.
+    /// One worker always selects the global maximum bottom level (then lowest ID).
+    /// Parallel workers prioritize local ready nodes and steal from other heaps.
     pub fn execute_weighted<E: Send>(
         &self,
         schedule: &WeightedSchedule<'_>,
@@ -144,65 +165,128 @@ impl ParallelDagExecutor {
         if nodes.is_empty() {
             return Ok(());
         }
+        let threads = self.num_threads.min(nodes.len());
         let priority = |i: usize| (schedule.bottom_levels[i], Reverse(i));
         let roots = (0..nodes.len())
             .filter(|&i| nodes[i].predecessors.is_empty())
-            .map(priority)
-            .collect();
-        let ready = Ready {
-            published: Injector::new(),
-            waiting: Mutex::new(roots),
-        };
-        let pending: Vec<_> = nodes
+            .map(priority);
+        let mut pending: Vec<_> = nodes
             .iter()
-            .map(|node| AtomicU32::new(node.predecessors.len() as u32))
+            .map(|n| AtomicU32::new(n.predecessors.len() as u32))
             .collect();
+        if threads == 1 {
+            let mut heap: BinaryHeap<_> = roots.collect();
+            while let Some((_, Reverse(i))) = heap.pop() {
+                check(i, &nodes[i])?;
+                for &next in &nodes[i].successors {
+                    let n = pending[next].get_mut();
+                    *n -= 1;
+                    if *n == 0 {
+                        heap.push(priority(next));
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        let mut roots_by_worker = vec![Vec::new(); threads];
+        for (j, p) in roots.enumerate() {
+            roots_by_worker[j % threads].push(p);
+        }
+        let ready = Ready {
+            heaps: roots_by_worker
+                .into_iter()
+                .map(|v| ReadyHeap(Mutex::new(BinaryHeap::from(v))))
+                .collect(),
+            sleep: Mutex::new(()),
+            changed: Condvar::new(),
+        };
         let remaining = AtomicUsize::new(nodes.len());
         let cancelled = AtomicBool::new(false);
         let error = Mutex::new(None);
-        let work = || {
-            let _guard = CancelOnPanic(&cancelled);
+        let work = |worker: usize| {
+            let _wake = WakeOnExit(&ready);
+            let _cancel = CancelOnPanic(&cancelled);
+            let mut continuation = None;
+            let mut completed = 0;
+            let mut siblings = Vec::new();
             while !cancelled.load(Ordering::Acquire) {
-                let Some(i) = ready.claim() else {
-                    if remaining.load(Ordering::Acquire) == 0 {
-                        break;
+                let next = continuation.take().or_else(|| ready.take(worker));
+                let i = if let Some(i) = next {
+                    i
+                } else {
+                    // Account for a run of callbacks together. Every worker
+                    // flushes before waiting, including the last active worker.
+                    if completed != 0 {
+                        let previous = remaining.fetch_sub(completed, Ordering::AcqRel);
+                        if previous == completed {
+                            break;
+                        }
+                        completed = 0;
                     }
-                    thread::yield_now();
-                    continue;
+                    let mut guard = ready.sleep.lock().unwrap();
+                    loop {
+                        if cancelled.load(Ordering::Acquire)
+                            || remaining.load(Ordering::Acquire) == 0
+                        {
+                            return;
+                        }
+                        if let Some(i) = ready.take(worker) {
+                            break i;
+                        }
+                        guard = ready.changed.wait(guard).unwrap();
+                    }
                 };
                 if cancelled.load(Ordering::Acquire) {
                     break;
                 }
                 if let Err(e) = check(i, &nodes[i]) {
                     if !cancelled.swap(true, Ordering::AcqRel) {
-                        *error.lock().expect("weighted callback error") = Some(e);
+                        *error.lock().unwrap() = Some(e);
                     }
                     break;
                 }
-                let mut batch = Vec::new();
+                let mut best = None;
                 for &next in &nodes[i].successors {
-                    // The last predecessor acquires the writes from all preceding
-                    // callbacks, then publishes them through the ready queue.
+                    // The last decrement acquires all predecessor publications.
                     if pending[next].fetch_sub(1, Ordering::AcqRel) == 1 {
-                        batch.push(priority(next))
+                        let p = priority(next);
+                        match best {
+                            None => best = Some(p),
+                            Some(ref mut old) if p > *old => {
+                                siblings.push(std::mem::replace(old, p))
+                            }
+                            Some(_) => siblings.push(p),
+                        }
                     }
                 }
-                if !batch.is_empty() {
-                    ready.published.push(batch)
+                continuation = best.map(|(_, Reverse(i))| i);
+                if !siblings.is_empty() {
+                    let several = siblings.len() > 1;
+                    ready.heaps[worker]
+                        .0
+                        .lock()
+                        .unwrap()
+                        .extend(siblings.drain(..));
+                    ready.wake(several);
                 }
-                remaining.fetch_sub(1, Ordering::Release);
+                completed += 1;
             }
         };
         thread::scope(|scope| {
-            let _guard = CancelOnPanic(&cancelled);
-            for _ in 1..self.num_threads.min(nodes.len()) {
-                if thread::Builder::new().spawn_scoped(scope, work).is_err() {
+            let _wake = WakeOnExit(&ready);
+            let _cancel = CancelOnPanic(&cancelled);
+            for i in 1..threads {
+                if thread::Builder::new()
+                    .spawn_scoped(scope, move || work(i))
+                    .is_err()
+                {
                     break;
                 }
             }
-            work();
+            work(0);
         });
-        match error.into_inner().expect("weighted callback error") {
+        match error.into_inner().unwrap() {
             Some(e) => Err(e),
             None => Ok(()),
         }
