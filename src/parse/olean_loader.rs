@@ -17,7 +17,7 @@ fn format_error(reason: &str) -> KernelError {
 fn io_error(e: io::Error) -> KernelError {
     KernelError::new("olean_io", e.to_string())
 }
-fn context(module: &str, err: KernelError) -> KernelError {
+pub(super) fn context(module: &str, err: KernelError) -> KernelError {
     KernelError::new(err.code, format!("{module}: {}", err.detail))
 }
 fn check_component(part: &str) -> Result<()> {
@@ -140,14 +140,14 @@ pub struct ModuleClosureSummary {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct Toolchain {
+pub(super) struct Toolchain {
     version: Option<String>,
     git_hash: String,
 }
 #[derive(Debug, Eq, PartialEq)]
-struct Metadata {
-    toolchain: Toolchain,
-    imports: Vec<String>,
+pub(super) struct Metadata {
+    pub(super) toolchain: Toolchain,
+    pub(super) imports: Vec<String>,
 }
 
 fn header_text(bytes: &[u8]) -> Result<String> {
@@ -302,7 +302,7 @@ impl<R: Read + Seek> ImportReader<R> {
         Ok(Metadata { toolchain, imports })
     }
 }
-fn metadata(input: impl Read + Seek, len: u64) -> Result<Metadata> {
+pub(super) fn metadata(input: impl Read + Seek, len: u64) -> Result<Metadata> {
     ImportReader {
         input,
         len,
@@ -534,7 +534,7 @@ fn subsumes(a: &GlobalArena, first: &Decl, second: &Decl, before: usize) -> bool
 }
 // Compact only the newly appended suffix. Moving a canonical theorem into the
 // previous slot preserves DeclIds already referenced by earlier modules.
-fn merge_reexports(a: &mut GlobalArena, start: usize, first_block: usize) -> Result<()> {
+pub(super) fn merge_reexports(a: &mut GlobalArena, start: usize, first_block: usize) -> Result<()> {
     let end = a.num_decls();
     if (start..end).all(|i| a.get_decl_id(a.decls[i].name()) == Some(DeclId(i as u32))) {
         return Ok(());
