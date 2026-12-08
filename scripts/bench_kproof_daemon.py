@@ -101,9 +101,12 @@ def render_markdown(rep: dict[str, Any]) -> str:
 def run_benchmark(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     if args.repeat < 1 or args.threads < 1 or not math.isfinite(args.timeout) or args.timeout <= 0:
         raise ValueError("repeat/threads must be >= 1 and timeout > 0")
+    for name, val in (("--max-p50-ms", args.max_p50_ms), ("--max-rss-drift-mib", args.max_rss_drift_mib)):
+        if val is not None and (not math.isfinite(val) or val < 0):
+            raise ValueError(f"{name} must be a finite non-negative number")
     kproofs, cmd, t_start = collect_kproofs(args.kproof), build_cmd(args), time.perf_counter()
     proc = subprocess.Popen(
-        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         text=True, encoding="utf-8", shell=False,
     )
     client, results, stats_resp, timeouts = LineClient(proc), [], {}, 0
@@ -114,13 +117,15 @@ def run_benchmark(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         ready_ms, rss_start, idx, t_bench = round((time.perf_counter() - t_start) * 1000.0, 3), read_rss_mib(proc.pid), 0, time.perf_counter()
         for _ in range(args.repeat):
             for kp in kproofs:
-                idx += 1
+                idx += 1; req_id = f"req-{idx}"
                 try:
-                    resp, client_ms = client.request({"cmd": "check", "id": f"req-{idx}", "kproof": str(kp)}, args.timeout)
-                    results.append({"id": f"req-{idx}", "kproof": str(kp), "client_ms": client_ms, "elapsed_ms": resp.get("elapsed_ms"), "parse_ms": resp.get("parse_ms"), "outcome": resp.get("outcome", "error"), "exit_code": resp.get("exit_code"), "decls": resp.get("decls"), "used_axioms": resp.get("used_axioms", [])})
+                    resp, client_ms = client.request({"cmd": "check", "id": req_id, "kproof": str(kp)}, args.timeout)
+                    if resp.get("id") != req_id:
+                        raise ValueError(f"response id mismatch: expected {req_id!r}, got {resp.get('id')!r}")
+                    results.append({"id": req_id, "kproof": str(kp), "client_ms": client_ms, "elapsed_ms": resp.get("elapsed_ms"), "parse_ms": resp.get("parse_ms"), "outcome": resp.get("outcome", "error"), "exit_code": resp.get("exit_code"), "decls": resp.get("decls"), "used_axioms": resp.get("used_axioms", [])})
                 except TimeoutError:
-                    timeouts += 1
-                    results.append({"id": f"req-{idx}", "kproof": str(kp), "client_ms": None, "outcome": "TIMEOUT"})
+                    timeouts += 1; results.append({"id": req_id, "kproof": str(kp), "client_ms": None, "outcome": "TIMEOUT"}); break
+            if timeouts: break
         bench_sec, rss_end = max(time.perf_counter() - t_bench, 1e-9), read_rss_mib(proc.pid)
         if timeouts == 0:
             stats_resp, _ = client.request({"cmd": "stats", "id": "stats"}, args.timeout)
