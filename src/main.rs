@@ -790,27 +790,28 @@ impl LazyAxiomTracker {
     }
 
     /// Capture verified theorem slots and (when subgraph auditing is active) the exact set of
-    /// declaration indices referenced by each materialized theorem proof body before Phase-D
-    /// demotion & rollback strips those proof terms.
+    /// declaration indices referenced by each materialized and duplicate/re-exported theorem
+    /// proof body before Phase-D demotion & rollback strips those proof terms.
     fn record_wave(&mut self, arena: &GlobalArena, ctx: &LazyWaveContext<'_>) {
-        if !self.track_theorem_val_deps {
-            for &slot in ctx.materialized_theorem_slots {
-                self.demoted_theorem_slots.insert(slot);
+        for &slot in ctx.materialized_theorem_slots {
+            self.demoted_theorem_slots.insert(slot);
+        }
+        for extra in ctx.extra_theorems {
+            if let Some(did) = arena.get_decl_id(extra.name()) {
+                self.demoted_theorem_slots.insert(did.0 as usize);
             }
+        }
+        if !self.track_theorem_val_deps {
             return;
         }
         let mut expr_stack: Vec<ExprId> = Vec::new();
         let mut visited_expr: FxHashSet<ExprId> = FxHashSet::default();
-        for &slot in ctx.materialized_theorem_slots {
-            self.demoted_theorem_slots.insert(slot);
-            let Decl::Theorem { val, .. } = &arena.decls[slot] else {
-                continue;
-            };
+        let mut record_val = |slot: usize, val: ExprId| {
             expr_stack.clear();
             visited_expr.clear();
             let mut deps: Vec<usize> = Vec::new();
-            if visited_expr.insert(*val) {
-                expr_stack.push(*val);
+            if visited_expr.insert(val) {
+                expr_stack.push(val);
             }
             while let Some(eid) = expr_stack.pop() {
                 if (eid.0 as usize) >= arena.expr_hot.len() {
@@ -870,9 +871,23 @@ impl LazyAxiomTracker {
                 }
             }
             if !deps.is_empty() {
-                deps.sort_unstable();
-                deps.dedup();
-                self.stripped_val_deps.insert(slot, deps);
+                let entry = self.stripped_val_deps.entry(slot).or_default();
+                entry.extend(deps);
+                entry.sort_unstable();
+                entry.dedup();
+            }
+        };
+
+        for &slot in ctx.materialized_theorem_slots {
+            if let Decl::Theorem { val, .. } = &arena.decls[slot] {
+                record_val(slot, *val);
+            }
+        }
+        for extra in ctx.extra_theorems {
+            if let Decl::Theorem { name, val, .. } = extra {
+                if let Some(did) = arena.get_decl_id(*name) {
+                    record_val(did.0 as usize, *val);
+                }
             }
         }
     }
@@ -1266,10 +1281,11 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                         partial_retained_exprs = ctx.proof_ckpt_exprs;
                         partial_reclaimed_exprs += wave_peak.saturating_sub(ctx.proof_ckpt_exprs);
 
-                        let wave_outcome = session.verify_wave_theorems(
+                        let wave_outcome = session.verify_wave_theorems_with_extras(
                             wave_arena,
                             ctx.wave_decl_start,
                             ctx.materialized_theorem_slots,
+                            ctx.extra_theorems,
                         );
                         if !matches!(wave_outcome, KernelOutcome::Accepted) {
                             hook_outcome = Some(wave_outcome);

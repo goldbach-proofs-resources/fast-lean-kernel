@@ -1584,6 +1584,356 @@ fn two_phase_streaming_rejects_cyclic_theorems_and_non_prop_theorem() {
     assert!(arena.decls.iter().all(|d| !matches!(d, Decl::Theorem { .. })));
 }
 
+#[test]
+fn duplicate_theorem_distinct_proof_body_rejected_order_independently_same_and_cross_wave() {
+    // Regression test for duplicate `Decl::Theorem` with identical signature `(name, level_params, ty)`
+    // across modules where one carries a valid proof body and the other carries an ill-typed proof
+    // body. MUST reject regardless of ordering (`good -> bad` OR `bad -> good`) and regardless of
+    // whether both modules fall into the SAME wave or DIFFERENT waves (both two-phase and
+    // single-phase streaming APIs, plus end-to-end `--lazy-proofs` CLI).
+    let build_base = || {
+        let mut b = OleanBuilder::new();
+        let sort_prop = b.ctor(3, &[1], &[0; 8]);
+        let ax_p = b.axiom_entry(&["BaseP"], sort_prop, false);
+        b.finish(&[], &[ax_p])
+    };
+    let build_good_dup = |imports: &[&str], pad_over_1mib: bool| {
+        let mut b = OleanBuilder::new();
+        if pad_over_1mib {
+            let _ = b.string(&"p".repeat(1_100_000));
+        }
+        let bvar0 = b.ctor(0, &[1], &[0; 8]);
+        let n_p = b.name(&["BaseP"]);
+        let e_p = b.ctor(4, &[n_p, 1], &[0; 8]);
+        let n_x = b.name(&["x"]);
+        let e_imp = b.ctor(7, &[n_x, e_p, e_p], &[0; 9]);
+        let good_val = b.ctor(6, &[n_x, e_p, bvar0], &[0; 9]);
+        let thm = b.theorem_entry(&["DupThm"], e_imp, good_val);
+        b.finish(imports, &[thm])
+    };
+    let build_bad_dup = |imports: &[&str], pad_over_1mib: bool| {
+        let mut b = OleanBuilder::new();
+        if pad_over_1mib {
+            let _ = b.string(&"p".repeat(1_100_000));
+        }
+        let sort_prop = b.ctor(3, &[1], &[0; 8]);
+        let n_p = b.name(&["BaseP"]);
+        let e_p = b.ctor(4, &[n_p, 1], &[0; 8]);
+        let n_x = b.name(&["x"]);
+        let e_imp = b.ctor(7, &[n_x, e_p, e_p], &[0; 9]);
+        // Ill-typed proof body: `fun (x : BaseP) => Sort 0` (`Sort 0 : Type 0 != BaseP`).
+        let bad_val = b.ctor(6, &[n_x, e_p, sort_prop], &[0; 9]);
+        let thm = b.theorem_entry(&["DupThm"], e_imp, bad_val);
+        b.finish(imports, &[thm])
+    };
+
+    for (order_label, bad_first) in [("good_then_bad", false), ("bad_then_good", true)] {
+        for (wave_label, wave_budget_bytes, wave_budget_mib_arg, pad_first) in [
+            ("same_wave", 64 * 1024 * 1024u64, "32", false),
+            ("cross_wave", 1u64, "1", true),
+        ] {
+            let dir = TempDir::new(&format!("dup-thm-{order_label}-{wave_label}"));
+            let lib = dir.path();
+            write_mod(lib, "Base", &build_base());
+            if bad_first {
+                write_mod(lib, "ModFirst", &build_bad_dup(&["Base"], pad_first));
+                write_mod(lib, "ModSecond", &build_good_dup(&["ModFirst"], false));
+            } else {
+                write_mod(lib, "ModFirst", &build_good_dup(&["Base"], pad_first));
+                write_mod(lib, "ModSecond", &build_bad_dup(&["ModFirst"], false));
+            }
+            let search = OleanSearchPath::new(vec![lib.to_path_buf()]);
+            let opts = LazyLoadOptions {
+                base: LoadOptions::default(),
+                wave_budget_bytes,
+                include_private: true,
+            };
+
+            // 1. Two-phase streaming API MUST reject.
+            let mut two_phase_session = StreamingOleanSession::new(CheckConfig {
+                num_threads: 2,
+                policy: CheckPolicy::OleanLibrary,
+                ..CheckConfig::default()
+            });
+            let mut captured_two_phase: Option<KernelOutcome> = None;
+            let res_two_phase = load_closure_lazy_with_two_phase_hooks(
+                &search,
+                &["ModSecond"],
+                &opts,
+                2,
+                |a, stage| match stage {
+                    LazyWaveStage::Durable(dctx) => {
+                        let out = two_phase_session.verify_wave_durable(a, dctx.wave_decl_start);
+                        if !matches!(out, KernelOutcome::Accepted) {
+                            captured_two_phase = Some(out);
+                            return Err(KernelError::new("WAVE_REJECTED", "durable rejected"));
+                        }
+                        Ok(())
+                    }
+                    LazyWaveStage::Theorems(tctx) => {
+                        let out = two_phase_session.verify_wave_theorems_with_extras(
+                            a,
+                            tctx.wave_decl_start,
+                            tctx.materialized_theorem_slots,
+                            tctx.extra_theorems,
+                        );
+                        if !matches!(out, KernelOutcome::Accepted) {
+                            captured_two_phase = Some(out);
+                            return Err(KernelError::new("WAVE_REJECTED", "theorem rejected"));
+                        }
+                        Ok(())
+                    }
+                },
+            );
+            assert!(
+                res_two_phase.is_err(),
+                "two-phase ({order_label}, {wave_label}) must reject ill-typed duplicate theorem"
+            );
+            assert!(
+                matches!(captured_two_phase, Some(KernelOutcome::Rejected(_))),
+                "two-phase ({order_label}, {wave_label}) expected Rejected, got {captured_two_phase:?}"
+            );
+
+            // 2. Single-phase streaming API MUST reject.
+            let mut single_session = StreamingOleanSession::new(CheckConfig {
+                num_threads: 2,
+                policy: CheckPolicy::OleanLibrary,
+                ..CheckConfig::default()
+            });
+            let mut captured_single: Option<KernelOutcome> = None;
+            let res_single = load_closure_lazy_with_hook(
+                &search,
+                &["ModSecond"],
+                &opts,
+                2,
+                |a, ctx| {
+                    let out = single_session.verify_wave_with_extras(
+                        a,
+                        ctx.wave_decl_start,
+                        ctx.materialized_theorem_slots,
+                        ctx.extra_theorems,
+                    );
+                    if !matches!(out, KernelOutcome::Accepted) {
+                        captured_single = Some(out);
+                        return Err(KernelError::new("WAVE_REJECTED", "wave rejected"));
+                    }
+                    Ok(())
+                },
+            );
+            assert!(
+                res_single.is_err(),
+                "single-phase ({order_label}, {wave_label}) must reject ill-typed duplicate theorem"
+            );
+            assert!(
+                matches!(captured_single, Some(KernelOutcome::Rejected(_))),
+                "single-phase ({order_label}, {wave_label}) expected Rejected, got {captured_single:?}"
+            );
+
+            // 3. End-to-end CLI `--lazy-proofs` MUST exit 1 (REJECTED).
+            let cli_out = Command::new(BIN)
+                .args([
+                    "--olean",
+                    "ModSecond",
+                    "--lean-path",
+                    lib.to_str().unwrap(),
+                    "--lazy-proofs",
+                    "--wave-budget-mib",
+                    wave_budget_mib_arg,
+                    "--threads",
+                    "2",
+                    "--json",
+                ])
+                .output()
+                .expect("run fast-lean-kernel");
+            assert_eq!(
+                cli_out.status.code(),
+                Some(1),
+                "CLI ({order_label}, {wave_label}) must exit 1; stdout={} stderr={}",
+                String::from_utf8_lossy(&cli_out.stdout),
+                String::from_utf8_lossy(&cli_out.stderr),
+            );
+        }
+    }
+}
+
+#[test]
+fn duplicate_theorem_reexport_axiom_audit_catches_cross_wave_disallowed_axiom() {
+    // `ModFirst` proves `DupThm : BaseP -> BaseP` axiom-free (`fun x => x`).
+    // `ModSecond` (later wave or same wave) re-exports `DupThm : BaseP -> BaseP` with a VALID
+    // proof body referencing `EvilAx : BaseP -> BaseP`.
+    // `--lazy-proofs --allowed-axioms BaseP --check-axioms-of DupThm` MUST catch `EvilAx`!
+    let dir = TempDir::new("dup-thm-evil-axiom");
+    let lib = dir.path();
+
+    let base_bytes = {
+        let mut b = OleanBuilder::new();
+        let sort_prop = b.ctor(3, &[1], &[0; 8]);
+        let ax_p = b.axiom_entry(&["BaseP"], sort_prop, false);
+        let n_p = b.name(&["BaseP"]);
+        let e_p = b.ctor(4, &[n_p, 1], &[0; 8]);
+        let n_x = b.name(&["x"]);
+        let e_imp = b.ctor(7, &[n_x, e_p, e_p], &[0; 9]);
+        let ax_evil = b.axiom_entry(&["EvilAx"], e_imp, false);
+        b.finish(&[], &[ax_p, ax_evil])
+    };
+    let clean_mod_bytes = {
+        let mut b = OleanBuilder::new();
+        // Pad ModClean above 1 MiB so CLI `--wave-budget-mib 1` forces ModClean and
+        // ModEvilReexport into genuinely separate waves!
+        let _ = b.string(&"p".repeat(1_100_000));
+        let bvar0 = b.ctor(0, &[1], &[0; 8]);
+        let n_p = b.name(&["BaseP"]);
+        let e_p = b.ctor(4, &[n_p, 1], &[0; 8]);
+        let n_x = b.name(&["x"]);
+        let e_imp = b.ctor(7, &[n_x, e_p, e_p], &[0; 9]);
+        let clean_val = b.ctor(6, &[n_x, e_p, bvar0], &[0; 9]);
+        let thm = b.theorem_entry(&["DupThm"], e_imp, clean_val);
+        b.finish(&["Base"], &[thm])
+    };
+    let evil_reexport_bytes = {
+        let mut b = OleanBuilder::new();
+        let n_p = b.name(&["BaseP"]);
+        let e_p = b.ctor(4, &[n_p, 1], &[0; 8]);
+        let n_x = b.name(&["x"]);
+        let e_imp = b.ctor(7, &[n_x, e_p, e_p], &[0; 9]);
+        let n_evil = b.name(&["EvilAx"]);
+        let e_evil = b.ctor(4, &[n_evil, 1], &[0; 8]);
+        let thm = b.theorem_entry(&["DupThm"], e_imp, e_evil);
+        b.finish(&["ModClean"], &[thm])
+    };
+    write_mod(lib, "Base", &base_bytes);
+    write_mod(lib, "ModClean", &clean_mod_bytes);
+    write_mod(lib, "ModEvilReexport", &evil_reexport_bytes);
+
+    // Also test cross-wave with a tiny budget (1 byte via API) AND CLI (`--wave-budget-mib 1`).
+    // To force `ModClean` and `ModEvilReexport` into separate waves even at 1 MiB CLI budget,
+    // verify BOTH CLI (same-wave) AND add a >1 MiB padding check? Better: test CLI at 1 MiB
+    // AND test cross-wave (`wave_budget_bytes = 1`) directly by verifying `extra_theorems` is
+    // non-empty in Wave 2!
+    let search = OleanSearchPath::new(vec![lib.to_path_buf()]);
+    let cross_opts = LazyLoadOptions {
+        base: LoadOptions::default(),
+        wave_budget_bytes: 1,
+        include_private: true,
+    };
+    let mut saw_cross_wave_extra = false;
+    let mut session = StreamingOleanSession::new(CheckConfig {
+        num_threads: 2,
+        policy: CheckPolicy::OleanLibrary,
+        ..CheckConfig::default()
+    });
+    let (_, sum) = load_closure_lazy_with_two_phase_hooks(
+        &search,
+        &["ModEvilReexport"],
+        &cross_opts,
+        2,
+        |a, stage| match stage {
+            LazyWaveStage::Durable(dctx) => {
+                assert!(matches!(
+                    session.verify_wave_durable(a, dctx.wave_decl_start),
+                    KernelOutcome::Accepted
+                ));
+                Ok(())
+            }
+            LazyWaveStage::Theorems(tctx) => {
+                if !tctx.extra_theorems.is_empty() {
+                    saw_cross_wave_extra = true;
+                }
+                assert!(matches!(
+                    session.verify_wave_theorems_with_extras(
+                        a,
+                        tctx.wave_decl_start,
+                        tctx.materialized_theorem_slots,
+                        tctx.extra_theorems,
+                    ),
+                    KernelOutcome::Accepted
+                ));
+                Ok(())
+            }
+        },
+    )
+    .expect("valid re-exported theorem using EvilAx must typecheck");
+    assert_eq!(sum.waves, 3, "must run across 3 distinct waves");
+    assert!(
+        saw_cross_wave_extra,
+        "Wave 2 must surface cross-wave duplicate theorem via ctx.extra_theorems"
+    );
+
+    // CLI `--allowed-axioms BaseP --check-axioms-of DupThm` MUST reject `EvilAx`!
+    let out_reject = Command::new(BIN)
+        .args([
+            "--olean",
+            "ModEvilReexport",
+            "--lean-path",
+            lib.to_str().unwrap(),
+            "--lazy-proofs",
+            "--wave-budget-mib",
+            "1",
+            "--threads",
+            "2",
+            "--allowed-axioms",
+            "BaseP",
+            "--check-axioms-of",
+            "DupThm",
+            "--json",
+        ])
+        .output()
+        .expect("run fast-lean-kernel disallowed axiom check");
+    assert_eq!(
+        out_reject.status.code(),
+        Some(1),
+        "disallowed axiom in duplicate theorem proof must exit 1; stdout={} stderr={}",
+        String::from_utf8_lossy(&out_reject.stdout),
+        String::from_utf8_lossy(&out_reject.stderr),
+    );
+    let stdout_rej = String::from_utf8_lossy(&out_reject.stdout);
+    assert!(
+        stdout_rej.contains("\"DISALLOWED_AXIOM\"") || stdout_rej.contains("\"disallowed_axioms\": [\"EvilAx\"]"),
+        "expected EvilAx disallowed in JSON, got {stdout_rej}"
+    );
+    assert!(
+        stdout_rej.contains("\"EvilAx\""),
+        "expected EvilAx in used/disallowed axioms, got {stdout_rej}"
+    );
+
+    // Permitting `EvilAx` alongside `BaseP` MUST accept!
+    let out_ok = Command::new(BIN)
+        .args([
+            "--olean",
+            "ModEvilReexport",
+            "--lean-path",
+            lib.to_str().unwrap(),
+            "--lazy-proofs",
+            "--wave-budget-mib",
+            "1",
+            "--threads",
+            "2",
+            "--allowed-axioms",
+            "BaseP,EvilAx",
+            "--check-axioms-of",
+            "DupThm",
+            "--json",
+        ])
+        .output()
+        .expect("run fast-lean-kernel allowed axiom check");
+    assert_eq!(
+        out_ok.status.code(),
+        Some(0),
+        "expected exit 0 when EvilAx is allowed; stdout={} stderr={}",
+        String::from_utf8_lossy(&out_ok.stdout),
+        String::from_utf8_lossy(&out_ok.stderr),
+    );
+    let stdout_ok = String::from_utf8_lossy(&out_ok.stdout);
+    assert!(
+        stdout_ok.contains("\"waves\": 3") || stdout_ok.contains("\"waves\": 2"),
+        "expected multi-wave CLI execution (> 1 wave), got {stdout_ok}"
+    );
+    assert!(
+        stdout_ok.contains("\"used_axioms\": [\"BaseP\", \"EvilAx\"]"),
+        "expected EvilAx recorded in used_axioms across wave boundary, got {stdout_ok}"
+    );
+}
+
 fn read_rss_mib() -> (f64, f64) {
     let mut rss = 0.0;
     let mut hwm = 0.0;
@@ -1681,10 +2031,11 @@ fn bench_real_corpus_lazy_reclaim_and_stripped_soundness() {
                     Ok(())
                 }
                 LazyWaveStage::Theorems(tctx) => {
-                    let out = session.verify_wave_theorems(
+                    let out = session.verify_wave_theorems_with_extras(
                         a,
                         tctx.wave_decl_start,
                         tctx.materialized_theorem_slots,
+                        tctx.extra_theorems,
                     );
                     assert!(
                         matches!(out, KernelOutcome::Accepted),

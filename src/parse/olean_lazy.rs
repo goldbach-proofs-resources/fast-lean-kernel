@@ -172,6 +172,10 @@ pub struct LazyWaveContext<'a> {
     pub wave_decl_end: usize,
     pub proof_ckpt_exprs: usize,
     pub materialized_theorem_slots: &'a [usize],
+    /// Duplicate / re-exported `Decl::Theorem` proof bodies in this wave (same-wave or
+    /// cross-wave) whose signature matches an already-materialized or already-verified theorem
+    /// slot; must also be cycle-checked, typechecked, and axiom-audited before Phase-D rollback.
+    pub extra_theorems: &'a [Decl],
 }
 
 fn open_sibling_readonly(public: &Path, extension: &str) -> Result<Option<(File, u64)>> {
@@ -860,17 +864,15 @@ where
                                 is_unsafe: false,
                             });
                         }
-                        if !verified_theorems.contains(&r_name) {
-                            pending_theorem_names.insert(r_name);
-                            pending_proofs.push(PendingTheoremProof {
-                                shard_idx,
-                                name: r_name,
-                                level_params: r_lps,
-                                ty: r_ty,
-                                all: r_all,
-                                src_val: *val,
-                            });
-                        }
+                        pending_theorem_names.insert(r_name);
+                        pending_proofs.push(PendingTheoremProof {
+                            shard_idx,
+                            name: r_name,
+                            level_params: r_lps,
+                            ty: r_ty,
+                            all: r_all,
+                            src_val: *val,
+                        });
                     }
                     Decl::Axiom {
                         name,
@@ -1046,7 +1048,9 @@ where
         let proof_ckpt = arena.checkpoint();
 
         // 4. Phase B: Materialize wave theorem proof bodies strictly ABOVE `proof_ckpt`.
-        let mut undo_slots: Vec<(usize, Decl, DeclMeta, NameId)> = Vec::with_capacity(pending_proofs.len());
+        let mut undo_slots: Vec<(usize, Decl, DeclMeta, NameId)> =
+            Vec::with_capacity(pending_proofs.len());
+        let mut extra_theorems: Vec<Decl> = Vec::new();
         let mut upgraded_base_slots: Vec<usize> = Vec::new();
         let mut seen_slot_in_wave: FxHashSet<usize> = FxHashSet::default();
 
@@ -1055,31 +1059,90 @@ where
                 continue;
             };
             let slot = slot_id.0 as usize;
-            // Skip already-verified theorem re-exports from earlier waves, and deduplicate within wave.
-            if verified_theorems.contains(&pt.name) || !seen_slot_in_wave.insert(slot) {
-                continue;
-            }
-            if !matches!(arena.decls[slot], Decl::Axiom { .. }) {
-                continue;
-            }
-            let r_val = remaps[pt.shard_idx].copy_expr(&shards[pt.shard_idx].arena, &mut arena, pt.src_val);
-            let stub_decl = arena.decls[slot].clone();
-            let stub_meta = arena.decl_meta[slot];
-            let thm_decl = Decl::Theorem {
-                name: pt.name,
-                level_params: pt.level_params,
-                ty: pt.ty,
-                val: r_val,
-                all: pt.all,
-            };
-            // Push computes exact DeclMeta without modifying decl_by_name (already mapped to `slot`),
-            // then swap_remove places the full Theorem into `slot` and restores decls.len().
-            arena.push_decl(thm_decl);
-            arena.decls.swap_remove(slot);
-            arena.decl_meta.swap_remove(slot);
-            undo_slots.push((slot, stub_decl, stub_meta, pt.name));
-            if slot < wave_decl_start {
-                upgraded_base_slots.push(slot);
+            let is_primary =
+                !verified_theorems.contains(&pt.name) && seen_slot_in_wave.insert(slot);
+            if is_primary {
+                if !matches!(arena.decls[slot], Decl::Axiom { .. }) {
+                    return Err(KernelError::new(
+                        "olean_duplicate_constant",
+                        arena.format_name(pt.name),
+                    ));
+                }
+                let r_val = remaps[pt.shard_idx].copy_expr(
+                    &shards[pt.shard_idx].arena,
+                    &mut arena,
+                    pt.src_val,
+                );
+                let stub_decl = arena.decls[slot].clone();
+                let stub_meta = arena.decl_meta[slot];
+                let thm_decl = Decl::Theorem {
+                    name: pt.name,
+                    level_params: pt.level_params,
+                    ty: pt.ty,
+                    val: r_val,
+                    all: pt.all,
+                };
+                // Push computes exact DeclMeta without modifying decl_by_name (already mapped to `slot`),
+                // then swap_remove places the full Theorem into `slot` and restores decls.len().
+                arena.push_decl(thm_decl);
+                arena.decls.swap_remove(slot);
+                arena.decl_meta.swap_remove(slot);
+                undo_slots.push((slot, stub_decl, stub_meta, pt.name));
+                if slot < wave_decl_start {
+                    upgraded_base_slots.push(slot);
+                }
+            } else {
+                if !matches!(arena.decls[slot], Decl::Axiom { .. } | Decl::Theorem { .. }) {
+                    return Err(KernelError::new(
+                        "olean_duplicate_constant",
+                        arena.format_name(pt.name),
+                    ));
+                }
+                let r_val = remaps[pt.shard_idx].copy_expr(
+                    &shards[pt.shard_idx].arena,
+                    &mut arena,
+                    pt.src_val,
+                );
+                let same_as_materialized = matches!(
+                    &arena.decls[slot],
+                    Decl::Theorem {
+                        level_params: cur_lps,
+                        ty: cur_ty,
+                        val: cur_val,
+                        all: cur_all,
+                        ..
+                    } if cur_lps.as_ref() == pt.level_params.as_ref()
+                        && *cur_ty == pt.ty
+                        && *cur_val == r_val
+                        && cur_all.as_ref() == pt.all.as_ref()
+                );
+                if !same_as_materialized {
+                    let already_queued = extra_theorems.iter().any(|ex| {
+                        matches!(
+                            ex,
+                            Decl::Theorem {
+                                name: ex_name,
+                                level_params: ex_lps,
+                                ty: ex_ty,
+                                val: ex_val,
+                                all: ex_all,
+                            } if *ex_name == pt.name
+                                && ex_lps.as_ref() == pt.level_params.as_ref()
+                                && *ex_ty == pt.ty
+                                && *ex_val == r_val
+                                && ex_all.as_ref() == pt.all.as_ref()
+                        )
+                    });
+                    if !already_queued {
+                        extra_theorems.push(Decl::Theorem {
+                            name: pt.name,
+                            level_params: pt.level_params,
+                            ty: pt.ty,
+                            val: r_val,
+                            all: pt.all,
+                        });
+                    }
+                }
             }
         }
 
@@ -1119,6 +1182,7 @@ where
                     wave_decl_end: arena.num_decls(),
                     proof_ckpt_exprs: proof_ckpt.exprs_len,
                     materialized_theorem_slots: &materialized_slots,
+                    extra_theorems: &extra_theorems,
                 };
                 let hook_start = Instant::now();
                 let res = verify_wave(&arena, &wave_ctx);
@@ -1129,6 +1193,7 @@ where
         };
 
         // 6. Phase D: Unconditionally demote verified theorems back to proof-stripped stubs & reclaim!
+        drop(extra_theorems);
         let theorems_materialized = undo_slots.len();
         for (slot, stub_decl, stub_meta, thm_name) in undo_slots {
             arena.decls[slot] = stub_decl;
@@ -1298,17 +1363,15 @@ where
                                 is_unsafe: false,
                             });
                         }
-                        if !verified_theorems.contains(&r_name) {
-                            pending_theorem_names.insert(r_name);
-                            pending_proofs.push(PendingTheoremProof {
-                                shard_idx,
-                                name: r_name,
-                                level_params: r_lps,
-                                ty: r_ty,
-                                all: r_all,
-                                src_val: *val,
-                            });
-                        }
+                        pending_theorem_names.insert(r_name);
+                        pending_proofs.push(PendingTheoremProof {
+                            shard_idx,
+                            name: r_name,
+                            level_params: r_lps,
+                            ty: r_ty,
+                            all: r_all,
+                            src_val: *val,
+                        });
                     }
                     Decl::Axiom {
                         name,
@@ -1503,6 +1566,7 @@ where
         let mut undo_slots: Vec<(usize, Decl, DeclMeta, NameId)> =
             Vec::with_capacity(pending_proofs.len());
         let mut materialized_slots: Vec<usize> = Vec::with_capacity(pending_proofs.len());
+        let mut extra_theorems: Vec<Decl> = Vec::new();
         let mut seen_slot_in_wave: FxHashSet<usize> = FxHashSet::default();
 
         for pt in pending_proofs {
@@ -1510,28 +1574,87 @@ where
                 continue;
             };
             let slot = slot_id.0 as usize;
-            if verified_theorems.contains(&pt.name) || !seen_slot_in_wave.insert(slot) {
-                continue;
+            let is_primary =
+                !verified_theorems.contains(&pt.name) && seen_slot_in_wave.insert(slot);
+            if is_primary {
+                if !matches!(arena.decls[slot], Decl::Axiom { .. }) {
+                    return Err(KernelError::new(
+                        "olean_duplicate_constant",
+                        arena.format_name(pt.name),
+                    ));
+                }
+                let r_val = remaps[pt.shard_idx].copy_expr(
+                    &shards[pt.shard_idx].arena,
+                    &mut arena,
+                    pt.src_val,
+                );
+                let stub_decl = arena.decls[slot].clone();
+                let stub_meta = arena.decl_meta[slot];
+                let thm_decl = Decl::Theorem {
+                    name: pt.name,
+                    level_params: pt.level_params,
+                    ty: pt.ty,
+                    val: r_val,
+                    all: pt.all,
+                };
+                arena.push_decl(thm_decl);
+                arena.decls.swap_remove(slot);
+                arena.decl_meta.swap_remove(slot);
+                undo_slots.push((slot, stub_decl, stub_meta, pt.name));
+                materialized_slots.push(slot);
+            } else {
+                if !matches!(arena.decls[slot], Decl::Axiom { .. } | Decl::Theorem { .. }) {
+                    return Err(KernelError::new(
+                        "olean_duplicate_constant",
+                        arena.format_name(pt.name),
+                    ));
+                }
+                let r_val = remaps[pt.shard_idx].copy_expr(
+                    &shards[pt.shard_idx].arena,
+                    &mut arena,
+                    pt.src_val,
+                );
+                let same_as_materialized = matches!(
+                    &arena.decls[slot],
+                    Decl::Theorem {
+                        level_params: cur_lps,
+                        ty: cur_ty,
+                        val: cur_val,
+                        all: cur_all,
+                        ..
+                    } if cur_lps.as_ref() == pt.level_params.as_ref()
+                        && *cur_ty == pt.ty
+                        && *cur_val == r_val
+                        && cur_all.as_ref() == pt.all.as_ref()
+                );
+                if !same_as_materialized {
+                    let already_queued = extra_theorems.iter().any(|ex| {
+                        matches!(
+                            ex,
+                            Decl::Theorem {
+                                name: ex_name,
+                                level_params: ex_lps,
+                                ty: ex_ty,
+                                val: ex_val,
+                                all: ex_all,
+                            } if *ex_name == pt.name
+                                && ex_lps.as_ref() == pt.level_params.as_ref()
+                                && *ex_ty == pt.ty
+                                && *ex_val == r_val
+                                && ex_all.as_ref() == pt.all.as_ref()
+                        )
+                    });
+                    if !already_queued {
+                        extra_theorems.push(Decl::Theorem {
+                            name: pt.name,
+                            level_params: pt.level_params,
+                            ty: pt.ty,
+                            val: r_val,
+                            all: pt.all,
+                        });
+                    }
+                }
             }
-            if !matches!(arena.decls[slot], Decl::Axiom { .. }) {
-                continue;
-            }
-            let r_val =
-                remaps[pt.shard_idx].copy_expr(&shards[pt.shard_idx].arena, &mut arena, pt.src_val);
-            let stub_decl = arena.decls[slot].clone();
-            let stub_meta = arena.decl_meta[slot];
-            let thm_decl = Decl::Theorem {
-                name: pt.name,
-                level_params: pt.level_params,
-                ty: pt.ty,
-                val: r_val,
-                all: pt.all,
-            };
-            arena.push_decl(thm_decl);
-            arena.decls.swap_remove(slot);
-            arena.decl_meta.swap_remove(slot);
-            undo_slots.push((slot, stub_decl, stub_meta, pt.name));
-            materialized_slots.push(slot);
         }
 
         // Release all decoded wave shards and remap tables BEFORE theorem verification runs!
@@ -1551,12 +1674,14 @@ where
             wave_decl_end: arena.num_decls(),
             proof_ckpt_exprs: proof_ckpt.exprs_len,
             materialized_theorem_slots: &materialized_slots,
+            extra_theorems: &extra_theorems,
         };
         let hook_start = Instant::now();
         let verify_res = on_stage(&arena, LazyWaveStage::Theorems(wave_ctx));
         hook_time += hook_start.elapsed();
 
         // 7. Phase D: Unconditionally demote verified theorems back to proof-stripped stubs & reclaim!
+        drop(extra_theorems);
         let theorems_materialized = undo_slots.len();
         for (slot, stub_decl, stub_meta, thm_name) in undo_slots {
             arena.decls[slot] = stub_decl;

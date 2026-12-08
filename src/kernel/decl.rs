@@ -2266,6 +2266,24 @@ impl StreamingOleanSession {
         wave_decl_start: usize,
         materialized_theorem_slots: &[usize],
     ) -> KernelOutcome {
+        self.verify_wave_theorems_with_extras(
+            arena,
+            wave_decl_start,
+            materialized_theorem_slots,
+            &[],
+        )
+    }
+
+    /// Like `verify_wave_theorems`, additionally cycle-checking and typechecking any duplicate /
+    /// re-exported `Decl::Theorem` proof bodies in `extra_theorems` (same-wave or cross-wave)
+    /// before Phase-D proof demotion and `GlobalArena::rollback(proof_ckpt)`.
+    pub fn verify_wave_theorems_with_extras(
+        &mut self,
+        arena: &GlobalArena,
+        wave_decl_start: usize,
+        materialized_theorem_slots: &[usize],
+        extra_theorems: &[Decl],
+    ) -> KernelOutcome {
         if self.failed {
             return KernelOutcome::Rejected(KernelError::new(
                 "SESSION_FAILED",
@@ -2287,7 +2305,7 @@ impl StreamingOleanSession {
             ));
         }
 
-        if materialized_theorem_slots.is_empty() {
+        if materialized_theorem_slots.is_empty() && extra_theorems.is_empty() {
             self.waves_verified += 1;
             return KernelOutcome::Accepted;
         }
@@ -2340,9 +2358,59 @@ impl StreamingOleanSession {
             }
         }
 
-        if let Err(err_outcome) =
-            check_wave_theorem_cycles(arena, wave_decl_start, materialized_theorem_slots)
-        {
+        for extra in extra_theorems {
+            match extra {
+                Decl::Theorem {
+                    name,
+                    level_params,
+                    ty,
+                    val,
+                    ..
+                } => {
+                    let known_slot = arena
+                        .get_decl_id(*name)
+                        .is_some_and(|did| (did.0 as usize) < durable_end);
+                    if !known_slot {
+                        let nm = quot::name_to_string(arena, *name);
+                        let mut err = KernelError::new(
+                            "INVALID_EXTRA_THEOREM",
+                            format!("re-exported theorem {nm} has no verified declaration slot"),
+                        );
+                        prefix_decl_name(&mut err, &nm);
+                        self.stats.dag_time += dag_start.elapsed();
+                        self.failed = true;
+                        return KernelOutcome::Rejected(err);
+                    }
+                    if let Err(err_outcome) = map_kernel_outcome(
+                        arena,
+                        *name,
+                        check_header_without_dup(arena, *name, level_params, &[*ty, *val]),
+                    ) {
+                        self.stats.dag_time += dag_start.elapsed();
+                        self.failed = true;
+                        return err_outcome;
+                    }
+                }
+                other => {
+                    let name = quot::name_to_string(arena, other.name());
+                    let mut err = KernelError::new(
+                        "INVALID_EXTRA_THEOREM",
+                        format!("re-exported declaration {name} must be a Theorem"),
+                    );
+                    prefix_decl_name(&mut err, &name);
+                    self.stats.dag_time += dag_start.elapsed();
+                    self.failed = true;
+                    return KernelOutcome::Rejected(err);
+                }
+            }
+        }
+
+        if let Err(err_outcome) = check_wave_theorem_cycles(
+            arena,
+            wave_decl_start,
+            materialized_theorem_slots,
+            extra_theorems,
+        ) {
             self.stats.dag_time += dag_start.elapsed();
             self.failed = true;
             return err_outcome;
@@ -2355,7 +2423,6 @@ impl StreamingOleanSession {
         } else {
             self.config.num_threads
         };
-        let worker_count = effective_threads.max(1).min(materialized_theorem_slots.len());
         let cache_ref = if has_upgraded_base {
             None
         } else {
@@ -2363,7 +2430,10 @@ impl StreamingOleanSession {
         };
         let cutoff = durable_end as u32;
         let cache_decl_id = DeclId(cutoff);
-        let first_err: Option<KernelOutcome> = {
+        let mut first_err: Option<KernelOutcome> = if materialized_theorem_slots.is_empty() {
+            None
+        } else {
+            let worker_count = effective_threads.max(1).min(materialized_theorem_slots.len());
             let env =
                 KernelEnv::new_parallel(arena, &self.parallel_env, cache_ref, self.config.policy);
             let next_idx = AtomicUsize::new(0);
@@ -2412,6 +2482,19 @@ impl StreamingOleanSession {
             }
             err_slot.into_inner().expect("theorem err lock")
         };
+
+        if first_err.is_none() && !extra_theorems.is_empty() {
+            let env_extra =
+                KernelEnv::new_parallel(arena, &self.parallel_env, None, self.config.policy);
+            let mut tc = TcState::new(arena);
+            tc.set_decl_context(cutoff, cache_decl_id);
+            for extra in extra_theorems {
+                if let Err(outcome) = check_reexported_theorem(arena, &env_extra, &mut tc, extra) {
+                    first_err = Some(outcome);
+                    break;
+                }
+            }
+        }
 
         // Unconditionally purge all ephemeral theorem-phase cache entries (`valid_from >= durable_end`)
         // BEFORE Phase-D demotes theorems and rolls back `proof_ckpt`, while retaining 100% of
@@ -2571,9 +2654,12 @@ impl StreamingOleanSession {
                     }
                 }
             }
-            if let Err(err_outcome) =
-                check_reexport_and_upgrade_cycles(arena, &upgraded_base_indices, extra_theorems)
-            {
+            if let Err(err_outcome) = check_wave_theorem_cycles(
+                arena,
+                wave_decl_start,
+                &upgraded_base_indices,
+                extra_theorems,
+            ) {
                 wave_stats.dag_time = dag_start.elapsed();
                 self.accumulate_wave_stats(&wave_stats);
                 self.failed = true;
@@ -2696,11 +2782,14 @@ fn check_wave_theorem_cycles(
     arena: &GlobalArena,
     wave_decl_start: usize,
     materialized_theorem_slots: &[usize],
+    extra_theorems: &[Decl],
 ) -> Result<(), KernelOutcome> {
-    if materialized_theorem_slots.is_empty() {
+    if materialized_theorem_slots.is_empty() && extra_theorems.is_empty() {
         return Ok(());
     }
-    let mut start_units: Vec<usize> = Vec::with_capacity(materialized_theorem_slots.len());
+    let mut extra_by_idx: FxHashMap<usize, Vec<&Decl>> = FxHashMap::default();
+    let mut start_units: Vec<usize> =
+        Vec::with_capacity(materialized_theorem_slots.len() + extra_theorems.len());
     let mut start_seen: FxHashSet<usize> = FxHashSet::default();
     let mut min_unit_start = wave_decl_start;
     for &idx in materialized_theorem_slots {
@@ -2710,8 +2799,54 @@ fn check_wave_theorem_cycles(
             start_units.push(unit_start);
         }
     }
+    for extra in extra_theorems {
+        if let Some(did) = arena.get_decl_id(extra.name()) {
+            let idx = did.0 as usize;
+            let (unit_start, _, _) = decl_unit_span(arena, idx);
+            min_unit_start = min_unit_start.min(unit_start);
+            extra_by_idx.entry(idx).or_default().push(extra);
+            if start_seen.insert(unit_start) {
+                start_units.push(unit_start);
+            }
+        }
+    }
 
-    // Explicit iterative 3-color DFS over all unit dependencies with `unit_start >= min_unit_start`
+    let collect_merged_unit_deps = |unit_start: usize| -> Vec<usize> {
+        let (u_start, u_end, is_ind_block) = decl_unit_span(arena, unit_start);
+        if unit_is_unsafe_block(arena, u_start, u_end, is_ind_block) {
+            return Vec::new();
+        }
+        let mut seen_units = FxHashSet::default();
+        let mut deps = Vec::new();
+        for idx in u_start..u_end {
+            collect_decl_unit_deps(
+                arena,
+                &arena.decls[idx],
+                u_start,
+                is_ind_block,
+                min_unit_start,
+                &mut seen_units,
+                &mut deps,
+            );
+            if let Some(extras) = extra_by_idx.get(&idx) {
+                for extra in extras {
+                    collect_decl_unit_deps(
+                        arena,
+                        extra,
+                        u_start,
+                        is_ind_block,
+                        min_unit_start,
+                        &mut seen_units,
+                        &mut deps,
+                    );
+                }
+            }
+        }
+        deps
+    };
+
+    // Explicit iterative 3-color DFS over all unit dependencies (materialized theorems +
+    // duplicate/re-exported extra theorem bodies) with `unit_start >= min_unit_start`
     // (1 = Gray active path, 2 = Black proven acyclic).
     let mut color: FxHashMap<usize, u8> = FxHashMap::default();
     let mut dfs_stack: Vec<(usize, Vec<usize>, usize)> = Vec::new();
@@ -2720,11 +2855,7 @@ fn check_wave_theorem_cycles(
             continue;
         }
         color.insert(start_unit, 1);
-        dfs_stack.push((
-            start_unit,
-            collect_unit_direct_deps(arena, start_unit, min_unit_start),
-            0,
-        ));
+        dfs_stack.push((start_unit, collect_merged_unit_deps(start_unit), 0));
         while let Some((node, deps, next_pos)) = dfs_stack.last_mut() {
             if *next_pos < deps.len() {
                 let dep = deps[*next_pos];
@@ -2742,11 +2873,7 @@ fn check_wave_theorem_cycles(
                     2 => continue,
                     _ => {
                         color.insert(dep, 1);
-                        dfs_stack.push((
-                            dep,
-                            collect_unit_direct_deps(arena, dep, min_unit_start),
-                            0,
-                        ));
+                        dfs_stack.push((dep, collect_merged_unit_deps(dep), 0));
                     }
                 }
             } else {
