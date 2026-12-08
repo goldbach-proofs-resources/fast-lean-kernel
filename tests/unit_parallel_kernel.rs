@@ -5742,3 +5742,189 @@ fn issue197_lazy_type_annotations_and_lazy_persistent_levels_parallel_parity() {
         );
     }
 }
+
+#[test]
+fn incremental_axiom_upgrade_referencing_nat_rec_matches_full_check() {
+    use fast_lean_kernel::kernel::decl::{topo_sort_olean_arena, IncrementalCheckSession};
+
+    let build_base_and_upgrade = || {
+        let mut b = Builder::new();
+        let (true_n, intro_n) = b.add_true();
+        let u = b.name(&["u"]);
+        let lu = b.l_param(u);
+        let true_c = b.cnst(true_n, &[]);
+        let intro_c = b.cnst(intro_n, &[]);
+        let review_truth_n = b.name(&["ReviewTruth"]);
+
+        // Declare `ReviewTruth.{u} : True` BEFORE the `Nat` inductive block.
+        let review_truth_idx = b.arena.decls.len();
+        b.arena.push_decl(Decl::Axiom {
+            name: review_truth_n,
+            level_params: Box::new([u]),
+            ty: true_c,
+            is_unsafe: false,
+        });
+
+        let (_nat_n, _zero_n, _succ_n, rec_n) = b.add_nat();
+        let rec_did = b.arena.get_decl_id(rec_n).expect("Nat.rec registered");
+        let rec_ty = match b.arena.get_decl(rec_did) {
+            Decl::Recursor(info) => info.ty,
+            other => panic!("expected Nat.rec recursor, got {other:?}"),
+        };
+        let rec_c = b.cnst(rec_n, &[lu]);
+        let ignore_fn = b.lam(&[rec_ty], intro_c);
+        let upgrade_val = b.app(ignore_fn, &[rec_c]);
+        let upgrade_decl = Decl::Theorem {
+            name: review_truth_n,
+            level_params: Box::new([u]),
+            ty: true_c,
+            val: upgrade_val,
+            all: Box::new([review_truth_n]),
+        };
+        (b.arena, review_truth_idx, upgrade_decl)
+    };
+
+    let cfg = CheckConfig {
+        num_threads: 2,
+        policy: CheckPolicy::OleanLibrary,
+        cache_shard_limit: 64,
+    };
+
+    // 1. Full check (`topo_sort_olean_arena` + `check_arena_with_config`) -> Accepted.
+    let (mut full_arena, review_idx_full, upgrade_full) = build_base_and_upgrade();
+    full_arena.decls[review_idx_full] = upgrade_full;
+    topo_sort_olean_arena(&mut full_arena).expect("full topo sort succeeds");
+    let (full_out, _) = check_arena_with_config(&full_arena, cfg);
+    assert!(
+        matches!(full_out, KernelOutcome::Accepted),
+        "full check must accept ReviewTruth upgraded with Nat.rec, got {full_out:?}"
+    );
+
+    // 2. Incremental check (`IncrementalCheckSession::check_delta`) -> Accepted (parity!).
+    let (mut inc_arena, review_idx, upgrade_inc) = build_base_and_upgrade();
+    let base_ckpt = inc_arena.checkpoint();
+    let (session_res, _) = IncrementalCheckSession::new(&inc_arena, cfg);
+    let mut session = session_res.expect("base arena verifies");
+
+    let saved_decl = inc_arena.decls[review_idx].clone();
+    inc_arena.decls[review_idx] = upgrade_inc;
+    let (inc_out, _) = session.check_delta(&inc_arena, 2, &[], &[review_idx]);
+    assert!(
+        matches!(inc_out, KernelOutcome::Accepted),
+        "incremental check_delta must accept ReviewTruth upgraded with Nat.rec, got {inc_out:?}"
+    );
+
+    inc_arena.decls[review_idx] = saved_decl;
+    session.rollback_delta(None);
+    inc_arena.rollback(base_ckpt);
+
+    // 3. Genuine external cycle through an inductive block (`ReviewTruth -> CycleInd.mk -> ReviewTruth`)
+    //    must still be rejected with CYCLIC_DECL.
+    let mut cyc_builder = Builder::new();
+    let (true_n, intro_n) = cyc_builder.add_true();
+    let true_c = cyc_builder.cnst(true_n, &[]);
+    let intro_c = cyc_builder.cnst(intro_n, &[]);
+    let review_n = cyc_builder.name(&["ReviewTruthMono"]);
+    let review_c = cyc_builder.cnst(review_n, &[]);
+    let rev_idx = cyc_builder.arena.decls.len();
+    cyc_builder.arena.push_decl(Decl::Axiom {
+        name: review_n,
+        level_params: Box::new([]),
+        ty: true_c,
+        is_unsafe: false,
+    });
+    // Inductive `CycInd : Prop` whose constructor takes `_ : Eq` / references `ReviewTruthMono`
+    // in a type-level application `P ReviewTruthMono -> CycInd`.
+    let pred_n = cyc_builder.name(&["PredOnTrue"]);
+    let prop = cyc_builder.prop();
+    let pred_ty = cyc_builder.pi(&[true_c], prop);
+    cyc_builder.arena.push_decl(Decl::Axiom {
+        name: pred_n,
+        level_params: Box::new([]),
+        ty: pred_ty,
+        is_unsafe: false,
+    });
+    let pred_c = cyc_builder.cnst(pred_n, &[]);
+    let pred_rev = cyc_builder.app(pred_c, &[review_c]);
+    let u = cyc_builder.name(&["u"]);
+    let lu = cyc_builder.l_param(u);
+    let sort_u = cyc_builder.sort(lu);
+    let ind_n = cyc_builder.name(&["CycInd"]);
+    let ctor_n = cyc_builder.name(&["CycInd", "mk"]);
+    let rec_n = cyc_builder.name(&["CycInd", "rec"]);
+    let ind_c = cyc_builder.cnst(ind_n, &[]);
+    let ctor_ty = cyc_builder.pi(&[pred_rev], ind_c);
+    let mot_ty = cyc_builder.pi(&[ind_c], sort_u);
+    let b0 = cyc_builder.bvar(0);
+    let b1 = cyc_builder.bvar(1);
+    let b2 = cyc_builder.bvar(2);
+    let ctor_c = cyc_builder.cnst(ctor_n, &[]);
+    let ctor_app = cyc_builder.app(ctor_c, &[b0]);
+    let minor_ret = cyc_builder.app(b1, &[ctor_app]);
+    let minor_ty = cyc_builder.pi(&[pred_rev], minor_ret);
+    let rec_ret = cyc_builder.app(b2, &[b0]);
+    let rec_ty = cyc_builder.pi(&[mot_ty, minor_ty, ind_c], rec_ret);
+    let rhs_body = cyc_builder.app(b1, &[b0]);
+    let rhs = cyc_builder.lam(&[mot_ty, minor_ty, pred_rev], rhs_body);
+    cyc_builder.arena.push_inductive_block(
+        vec![InductiveInfo {
+            name: ind_n,
+            level_params: Box::new([]),
+            ty: prop,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([ind_n]),
+            ctors: Box::new([ctor_n]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: ctor_n,
+            level_params: Box::new([]),
+            ty: ctor_ty,
+            indep_ind: ind_n,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 1,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: rec_n,
+            level_params: Box::new([u]),
+            ty: rec_ty,
+            all: Box::new([ind_n]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: ctor_n,
+                nfields: 1,
+                rhs,
+            }]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    let (cyc_sess_res, _) = IncrementalCheckSession::new(&cyc_builder.arena, cfg);
+    let mut cyc_sess = cyc_sess_res.expect("acyclic base with CycInd verifies");
+
+    // Upgrade `ReviewTruthMono` to reference `CycInd`, closing `ReviewTruthMono -> CycInd (unit) -> ReviewTruthMono`.
+    let ignore_ind = cyc_builder.lam(&[prop], intro_c);
+    let cyc_upgrade_val = cyc_builder.app(ignore_ind, &[ind_c]);
+    cyc_builder.arena.decls[rev_idx] = Decl::Theorem {
+        name: review_n,
+        level_params: Box::new([]),
+        ty: true_c,
+        val: cyc_upgrade_val,
+        all: Box::new([review_n]),
+    };
+    let (cyc_out, _) = cyc_sess.check_delta(&cyc_builder.arena, 2, &[], &[rev_idx]);
+    assert!(
+        matches!(cyc_out, KernelOutcome::Rejected(ref e) if e.code == "CYCLIC_DECL"),
+        "external cycle through inductive constructor must be rejected with CYCLIC_DECL, got {cyc_out:?}"
+    );
+}

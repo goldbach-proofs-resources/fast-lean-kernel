@@ -585,9 +585,9 @@ fn empty_delta_retain_below_skips_warmed_base_shards_across_sizes() {
 
         let cache = MonotonicSessionCache::new(&arena, 256);
         let base_decl = 100u32;
-        for i in 0..base_entries {
-            cache.insert_whnf(ids[i], ids[i], DeclId(10));
-            cache.insert_infer_type(ids[i], ids[i], DeclId(10));
+        for &id in ids.iter().take(base_entries) {
+            cache.insert_whnf(id, id, DeclId(10));
+            cache.insert_infer_type(id, id, DeclId(10));
         }
         cache.mark_base_cutoff(base_decl);
 
@@ -645,6 +645,47 @@ fn mark_base_cutoff_preserves_dirty_bits_for_preexisting_delta_entries() {
     let empty = cache.retain_below_with_stats(100);
     assert_eq!(empty.shards_scanned, 0);
     assert_eq!(empty.entries_visited, 0);
+}
+
+#[test]
+fn consecutive_retain_below_with_decreasing_thresholds_evicts_remaining_entries() {
+    let mut arena = GlobalArena::new();
+    let base_raw = arena.intern_nat_u64(1);
+    let key_raw = arena.intern_nat_u64(2);
+    let val_raw = arena.intern_nat_u64(3);
+    let base_id = ClosedExprId::try_from_arena(&arena, base_raw).unwrap();
+    let key = ClosedExprId::try_from_arena(&arena, key_raw).unwrap();
+    let val = ClosedExprId::try_from_arena(&arena, val_raw).unwrap();
+
+    let cache = MonotonicSessionCache::new(&arena, 16);
+    cache.insert_whnf(base_id, base_id, DeclId(5));
+    cache.mark_base_cutoff(10);
+
+    // Insert entries at valid_from = 12 (between cutoff 10 and first cleanup threshold 15).
+    cache.insert_whnf(key, val, DeclId(12));
+    cache.insert_infer_type(key, val, DeclId(12));
+    cache.insert_defeq_true(key, val, DeclId(12));
+
+    // First partial cleanup at 15 keeps valid_from = 12, and must keep those shards dirty.
+    let first = cache.retain_below_with_stats(15);
+    assert_eq!(first.entries_evicted, 0);
+    assert_eq!(cache.get_whnf(key, DeclId(20)), Some(val));
+    assert_eq!(cache.get_infer_type(key, DeclId(20)), Some(val));
+    assert!(cache.get_defeq_true(key, val, DeclId(20)));
+
+    // Second cleanup at base cutoff 10 must NOT skip those shards and must evict valid_from = 12.
+    let second = cache.retain_below_with_stats(10);
+    assert_eq!(second.entries_evicted, 3);
+    assert_eq!(cache.get_whnf(key, DeclId(20)), None);
+    assert_eq!(cache.get_infer_type(key, DeclId(20)), None);
+    assert!(!cache.get_defeq_true(key, val, DeclId(20)));
+    assert_eq!(cache.get_whnf(base_id, DeclId(20)), Some(base_id));
+
+    // Subsequent fixed-baseline empty rollback still takes the zero-scan fast path.
+    let third = cache.retain_below_with_stats(10);
+    assert_eq!(third.shards_scanned, 0);
+    assert_eq!(third.entries_visited, 0);
+    assert_eq!(third.entries_evicted, 0);
 }
 
 #[test]

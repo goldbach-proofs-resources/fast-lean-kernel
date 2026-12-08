@@ -402,6 +402,12 @@ impl<K: MemoKey> Table<K> {
                 let revision = shard.revision.0.load(Relaxed).saturating_add(1);
                 shard.revision.0.store(revision, Release);
             }
+            // Partial cleanup (`base_decl_id > cutoff`) can retain entries with
+            // `cutoff <= valid_from < base_decl_id`; keep this shard's dirty bit set so
+            // a subsequent tighter `retain_below(cutoff)` will still evict them.
+            if base_decl_id > cutoff && map.values().any(|entry| entry.valid_from.0 >= cutoff) {
+                self.dirty_shards.fetch_or(1u64 << shard_idx, Release);
+            }
         }
         stats
     }

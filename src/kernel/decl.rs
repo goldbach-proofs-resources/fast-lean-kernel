@@ -1931,34 +1931,72 @@ impl IncrementalCheckSession {
     }
 }
 
-fn collect_decl_node_deps(
+/// Map a declaration index to its atomic unit `(unit_start, unit_end, is_inductive_block)`.
+/// Matches `DeclDag` and `topo_sort_olean_arena`, which treat each `InductiveBlockSpan`
+/// as one indivisible node whose internal references (e.g. `Nat.rec` referencing `Nat.rec`
+/// or `Nat.succ` referencing `Nat`) are legal intra-block recursion, not theorem cycles.
+fn decl_unit_span(arena: &GlobalArena, decl_idx: usize) -> (usize, usize, bool) {
+    let pos = arena
+        .inductive_blocks
+        .partition_point(|s| (s.types_start as usize) <= decl_idx);
+    if pos > 0 {
+        let span = arena.inductive_blocks[pos - 1];
+        if (span.types_start as usize) <= decl_idx && decl_idx < (span.recs_end as usize) {
+            return (span.types_start as usize, span.recs_end as usize, true);
+        }
+    }
+    (decl_idx, decl_idx + 1, false)
+}
+
+fn collect_decl_unit_deps(
     arena: &GlobalArena,
     decl: &Decl,
-    min_decl_id: usize,
-    seen_deps: &mut FxHashSet<usize>,
+    unit_start: usize,
+    is_inductive_block: bool,
+    min_unit_start: usize,
+    seen_units: &mut FxHashSet<usize>,
     out: &mut Vec<usize>,
 ) {
     let mut stack: Vec<ExprId> = Vec::new();
     match decl {
-        Decl::Axiom { ty, .. } | Decl::Quot { ty, .. } => stack.push(*ty),
-        Decl::Definition { ty, val, .. }
-        | Decl::Theorem { ty, val, .. }
-        | Decl::Opaque { ty, val, .. } => stack.extend([*ty, *val]),
-        Decl::Inductive(info) => {
-            stack.push(info.ty);
-            for &ctor_name in &info.ctors {
-                if let Some(did) = arena.get_decl_id(ctor_name) {
-                    let idx = did.0 as usize;
-                    if idx >= min_decl_id && seen_deps.insert(idx) {
-                        out.push(idx);
-                    }
-                }
+        Decl::Axiom { ty, is_unsafe, .. } => {
+            if !*is_unsafe {
+                stack.push(*ty);
             }
         }
-        Decl::Constructor(info) => stack.push(info.ty),
+        Decl::Quot { ty, .. } => stack.push(*ty),
+        Decl::Definition {
+            ty, val, safety, ..
+        } => match safety {
+            DefinitionSafety::Safe => stack.extend([*ty, *val]),
+            DefinitionSafety::Partial if !is_compiler_partial(arena, decl) => {
+                stack.extend([*ty, *val]);
+            }
+            DefinitionSafety::Partial | DefinitionSafety::Unsafe => {}
+        },
+        Decl::Opaque {
+            ty, val, is_unsafe, ..
+        } => {
+            if !*is_unsafe {
+                stack.extend([*ty, *val]);
+            }
+        }
+        Decl::Theorem { ty, val, .. } => stack.extend([*ty, *val]),
+        Decl::Inductive(info) => {
+            if !info.is_unsafe {
+                stack.push(info.ty);
+            }
+        }
+        Decl::Constructor(info) => {
+            if !info.is_unsafe {
+                stack.push(info.ty);
+            }
+        }
         Decl::Recursor(info) => {
-            stack.push(info.ty);
-            stack.extend(info.rules.iter().map(|r| r.rhs));
+            if !info.is_unsafe {
+                stack.push(info.ty);
+                stack.extend(info.rules.iter().map(|r| r.rhs));
+            }
         }
     }
 
@@ -1971,17 +2009,23 @@ fn collect_decl_node_deps(
         match e.tag {
             ExprTag::Const => {
                 if let Some(did) = arena.get_decl_id(NameId(e.a)) {
-                    let idx = did.0 as usize;
-                    if idx >= min_decl_id && seen_deps.insert(idx) {
-                        out.push(idx);
+                    let (dep_unit, _, _) = decl_unit_span(arena, did.0 as usize);
+                    if dep_unit >= min_unit_start
+                        && !(is_inductive_block && dep_unit == unit_start)
+                        && seen_units.insert(dep_unit)
+                    {
+                        out.push(dep_unit);
                     }
                 }
             }
             ExprTag::Proj => {
                 if let Some(did) = arena.get_decl_id(NameId(e.a)) {
-                    let idx = did.0 as usize;
-                    if idx >= min_decl_id && seen_deps.insert(idx) {
-                        out.push(idx);
+                    let (dep_unit, _, _) = decl_unit_span(arena, did.0 as usize);
+                    if dep_unit >= min_unit_start
+                        && !(is_inductive_block && dep_unit == unit_start)
+                        && seen_units.insert(dep_unit)
+                    {
+                        out.push(dep_unit);
                     }
                 }
                 stack.push(ExprId(e.c));
@@ -1998,75 +2042,91 @@ fn collect_decl_node_deps(
 
 /// Verify that temporarily upgraded base axioms and re-exported theorems with distinct proof
 /// bodies introduce neither direct self-references nor transitive dependency cycles across
-/// base/delta declarations (including mutual cycles between re-exported theorems and cycles
-/// through inductive constructors).
+/// base/delta units (treating each `InductiveBlockSpan` as one atomic unit, matching full
+/// `topo_sort_olean_arena` semantics so legal intra-block recursion like `Nat.rec` is allowed
+/// while inter-unit cycles through constructors/recursors or mutual re-exports are rejected).
 fn check_reexport_and_upgrade_cycles(
     arena: &GlobalArena,
     upgraded_base_indices: &[usize],
     extra_theorems: &[Decl],
 ) -> Result<(), KernelOutcome> {
     let mut extra_by_idx: FxHashMap<usize, Vec<&Decl>> = FxHashMap::default();
-    let mut start_indices: Vec<usize> =
+    let mut start_units: Vec<usize> =
         Vec::with_capacity(upgraded_base_indices.len() + extra_theorems.len());
     let mut start_seen: FxHashSet<usize> = FxHashSet::default();
-    let mut min_decl_id = usize::MAX;
+    let mut min_unit_start = usize::MAX;
 
     for &idx in upgraded_base_indices {
-        min_decl_id = min_decl_id.min(idx);
-        if start_seen.insert(idx) {
-            start_indices.push(idx);
+        let (unit_start, _, _) = decl_unit_span(arena, idx);
+        min_unit_start = min_unit_start.min(unit_start);
+        if start_seen.insert(unit_start) {
+            start_units.push(unit_start);
         }
     }
     for extra in extra_theorems {
         if let Some(did) = arena.get_decl_id(extra.name()) {
             let idx = did.0 as usize;
-            min_decl_id = min_decl_id.min(idx);
+            let (unit_start, _, _) = decl_unit_span(arena, idx);
+            min_unit_start = min_unit_start.min(unit_start);
             extra_by_idx.entry(idx).or_default().push(extra);
-            if start_seen.insert(idx) {
-                start_indices.push(idx);
+            if start_seen.insert(unit_start) {
+                start_units.push(unit_start);
             }
         }
     }
-    if start_indices.is_empty() {
+    if start_units.is_empty() {
         return Ok(());
     }
 
-    let collect_merged_deps = |node_idx: usize| -> Vec<usize> {
-        let mut seen_deps = FxHashSet::default();
+    let collect_merged_unit_deps = |unit_start: usize| -> Vec<usize> {
+        let (u_start, u_end, is_ind_block) = decl_unit_span(arena, unit_start);
+        let mut seen_units = FxHashSet::default();
         let mut deps = Vec::new();
-        collect_decl_node_deps(
-            arena,
-            &arena.decls[node_idx],
-            min_decl_id,
-            &mut seen_deps,
-            &mut deps,
-        );
-        if let Some(extras) = extra_by_idx.get(&node_idx) {
-            for extra in extras {
-                collect_decl_node_deps(arena, extra, min_decl_id, &mut seen_deps, &mut deps);
+        for idx in u_start..u_end {
+            collect_decl_unit_deps(
+                arena,
+                &arena.decls[idx],
+                u_start,
+                is_ind_block,
+                min_unit_start,
+                &mut seen_units,
+                &mut deps,
+            );
+            if let Some(extras) = extra_by_idx.get(&idx) {
+                for extra in extras {
+                    collect_decl_unit_deps(
+                        arena,
+                        extra,
+                        u_start,
+                        is_ind_block,
+                        min_unit_start,
+                        &mut seen_units,
+                        &mut deps,
+                    );
+                }
             }
         }
         deps
     };
 
-    // Unified 3-color DFS over the merged dependency graph (base/upgraded decls + all extra
-    // re-exported proof bodies + delta decls with `DeclId >= min_decl_id`).
+    // Unified 3-color DFS over the merged unit dependency graph (base/upgraded decls + all
+    // extra re-exported proof bodies + delta units with `unit_start >= min_unit_start`).
     // 1 = Gray (active DFS path), 2 = Black (proven acyclic).
     let mut color: FxHashMap<usize, u8> = FxHashMap::default();
     let mut dfs_stack: Vec<(usize, Vec<usize>, usize)> = Vec::new();
-    for &start_idx in &start_indices {
-        if color.get(&start_idx).copied().unwrap_or(0) == 2 {
+    for &start_unit in &start_units {
+        if color.get(&start_unit).copied().unwrap_or(0) == 2 {
             continue;
         }
-        color.insert(start_idx, 1);
-        dfs_stack.push((start_idx, collect_merged_deps(start_idx), 0));
+        color.insert(start_unit, 1);
+        dfs_stack.push((start_unit, collect_merged_unit_deps(start_unit), 0));
         while let Some((node, deps, next_pos)) = dfs_stack.last_mut() {
             if *next_pos < deps.len() {
                 let dep = deps[*next_pos];
                 *next_pos += 1;
                 match color.get(&dep).copied().unwrap_or(0) {
                     1 => {
-                        let name = quot::name_to_string(arena, arena.decls[start_idx].name());
+                        let name = quot::name_to_string(arena, arena.decls[start_unit].name());
                         let mut err = KernelError::new(
                             "CYCLIC_DECL",
                             format!("cyclic dependency involving {name}"),
@@ -2077,7 +2137,7 @@ fn check_reexport_and_upgrade_cycles(
                     2 => continue,
                     _ => {
                         color.insert(dep, 1);
-                        dfs_stack.push((dep, collect_merged_deps(dep), 0));
+                        dfs_stack.push((dep, collect_merged_unit_deps(dep), 0));
                     }
                 }
             } else {
