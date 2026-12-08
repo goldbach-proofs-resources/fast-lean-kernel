@@ -108,9 +108,9 @@ def self_test() -> int:
         nan_p.write_text('{"closures":[{"module":"X","eager_peak_rss_mib":NaN,"lazy_peak_rss_mib":1,"eager_retained_exprs":1,"lazy_retained_exprs":1}]}', encoding="utf-8")
         assert main(["--input", str(nan_p)]) == 2
         assert main(["--input", str(root / "missing.json")]) == 2
-    repo_baseline = Path(__file__).resolve().parent.parent / DEFAULT_INPUT
-    if repo_baseline.is_file():
-        assert main(["--input", str(repo_baseline), "--min-rss-drop-pct", "50", "--max-peak-rss-gib", "2.5", "--json", "-o", str(Path(tempfile.gettempdir()) / "lazy_rss_self_test.json")]) == 0
+        repo_baseline = Path(__file__).resolve().parent.parent / DEFAULT_INPUT
+        if repo_baseline.is_file():
+            assert main(["--input", str(repo_baseline), "--min-rss-drop-pct", "50", "--max-peak-rss-gib", "2.5", "--json", "-o", str(root / "lazy_rss_self_test.json")]) == 0
     print("render_lazy_rss_report self-test OK")
     return 0
 
