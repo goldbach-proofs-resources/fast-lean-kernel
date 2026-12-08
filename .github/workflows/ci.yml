@@ -65,5 +65,41 @@ jobs:
 
       - name: Build release binary & CLI smoke gate
         run: |
-          cargo build --release
+          cargo build --release --locked
           ./target/release/fast-lean-kernel --help
+
+      - name: Check pinned Arena samples with 1 and 4 threads
+        id: arena_mt
+        env:
+          ARENA_ROUND: round-2026-09
+        run: |
+          set -euo pipefail
+          assets="$(mktemp -d)"
+          evidence="$RUNNER_TEMP/arena-mt"
+          mkdir "$evidence"
+          git rev-parse HEAD > "$evidence/commit.txt"
+          echo "$ARENA_ROUND" > "$evidence/round.txt"
+
+          cd "$assets"
+          curl --fail --location --silent --show-error --retry 3 --output tests.tar.gz \
+            "https://github.com/leanprover/lean-kernel-arena/releases/download/$ARENA_ROUND/lean-arena-${ARENA_ROUND}-tests.tar.gz"
+          echo '98a69742b538296c5f413d0527dfeef8c4d1815fe64b12c8623cd33de63bee0d  tests.tar.gz' | sha256sum --check --strict
+          tar -xzf tests.tar.gz bad/tutorial/002_badDef.ndjson good/perf/app-lam.ndjson
+          sha256sum --check --strict <<'CHECKSUMS'
+          d1342aceb5741fc040523d3b4bd5e1ae3160dc17213d1dc0f6d766559a93a227  bad/tutorial/002_badDef.ndjson
+          3f7b7a595dc29b0e289c9031c4edaef42d0e12b8aee3cbb48cf15cb715adc09a  good/perf/app-lam.ndjson
+          CHECKSUMS
+
+          cd "$GITHUB_WORKSPACE"
+          python3 scripts/run_mt_arena_matrix.py --bin ./target/release/fast-lean-kernel \
+            --assets "$assets" --threads 1,4 --jobs 1 --timeout 60 --strict --out "$evidence/arena-mt.json"
+          jq -e '.ok and .cases == 2 and .threads == [1,4] and
+            all(.tiers[]; .bad_pass == 1 and .good_pass == 1)' "$evidence/arena-mt.json"
+
+      - name: Upload Arena matrix and input provenance
+        if: ${{ always() && steps.arena_mt.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: arena-mt
+          path: ${{ runner.temp }}/arena-mt/
+          if-no-files-found: error
