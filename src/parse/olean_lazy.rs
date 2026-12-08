@@ -748,8 +748,8 @@ where
 // Keep bodies of referenced theorems: conversion may unfold them transitively.
 #[derive(Default)]
 struct ProofPlan {
-    referenced: FxHashSet<String>,
-    repeated: FxHashSet<String>,
+    referenced: FxHashSet<NameId>,
+    repeated: FxHashSet<NameId>,
 }
 
 fn referenced_names(src: &GlobalArena) -> FxHashSet<NameId> {
@@ -764,26 +764,32 @@ impl ProofPlan {
     fn discover(
         plan: &LazyClosurePlan,
         options: &LazyLoadOptions,
+        arena: &mut GlobalArena,
     ) -> Result<(Self, Vec<std::ops::Range<usize>>)> {
         let mut result = Self::default();
-        let mut first_decl: FxHashMap<String, usize> = FxHashMap::default();
-        let mut occurrences = FxHashMap::<String, Vec<usize>>::default();
+        let mut first_decl: FxHashMap<NameId, usize> = FxHashMap::default();
+        let mut occurrences = FxHashMap::<NameId, Vec<usize>>::default();
         let mut first_use = FxHashMap::default();
         let mut through: Vec<usize> = (0..plan.load_order.len()).collect();
         for (idx, module) in plan.load_order.iter().enumerate() {
             let shard = decode_lazy_module(module, options.include_private)
                 .map_err(|e| context(&module.name, e))?;
             let src = &shard.arena;
+            let mut remap = SelectiveRemap {
+                names: vec![u32::MAX; src.num_names()],
+                levels: Vec::new(),
+                exprs: Vec::new(),
+            };
             for name in referenced_names(src) {
-                let name = src.format_name(name);
-                first_use.entry(name.clone()).or_insert(idx);
+                let name = remap.copy_name(src, arena, name);
+                first_use.entry(name).or_insert(idx);
                 result.referenced.insert(name);
             }
             for decl in &src.decls {
-                let name = src.format_name(decl.name());
+                let name = remap.copy_name(src, arena, decl.name());
                 if let Some(&first) = first_decl.get(&name) {
                     occurrences
-                        .entry(name.clone())
+                        .entry(name)
                         .or_insert_with(|| vec![first])
                         .push(idx);
                     result.repeated.insert(name);
@@ -792,16 +798,15 @@ impl ProofPlan {
                 }
             }
         }
-        // Byte-for-byte equivalent (after interning) theorem bodies can be re-exported
+        // Identical interned theorem bodies can be re-exported
         // across committed waves. Only an upgrade or a distinct proof needs joint checking.
         let mut by_module = vec![FxHashSet::default(); plan.load_order.len()];
         for (name, indices) in &occurrences {
             for &idx in indices {
-                by_module[idx].insert(name.as_str());
+                by_module[idx].insert(*name);
             }
         }
-        let mut bodies = GlobalArena::new();
-        let mut canonical = FxHashMap::<String, Option<ExprId>>::default();
+        let mut canonical = FxHashMap::<NameId, Option<ExprId>>::default();
         for (idx, names) in by_module.into_iter().enumerate() {
             if names.is_empty() {
                 continue;
@@ -809,12 +814,12 @@ impl ProofPlan {
             let src = decode_lazy_module(&plan.load_order[idx], options.include_private)?.arena;
             let mut remap = SelectiveRemap::new(&src);
             for decl in &src.decls {
-                let name = src.format_name(decl.name());
-                if !names.contains(name.as_str()) {
+                let name = remap.copy_name(&src, arena, decl.name());
+                if !names.contains(&name) {
                     continue;
                 }
                 let val = match decl {
-                    Decl::Theorem { val, .. } => Some(remap.copy_expr(&src, &mut bodies, *val)),
+                    Decl::Theorem { val, .. } => Some(remap.copy_expr(&src, arena, *val)),
                     _ => None,
                 };
                 if let Some(prev) = canonical.get_mut(&name) {
@@ -957,8 +962,7 @@ where
                 boundaries.push(arena.num_decls() as u32);
                 if let Some(plan) = proofs {
                     let name = remap.copy_name(src, &mut arena, d.name());
-                    let key = src.format_name(d.name());
-                    if arena.get_decl_id(name).is_some() && !plan.repeated.contains(&key) {
+                    if arena.get_decl_id(name).is_some() && !plan.repeated.contains(&name) {
                         return Err(invalid("unplanned repeated declaration").into());
                     }
                 }
@@ -975,9 +979,8 @@ where
                         let r_ty = remap.copy_expr(src, &mut arena, *ty);
                         let r_all = remap.copy_names(src, &mut arena, all);
                         if let Some(plan) = proofs {
-                            let formatted = src.format_name(*name);
-                            let repeated = plan.repeated.contains(&formatted);
-                            if repeated || plan.referenced.contains(&formatted) {
+                            let repeated = plan.repeated.contains(&r_name);
+                            if repeated || plan.referenced.contains(&r_name) {
                                 let val = remap.copy_expr(src, &mut arena, *val);
                                 let theorem = Decl::Theorem {
                                     name: r_name,
@@ -1380,8 +1383,9 @@ pub fn verify_lazy_closure(
     let start = Instant::now();
     let plan = plan_lazy_closure(search, entries, options, config.num_threads)
         .map_err(KernelOutcome::Rejected)?;
-    let (proofs, waves) = ProofPlan::discover(&plan, options).map_err(KernelOutcome::Rejected)?;
-    let arena = GlobalArena::new();
+    let mut arena = GlobalArena::new();
+    let (proofs, waves) =
+        ProofPlan::discover(&plan, options, &mut arena).map_err(KernelOutcome::Rejected)?;
     let (session, mut stats) = IncrementalCheckSession::new(&arena, config);
     let mut session = session?;
     let result = stream_plan(
