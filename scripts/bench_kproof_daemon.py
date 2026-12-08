@@ -3,15 +3,14 @@
 
 from __future__ import annotations
 
-import argparse, json, math, queue, subprocess, sys, tempfile, threading, time
+import argparse, contextlib, io, json, math, queue, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 from typing import Any
 
 
 def read_rss_mib(pid: int) -> float | None:
-    status = Path(f"/proc/{pid}/status")
     try:
-        for line in status.read_text(encoding="utf-8", errors="ignore").splitlines():
+        for line in Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="ignore").splitlines():
             if line.startswith("VmRSS:"):
                 return round(int(line.split()[1]) / 1024.0, 3)
     except (OSError, ValueError, IndexError):
@@ -100,11 +99,9 @@ def render_markdown(rep: dict[str, Any]) -> str:
 
 
 def run_benchmark(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
-    if args.repeat < 1 or args.threads < 1 or args.timeout <= 0:
+    if args.repeat < 1 or args.threads < 1 or not math.isfinite(args.timeout) or args.timeout <= 0:
         raise ValueError("repeat/threads must be >= 1 and timeout > 0")
-    kproofs = collect_kproofs(args.kproof)
-    cmd = build_cmd(args)
-    t_start = time.perf_counter()
+    kproofs, cmd, t_start = collect_kproofs(args.kproof), build_cmd(args), time.perf_counter()
     proc = subprocess.Popen(
         cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, encoding="utf-8", shell=False,
@@ -140,13 +137,12 @@ def run_benchmark(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     counts = {k: sum(1 for r in results if r.get("outcome") == k) for k in ("accepted", "rejected", "declined", "error")}
     rss_drift = round(rss_end - rss_start, 3) if (rss_start is not None and rss_end is not None) else None
     p50 = percentile(lat, 50)
-    failures = [x for x in [
-        f"timeouts={timeouts}" if timeouts else "",
-        f"errors={counts['error']}" if counts["error"] else "",
+    failures = [x for x in (
+        f"timeouts={timeouts}" if timeouts else "", f"errors={counts['error']}" if counts["error"] else "",
         "strict_non_accepted" if (args.strict and counts["accepted"] != len(results)) else "",
         f"p50_ms={p50}>{args.max_p50_ms}" if (args.max_p50_ms is not None and p50 > args.max_p50_ms) else "",
         f"rss_drift_mib={rss_drift}>{args.max_rss_drift_mib}" if (args.max_rss_drift_mib is not None and rss_drift is not None and rss_drift > args.max_rss_drift_mib) else "",
-    ] if x]
+    ) if x]
     report = {
         "summary": {"total": len(results), "accepted": counts["accepted"], "rejected": counts["rejected"], "declined": counts["declined"], "errors": counts["error"], "timeouts": timeouts, "ready_ms": ready_ms, "p50_ms": p50, "p90_ms": percentile(lat, 90), "p99_ms": percentile(lat, 99), "max_ms": round(max(lat), 3) if lat else 0.0, "throughput_rps": round(len(results) / bench_sec, 2), "rss_start_mib": rss_start, "rss_end_mib": rss_end, "rss_drift_mib": rss_drift},
         "daemon_stats": stats_resp, "gate_pass": not failures, "gate_failures": failures, "results": results,
@@ -166,49 +162,41 @@ def self_test() -> int:
         "    elif cmd == 'shutdown': print(json.dumps({'ok': True, 'cmd': 'shutdown', 'id': rid}), flush=True); break\n"
         "    else: resp = {'ok': False, 'outcome': 'error', 'id': rid}\n    print(json.dumps(resp), flush=True)\n"
     )
+    def run(*argv: str) -> int:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return main(list(argv))
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         mock, kp1, kp2, err_kp = root / "mock_daemon.py", root / "a.kproof", root / "b.kproof", root / "err.kproof"
         mock.write_text(mock_code, encoding="utf-8")
         kp1.write_text("{}", encoding="utf-8"); kp2.write_text("{}", encoding="utf-8")
         out_json, out_md = root / "out.json", root / "out.md"
-        assert main(["--bin", str(mock), "--kproof", str(root), "--repeat", "2", "--strict", "--json", "-o", str(out_json)]) == 0
+        assert run("--bin", str(mock), "--kproof", str(root), "--repeat", "2", "--strict", "--json", "-o", str(out_json)) == 0
         assert json.loads(out_json.read_text(encoding="utf-8"))["summary"]["accepted"] == 4
-        assert main(["--bin", str(mock), "--kproof", str(kp1), "-o", str(out_md)]) == 0
+        assert run("--bin", str(mock), "--kproof", str(kp1), "-o", str(out_md)) == 0
         assert "# KProof Daemon Benchmark" in out_md.read_text(encoding="utf-8")
-        assert main(["--bin", str(mock), "--kproof", str(kp1), "--max-p50-ms", "0.0"]) == 1
+        assert run("--bin", str(mock), "--kproof", str(kp1), "--max-p50-ms", "0.0") == 1
         err_kp.write_text("{}", encoding="utf-8")
-        assert main(["--bin", str(mock), "--kproof", str(err_kp)]) == 1
-        assert main(["--bin", str(mock), "--kproof", str(root / "missing.kproof")]) == 2
-        assert main(["--bin", str(mock), "--kproof", str(kp1), "--repeat", "0"]) == 2
+        assert run("--bin", str(mock), "--kproof", str(err_kp)) == 1
+        assert run("--bin", str(mock), "--kproof", str(root / "missing.kproof")) == 2
+        assert run("--bin", str(mock), "--kproof", str(kp1), "--repeat", "0") == 2
     print("bench_kproof_daemon self-test OK")
     return 0
 
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Benchmark --serve-kproof daemon latency and RSS drift.")
-    for name, kw in [
-        ("--bin", {"help": "Path to fast-lean-kernel binary or mock script"}),
-        ("--kproof", {"action": "append", "default": [], "help": ".kproof file or dir (repeatable)"}),
-        ("--olean", {"action": "append", "default": [], "help": "Pass-through --olean"}),
-        ("--lean-path", {"action": "append", "default": [], "help": "Pass-through --lean-path"}),
-        ("--allowed-axioms", {"default": None, "help": "Pass-through --allowed-axioms"}),
-        ("--repeat", {"type": int, "default": 1, "help": "Repeat rounds (default: 1)"}),
-        ("--threads", {"type": int, "default": 4, "help": "Pass-through -j N (default: 4)"}),
-        ("--timeout", {"type": float, "default": 60.0, "help": "Timeout in seconds (default: 60.0)"}),
-        ("--max-p50-ms", {"type": float, "default": None, "help": "Max p50 latency gate (ms)"}),
-        ("--max-rss-drift-mib", {"type": float, "default": None, "help": "Max RSS drift gate (MiB)"}),
-        ("--strict", {"action": "store_true", "help": "Require all requests accepted"}),
-        ("--json", {"action": "store_true", "help": "Output JSON instead of Markdown"}),
-        ("-o", {"dest": "output", "default": None, "help": "Write report to file"}),
-        ("--self-test", {"action": "store_true", "help": "Run built-in offline self-test"}),
-    ]:
-        p.add_argument(name, **kw)
-    return p.parse_args(argv)
-
-
 def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
+    p = argparse.ArgumentParser(description="Benchmark --serve-kproof daemon latency and RSS drift.")
+    for name, kw in (
+        ("--bin", {"help": "Path to fast-lean-kernel binary or mock script"}), ("--kproof", {"action": "append", "default": [], "help": ".kproof file/dir"}),
+        ("--olean", {"action": "append", "default": [], "help": "Pass-through --olean"}), ("--lean-path", {"action": "append", "default": [], "help": "Pass-through --lean-path"}),
+        ("--allowed-axioms", {"default": None, "help": "Pass-through --allowed-axioms"}), ("--repeat", {"type": int, "default": 1, "help": "Repeat rounds"}),
+        ("--threads", {"type": int, "default": 4, "help": "Pass-through -j N"}), ("--timeout", {"type": float, "default": 60.0, "help": "Timeout (sec)"}),
+        ("--max-p50-ms", {"type": float, "default": None, "help": "Max p50 gate (ms)"}), ("--max-rss-drift-mib", {"type": float, "default": None, "help": "Max RSS drift (MiB)"}),
+        ("--strict", {"action": "store_true", "help": "Require all accepted"}), ("--json", {"action": "store_true", "help": "JSON output"}),
+        ("-o", {"dest": "output", "default": None, "help": "Output file"}), ("--self-test", {"action": "store_true", "help": "Run offline self-test"}),
+    ):
+        p.add_argument(name, **kw)
+    args = p.parse_args(argv)
     if args.self_test:
         return self_test()
     if not args.bin or not args.kproof:
