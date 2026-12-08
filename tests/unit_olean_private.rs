@@ -810,3 +810,254 @@ fn parallel_range_merge_is_deterministic_and_preserves_reexport_semantics() {
         }
     }
 }
+
+#[test]
+fn issue235_private_import_with_cross_region_pointers_to_public_and_server() {
+    use fast_lean_kernel::kernel::decl::{
+        check_arena_with_config, CheckConfig, StreamingOleanSession,
+    };
+    use fast_lean_kernel::kernel::CheckPolicy;
+    use fast_lean_kernel::parse::olean_lazy::{
+        load_closure_lazy_with_two_phase_hooks, LazyLoadOptions, LazyWaveStage,
+    };
+    use fast_lean_kernel::types::{Decl, KernelOutcome};
+
+    let dir = TempDir::new();
+    let search = OleanSearchPath::new([&dir.0]);
+
+    // PubDep: `axiom PubDep.P : Prop`
+    write_module_file(&dir.0, "PubDep", "olean", &simple_module(&[], "PubDep.P"));
+    // PrivDep: `axiom PrivDep.Q : Prop` (imported ONLY via `private import`!)
+    write_module_file(
+        &dir.0,
+        "PrivDep",
+        "olean",
+        &simple_module(&[], "PrivDep.Q"),
+    );
+
+    // Main.olean (public): imports ["PubDep"], declares stub `axiom Main.thm : PubDep.P -> PubDep.P`.
+    let (pub_bytes, n_thm_pub, ty_imp_pub, ax_thm_pub, n_pub_p_pub) = {
+        let mut w = OleanWriter::new(0x10000);
+        let n_p = w.name("PubDep.P");
+        let e_p = w.expr_const(n_p);
+        let n_x = w.name("x");
+        let ty_imp = w.ctor(7, &[n_x, e_p, e_p], &[0; 9]);
+        let n_thm = w.name("Main.thm");
+        let ax_thm = w.axiom_info(n_thm, ty_imp);
+        let bytes = w.finish(&["PubDep"], &[(n_thm, ax_thm)]);
+        (bytes, n_thm, ty_imp, ax_thm, n_p)
+    };
+    write_module_file(&dir.0, "Main", "olean", &pub_bytes);
+
+    // Main.olean.server (0x20000): shares `Main.thm` stub pointer from public AND hosts
+    // the proof term `fun (x : PubDep.P) => x` that `.olean.private` points directly into!
+    let (srv_bytes, proof_in_srv) = {
+        let mut w = OleanWriter::new(0x20000);
+        let e_p = w.expr_const(n_pub_p_pub);
+        let n_x = w.name("x");
+        let b0 = w.expr_bvar(0);
+        let proof = w.expr_lam(n_x, e_p, b0);
+        let bytes = w.finish(&["PubDep"], &[(n_thm_pub, ax_thm_pub)]);
+        (bytes, proof)
+    };
+    write_module_file(&dir.0, "Main", "olean.server", &srv_bytes);
+
+    // Main.olean.private (0x40000): imports ["PubDep", "PrivDep"] (DIFFERENT import list!),
+    // upgrades `Main.thm` to a Theorem whose name & type pointers point into `Main.olean`
+    // (`0x10000`) and whose proof value pointer points into `Main.olean.server` (`0x20000`),
+    // plus adds a private axiom referencing `PrivDep.Q`.
+    let priv_bytes = {
+        let mut w = OleanWriter::new(0x40000);
+        let thm = w.thm_info(n_thm_pub, ty_imp_pub, proof_in_srv);
+        let n_q = w.name("PrivDep.Q");
+        let e_q = w.expr_const(n_q);
+        let n_priv = w.name("Main.priv_uses_q");
+        let ax_priv = w.axiom_info(n_priv, e_q);
+        w.finish(
+            &["PubDep", "PrivDep"],
+            &[(n_thm_pub, thm), (n_priv, ax_priv)],
+        )
+    };
+    write_module_file(&dir.0, "Main", "olean.private", &priv_bytes);
+
+    // Eager loader (1T and 4T) MUST decode via multi-region fallback and NOT crash on cross-region ptrs!
+    for threads in [1usize, 4] {
+        let (arena, sum) =
+            load_module_closure_with_private(&search, &["Main"], LoadOptions::default(), threads)
+                .unwrap_or_else(|e| panic!("eager threads={threads} failed: {e}"));
+        assert_eq!(sum.load_order, ["PubDep", "PrivDep", "Main"]);
+        assert_eq!(sum.upgraded_stubs, 1);
+        let thm_id = arena
+            .get_decl_id(arena.lookup_name_path(&["Main", "thm"]).unwrap())
+            .unwrap();
+        assert!(matches!(arena.get_decl(thm_id), Decl::Theorem { .. }));
+        let (out, _) = check_arena_with_config(
+            &arena,
+            CheckConfig {
+                num_threads: threads,
+                policy: CheckPolicy::OleanLibrary,
+                ..CheckConfig::default()
+            },
+        );
+        assert!(
+            matches!(out, KernelOutcome::Accepted),
+            "threads={threads} out={out:?}"
+        );
+    }
+
+    // Lazy streaming loader MUST also decode cleanly via multi-region fallback!
+    let opts = LazyLoadOptions {
+        base: LoadOptions::default(),
+        wave_budget_bytes: 1,
+        include_private: true,
+    };
+    let mut session = StreamingOleanSession::new(CheckConfig {
+        num_threads: 2,
+        policy: CheckPolicy::OleanLibrary,
+        ..CheckConfig::default()
+    });
+    let (_, lazy_sum) =
+        load_closure_lazy_with_two_phase_hooks(&search, &["Main"], &opts, 2, |a, stage| {
+            let out = match stage {
+                LazyWaveStage::Durable(d) => {
+                    session.verify_wave_durable(a, d.wave_decl_start)
+                }
+                LazyWaveStage::Theorems(t) => session.verify_wave_theorems_with_extras(
+                    a,
+                    t.wave_decl_start,
+                    t.materialized_theorem_slots,
+                    t.extra_theorems,
+                ),
+            };
+            assert!(matches!(out, KernelOutcome::Accepted), "lazy out={out:?}");
+            Ok(())
+        })
+        .expect("lazy private-import with cross-region pointers must succeed");
+    assert_eq!(lazy_sum.modules, 3);
+    assert_eq!(lazy_sum.theorems_verified_and_stripped, 1);
+}
+
+#[test]
+fn issue235_server_sidecar_cannot_silently_hide_constants_or_imports() {
+    use fast_lean_kernel::parse::olean_lazy::{
+        load_closure_lazy_with_two_phase_hooks, LazyLoadOptions,
+    };
+
+    // Case A: `.olean.server` carries an extra constant missing from `.olean.private` -> MUST reject!
+    {
+        let dir = TempDir::new();
+        let search = OleanSearchPath::new([&dir.0]);
+        let (pub_bytes, n_a, ax_a) = {
+            let mut w = OleanWriter::new(0x10000);
+            let n = w.name("M.pub_ax");
+            let prop = w.expr_sort(1);
+            let ax = w.axiom_info(n, prop);
+            (w.finish(&[], &[(n, ax)]), n, ax)
+        };
+        let srv_bytes = {
+            let mut w = OleanWriter::new(0x20000);
+            let n_hidden = w.name("M.server_hidden");
+            let prop = w.expr_sort(1);
+            let ax_hidden = w.axiom_info(n_hidden, prop);
+            w.finish(&[], &[(n_a, ax_a), (n_hidden, ax_hidden)])
+        };
+        let priv_bytes = {
+            let w = OleanWriter::new(0x40000);
+            w.finish(&[], &[(n_a, ax_a)])
+        };
+        write_module_file(&dir.0, "M", "olean", &pub_bytes);
+        write_module_file(&dir.0, "M", "olean.server", &srv_bytes);
+        write_module_file(&dir.0, "M", "olean.private", &priv_bytes);
+
+        let err = load_module_closure_with_private(&search, &["M"], LoadOptions::default(), 1)
+            .expect_err("server-only constant omitted from private must be rejected");
+        assert!(
+            err.code == "olean_server_conflict" || err.code == "olean_format",
+            "unexpected err: {err}"
+        );
+    }
+
+    // Case B: `.olean.server` carries an extra import missing from `.olean.private` -> MUST reject!
+    {
+        let dir = TempDir::new();
+        let search = OleanSearchPath::new([&dir.0]);
+        write_module_file(&dir.0, "SrvDep", "olean", &simple_module(&[], "SrvDep.A"));
+        let (pub_bytes, n_a, ax_a) = {
+            let mut w = OleanWriter::new(0x10000);
+            let n = w.name("M.pub_ax");
+            let prop = w.expr_sort(1);
+            let ax = w.axiom_info(n, prop);
+            (w.finish(&[], &[(n, ax)]), n, ax)
+        };
+        let srv_bytes = {
+            let w = OleanWriter::new(0x20000);
+            w.finish(&["SrvDep"], &[(n_a, ax_a)])
+        };
+        let priv_bytes = {
+            let w = OleanWriter::new(0x40000);
+            w.finish(&[], &[(n_a, ax_a)])
+        };
+        write_module_file(&dir.0, "M", "olean", &pub_bytes);
+        write_module_file(&dir.0, "M", "olean.server", &srv_bytes);
+        write_module_file(&dir.0, "M", "olean.private", &priv_bytes);
+
+        let err = load_module_closure_with_private(&search, &["M"], LoadOptions::default(), 1)
+            .expect_err("server-only import omitted from private must be rejected");
+        assert!(
+            err.code == "olean_server_conflict" || err.code == "olean_format",
+            "unexpected err: {err}"
+        );
+    }
+
+    // Case C: `.olean.server` present WITHOUT `.olean.private` MUST load server declarations & imports!
+    {
+        let dir = TempDir::new();
+        let search = OleanSearchPath::new([&dir.0]);
+        write_module_file(&dir.0, "SrvDep", "olean", &simple_module(&[], "SrvDep.A"));
+        let (pub_bytes, n_a, ax_a) = {
+            let mut w = OleanWriter::new(0x10000);
+            let n = w.name("M.pub_ax");
+            let prop = w.expr_sort(1);
+            let ax = w.axiom_info(n, prop);
+            (w.finish(&[], &[(n, ax)]), n, ax)
+        };
+        let srv_bytes = {
+            let mut w = OleanWriter::new(0x20000);
+            let n_srv = w.name("M.server_decl");
+            let prop = w.expr_sort(1);
+            let ax_srv = w.axiom_info(n_srv, prop);
+            w.finish(&["SrvDep"], &[(n_a, ax_a), (n_srv, ax_srv)])
+        };
+        write_module_file(&dir.0, "M", "olean", &pub_bytes);
+        write_module_file(&dir.0, "M", "olean.server", &srv_bytes);
+
+        let (arena, sum) =
+            load_module_closure_with_private(&search, &["M"], LoadOptions::default(), 1)
+                .expect("server without private should load cleanly");
+        assert_eq!(sum.load_order, ["SrvDep", "M"]);
+        assert!(
+            arena
+                .lookup_name_path(&["M", "server_decl"])
+                .and_then(|n| arena.get_decl_id(n))
+                .is_some(),
+            "M.server_decl from .olean.server must not be silently dropped"
+        );
+
+        let opts = LazyLoadOptions {
+            base: LoadOptions::default(),
+            wave_budget_bytes: 1,
+            include_private: true,
+        };
+        let (lazy_arena, lazy_sum) =
+            load_closure_lazy_with_two_phase_hooks(&search, &["M"], &opts, 1, |_, _| Ok(()))
+                .expect("lazy server without private should load cleanly");
+        assert_eq!(lazy_sum.modules, 2);
+        assert!(
+            lazy_arena
+                .lookup_name_path(&["M", "server_decl"])
+                .and_then(|n| lazy_arena.get_decl_id(n))
+                .is_some(),
+            "lazy loader must not silently drop M.server_decl"
+        );
+    }
+}

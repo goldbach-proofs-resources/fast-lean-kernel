@@ -289,6 +289,13 @@ fn check_arena_sequential(
         );
     }
 
+    if !arena.extra_theorems.is_empty() {
+        env.session_cache = None;
+        if let Err(outcome) = verify_arena_extra_theorems(arena, &env, &mut stats) {
+            return finalize(outcome, stats, top_k_tracker);
+        }
+    }
+
     finalize(KernelOutcome::Accepted, stats, top_k_tracker)
 }
 
@@ -1659,6 +1666,14 @@ fn check_arena_dag_parallel(
         &mut stats,
     );
 
+    let exec_res = exec_res.and_then(|()| {
+        if arena.extra_theorems.is_empty() {
+            return Ok(());
+        }
+        let env = KernelEnv::new_parallel(arena, &parallel_env, None, config.policy);
+        verify_arena_extra_theorems(arena, &env, &mut stats)
+    });
+
     let outcome = match exec_res {
         Ok(()) => KernelOutcome::Accepted,
         Err(outcome) => outcome,
@@ -1736,6 +1751,14 @@ impl IncrementalCheckSession {
             &[],
             &mut stats,
         );
+
+        let exec_res = exec_res.and_then(|()| {
+            if arena.extra_theorems.is_empty() {
+                return Ok(());
+            }
+            let env = KernelEnv::new_parallel(arena, &parallel_env, None, config.policy);
+            verify_arena_extra_theorems(arena, &env, &mut stats)
+        });
 
         match exec_res {
             Ok(()) => {
@@ -3783,6 +3806,25 @@ fn check_reexport_and_upgrade_cycles(
                 dfs_stack.pop();
             }
         }
+    }
+    Ok(())
+}
+
+fn verify_arena_extra_theorems<'a>(
+    arena: &'a GlobalArena,
+    env: &KernelEnv<'a>,
+    stats: &mut CheckStats,
+) -> Result<(), KernelOutcome> {
+    if arena.extra_theorems.is_empty() {
+        return Ok(());
+    }
+    check_reexport_and_upgrade_cycles(arena, &[], &arena.extra_theorems)?;
+    let mut tc = TcState::new(arena);
+    let cutoff = arena.decls.len() as u32;
+    tc.set_decl_context(cutoff, DeclId(cutoff));
+    for decl in &arena.extra_theorems {
+        check_reexported_theorem(arena, env, &mut tc, decl)?;
+        stats.safe_checked += 1;
     }
     Ok(())
 }

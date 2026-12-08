@@ -225,25 +225,7 @@ fn load_parts(file: Buffered) -> Result<DecodedShard> {
     if let Some(private) = sibling(&file.path, "olean.private")? {
         let server = sibling(&file.path, "olean.server")?;
         let (arena, constants, upgrades) =
-            match lower_private_parts(&file.bytes, server.as_deref(), &private) {
-                Ok(res) => res,
-                Err(e)
-                    if e.code == "olean_format"
-                        && e.detail == "public and private import lists differ" =>
-                {
-                    let mut pub_arena = GlobalArena::new();
-                    let pub_stats = load_olean_into_arena(&file.bytes, &mut pub_arena)?;
-                    let mut priv_arena = GlobalArena::new();
-                    let priv_stats = load_olean_into_arena(&private, &mut priv_arena)?;
-                    let upgrades = reconcile(&mut pub_arena, priv_arena)?;
-                    (
-                        pub_arena,
-                        pub_stats.constants + priv_stats.constants,
-                        upgrades,
-                    )
-                }
-                Err(e) => return Err(e),
-            };
+            lower_private_parts(&file.bytes, server.as_deref(), &private)?;
         Ok(DecodedShard {
             arena,
             constants,
@@ -252,6 +234,15 @@ fn load_parts(file: Buffered) -> Result<DecodedShard> {
             bytes: (file.bytes.len() as u64)
                 .saturating_add(private.len() as u64)
                 .saturating_add(server.as_ref().map_or(0, |v| v.len() as u64)),
+        })
+    } else if let Some(server) = sibling(&file.path, "olean.server")? {
+        let (arena, constants, upgrades) = lower_private_parts(&file.bytes, None, &server)?;
+        Ok(DecodedShard {
+            arena,
+            constants,
+            upgrades,
+            has_private: false,
+            bytes: (file.bytes.len() as u64).saturating_add(server.len() as u64),
         })
     } else {
         let mut arena = GlobalArena::new();
@@ -378,20 +369,22 @@ pub fn load_module_closure_with_private(
         let priv_sidecar = open_sibling(&path, "olean.private")?;
         let has_private = priv_sidecar.is_some();
         let mut sidecar_bytes = priv_sidecar.as_ref().map_or(0, |&(_, len)| len);
-        let srv_sidecar = if has_private {
-            open_sibling(&path, "olean.server")?
-        } else {
-            None
-        };
+        let srv_sidecar = open_sibling(&path, "olean.server")?;
         if let Some((_, srv_len)) = &srv_sidecar {
             sidecar_bytes = sidecar_bytes.saturating_add(*srv_len);
         }
-        let mut srv_slot = srv_sidecar.map(|(f, len)| (BufReader::new(f), len));
-        let meta = metadata_with_private(
-            &bytes,
-            priv_sidecar.map(|(f, len)| (BufReader::new(f), len)),
-            || Ok(srv_slot.take()),
-        )?;
+        let meta = if let Some((priv_f, priv_len)) = priv_sidecar {
+            let mut srv_slot = srv_sidecar.map(|(f, len)| (BufReader::new(f), len));
+            metadata_with_private(
+                &bytes,
+                Some((BufReader::new(priv_f), priv_len)),
+                || Ok(srv_slot.take()),
+            )?
+        } else if let Some((srv_f, srv_len)) = srv_sidecar {
+            metadata_with_private(&bytes, Some((BufReader::new(srv_f), srv_len)), || Ok(None))?
+        } else {
+            metadata_with_private::<BufReader<File>>(&bytes, None, || Ok(None))?
+        };
         sidecar_stats.lock().expect("sidecar stats").insert(
             name.to_owned(),
             SidecarStats {

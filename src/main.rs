@@ -895,7 +895,7 @@ fn collect_transitive_axioms_with_lazy(
     extra_theorems: &[Decl],
 ) -> Vec<String> {
     let mut extra_theorems_by_name: FxHashMap<NameId, Vec<(ExprId, ExprId)>> = FxHashMap::default();
-    for extra in extra_theorems {
+    for extra in arena.extra_theorems.iter().chain(extra_theorems.iter()) {
         if let Decl::Theorem { name, ty, val, .. } = extra {
             extra_theorems_by_name
                 .entry(*name)
@@ -1948,7 +1948,12 @@ impl KProofDaemonBackend {
 
         let mut extra_theorems_by_name: FxHashMap<NameId, Vec<(ExprId, ExprId)>> =
             FxHashMap::default();
-        for extra in extra_theorems {
+        for extra in self
+            .arena
+            .extra_theorems
+            .iter()
+            .chain(extra_theorems.iter())
+        {
             if let Decl::Theorem { name, ty, val, .. } = extra {
                 extra_theorems_by_name
                     .entry(*name)

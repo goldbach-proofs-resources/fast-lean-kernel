@@ -1009,9 +1009,11 @@ pub(super) fn lower_private_parts(
 ) -> Result<(GlobalArena, usize, usize)> {
     let mut regions = Regions::default();
     let public_root = regions.push(public)?;
-    if let Some(bytes) = server {
-        regions.push(bytes)?;
-    }
+    let server_root = if let Some(bytes) = server {
+        Some((regions.push(bytes)?, bytes.len()))
+    } else {
+        None
+    };
     let root = regions.push(private)?;
     let prefix = if regions.parts[0].header.format_version == 1 {
         64
@@ -1022,22 +1024,151 @@ pub(super) fn lower_private_parts(
         n.saturating_add(s.bytes.len() - prefix)
     });
     let regions = Arc::new(regions);
-    let public = module_view(regions.clone(), public_root, public.len())?;
-    let private = module_view(regions, root, len)?;
-    let constants = public.constants.iter().len() + private.constants.iter().len();
+    let public_mod = module_view(regions.clone(), public_root, public.len())?;
+    let private_mod = module_view(regions.clone(), root, len)?;
+    if let Some((srv_root, srv_bytes_len)) = server_root {
+        let srv_len = public
+            .len()
+            .saturating_add(srv_bytes_len.saturating_sub(prefix));
+        let server_mod = module_view(regions, srv_root, srv_len)?;
+        validate_server_layer(&public_mod, &server_mod, &private_mod)?;
+    }
+    let constants = public_mod.constants.iter().len() + private_mod.constants.iter().len();
     let mut arena = GlobalArena::new();
-    if let Some(upgrades) = lower_shared(&public, &private, &mut arena)? {
+    if let Some(upgrades) = lower_shared(&public_mod, &private_mod, &mut arena)? {
         return Ok((arena, constants, upgrades));
     }
-    // Distinct wire objects may encode equivalent declarations, or a block may
-    // be one-sided. Preserve the general semantic comparator for these cases.
+    // Distinct wire objects may encode equivalent declarations, public and private
+    // import lists may differ (`private import`), or a block may be one-sided.
+    // Preserve the multi-region (`public + server + private`) semantic comparator.
     drop(arena);
     let mut arena = GlobalArena::new();
-    lower_module(&public, &mut arena)?;
+    lower_module(&public_mod, &mut arena)?;
     let mut other = GlobalArena::new();
-    lower_module(&private, &mut other)?;
+    lower_module(&private_mod, &mut other)?;
     let upgrades = super::olean_private::reconcile(&mut arena, other)?;
     Ok((arena, constants, upgrades))
+}
+
+/// Explicitly verify `.olean.server`'s `ModuleData` root against `.olean` and `.olean.private`:
+/// every server import and constant must be accounted for in `.olean.private` (either wire-identical,
+/// a public stub upgraded in `.olean.private`, or a compatible stub/identical declaration), preventing
+/// silent omission or smuggling via the intermediate `.olean.server` layer.
+fn validate_server_layer(
+    public: &OleanModule<'_>,
+    server: &OleanModule<'_>,
+    private: &OleanModule<'_>,
+) -> Result<()> {
+    let mut scratch = GlobalArena::new();
+    let mut l = Lower {
+        m: private,
+        arena: &mut scratch,
+        ids: TypedIds::new(private),
+        remaining: private.budget,
+    };
+    let priv_imports: HashSet<NameId> = read_header(&mut l, private)?.into_iter().collect();
+    l.remaining = server.budget;
+    for imp in read_header(&mut l, server)? {
+        if !priv_imports.contains(&imp) {
+            return Err(KernelError::new(
+                "olean_server_conflict",
+                format!(
+                    "server import {} missing from .olean.private",
+                    l.arena.format_name(imp)
+                ),
+            ));
+        }
+    }
+
+    let mut priv_consts: HashMap<NameId, u64> = HashMap::default();
+    priv_consts.reserve(private.const_names.iter().len());
+    l.remaining = private.budget;
+    for (n, p) in private.const_names.iter().zip(private.constants.iter()) {
+        let name = l.name(n)?;
+        if priv_consts.insert(name, p).is_some() {
+            return Err(invalid("duplicate private module constant name"));
+        }
+    }
+
+    let mut pub_consts: HashMap<NameId, u64> = HashMap::default();
+    pub_consts.reserve(public.const_names.iter().len());
+    l.remaining = public.budget;
+    for (n, p) in public.const_names.iter().zip(public.constants.iter()) {
+        let name = l.name(n)?;
+        pub_consts.insert(name, p);
+    }
+
+    let mut srv_seen: HashSet<NameId> = HashSet::default();
+    srv_seen.reserve(server.const_names.iter().len());
+    l.remaining = server.budget;
+    for (n, srv_ptr) in server.const_names.iter().zip(server.constants.iter()) {
+        let name = l.name(n)?;
+        if !srv_seen.insert(name) {
+            return Err(invalid("duplicate server module constant name"));
+        }
+        let Some(&priv_ptr) = priv_consts.get(&name) else {
+            return Err(KernelError::new(
+                "olean_server_conflict",
+                format!(
+                    "server constant {} missing from .olean.private",
+                    l.arena.format_name(name)
+                ),
+            ));
+        };
+        if srv_ptr == priv_ptr || pub_consts.get(&name) == Some(&srv_ptr) {
+            continue;
+        }
+        // Slow path: server holds a distinct constant object from both public and private.
+        // Accept only if server is an Axiom stub matching private's upgraded signature, or
+        // semantically identical to private's declaration.
+        let srv_decl = l.decl(srv_ptr)?;
+        if srv_decl.name() != name {
+            return Err(invalid("mismatched server module constant name"));
+        }
+        l.remaining = private.budget;
+        let priv_decl = l.decl(priv_ptr)?;
+        l.remaining = server.budget;
+        if let Decl::Axiom {
+            ty,
+            level_params,
+            is_unsafe,
+            ..
+        } = &srv_decl
+        {
+            if let Some((new_ty, new_params, new_unsafe)) =
+                super::olean_private::stub_signature(&priv_decl)
+            {
+                if level_params.as_ref() == new_params
+                    && *is_unsafe == new_unsafe
+                    && (*ty == new_ty
+                        || super::equiv::expr_alpha_equiv(l.arena, *ty, l.arena, new_ty))
+                {
+                    continue;
+                }
+            }
+        }
+        let mut srv_arena = GlobalArena::new();
+        let mut sl = Lower {
+            m: server,
+            arena: &mut srv_arena,
+            ids: TypedIds::new(server),
+            remaining: server.budget,
+        };
+        let d1 = sl.decl(srv_ptr)?;
+        srv_arena.push_decl(d1);
+        let mut priv_arena = GlobalArena::new();
+        let mut pl = Lower {
+            m: private,
+            arena: &mut priv_arena,
+            ids: TypedIds::new(private),
+            remaining: private.budget,
+        };
+        let d2 = pl.decl(priv_ptr)?;
+        priv_arena.push_decl(d2);
+        super::equiv::compare_common_decls(&srv_arena, &priv_arena)
+            .map_err(|e| KernelError::new("olean_server_conflict", e.to_string()))?;
+    }
+    Ok(())
 }
 
 fn lower_shared(
@@ -1061,7 +1192,7 @@ fn lower_shared(
     append_table(l.arena, decls)?;
     l.remaining = full.budget;
     if read_header(&mut l, full)? != imports {
-        return Err(invalid("public and private import lists differ"));
+        return Ok(None);
     }
     let mut seen = HashSet::default();
     let mut additional = Vec::new();

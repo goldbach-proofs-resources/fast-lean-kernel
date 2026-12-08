@@ -12,8 +12,7 @@ use fast_lean_kernel::{
     parse::{
         olean_lazy::{
             load_closure_lazy_with_hook, load_closure_lazy_with_two_phase_hooks,
-            load_closure_stripped, partition_into_waves, plan_lazy_closure, LazyLoadOptions,
-            LazyWaveStage,
+            partition_into_waves, plan_lazy_closure, LazyLoadOptions, LazyWaveStage,
         },
         olean_loader::{LoadOptions, OleanSearchPath},
         olean_private::load_module_closure_with_private,
@@ -551,10 +550,11 @@ fn streaming_session_rejects_ill_typed_theorem_proof_in_wave_k() {
         include_private: true,
     };
 
-    // Baseline check: stripping without verifying WOULD accept the well-typed stub alone,
-    // proving only Phase-C streaming verification catches the bogus proof body!
+    // Baseline check: explicitly stripping with a no-op hook (unverified!) WOULD accept the
+    // well-typed stub alone, proving only Phase-C streaming verification catches the bogus proof body!
     let (stripped_only, _) =
-        load_closure_stripped(&search, &["After2"], &opts, 2).expect("stripped load");
+        load_closure_lazy_with_hook(&search, &["After2"], &opts, 2, |_arena, _ctx| Ok(()))
+            .expect("unverified stripped load");
     let (stripped_outcome, _) = check_arena_with_config(
         &stripped_only,
         CheckConfig {
@@ -2482,7 +2482,8 @@ fn bench_real_corpus_lazy_reclaim_and_stripped_soundness() {
             include_private: true,
         };
         let (mut arena, sum) =
-            load_closure_stripped(&search, &[module.as_str()], &opts, 8).expect("lazy closure load");
+            load_closure_lazy_with_hook(&search, &[module.as_str()], &opts, 8, |_a, _ctx| Ok(()))
+                .expect("lazy closure load");
         let (rss_load, hwm_load) = read_rss_mib();
         let mut check_s = 0.0;
         if verify_stripped {

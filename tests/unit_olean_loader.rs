@@ -266,3 +266,150 @@ fn symlink_cannot_resolve_outside_root() {
     std::os::unix::fs::symlink(&outside.0, d.0.join("Alias")).unwrap();
     assert_eq!(failure(&d.0, "Alias.Secret").code, "olean_path_escape");
 }
+
+#[test]
+fn issue235_duplicate_theorem_with_distinct_proof_body_must_be_rejected_in_both_orders() {
+    use fast_lean_kernel::kernel::{
+        decl::{check_arena_with_config, CheckConfig},
+        CheckPolicy,
+    };
+    use fast_lean_kernel::parse::{
+        olean_fast::load_module_closure_parallel, olean_private::load_module_closure_with_private,
+    };
+    use fast_lean_kernel::types::KernelOutcome;
+
+    fn build_thm_module(imports: &[&str], thm_name: &str, mode: &str) -> Vec<u8> {
+        let mut b = FileBuilder::new();
+        let mut items = Vec::new();
+        for imp in imports {
+            let n = b.name(imp.split('.'));
+            items.push(b.ctor(0, &[n], &[0, 1, 0]));
+        }
+        let imports_arr = b.array(&items);
+        let n_p = b.name(["BaseP"]);
+        let e_p = b.ctor(4, &[n_p, 1], &[0; 8]);
+        let n_x = b.name(["x"]);
+        let e_ty = b.ctor(7, &[n_x, e_p, e_p], &[0; 9]);
+        let b0 = b.ctor(0, &[1], &[0; 8]);
+        let e_id = b.ctor(6, &[n_x, e_p, b0], &[0; 9]);
+        let e_val = match mode {
+            // Bogus proof body: `Sort 0 : Type 0 != (BaseP -> BaseP)`
+            "ill_typed" => b.ctor(3, &[1], &[0; 8]),
+            // Valid proof body 1: `fun (x : BaseP) => x`
+            "good_1" => e_id,
+            // Valid proof body 2 (distinct AST): `(fun (_ : BaseP -> BaseP) => fun (x : BaseP) => x) (fun (x : BaseP) => x)`
+            "good_2" => {
+                let n_f = b.name(["f"]);
+                let wrap = b.ctor(6, &[n_f, e_ty, e_id], &[0; 9]);
+                b.ctor(5, &[wrap, e_id], &[0; 8])
+            }
+            _ => unreachable!(),
+        };
+        let n_thm = b.name(thm_name.split('.'));
+        let common = b.ctor(0, &[n_thm, 1, e_ty], &[]);
+        let all = b.ctor(1, &[n_thm, 1], &[]);
+        let thm_val = b.ctor(0, &[common, e_val, all], &[]);
+        let wrapper = b.ctor(2, &[thm_val], &[]);
+        let names = b.array(&[n_thm]);
+        let constants = b.array(&[wrapper]);
+        let empty = b.array(&[]);
+        let root = b.ctor(0, &[imports_arr, names, constants, empty, empty], &[1]);
+        b.0[88..96].copy_from_slice(&root.to_le_bytes());
+        b.0
+    }
+
+    // Both bad_then_good AND good_then_bad MUST retain both proof bodies and REJECT during kernel checking
+    // across serial (`merge_reexports`), parallel (`merge_reexports_range`), and private loaders, in both 1T and 4T!
+    for (label, m1, m2) in [
+        ("bad_then_good", "ill_typed", "good_1"),
+        ("good_then_bad", "good_1", "ill_typed"),
+    ] {
+        let d = Directory::new();
+        put(&d.0, "Base", &[], "BaseP");
+        fs::write(
+            d.0.join("ModA.olean"),
+            build_thm_module(&["Base"], "Dup.thm", m1),
+        )
+        .unwrap();
+        fs::write(
+            d.0.join("ModB.olean"),
+            build_thm_module(&["ModA"], "Dup.thm", m2),
+        )
+        .unwrap();
+
+        let search = OleanSearchPath::new([&d.0]);
+        let (a_serial, _) = load_module_closure(&search, &["ModB"], LoadOptions::default()).unwrap();
+        let (a_par, _) =
+            load_module_closure_parallel(&search, &["ModB"], LoadOptions::default(), 4).unwrap();
+        let (a_priv, _) =
+            load_module_closure_with_private(&search, &["ModB"], LoadOptions::default(), 4).unwrap();
+
+        for (loader, arena) in [
+            ("serial", &a_serial),
+            ("parallel", &a_par),
+            ("private", &a_priv),
+        ] {
+            assert_eq!(
+                arena.extra_theorems.len(),
+                1,
+                "{label}/{loader}: distinct proof body must be preserved in extra_theorems"
+            );
+            for threads in [1usize, 4] {
+                for policy in [CheckPolicy::StrictArena, CheckPolicy::OleanLibrary] {
+                    let (out, _) = check_arena_with_config(
+                        arena,
+                        CheckConfig {
+                            num_threads: threads,
+                            policy,
+                            ..CheckConfig::default()
+                        },
+                    );
+                    assert!(
+                        matches!(out, KernelOutcome::Rejected(_)),
+                        "{label}/{loader}/t={threads}/{policy:?}: ill-typed duplicate theorem MUST be rejected, got {out:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Positive test: two genuinely distinct VALID proofs of the same Prop theorem (as occurs in
+    // real Lean 4.36.0 `Init` for auto-generated `induct_unfolding` lemmas) MUST BOTH be retained,
+    // type-checked, and ACCEPTED across serial, parallel, and private loaders!
+    {
+        let d = Directory::new();
+        put(&d.0, "Base", &[], "BaseP");
+        fs::write(
+            d.0.join("ModA.olean"),
+            build_thm_module(&["Base"], "Dup.valid", "good_1"),
+        )
+        .unwrap();
+        fs::write(
+            d.0.join("ModB.olean"),
+            build_thm_module(&["ModA"], "Dup.valid", "good_2"),
+        )
+        .unwrap();
+
+        let search = OleanSearchPath::new([&d.0]);
+        for arena in [
+            load_module_closure(&search, &["ModB"], LoadOptions::default()).unwrap().0,
+            load_module_closure_parallel(&search, &["ModB"], LoadOptions::default(), 4)
+                .unwrap()
+                .0,
+            load_module_closure_with_private(&search, &["ModB"], LoadOptions::default(), 4)
+                .unwrap()
+                .0,
+        ] {
+            assert_eq!(arena.extra_theorems.len(), 1);
+            let (out, _) = check_arena_with_config(
+                &arena,
+                CheckConfig {
+                    num_threads: 4,
+                    policy: CheckPolicy::OleanLibrary,
+                    ..CheckConfig::default()
+                },
+            );
+            assert!(matches!(out, KernelOutcome::Accepted), "got {out:?}");
+        }
+    }
+}

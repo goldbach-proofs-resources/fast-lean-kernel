@@ -1081,11 +1081,12 @@ fn origin_of(origins: &[(u32, usize)], idx: usize) -> usize {
     debug_assert!(pos > 0);
     origins[pos - 1].1
 }
-fn subsumes(a: &GlobalArena, first: &Decl, second: &Decl, before: usize) -> bool {
+fn same_theorem_signature(first: &Decl, second: &Decl) -> bool {
     if decl_type(first) != decl_type(second) {
         return false;
     }
-    match (first, second) {
+    matches!(
+        (first, second),
         (
             Decl::Theorem {
                 level_params: p,
@@ -1097,7 +1098,59 @@ fn subsumes(a: &GlobalArena, first: &Decl, second: &Decl, before: usize) -> bool
                 all: others,
                 ..
             },
-        ) => p == q && all == others,
+        ) if p == q && all == others
+    )
+}
+fn push_extra_theorem_dedup(extras: &mut Vec<Decl>, decl: &Decl) {
+    let Decl::Theorem {
+        name,
+        level_params,
+        ty,
+        val,
+        all,
+    } = decl
+    else {
+        return;
+    };
+    let already_present = extras.iter().any(|ex| {
+        matches!(
+            ex,
+            Decl::Theorem {
+                name: en,
+                level_params: elp,
+                ty: ety,
+                val: eval,
+                all: eall,
+            } if en == name
+                && elp == level_params
+                && ety == ty
+                && eval == val
+                && eall == all
+        )
+    });
+    if !already_present {
+        extras.push(decl.clone());
+    }
+}
+fn subsumes(a: &GlobalArena, first: &Decl, second: &Decl, before: usize) -> bool {
+    if decl_type(first) != decl_type(second) {
+        return false;
+    }
+    match (first, second) {
+        (
+            Decl::Theorem {
+                level_params: p,
+                val: v1,
+                all,
+                ..
+            },
+            Decl::Theorem {
+                level_params: q,
+                val: v2,
+                all: others,
+                ..
+            },
+        ) => p == q && all == others && v1 == v2,
         (
             Decl::Theorem {
                 level_params: p,
@@ -1203,13 +1256,11 @@ pub(crate) fn merge_reexports_daemon(
                 ));
             }
         } else if subsumes(a, &a.decls[first], &a.decls[read], read) {
-            if let (Decl::Theorem { val: v_base, .. }, Decl::Theorem { val: v_new, .. }) =
-                (&a.decls[first], &a.decls[read])
-            {
-                if v_base != v_new {
-                    delta.extra_theorems.push(a.decls[read].clone());
-                }
-            }
+            // Identical base theorem/axiom (or base theorem subsuming overlay axiom): drop without mutating base.
+        } else if same_theorem_signature(&a.decls[first], &a.decls[read]) {
+            // Re-exported overlay theorem matching a base theorem's signature with a distinct proof body:
+            // keep it in `extra_theorems` so the kernel type-checks and axiom-audits it without mutating base.
+            delta.extra_theorems.push(a.decls[read].clone());
         } else if subsumes(a, &a.decls[read], &a.decls[first], read) {
             if upgraded_seen.insert(first) {
                 delta
@@ -1268,7 +1319,15 @@ pub(crate) fn merge_reexports(a: &mut GlobalArena, start: usize, first_block: us
         } else if subsumes(a, &a.decls[read], &a.decls[first], read) {
             a.decls.swap(first, read);
             a.decl_meta.swap(first, read);
-        } else if !subsumes(a, &a.decls[first], &a.decls[read], read) {
+        } else if subsumes(a, &a.decls[first], &a.decls[read], read) {
+            // Subsumed (identical proof body, theorem subsuming axiom, or matching Prop axiom).
+        } else if same_theorem_signature(&a.decls[first], &a.decls[read]) {
+            // Re-exported theorem with distinct proof body: NEVER silently drop either proof!
+            // Keep `first` in `a.decls` and queue `read` in `a.extra_theorems` so the kernel
+            // type-checks and axiom-audits BOTH proof bodies.
+            let extra = a.decls[read].clone();
+            push_extra_theorem_dedup(&mut a.extra_theorems, &extra);
+        } else {
             return Err(KernelError::new(
                 "olean_duplicate_constant",
                 a.format_name(name),
@@ -1350,7 +1409,12 @@ pub(super) fn merge_reexports_range(
             }
             a.decls.swap(first, read);
             a.decl_meta.swap(first, read);
-        } else if !subsumes(a, &a.decls[first], &a.decls[read], read) {
+        } else if subsumes(a, &a.decls[first], &a.decls[read], read) {
+            // Subsumed (identical proof body, theorem subsuming axiom, or matching Prop axiom).
+        } else if same_theorem_signature(&a.decls[first], &a.decls[read]) {
+            let extra = a.decls[read].clone();
+            push_extra_theorem_dedup(&mut a.extra_theorems, &extra);
+        } else {
             let defer_axiom = !dst_is_global_prefix
                 && decl_type(&a.decls[first]) == decl_type(&a.decls[read])
                 && matches!(
@@ -1461,6 +1525,41 @@ mod tests {
             merge_reexports(&mut a, 3, 0).unwrap_err().code,
             "olean_duplicate_constant"
         );
+    }
+
+    #[test]
+    fn issue235_merge_reexports_daemon_delta_internal_distinct_theorem_val_rejected() {
+        let mut a = GlobalArena::new();
+        let p = a.intern_name_str(NameId::ANONYMOUS, "P");
+        let th = a.intern_name_str(NameId::ANONYMOUS, "dup_thm");
+        let sort = a.intern_sort(LevelId::ZERO);
+        let pred = a.intern_const(p, &[]);
+        // Base decl at index 0
+        a.push_decl(Decl::Axiom {
+            name: p,
+            ty: sort,
+            level_params: Box::default(),
+            is_unsafe: false,
+        });
+        let start = a.num_decls();
+        // Delta-internal duplicate theorem at indices 1 and 2 with DIFFERENT `val`
+        a.push_decl(Decl::Theorem {
+            name: th,
+            ty: pred,
+            val: sort, // bogus proof body
+            level_params: Box::default(),
+            all: vec![th].into(),
+        });
+        a.push_decl(Decl::Theorem {
+            name: th,
+            ty: pred,
+            val: pred, // different proof body
+            level_params: Box::default(),
+            all: vec![th].into(),
+        });
+        let err = merge_reexports_daemon(&mut a, start, 0)
+            .expect_err("delta-internal duplicate theorem with distinct val must not silently drop first proof");
+        assert_eq!(err.code, "olean_duplicate_constant");
     }
     #[test]
     fn discovery_reads_only_header_and_import_branch() {

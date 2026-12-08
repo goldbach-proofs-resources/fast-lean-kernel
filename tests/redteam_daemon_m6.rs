@@ -4599,3 +4599,224 @@ fn redteam_issue232_decl_and_inductive_headers_reject_loose_fvar() {
         }
     }
 }
+
+#[test]
+fn redteam_issue235_delta_internal_duplicate_theorem_cannot_drop_bad_or_sorry_proof() {
+    let dir = TempDir::new("issue235-delta-dup-thm");
+    let lib = dir.path().join("lib");
+
+    // Base .olean: `axiom Base.P : Prop`, `axiom sorryAx : ∀ Q : Prop, Q`.
+    let mut ob = OleanBuilder::new();
+    let n_p = ob.name(["Base", "P"]);
+    let n_sorry = ob.name(["sorryAx"]);
+    let n_q = ob.name(["Q"]);
+    let e_prop = ob.expr_sort_prop();
+    let eb0 = ob.expr_bvar(0);
+    let e_sorry_ty = ob.expr_forall0(n_q, e_prop, eb0);
+    let d_p = ob.axiom_decl(n_p, e_prop);
+    let d_sorry = ob.axiom_decl(n_sorry, e_sorry_ty);
+    write_olean_bytes(
+        &lib,
+        "Issue235Dup.Base",
+        &ob.finish_module(&[(n_p, d_p), (n_sorry, d_sorry)]),
+    );
+
+    // Attack A: Single `.kproof` overlay with TWO delta-internal `Decl::Theorem`s both named
+    // `Delta.Dup : Base.P -> Base.P` where the FIRST has an ILL-TYPED proof body `Prop`
+    // and the SECOND has a VALID proof body `fun (x : Base.P) => x`.
+    let bad_then_good_kp = {
+        let mut b = KProofBuilder::new();
+        let m = b.name_path(&["Issue235", "BadThenGood"]);
+        let k_p = b.name_path(&["Base", "P"]);
+        let k_dup = b.name_path(&["Delta", "Dup"]);
+        let k_x = b.name_path(&["x"]);
+        let e_prop = b.expr_sort(0);
+        let e_p = b.expr_const(k_p, &[]);
+        let eb0 = b.expr_bvar(0);
+        let e_ty = b.expr_forall(k_x, e_p, e_p, 0);
+        let e_good = b.expr_lam(k_x, e_p, eb0, 0);
+        // Entry 1: ill-typed proof `Prop`
+        b.decl_thm(k_dup, &[], e_ty, e_prop, &[k_dup]);
+        // Entry 2: valid proof `fun x => x` (must NOT overwrite & drop Entry 1!)
+        b.decl_thm(k_dup, &[], e_ty, e_good, &[k_dup]);
+        dir.write_file("bad_then_good.kproof", &b.finish(m, &[k_dup]))
+    };
+
+    // Attack B: Entry 1 uses `sorryAx Base.P`, Entry 2 is clean `fun x => x`.
+    let sorry_then_good_kp = {
+        let mut b = KProofBuilder::new();
+        let m = b.name_path(&["Issue235", "SorryThenGood"]);
+        let k_p = b.name_path(&["Base", "P"]);
+        let k_sorry = b.name_path(&["sorryAx"]);
+        let k_dup = b.name_path(&["Delta", "DupSorry"]);
+        let k_x = b.name_path(&["x"]);
+        let e_p = b.expr_const(k_p, &[]);
+        let e_sorry = b.expr_const(k_sorry, &[]);
+        let e_sorry_p = b.expr_app(e_sorry, e_p);
+        let eb0 = b.expr_bvar(0);
+        let e_ty = b.expr_forall(k_x, e_p, e_p, 0);
+        let e_sorry_val = b.expr_lam(k_x, e_p, e_sorry_p, 0);
+        let e_good = b.expr_lam(k_x, e_p, eb0, 0);
+        // Entry 1: uses `sorryAx`
+        b.decl_thm(k_dup, &[], e_ty, e_sorry_val, &[k_dup]);
+        // Entry 2: clean proof (must NOT overwrite & hide `sorryAx`!)
+        b.decl_thm(k_dup, &[], e_ty, e_good, &[k_dup]);
+        dir.write_file("sorry_then_good.kproof", &b.finish(m, &[k_dup]))
+    };
+
+    // Daemon `--serve-kproof` MUST reject BOTH Attack A and Attack B!
+    let input = format!(
+        "{{\"id\":\"bad_then_good\",\"kproof\":{}}}\n\
+         {{\"id\":\"sorry_then_good\",\"kproof\":{}}}\n\
+         {{\"cmd\":\"shutdown\"}}\n",
+        json_quote_path(&bad_then_good_kp),
+        json_quote_path(&sorry_then_good_kp),
+    );
+    let out = run_bin(
+        &[
+            "--serve-kproof",
+            "--olean",
+            "Issue235Dup.Base",
+            "--lean-path",
+            lib.to_str().unwrap(),
+            "--allowed-axioms",
+            "Base.P",
+        ],
+        Some(input.as_bytes()),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "daemon crashed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "stdout=\n{stdout}");
+    assert_rejected(
+        &parse_json(lines[0]),
+        "delta-internal bad_then_good duplicate theorem",
+    );
+    assert_rejected(
+        &parse_json(lines[1]),
+        "delta-internal sorry_then_good duplicate theorem",
+    );
+
+    // One-shot CLI `--olean + --kproof` MUST also reject BOTH Attack A and Attack B!
+    for (label, kp) in [
+        ("bad_then_good", &bad_then_good_kp),
+        ("sorry_then_good", &sorry_then_good_kp),
+    ] {
+        let one = run_bin(
+            &[
+                "--olean",
+                "Issue235Dup.Base",
+                "--lean-path",
+                lib.to_str().unwrap(),
+                "--kproof",
+                kp.to_str().unwrap(),
+                "--allowed-axioms",
+                "Base.P",
+                "--json",
+            ],
+            None,
+        );
+        assert_ne!(
+            one.status.code(),
+            Some(0),
+            "{label}: one-shot CLI must reject delta-internal duplicate theorem; stdout={} stderr={}",
+            String::from_utf8_lossy(&one.stdout),
+            String::from_utf8_lossy(&one.stderr)
+        );
+    }
+
+    // Attack C (LIVE EXPLOIT before Issue #235 fix): two separate `.kproof` overlays passed
+    // to standalone CLI `--kproof base.kproof --kproof bad.kproof --kproof good.kproof` where
+    // `bad.kproof` defines `Delta.Dup` with an ILL-TYPED (or `sorryAx`) proof body and
+    // `good.kproof` re-defines `Delta.Dup` with a valid proof body!
+    // Unpatched `merge_reexports` called `subsumes` (ignoring `val`), silently overwrote
+    // `bad.kproof`'s proof with `good.kproof`'s proof, and returned `exit 0 / accepted`!
+    let base_kp = {
+        let mut b = KProofBuilder::new();
+        let m = b.name_path(&["Issue235", "BaseKP"]);
+        let k_p = b.name_path(&["Base", "P"]);
+        let k_sorry = b.name_path(&["sorryAx"]);
+        let k_q = b.name_path(&["Q"]);
+        let e_prop = b.expr_sort(0);
+        let eb0 = b.expr_bvar(0);
+        let e_sorry_ty = b.expr_forall(k_q, e_prop, eb0, 0);
+        b.decl_axiom(k_p, &[], e_prop, false);
+        b.decl_axiom(k_sorry, &[], e_sorry_ty, false);
+        dir.write_file("base_only.kproof", &b.finish(m, &[]))
+    };
+    let bad_only_kp = {
+        let mut b = KProofBuilder::new();
+        let m = b.name_path(&["Issue235", "BadOnly"]);
+        let k_p = b.name_path(&["Base", "P"]);
+        let k_dup = b.name_path(&["Delta", "DupCross"]);
+        let k_x = b.name_path(&["x"]);
+        let e_prop = b.expr_sort(0);
+        let e_p = b.expr_const(k_p, &[]);
+        let e_ty = b.expr_forall(k_x, e_p, e_p, 0);
+        // Ill-typed body `Prop`!
+        b.decl_thm(k_dup, &[], e_ty, e_prop, &[k_dup]);
+        dir.write_file("bad_only.kproof", &b.finish(m, &[k_dup]))
+    };
+    let sorry_only_kp = {
+        let mut b = KProofBuilder::new();
+        let m = b.name_path(&["Issue235", "SorryOnly"]);
+        let k_p = b.name_path(&["Base", "P"]);
+        let k_sorry = b.name_path(&["sorryAx"]);
+        let k_dup = b.name_path(&["Delta", "DupCross"]);
+        let k_x = b.name_path(&["x"]);
+        let e_p = b.expr_const(k_p, &[]);
+        let e_sorry = b.expr_const(k_sorry, &[]);
+        let e_sorry_p = b.expr_app(e_sorry, e_p);
+        let e_ty = b.expr_forall(k_x, e_p, e_p, 0);
+        let e_sorry_val = b.expr_lam(k_x, e_p, e_sorry_p, 0);
+        b.decl_thm(k_dup, &[], e_ty, e_sorry_val, &[k_dup]);
+        dir.write_file("sorry_only.kproof", &b.finish(m, &[k_dup]))
+    };
+    let good_only_kp = {
+        let mut b = KProofBuilder::new();
+        let m = b.name_path(&["Issue235", "GoodOnly"]);
+        let k_p = b.name_path(&["Base", "P"]);
+        let k_dup = b.name_path(&["Delta", "DupCross"]);
+        let k_x = b.name_path(&["x"]);
+        let e_p = b.expr_const(k_p, &[]);
+        let eb0 = b.expr_bvar(0);
+        let e_ty = b.expr_forall(k_x, e_p, e_p, 0);
+        let e_good = b.expr_lam(k_x, e_p, eb0, 0);
+        b.decl_thm(k_dup, &[], e_ty, e_good, &[k_dup]);
+        dir.write_file("good_only.kproof", &b.finish(m, &[k_dup]))
+    };
+    for (label, first_kp, second_kp) in [
+        ("cross_kproof_bad_then_good", &bad_only_kp, &good_only_kp),
+        ("cross_kproof_good_then_bad", &good_only_kp, &bad_only_kp),
+        ("cross_kproof_sorry_then_good", &sorry_only_kp, &good_only_kp),
+    ] {
+        let multi = run_bin(
+            &[
+                "--kproof",
+                base_kp.to_str().unwrap(),
+                "--kproof",
+                first_kp.to_str().unwrap(),
+                "--kproof",
+                second_kp.to_str().unwrap(),
+                "--check-axioms-of",
+                "Delta.DupCross",
+                "--allowed-axioms",
+                "Base.P",
+                "--json",
+            ],
+            None,
+        );
+        assert_ne!(
+            multi.status.code(),
+            Some(0),
+            "{label}: multi-kproof CLI MUST reject duplicate theorem with distinct proof body; stdout={} stderr={}",
+            String::from_utf8_lossy(&multi.stdout),
+            String::from_utf8_lossy(&multi.stderr)
+        );
+    }
+}

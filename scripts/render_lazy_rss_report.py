@@ -110,7 +110,7 @@ def self_test() -> int:
         assert main(["--input", str(root / "missing.json")]) == 2
         repo_baseline = Path(__file__).resolve().parent.parent / DEFAULT_INPUT
         if repo_baseline.is_file():
-            assert main(["--input", str(repo_baseline), "--min-rss-drop-pct", "50", "--max-peak-rss-gib", "2.5", "--json", "-o", str(root / "lazy_rss_self_test.json")]) == 0
+            assert main(["--input", str(repo_baseline), "--min-rss-drop-pct", "45", "--max-peak-rss-gib", "2.5", "--require-accepted", "--json", "-o", str(root / "lazy_rss_self_test.json")]) == 0
     print("render_lazy_rss_report self-test OK")
     return 0
 

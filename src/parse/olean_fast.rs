@@ -620,6 +620,12 @@ impl RemapBuf {
             }
             dst.inductive_blocks.push(span);
         }
+        let src_extras = std::mem::take(&mut src.extra_theorems);
+        dst.extra_theorems.reserve(src_extras.len());
+        for mut d in src_extras {
+            self.remap_decl(&mut d);
+            dst.extra_theorems.push(d);
+        }
         drop(src);
         Ok((start, first_block))
     }

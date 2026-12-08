@@ -19,7 +19,6 @@ use super::{
         context, merge_reexports, metadata_with_private, LoadOptions, Metadata, OleanSearchPath,
         ResolveCache, Toolchain,
     },
-    olean_private::reconcile,
 };
 use crate::arena::intern::{DeclMeta, GlobalArena};
 use crate::types::*;
@@ -247,20 +246,24 @@ fn inspect_module_metadata(
         let priv_sidecar = open_sibling_readonly(&path, "olean.private")?;
         let has_private = priv_sidecar.is_some();
         let private_bytes = priv_sidecar.as_ref().map_or(0, |&(_, len)| len);
-        let srv_sidecar = if has_private {
-            open_sibling_readonly(&path, "olean.server")?
-        } else {
-            None
-        };
+        let srv_sidecar = open_sibling_readonly(&path, "olean.server")?;
         let server_bytes = srv_sidecar.as_ref().map_or(0, |&(_, len)| len);
         let pub_bytes_tmp = fs::read(&path).map_err(io_error)?;
         let public_bytes = pub_bytes_tmp.len() as u64;
-        let mut srv_slot = srv_sidecar.map(|(f, len)| (BufReader::new(f), len));
-        let meta = metadata_with_private(
-            &pub_bytes_tmp,
-            priv_sidecar.map(|(f, len)| (BufReader::new(f), len)),
-            || Ok(srv_slot.take()),
-        )?;
+        let meta = if let Some((priv_f, priv_len)) = priv_sidecar {
+            let mut srv_slot = srv_sidecar.map(|(f, len)| (BufReader::new(f), len));
+            metadata_with_private(
+                &pub_bytes_tmp,
+                Some((BufReader::new(priv_f), priv_len)),
+                || Ok(srv_slot.take()),
+            )?
+        } else if let Some((srv_f, srv_len)) = srv_sidecar {
+            metadata_with_private(&pub_bytes_tmp, Some((BufReader::new(srv_f), srv_len)), || {
+                Ok(None)
+            })?
+        } else {
+            metadata_with_private::<BufReader<File>>(&pub_bytes_tmp, None, || Ok(None))?
+        };
         // `pub_bytes_tmp` dropped immediately here — never retained across closure discovery!
         (meta, public_bytes, has_private, private_bytes, server_bytes)
     } else {
@@ -710,7 +713,7 @@ fn decode_lazy_module(entry: &LazyModuleEntry, include_private: bool) -> Result<
     } else {
         None
     };
-    let server = if private.is_some() {
+    let server = if include_private {
         read_sibling_bytes(&entry.public_path, "olean.server")?
     } else {
         None
@@ -729,11 +732,21 @@ fn decode_lazy_module(entry: &LazyModuleEntry, include_private: bool) -> Result<
             "module size or sidecar set changed between discovery and decode",
         ));
     }
-    let current = metadata_with_private(
-        &pub_bytes,
-        private.as_deref().map(|b| (Cursor::new(b), b.len() as u64)),
-        || Ok(server.as_deref().map(|b| (Cursor::new(b), b.len() as u64))),
-    )?;
+    let current = if let Some(priv_bytes) = private.as_deref() {
+        metadata_with_private(
+            &pub_bytes,
+            Some((Cursor::new(priv_bytes), priv_bytes.len() as u64)),
+            || Ok(server.as_deref().map(|b| (Cursor::new(b), b.len() as u64))),
+        )?
+    } else if let Some(srv_bytes) = server.as_deref() {
+        metadata_with_private(
+            &pub_bytes,
+            Some((Cursor::new(srv_bytes), srv_bytes.len() as u64)),
+            || Ok(None),
+        )?
+    } else {
+        metadata_with_private::<Cursor<&[u8]>>(&pub_bytes, None, || Ok(None))?
+    };
     if current.toolchain != entry.toolchain
         || current.imports != entry.imports
         || current.is_module != entry.is_module
@@ -747,27 +760,21 @@ fn decode_lazy_module(entry: &LazyModuleEntry, include_private: bool) -> Result<
     if let Some(priv_bytes) = private {
         let srv_bytes = server;
         let (arena, _constants, _upgrades) =
-            match lower_private_parts(&pub_bytes, srv_bytes.as_deref(), &priv_bytes) {
-                Ok(res) => res,
-                Err(e)
-                    if e.code == "olean_format"
-                        && e.detail == "public and private import lists differ" =>
-                {
-                    let mut pub_arena = GlobalArena::new();
-                    load_olean_into_arena(&pub_bytes, &mut pub_arena)?;
-                    let mut priv_arena = GlobalArena::new();
-                    load_olean_into_arena(&priv_bytes, &mut priv_arena)?;
-                    let upgrades = reconcile(&mut pub_arena, priv_arena)?;
-                    (pub_arena, 0, upgrades)
-                }
-                Err(e) => return Err(e),
-            };
+            lower_private_parts(&pub_bytes, srv_bytes.as_deref(), &priv_bytes)?;
         return Ok(DecodedLazyModule {
             arena,
             has_private: true,
             total_bytes: (pub_bytes.len() as u64)
                 .saturating_add(priv_bytes.len() as u64)
                 .saturating_add(srv_bytes.as_ref().map_or(0, |v| v.len() as u64)),
+        });
+    }
+    if let Some(srv_bytes) = server {
+        let (arena, _constants, _upgrades) = lower_private_parts(&pub_bytes, None, &srv_bytes)?;
+        return Ok(DecodedLazyModule {
+            arena,
+            has_private: false,
+            total_bytes: (pub_bytes.len() as u64).saturating_add(srv_bytes.len() as u64),
         });
     }
     let mut arena = GlobalArena::new();
@@ -1297,17 +1304,6 @@ where
     summary.elapsed = total_start.elapsed();
     summary.loading_time = summary.elapsed.saturating_sub(hook_time);
     Ok((arena, summary))
-}
-
-/// Convenience helper: stream-load a module closure, reclaiming all `Decl::Theorem` proof-exclusive
-/// expressions after each wave and returning the compact persistent arena + telemetry.
-pub fn load_closure_stripped(
-    search: &OleanSearchPath,
-    entries: &[impl AsRef<str>],
-    options: &LazyLoadOptions,
-    num_threads: usize,
-) -> Result<(GlobalArena, LazyClosureSummary)> {
-    load_closure_lazy_with_hook(search, entries, options, num_threads, |_arena, _ctx| Ok(()))
 }
 
 /// Two-phase streaming wave loader that verifies durable declarations & theorem signatures BEFORE
