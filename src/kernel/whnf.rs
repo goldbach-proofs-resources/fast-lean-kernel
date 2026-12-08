@@ -8,7 +8,9 @@ use rustc_hash::FxHashMap;
 use crate::arena::intern::NativeNatBinOp;
 use crate::arena::scratch::{GenMap, TypedBumpArena};
 use crate::kernel::expr_pool::ExprPool;
-use crate::kernel::nat_fast::{gcd_u64, NatVal};
+use crate::kernel::nat_fast::{
+    gcd_big_ref, gcd_u64, mul_big_ref, mul_big_small_ref, pow_big_u32_ref, rem_big_ref, NatVal,
+};
 use crate::kernel::{defeq, infer, ExprStore, KernelEnv, TcState};
 use crate::sched::ClosedExprId;
 use crate::types::{
@@ -3822,33 +3824,14 @@ fn eval_native_nat_binop_args(
             (NatArg::Big(_), NatArg::Small(1)) => Some(v0),
             (NatArg::Small(1), NatArg::Big(_)) => Some(v1),
             (NatArg::Big(i), NatArg::Small(s)) | (NatArg::Small(s), NatArg::Big(i)) => {
-                let res = {
-                    let b = &tc.scratch.big_nats[i as usize];
-                    if s.is_power_of_two() {
-                        let sh = s.trailing_zeros();
-                        if let Some(bv) = big_to_u128_ref(b) {
-                            if bv.leading_zeros() >= sh {
-                                BigUint::from(bv << sh)
-                            } else {
-                                b << (sh as usize)
-                            }
-                        } else {
-                            b << (sh as usize)
-                        }
-                    } else if let Some(bv) = big_to_u128_ref(b) {
-                        if let Some(p) = bv.checked_mul(s as u128) {
-                            BigUint::from(p)
-                        } else {
-                            b * s
-                        }
-                    } else {
-                        b * s
-                    }
-                };
+                let res = mul_big_small_ref(&tc.scratch.big_nats[i as usize], s);
                 Some(alloc_big_nat_val(tc, res))
             }
             (NatArg::Big(i0), NatArg::Big(i1)) => {
-                let res = &tc.scratch.big_nats[i0 as usize] * &tc.scratch.big_nats[i1 as usize];
+                let res = mul_big_ref(
+                    &tc.scratch.big_nats[i0 as usize],
+                    &tc.scratch.big_nats[i1 as usize],
+                );
                 Some(alloc_big_nat_val(tc, res))
             }
         },
@@ -3926,8 +3909,8 @@ fn eval_native_nat_binop_args(
                 if a < b {
                     Some(v0)
                 } else {
-                    let res = a % b;
-                    Some(alloc_big_nat_val(tc, res))
+                    let res = rem_big_ref(a, b);
+                    Some(alloc_nat_val(tc, res))
                 }
             }
         },
@@ -3943,20 +3926,7 @@ fn eval_native_nat_binop_args(
             (NatArg::Big(_), NatArg::Small(1)) => Some(v0),
             (NatArg::Big(i), NatArg::Small(e_u64)) => {
                 let e = u32::try_from(e_u64).ok()?;
-                let a = &tc.scratch.big_nats[i as usize];
-                let res = if e == 2 {
-                    a * a
-                } else {
-                    let bits = a.bits();
-                    if a.trailing_zeros() == Some(bits - 1) {
-                        let shift = (bits - 1)
-                            .checked_mul(e as u64)
-                            .and_then(|s| usize::try_from(s).ok())?;
-                        num_bigint::BigUint::from(1u8) << shift
-                    } else {
-                        a.pow(e)
-                    }
-                };
+                let res = pow_big_u32_ref(&tc.scratch.big_nats[i as usize], e)?;
                 Some(alloc_big_nat_val(tc, res))
             }
             (_, NatArg::Big(_)) => None,
@@ -3975,18 +3945,15 @@ fn eval_native_nat_binop_args(
                 if i0 == i1 {
                     return Some(v0);
                 }
-                let (a_clone, b_clone) = {
+                let res = {
                     let a = &tc.scratch.big_nats[i0 as usize];
                     let b = &tc.scratch.big_nats[i1 as usize];
                     if a == b {
                         return Some(v0);
                     }
-                    (a.clone(), b.clone())
+                    gcd_big_ref(a, b)
                 };
-                Some(alloc_nat_val(
-                    tc,
-                    NatVal::Big(a_clone).gcd(&NatVal::Big(b_clone)),
-                ))
+                Some(alloc_nat_val(tc, res))
             }
         },
         NativeNatBinOp::Land => match (n0, n1) {
