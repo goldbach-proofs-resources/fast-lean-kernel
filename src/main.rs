@@ -11,6 +11,7 @@ use fast_lean_kernel::kernel::CheckPolicy;
 use fast_lean_kernel::parse::kproof::{load_kproof_overlay, load_kproof_overlay_daemon};
 use fast_lean_kernel::parse::ndjson::parse_ndjson;
 use fast_lean_kernel::parse::olean_fast::load_module_closure_parallel;
+use fast_lean_kernel::parse::olean_lazy::{verify_lazy_closure, LazyClosureSummary, LazyLoadOptions};
 use fast_lean_kernel::parse::olean_loader::{
     LoadOptions, ModuleClosureSummary, OleanSearchPath, ReexportMergeDelta,
 };
