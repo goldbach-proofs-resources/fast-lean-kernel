@@ -2,11 +2,14 @@
 """Verify Arena 266 corpus parity and strict-arena exit-code contract (0/1/2)."""
 
 import argparse, json, math, shutil, subprocess, sys, time
+import hashlib
+import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from tempfile import TemporaryDirectory
 
 DECLINE_TOKENS = ("trustCompiler", "ofReduce")
+RELEASE_GROUPS = {"bad": 98, "good": 140, "lean-kernel-arena/tests": 28}
 OUTCOMES = {
     "bad": {1: "PASS", 0: "UNSOUND_FALSE_ACCEPT", 2: "DECLINED"},
     "good": {0: "PASS", 1: "FALSE_REJECT", 2: "DECLINED"},
@@ -57,6 +60,9 @@ def run_one(bin_path: Path, cat: str, file_path: Path, rel: str, timeout: float,
     except subprocess.TimeoutExpired:
         return {"category": cat, "path": rel, "status": "TIMEOUT", "exit_code": -1,
                 "seconds": round(time.monotonic() - t0, 3), "detail": f"timeout after {timeout:g}s"}
+    except OSError as exc:
+        return {"category": cat, "path": rel, "status": "CRASH(launch)", "exit_code": None,
+                "seconds": round(time.monotonic() - t0, 3), "detail": str(exc)}
     dt, rc = round(time.monotonic() - t0, 3), proc.returncode
     lines = proc.stderr.decode("utf-8", errors="replace").strip().splitlines()
     detail = lines[-1].strip() if lines else ""
@@ -120,6 +126,54 @@ def _check(cond: bool, msg: str) -> None:
     if not cond: raise RuntimeError(msg)
 
 
+def read_manifest(path: Path) -> dict[str, str]:
+    entries = {}
+    with path.open(encoding="utf-8") as manifest:
+        for number, line in enumerate(manifest, 1):
+            match = re.fullmatch(r"([0-9a-fA-F]{64})  (.+)", line.rstrip("\n"))
+            if not match:
+                raise ValueError(f"{path}:{number}: expected SHA-256, two spaces and a relative path")
+            digest, name = match.groups()
+            rel = PurePosixPath(name)
+            if (not rel.parts or rel.as_posix() != name or rel.is_absolute() or ".." in rel.parts
+                    or "\\" in name or "\0" in name or PureWindowsPath(name).drive or name in entries):
+                raise ValueError(f"{path}:{number}: invalid or duplicate path {name!r}")
+            entries[name] = digest.lower()
+    return entries
+
+
+def release_cases(assets: Path, manifest: dict[str, str]) -> list[tuple[str, Path, str]]:
+    cases = []
+    counts = {}
+    for group in RELEASE_GROUPS:
+        tree = assets / group
+        if not tree.is_dir():
+            raise ValueError(f"missing directory: {tree}")
+        paths = sorted(p for p in tree.rglob("*.ndjson") if p.is_file())
+        counts[group] = len(paths)
+        for path in paths:
+            category = group if group in ("bad", "good") else _classify(path, tree)
+            cases.append((category, path, path.relative_to(assets).as_posix()))
+
+    actual = {rel for _, _, rel in cases}
+    differences = actual.symmetric_difference(manifest)
+    if differences:
+        rel = min(differences)
+        reason = "unexpected" if rel in actual else "missing"
+        raise ValueError(f"{reason} case: {rel}")
+    for group, expected in RELEASE_GROUPS.items():
+        if counts[group] != expected:
+            raise ValueError(f"{group}: expected {expected} cases, found {counts[group]}")
+    for _, path, rel in cases:
+        digest = hashlib.sha256()
+        with path.open("rb") as src:
+            for block in iter(lambda: src.read(1024 * 1024), b""):
+                digest.update(block)
+        if digest.hexdigest() != manifest[rel]:
+            raise ValueError(f"SHA-256 mismatch: {rel}")
+    return cases
+
+
 def self_test() -> None:
     self_path = str(Path(__file__).resolve())
     with TemporaryDirectory() as tmp:
@@ -130,6 +184,10 @@ def self_test() -> None:
             "if '-j' in a and a[a.index('-j') + 1] != '4': sys.exit(6)\n"
             "sys.exit(int(Path(a[-1]).resolve().read_text(encoding='utf-8').strip()))\n", encoding="utf-8")
         checker.chmod(0o755); assets = root / "assets"
+        if sys.platform == "win32":
+            launcher = root / "mock_checker.cmd"
+            launcher.write_text(f'@"{sys.executable}" "%~dp0mock_checker.py" %*\n', encoding="utf-8")
+            checker = launcher
         for rel, code in (("bad/a.ndjson", "1"), ("good/b.ndjson", "0"),
                           ("lean-kernel-arena/tests/bugs/c_trustCompiler.ndjson", "2"),
                           ("lean-kernel-arena/tests/other/d.ndjson", "1")):
@@ -150,6 +208,57 @@ def self_test() -> None:
         for bad in ([], ["--bin", str(checker)], ["--bin", str(checker), "--assets", str(empty_dir)],
                     ["--bin", str(checker), "--assets", str(assets), "--threads", "0"]):
             _check(run(*bad).returncode == 2, f"expected 2 for {bad}")
+        release_root = root / "release"
+        manifest = root / "release.sha256"
+        entries = []
+        for group, count in RELEASE_GROUPS.items():
+            directory = release_root / group
+            directory.mkdir(parents=True)
+            for i in range(count):
+                filename = f"{i:03}.ndjson"
+                if group == "lean-kernel-arena/tests" and i == 0:
+                    filename = "ofReduce.ndjson"
+                data = b"2" if filename == "ofReduce.ndjson" else (b"1" if group == "bad" else b"0")
+                (directory / filename).write_bytes(data)
+                entries.append(f"{hashlib.sha256(data).hexdigest()}  {group}/{filename}\n")
+
+        def check_release(code: int, detail: str = "") -> dict:
+            result = run("--bin", str(checker), "--assets", str(release_root), "--release-manifest",
+                         str(manifest), "--json", "--out", str(out_file), "--threads", "4")
+            _check(result.returncode == code and detail in result.stderr,
+                   f"expected {code} and {detail!r}, got {result.returncode}: {result.stderr}")
+            report = json.loads(result.stdout)
+            _check(report == json.loads(out_file.read_text(encoding="utf-8")), "release JSON mismatch")
+            _check(report["summary"]["ok"] == (code == 0), "unexpected release verdict")
+            return report
+
+        original = "".join(entries)
+        manifest.write_text(original, encoding="utf-8")
+        summary = check_release(0)["summary"]
+        _check(summary["total"] == 266 and summary["declined"] == 1, str(summary))
+        static = release_root / "lean-kernel-arena/tests"
+        static.rename(static.with_name("saved"))
+        check_release(1, "missing directory")
+        static.with_name("saved").rename(static)
+        sample = release_root / "bad/000.ndjson"
+        sample.unlink()
+        check_release(1, "missing case: bad/000.ndjson")
+        manifest.write_text("".join(entries[1:]), encoding="utf-8")
+        check_release(1, "expected 98 cases")
+        sample.write_bytes(b"3")
+        check_release(1, "unexpected case: bad/000.ndjson")
+        manifest.write_text(original, encoding="utf-8")
+        check_release(1, "SHA-256 mismatch: bad/000.ndjson")
+        crash_entry = f"{hashlib.sha256(sample.read_bytes()).hexdigest()}  bad/000.ndjson\n"
+        manifest.write_text(crash_entry + "".join(entries[1:]), encoding="utf-8")
+        summary = check_release(1)["summary"]
+        _check(summary["crashes"] == 1 and summary["good_pass"] == 140, str(summary))
+        manifest.write_text(original + entries[0], encoding="utf-8")
+        check_release(2, "duplicate path")
+        manifest.write_text("invalid\n", encoding="utf-8")
+        check_release(2, "expected SHA-256")
+        manifest.unlink()
+        check_release(2, manifest.name)
     print("Self-test passed")
 
 
@@ -157,6 +266,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--bin", help="path to fast-lean-kernel executable")
     ap.add_argument("--assets", type=Path, help="Arena assets directory (bad/, good/, lean-kernel-arena/tests/)")
+    ap.add_argument("--release-manifest", type=Path, help="verify all 266 cases against a UTF-8 sha256sum manifest")
     ap.add_argument("--extra-dir", action="append", type=Path, default=[], help="additional directory of .ndjson cases")
     ap.add_argument("--threads", type=int, help="pass -j N to checker")
     ap.add_argument("--jobs", type=int, default=4, help="concurrent worker threads (default: 4)")
@@ -174,19 +284,41 @@ def main() -> int:
         ap.error(f"--bin must be an executable file: {args.bin}")
     if (args.threads is not None and args.threads <= 0) or args.jobs <= 0 or not math.isfinite(args.timeout) or args.timeout <= 0:
         ap.error("--threads, --jobs, and --timeout must be positive")
-    if (args.assets is not None and not args.assets.resolve().is_dir()) or any(not d.resolve().is_dir() for d in args.extra_dir):
+    release = args.release_manifest is not None
+    if release and (args.assets is None or args.extra_dir):
+        ap.error("--release-manifest requires --assets and cannot be combined with --extra-dir")
+    if not release and ((args.assets is not None and not args.assets.resolve().is_dir())
+                        or any(not d.resolve().is_dir() for d in args.extra_dir)):
         ap.error("--assets and --extra-dir must be existing directories")
     if args.out is not None and (".." in args.out.parts or args.out.is_dir()):
         ap.error("-o/--out must be a valid file path without '..'")
-    cases = discover_cases(args.assets, args.extra_dir)
-    if not cases: print("error: no .ndjson cases found", file=sys.stderr); return 2
+    error = None
+    error_code = 0
+    if release:
+        cases = []
+        try:
+            manifest = read_manifest(args.release_manifest)
+        except (OSError, ValueError) as exc:
+            error, error_code = str(exc), 2
+        else:
+            try:
+                cases = release_cases(args.assets.resolve(), manifest)
+            except (OSError, ValueError) as exc:
+                error, error_code = str(exc), 1
+    else:
+        cases = discover_cases(args.assets, args.extra_dir)
+        if not cases: print("error: no .ndjson cases found", file=sys.stderr); return 2
     report = run_parity(Path(resolved_bin).resolve(), cases, args.threads, args.jobs, args.timeout)
+    if error is not None:
+        print(error, file=sys.stderr)
+        report["release_manifest_error"] = error
     json_text = json.dumps(report, ensure_ascii=False, indent=2)
     if args.out is not None:
         out_path = args.out.resolve(); out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json_text + "\n", encoding="utf-8")
     print(json_text if args.json else render_markdown(report))
-    return 1 if report["summary"]["unsound_false_accept"] > 0 or (args.strict and not report["summary"]["ok"]) else 0
+    return error_code or int(report["summary"]["unsound_false_accept"] > 0 or
+                             ((release or args.strict) and not report["summary"]["ok"]))
 
 
 if __name__ == "__main__":
