@@ -118,7 +118,7 @@ def markdown(report):
     state = lambda row: f"{row['rank'] or 'n/a'} | {'PASS' if row['passed'] else '🔴 ' + md(row['status'])}"
     verdict = "✅ all passed" if report["ok"] else f"🔴 {len(report['failed'])} not passed"
     timing = {
-        "arena_virtual_seconds": "Mixed metrics: local wall time vs Arena virtual time (instructions / 6e9)",
+        "arena_virtual_seconds": "Mixed metrics: local wall time vs Arena virtual time",
         "wall_seconds": "Local vs reference wall time",
         "unknown": "Local wall time vs unverified reference metric",
     }[report["reference_metric"]]
@@ -126,6 +126,9 @@ def markdown(report):
              f"**{md(report['ours'])}** vs {len(report['checkers'])} Arena checker(s): {verdict}. "
              f"Matched {report['common']} of {report['reference_count']} reference paths against {report['ours_count']} local paths.",
              "Ratios divide the reference value by local wall time. Wins count smaller local values among passed cases with a reference reading."]
+    if report["reference_metric"] == "arena_virtual_seconds":
+        lines.append("Arena uses instructions / 6e9 when counters are available, otherwise measured CPU time. "
+                     "The reference table supplies seconds without per-reading counter provenance.")
     if report["reference_only"]:
         lines.append("Unmatched reference paths: " + ", ".join(md(path) for path in report["reference_only"]))
     groups = [("All", report["common"], report["summary"])]
