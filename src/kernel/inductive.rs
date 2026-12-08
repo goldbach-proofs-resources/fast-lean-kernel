@@ -1168,21 +1168,33 @@ pub fn has_const_occ(arena: &GlobalArena, root: ExprId, targets: &[NameId]) -> b
 
 /// `ExprStore`-generic `has_loose_bvar`.
 pub fn has_loose_bvar_in(store: &dyn ExprStore, root: ExprId, target_idx: u32) -> bool {
+    let Some(root_node) = store.get_expr(root) else {
+        return false;
+    };
+    if root_node.loose_bvar_range != u16::MAX
+        && target_idx >= u32::from(root_node.loose_bvar_range)
+    {
+        return false;
+    }
     let mut stack = vec![(root, 0u32)];
     let mut visited = FxHashSet::default();
     while let Some((e, depth)) = stack.pop() {
-        if !visited.insert((e, depth)) {
-            continue;
-        }
         let Some(node) = store.get_expr(e) else {
             continue;
         };
+        let Some(want) = target_idx.checked_add(depth) else {
+            continue;
+        };
+        if node.loose_bvar_range != u16::MAX && want >= u32::from(node.loose_bvar_range) {
+            continue;
+        }
+        if !visited.insert((e, depth)) {
+            continue;
+        }
         match node.tag {
             ExprTag::BVar => {
-                if let Some(want) = target_idx.checked_add(depth) {
-                    if node.a == want {
-                        return true;
-                    }
+                if node.a == want {
+                    return true;
                 }
             }
             ExprTag::App => {
@@ -1229,15 +1241,24 @@ fn all_loose_bvars_in_param_range_in(
     min_allowed: u32,
     max_exclusive: u32,
 ) -> bool {
+    let Some(root_node) = store.get_expr(root) else {
+        return false;
+    };
+    if root_node.loose_bvar_range == 0 {
+        return true;
+    }
     let mut stack = vec![(root, 0u32)];
     let mut visited = FxHashSet::default();
     while let Some((e, depth)) = stack.pop() {
-        if !visited.insert((e, depth)) {
-            continue;
-        }
         let Some(node) = store.get_expr(e) else {
             return false;
         };
+        if node.loose_bvar_range != u16::MAX && u32::from(node.loose_bvar_range) <= depth {
+            continue;
+        }
+        if !visited.insert((e, depth)) {
+            continue;
+        }
         match node.tag {
             ExprTag::BVar => {
                 if node.a >= depth {
@@ -8572,5 +8593,36 @@ mod tests {
         )
         .expect("find_or_push_nested deduplicating against AUX_0 must succeed");
         assert_eq!(idx_same, 1);
+    }
+
+    #[test]
+    fn has_loose_bvar_in_prunes_via_loose_bvar_range_and_handles_saturation() {
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let b0 = arena.intern_bvar(0);
+        let b2 = arena.intern_bvar(2);
+        let b_sat = arena.intern_bvar(u32::from(u16::MAX) + 5);
+        let nx = arena.intern_name_str(NameId::ANONYMOUS, "x");
+
+        // Closed term `fun x : Prop => x` has loose_bvar_range == 0.
+        let closed = arena.intern_lam(nx, prop, b0, BinderInfo::Default);
+        assert_eq!(arena.loose_bvar_range(closed), 0);
+        assert!(!has_loose_bvar(&arena, closed, 0));
+        assert!(all_loose_bvars_in_param_range_in(&arena, closed, 1, 2));
+
+        // `fun x : Prop => #2` has loose_bvar_range == 2 (free #1 only).
+        let free1 = arena.intern_lam(nx, prop, b2, BinderInfo::Default);
+        assert_eq!(arena.loose_bvar_range(free1), 2);
+        assert!(!has_loose_bvar(&arena, free1, 0));
+        assert!(has_loose_bvar(&arena, free1, 1));
+        assert!(!has_loose_bvar(&arena, free1, 2));
+        assert!(all_loose_bvars_in_param_range_in(&arena, free1, 1, 2));
+        assert!(!all_loose_bvars_in_param_range_in(&arena, free1, 2, 3));
+
+        // Saturated `u16::MAX` must NOT falsely prune high BVar indices!
+        let sat_lam = arena.intern_lam(nx, prop, b_sat, BinderInfo::Default);
+        assert_eq!(arena.loose_bvar_range(sat_lam), u16::MAX);
+        assert!(has_loose_bvar(&arena, sat_lam, u32::from(u16::MAX) + 4));
+        assert!(!has_loose_bvar(&arena, sat_lam, u32::from(u16::MAX) + 3));
     }
 }
