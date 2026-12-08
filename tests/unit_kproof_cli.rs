@@ -2982,3 +2982,45 @@ fn serve_kproof_resolves_colliding_normal_and_numeric_root_names() {
         Some(vec!["Coll.1"])
     );
 }
+
+#[test]
+fn serve_kproof_clamps_extreme_request_threads_without_aborting() {
+    let dir = TempDir::new("daemon-clamp-threads");
+    let mut kb = KProofBuilder::new();
+    let n_mod = kb.name_path(&["Clamp", "Threads"]);
+    let k_q = kb.name_path(&["Q"]);
+    let k_x = kb.name_path(&["x"]);
+    let k_prop = kb.expr_sort(0);
+    let kb0 = kb.expr_bvar(0);
+    let kb1 = kb.expr_bvar(1);
+    let k_q2q = kb.expr_forall(k_x, kb0, kb1, 0);
+    let k_ty = kb.expr_forall(k_q, k_prop, k_q2q, 0);
+    let k_lamx = kb.expr_lam(k_x, kb0, kb0, 0);
+    let k_val = kb.expr_lam(k_q, k_prop, k_lamx, 0);
+    let mut names = Vec::with_capacity(512);
+    for i in 0..512usize {
+        let thm_name = kb.name_path(&["Clamp", &format!("t{i}")]);
+        kb.decl_thm(thm_name, &[], k_ty, k_val, &[thm_name]);
+        names.push(thm_name);
+    }
+    let kp_path = dir.write_file("many_decls.kproof", &kb.finish(n_mod, &names));
+    let q_kp = json_quote_path(&kp_path);
+
+    let input = format!(
+        "{{\"id\":\"huge-threads\",\"kproof\":{q_kp},\"threads\":1000000}}\n\
+         {{\"cmd\":\"shutdown\"}}\n"
+    );
+    let out = run_bin(&["--serve-kproof", "-j", "2"], Some(input.as_bytes()));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "daemon must clamp huge request threads instead of aborting, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "stdout=\n{stdout}");
+    let r0 = parse_json(lines[0]);
+    assert_eq!(r0.get("ok").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(r0.get("decls").and_then(JsonVal::as_f64), Some(512.0));
+}

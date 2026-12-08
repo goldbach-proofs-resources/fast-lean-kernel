@@ -9,7 +9,7 @@ use std::{
     hash::{BuildHasher, Hash},
     sync::{
         atomic::{
-            AtomicU32, AtomicU64, AtomicUsize,
+            AtomicU64, AtomicUsize,
             Ordering::{AcqRel, Acquire, Relaxed, Release},
         },
         RwLock,
@@ -174,7 +174,7 @@ struct Table<K> {
     shards: Box<[Shard<K>]>,
     readers: Box<[ReadStats]>,
     limit: usize,
-    base_cutoff: AtomicU32,
+    base_cutoff: u32,
     dirty_shards: AtomicU64,
 }
 impl<K: MemoKey> Table<K> {
@@ -207,30 +207,29 @@ impl<K: MemoKey> Table<K> {
             shards,
             readers: (0..SHARDS).map(|_| ReadStats::default()).collect(),
             limit,
-            base_cutoff: AtomicU32::new(base_cutoff),
+            base_cutoff,
             dirty_shards: AtomicU64::new(0),
         }
     }
-    fn mark_base_cutoff(&self, base_decl_id: u32) {
-        self.base_cutoff.store(base_decl_id, Release);
+    fn mark_base_cutoff(&mut self, base_decl_id: u32) {
+        self.base_cutoff = base_decl_id;
         if self.limit == 0 {
-            self.dirty_shards.store(0, Release);
+            *self.dirty_shards.get_mut() = 0;
             return;
         }
-        // Preserve soundness for callers that already inserted entries with
-        // `valid_from >= base_decl_id` before calling `mark_base_cutoff`:
-        // compute exact dirty bits under read locks so `retain_below` never misses them.
+        // Exclusive `&mut self` statically guarantees no concurrent worker inserts while
+        // recomputing exact dirty bits for pre-existing `valid_from >= base_decl_id` entries.
         let mut mask = 0u64;
-        for (shard_idx, shard) in self.shards.iter().enumerate() {
-            if shard.len.load(Acquire) == 0 {
+        for (shard_idx, shard) in self.shards.iter_mut().enumerate() {
+            if *shard.len.get_mut() == 0 {
                 continue;
             }
-            let guard = shard.entries.read().expect("session cache cutoff scan");
-            if guard.map.values().any(|e| e.valid_from.0 >= base_decl_id) {
+            let entries = shard.entries.get_mut().expect("session cache cutoff scan");
+            if entries.map.values().any(|e| e.valid_from.0 >= base_decl_id) {
                 mask |= 1u64 << shard_idx;
             }
         }
-        self.dirty_shards.store(mask, Release);
+        *self.dirty_shards.get_mut() = mask;
     }
     fn get(&self, key: K, current: DeclId, same_arena: bool) -> Option<ExprId> {
         let outcome = if same_arena && self.limit != 0 {
@@ -345,9 +344,9 @@ impl<K: MemoKey> Table<K> {
             }
             full
         };
-        if valid_from.0 >= self.base_cutoff.load(Relaxed) {
+        if valid_from.0 >= self.base_cutoff {
             let bit = 1u64 << shard_idx;
-            if (self.dirty_shards.load(Relaxed) & bit) == 0 {
+            if (self.dirty_shards.load(Acquire) & bit) == 0 {
                 self.dirty_shards.fetch_or(bit, Release);
             }
         }
@@ -364,7 +363,7 @@ impl<K: MemoKey> Table<K> {
             return stats;
         }
         const _: () = assert!(SHARDS == 64);
-        let cutoff = self.base_cutoff.load(Acquire);
+        let cutoff = self.base_cutoff;
         let mut mask = if base_decl_id >= cutoff {
             self.dirty_shards.swap(0, AcqRel)
         } else {
@@ -554,7 +553,10 @@ impl MonotonicSessionCache {
     }
     /// Record the verified base declaration boundary so subsequent `retain_below(base_decl_id)`
     /// calls only lock and scan shards that received entries with `valid_from >= base_decl_id`.
-    pub fn mark_base_cutoff(&self, base_decl_id: u32) {
+    ///
+    /// Takes `&mut self` to statically enforce exclusive access (no concurrent worker inserts)
+    /// while recomputing the dirty-shard bitmask against pre-existing entries.
+    pub fn mark_base_cutoff(&mut self, base_decl_id: u32) {
         self.whnf.mark_base_cutoff(base_decl_id);
         self.infer_type.mark_base_cutoff(base_decl_id);
         self.defeq_true.mark_base_cutoff(base_decl_id);

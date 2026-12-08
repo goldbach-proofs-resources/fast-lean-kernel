@@ -411,9 +411,21 @@ impl ParallelEnv {
                 .write()
                 .expect("ParallelEnv persistent_levels rollback lock");
             table.levels.truncate(ckpt.persistent_levels_len);
+            if table.levels.capacity()
+                > ckpt
+                    .persistent_levels_len
+                    .saturating_mul(2)
+                    .saturating_add(4_096)
+            {
+                table.levels.shrink_to(ckpt.persistent_levels_len);
+            }
             table
                 .intern
                 .retain(|_, id| (id.0 as usize) < ckpt.persistent_levels_len);
+            let intern_len = table.intern.len();
+            if table.intern.capacity() > intern_len.saturating_mul(2).saturating_add(4_096) {
+                table.intern.shrink_to(intern_len);
+            }
             self.persistent_len
                 .store(ckpt.persistent_levels_len, Ordering::Release);
         }
@@ -1689,5 +1701,60 @@ mod tests {
         assert!(env.get_rec(u32::MAX, NameId(u32::MAX)).is_none());
         assert!(env.get_ind_meta(u32::MAX, NameId(u32::MAX)).is_none());
         assert!(env.get_external_view(u32::MAX, NameId(u32::MAX)).is_none());
+    }
+
+    #[test]
+    fn parallel_env_rollback_shrinks_peak_spike_capacities_including_persistent_levels() {
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let base_n = arena.intern_name_str(NameId::ANONYMOUS, "BaseAx");
+        arena.push_decl(Decl::Axiom {
+            name: base_n,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+
+        let mut penv = ParallelEnv::new(&arena);
+        let base_ckpt = penv.checkpoint();
+        let arena_ckpt = arena.checkpoint();
+
+        // Simulate an abnormally large delta spike (> 65_536 decls/names and > 4_096 persisted levels).
+        let spike_decls = 70_000usize;
+        for i in 0..spike_decls {
+            let n = arena.intern_name_num(NameId::ANONYMOUS, i as u64);
+            arena.push_decl(Decl::Axiom {
+                name: n,
+                level_params: Box::new([]),
+                ty: prop,
+                is_unsafe: false,
+            });
+        }
+        penv.extend_for_delta(&arena, arena_ckpt.decls_len);
+        assert!(penv.first_decl_by_name.capacity() >= spike_decls);
+        assert!(penv.ind_slot_of_decl.capacity() >= spike_decls);
+
+        let mut lpool = LevelPool::from_arena(&arena);
+        let mut cur_lvl = LevelId::ZERO;
+        for _ in 0..5_000 {
+            cur_lvl = lpool.mk_succ(cur_lvl);
+            let _ = penv.persist_level(&lpool, cur_lvl);
+        }
+        {
+            let tbl = penv.persistent_levels.read().unwrap();
+            assert!(tbl.levels.capacity() >= 5_000);
+            assert!(tbl.intern.capacity() >= 4_096);
+        }
+
+        // Roll back and confirm all spike capacities shrink back down.
+        penv.rollback(&base_ckpt);
+        arena.rollback(arena_ckpt);
+        assert!(penv.first_decl_by_name.capacity() < 4_096);
+        assert!(penv.ind_slot_of_decl.capacity() < 4_096);
+        let tbl = penv.persistent_levels.read().unwrap();
+        assert_eq!(tbl.levels.len(), base_ckpt.persistent_levels_len);
+        assert!(tbl.levels.capacity() < 4_096);
+        assert_eq!(tbl.intern.len(), 0);
+        assert!(tbl.intern.capacity() < 4_096);
     }
 }

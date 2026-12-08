@@ -1140,6 +1140,11 @@ fn name_needs_formatted_fallback(arena: &GlobalArena, mut nid: NameId) -> bool {
     }
 }
 
+fn clamp_daemon_request_threads(requested: Option<usize>, ceiling: usize) -> usize {
+    let max_threads = ceiling.max(1);
+    requested.unwrap_or(max_threads).clamp(1, max_threads)
+}
+
 struct KProofDaemonBackend {
     arena: GlobalArena,
     base_ckpt: ArenaCheckpoint,
@@ -1546,7 +1551,7 @@ impl DaemonBackend for KProofDaemonBackend {
             };
         }
 
-        let req_threads = req.threads.unwrap_or(self.default_threads);
+        let req_threads = clamp_daemon_request_threads(req.threads, self.default_threads);
         let (mut kernel_outcome, _stats) = self.session.check_delta(
             &self.arena,
             req_threads,
@@ -1602,8 +1607,8 @@ impl DaemonBackend for KProofDaemonBackend {
 }
 
 fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
-    let req_threads = cli.threads.unwrap_or(0);
-    let eff_threads = effective_thread_count(req_threads);
+    let hw_threads = effective_thread_count(0).max(1);
+    let eff_threads = effective_thread_count(cli.threads.unwrap_or(0)).clamp(1, hw_threads);
     let policy = cli.policy.unwrap_or(if cli.olean_modules.is_empty() {
         CheckPolicy::StrictArena
     } else {
@@ -1620,14 +1625,14 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
                 &search,
                 &cli.olean_modules,
                 LoadOptions::default(),
-                req_threads,
+                eff_threads,
             )
         } else {
             load_module_closure_with_private(
                 &search,
                 &cli.olean_modules,
                 LoadOptions::default(),
-                req_threads,
+                eff_threads,
             )
             .map(|(loaded, priv_summary)| (loaded, priv_summary.base))
         };
@@ -1647,7 +1652,7 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
     }
 
     let config = CheckConfig {
-        num_threads: req_threads,
+        num_threads: eff_threads,
         policy,
         ..CheckConfig::default()
     };
@@ -1681,7 +1686,7 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
     let mut backend = KProofDaemonBackend::new(
         arena,
         session,
-        req_threads,
+        eff_threads,
         cli.allowed_axioms.clone(),
         cli.check_axioms_of.clone(),
     );
@@ -1948,6 +1953,12 @@ mod tests {
                 .map(String::from),
         )
         .is_err());
+
+        assert_eq!(clamp_daemon_request_threads(None, 4), 4);
+        assert_eq!(clamp_daemon_request_threads(Some(2), 4), 2);
+        assert_eq!(clamp_daemon_request_threads(Some(100_000), 4), 4);
+        assert_eq!(clamp_daemon_request_threads(Some(0), 4), 1);
+        assert_eq!(clamp_daemon_request_threads(Some(100_000), 0), 1);
     }
 
     #[test]

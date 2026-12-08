@@ -583,7 +583,7 @@ fn empty_delta_retain_below_skips_warmed_base_shards_across_sizes() {
             .map(|&id| ClosedExprId::try_from_arena(&arena, id).unwrap())
             .collect();
 
-        let cache = MonotonicSessionCache::new(&arena, 256);
+        let mut cache = MonotonicSessionCache::new(&arena, 256);
         let base_decl = 100u32;
         for &id in ids.iter().take(base_entries) {
             cache.insert_whnf(id, id, DeclId(10));
@@ -627,7 +627,7 @@ fn mark_base_cutoff_preserves_dirty_bits_for_preexisting_delta_entries() {
     let base_id = ClosedExprId::try_from_arena(&arena, base_raw).unwrap();
     let delta_id = ClosedExprId::try_from_arena(&arena, delta_raw).unwrap();
 
-    let cache = MonotonicSessionCache::new(&arena, 16);
+    let mut cache = MonotonicSessionCache::new(&arena, 16);
     cache.insert_whnf(base_id, base_id, DeclId(10));
     cache.insert_whnf(delta_id, base_id, DeclId(150));
 
@@ -657,7 +657,7 @@ fn consecutive_retain_below_with_decreasing_thresholds_evicts_remaining_entries(
     let key = ClosedExprId::try_from_arena(&arena, key_raw).unwrap();
     let val = ClosedExprId::try_from_arena(&arena, val_raw).unwrap();
 
-    let cache = MonotonicSessionCache::new(&arena, 16);
+    let mut cache = MonotonicSessionCache::new(&arena, 16);
     cache.insert_whnf(base_id, base_id, DeclId(5));
     cache.mark_base_cutoff(10);
 
