@@ -122,6 +122,8 @@ pub struct LazyClosureSummary {
     pub private_files_loaded: usize,
     pub total_decls: usize,
     pub theorems_verified_and_stripped: usize,
+    /// Independent verifier runs, including retries for re-exports or conversion.
+    pub verification_attempts: usize,
     pub peak_expr_nodes: usize,
     pub retained_expr_nodes: usize,
     pub total_exprs_reclaimed: usize,
@@ -739,7 +741,7 @@ where
         num_threads,
         waves,
         options.include_private,
-        None,
+        WaveMode::Hook,
         &mut |arena, ctx, _, _| verify_wave(arena, ctx),
     )
 }
@@ -870,19 +872,31 @@ impl ProofPlan {
     }
 }
 
+#[derive(Clone, Copy)]
+enum WaveMode<'a> {
+    Hook,
+    SinglePass,
+    Planned { proofs: &'a ProofPlan, retain_referenced: bool },
+}
+
 fn stream_plan<F, E>(
     mut arena: GlobalArena,
     plan: &LazyClosurePlan,
     num_threads: usize,
     waves: Vec<std::ops::Range<usize>>,
     include_private: bool,
-    proofs: Option<&ProofPlan>,
+    mode: WaveMode,
     verify_wave: &mut F,
 ) -> std::result::Result<(GlobalArena, LazyClosureSummary), E>
 where
     E: From<KernelError>,
     F: FnMut(&mut GlobalArena, &LazyWaveContext<'_>, &[Decl], usize) -> std::result::Result<(), E>,
 {
+    let verified = !matches!(mode, WaveMode::Hook);
+    let (proofs, retain_referenced) = match mode {
+        WaveMode::Planned { proofs, retain_referenced } => (Some(proofs), retain_referenced),
+        _ => (None, false),
+    };
     let total_start = Instant::now();
     let threads = if num_threads == 0 {
         thread::available_parallelism().map_or(1, |n| n.get())
@@ -947,7 +961,7 @@ where
         for (shard_idx, shard) in shards.iter().enumerate() {
             let src = &shard.arena;
             let remap = &mut remaps[shard_idx];
-            if proofs.is_some() {
+            if retain_referenced {
                 for name in referenced_names(src) {
                     let name = remap.copy_name(src, &mut arena, name);
                     if verified_theorems.contains(&name) {
@@ -960,10 +974,15 @@ where
             let mut boundaries = Vec::with_capacity(src.num_decls() + 1);
             for d in &src.decls {
                 boundaries.push(arena.num_decls() as u32);
-                if let Some(plan) = proofs {
+                if verified {
                     let name = remap.copy_name(src, &mut arena, d.name());
-                    if arena.get_decl_id(name).is_some() && !plan.repeated.contains(&name) {
-                        return Err(invalid("unplanned repeated declaration").into());
+                    if arena.get_decl_id(name).is_some() {
+                        if matches!(mode, WaveMode::SinglePass) {
+                            return Err(KernelError::new("olean_lazy_reexport", "re-export needs reconciliation").into());
+                        }
+                        if !proofs.is_some_and(|p| p.repeated.contains(&name)) {
+                            return Err(invalid("unplanned repeated declaration").into());
+                        }
                     }
                 }
                 match d {
@@ -980,7 +999,7 @@ where
                         let r_all = remap.copy_names(src, &mut arena, all);
                         if let Some(plan) = proofs {
                             let repeated = plan.repeated.contains(&r_name);
-                            if repeated || plan.referenced.contains(&r_name) {
+                            if repeated || retain_referenced && plan.referenced.contains(&r_name) {
                                 let val = remap.copy_expr(src, &mut arena, *val);
                                 let theorem = Decl::Theorem {
                                     name: r_name,
@@ -1015,7 +1034,7 @@ where
                                 } if ex_lps.as_ref() == r_lps.as_ref() && *ex_ty == r_ty
                             )
                         });
-                        if proofs.is_none() && !matched_existing_stub {
+                        if !retain_referenced && !matched_existing_stub {
                             // Push proof-stripped persistent stub before checkpoint!
                             arena.push_decl(Decl::Axiom {
                                 name: r_name,
@@ -1201,7 +1220,7 @@ where
         }
 
         // Reconcile cross-module re-exports across the newly appended persistent wave suffix.
-        if proofs.is_some() {
+        if verified {
             let delta = merge_reexports_daemon(&mut arena, wave_decl_start, wave_block_start)?;
             if !delta.upgraded_base_undo.is_empty() || !delta.extra_theorems.is_empty() {
                 return Err(invalid("re-export changed after wave planning").into());
@@ -1218,6 +1237,8 @@ where
                 let canonical = arena.get_decl_id(*name).map(|id| arena.get_decl(id));
                 seen.insert((*name, *val)) && !matches!(canonical, Some(Decl::Theorem { val: v, .. }) if v == val)
             });
+        }
+        if retain_referenced {
             let durable = LazyWaveContext {
                 wave_index,
                 module_names: &wave_mod_names,
@@ -1299,8 +1320,9 @@ where
             wave_decl_end: arena.num_decls(),
             materialized_theorem_slots: &materialized_slots,
         };
-        let verify_res = verify_wave(&mut arena, &wave_ctx, &[], proof_ckpt.exprs_len);
-        if proofs.is_some() {
+        let extras = if retain_referenced { &[][..] } else { &reexports };
+        let verify_res = verify_wave(&mut arena, &wave_ctx, extras, proof_ckpt.exprs_len);
+        if verified {
             // Verified environment metadata may retain interned names and universe parameters.
             proof_ckpt.names_len = arena.num_names();
             proof_ckpt.levels_len = arena.num_levels();
@@ -1309,7 +1331,7 @@ where
         // 6. Phase D: Unconditionally demote verified theorems back to proof-stripped stubs & reclaim!
         let theorems_materialized = undo_slots.len();
         for (old_slot, stub_decl, stub_meta, thm_name) in undo_slots {
-            let slot = if proofs.is_some() {
+            let slot = if verified {
                 arena
                     .get_decl_id(thm_name)
                     .expect("topologically sorted theorem")
@@ -1371,35 +1393,122 @@ pub fn verify_lazy_closure(
     options: &LazyLoadOptions,
     config: CheckConfig,
 ) -> std::result::Result<(LazyClosureSummary, CheckStats), KernelOutcome> {
-    enum Failure {
-        Load(KernelError),
-        Check(KernelOutcome),
-    }
-    impl From<KernelError> for Failure {
-        fn from(error: KernelError) -> Self {
-            Self::Load(error)
-        }
-    }
     let start = Instant::now();
     let plan = plan_lazy_closure(search, entries, options, config.num_threads)
         .map_err(KernelOutcome::Rejected)?;
-    let mut arena = GlobalArena::new();
-    let (proofs, waves) =
-        ProofPlan::discover(&plan, options, &mut arena).map_err(KernelOutcome::Rejected)?;
+    let waves = partition_into_waves(&plan.load_order, options.wave_budget_bytes);
+    let later_exports = waves.len() > 1;
+    let mut attempts = 1;
+    let result = match check_planned_waves(
+        GlobalArena::new(),
+        &plan,
+        options,
+        config,
+        waves,
+        WaveMode::SinglePass,
+    ) {
+        Err(WaveFailure::Load(e)) if e.code == "olean_lazy_reexport" => None,
+        Err(WaveFailure::Check(KernelOutcome::Declined(reason), _))
+            if later_exports && reason.starts_with("unsupported compiler axiom:") => None,
+        Err(WaveFailure::Check(KernelOutcome::Rejected(e), erased))
+            if erased || e.code == "UNKNOWN_CONST" =>
+        {
+            None
+        }
+        other => Some(other),
+    };
+    let result = if let Some(result) = result {
+        result
+    } else {
+        attempts += 1;
+        // Distinct re-export bodies and forward dependencies need a joint wave.
+        // An opaque prefix can also hide a reduction required by this kernel.
+        let mut arena = GlobalArena::new();
+        let (proofs, waves) =
+            ProofPlan::discover(&plan, options, &mut arena).map_err(KernelOutcome::Rejected)?;
+        let result = check_planned_waves(
+            arena,
+            &plan,
+            options,
+            config,
+            waves,
+            WaveMode::Planned {
+                proofs: &proofs,
+                retain_referenced: false,
+            },
+        );
+        match result {
+            Err(WaveFailure::Check(KernelOutcome::Rejected(_), true)) => {
+                attempts += 1;
+                // Retry from original modules with convertible bodies. No acceptance
+                // or cache entry from the failed attempt carries into this session.
+                let mut arena = GlobalArena::new();
+                let (proofs, waves) = ProofPlan::discover(&plan, options, &mut arena)
+                    .map_err(KernelOutcome::Rejected)?;
+                check_planned_waves(
+                    arena,
+                    &plan,
+                    options,
+                    config,
+                    waves,
+                    WaveMode::Planned {
+                        proofs: &proofs,
+                        retain_referenced: true,
+                    },
+                )
+            }
+            other => other,
+        }
+    };
+    let (mut summary, stats) = result.map_err(|e| match e {
+        WaveFailure::Load(e) => KernelOutcome::Rejected(e),
+        WaveFailure::Check(outcome, _) => outcome,
+    })?;
+    summary.elapsed = start.elapsed();
+    summary.verification_attempts = attempts;
+    Ok((summary, stats))
+}
+
+enum WaveFailure {
+    Load(KernelError),
+    Check(KernelOutcome, bool), // prior checked bodies were erased
+}
+
+impl From<KernelError> for WaveFailure {
+    fn from(error: KernelError) -> Self {
+        Self::Load(error)
+    }
+}
+
+fn check_planned_waves(
+    arena: GlobalArena,
+    plan: &LazyClosurePlan,
+    options: &LazyLoadOptions,
+    config: CheckConfig,
+    waves: Vec<std::ops::Range<usize>>,
+    mode: WaveMode,
+) -> std::result::Result<(LazyClosureSummary, CheckStats), WaveFailure> {
+    let mut erased = false;
     let (session, mut stats) = IncrementalCheckSession::new(&arena, config);
-    let mut session = session?;
+    let mut session = session.map_err(|e| WaveFailure::Check(e, false))?;
     let result = stream_plan(
         arena,
-        &plan,
+        plan,
         config.num_threads,
         waves,
         options.include_private,
-        Some(&proofs),
-        &mut |arena, ctx, extras, checkpoint| -> std::result::Result<(), Failure> {
+        mode,
+        &mut |arena, ctx, extras, checkpoint| -> std::result::Result<(), WaveFailure> {
             topo_sort_arena_range(arena, ctx.wave_decl_start)?;
             let wave = session
-                .check_wave_and_commit(arena, config.num_threads, extras, checkpoint)
-                .map_err(Failure::Check)?;
+                .check_wave_and_commit(
+                    arena,
+                    config.num_threads,
+                    extras,
+                    arena.num_exprs() > checkpoint || !ctx.materialized_theorem_slots.is_empty(),
+                )
+                .map_err(|outcome| WaveFailure::Check(outcome, erased))?;
+            erased |= !ctx.materialized_theorem_slots.is_empty();
             stats.total_decls += wave.total_decls;
             stats.safe_checked += wave.safe_checked;
             stats.unsafe_skipped += wave.unsafe_skipped;
@@ -1413,10 +1522,6 @@ pub fn verify_lazy_closure(
             Ok(())
         },
     );
-    let (_, mut summary) = result.map_err(|e| match e {
-        Failure::Load(e) => KernelOutcome::Rejected(e),
-        Failure::Check(outcome) => outcome,
-    })?;
-    summary.elapsed = start.elapsed();
+    let (_, summary) = result?;
     Ok((summary, stats))
 }

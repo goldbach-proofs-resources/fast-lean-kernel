@@ -1988,7 +1988,7 @@ impl IncrementalCheckSession {
         arena: &GlobalArena,
         threads: usize,
         reexports: &[Decl],
-        proof_checkpoint: usize,
+        drops_proofs: bool,
     ) -> Result<CheckStats, KernelOutcome> {
         let start = self.base_decl_len;
         let (outcome, stats) = self.check_delta(arena, threads, reexports, &[]);
@@ -2000,7 +2000,7 @@ impl IncrementalCheckSession {
         if let Some(cache) = &mut self.session_cache {
             // Delta entries carry their checking declaration ID. Purging this range
             // removes both keys and values pointing into the reusable expression suffix.
-            if arena.num_exprs() > proof_checkpoint {
+            if drops_proofs {
                 cache.retain_below(start as u32);
             }
             cache.mark_base_cutoff(end as u32);

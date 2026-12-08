@@ -370,32 +370,7 @@ fn peak_rss_mib() -> f64 {
         }
         0.0
     }
-    #[cfg(windows)]
-    {
-        // Query the process high-water mark through the Windows inbox .NET runtime.
-        let query = format!(
-            "[Diagnostics.Process]::GetProcessById({}).PeakWorkingSet64",
-            process::id()
-        );
-        let Some(root) = env::var_os("SystemRoot") else {
-            return 0.0;
-        };
-        let powershell = PathBuf::from(root).join("System32/WindowsPowerShell/v1.0/powershell.exe");
-        process::Command::new(powershell)
-            .args(["-NoProfile", "-NonInteractive", "-Command", &query])
-            .output()
-            .ok()
-            .filter(|r| r.status.success())
-            .and_then(|r| {
-                std::str::from_utf8(&r.stdout)
-                    .ok()?
-                    .trim()
-                    .parse::<u64>()
-                    .ok()
-            })
-            .map_or(0.0, |bytes| bytes as f64 / 1048576.0)
-    }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(target_os = "linux"))]
     {
         0.0
     }
@@ -577,8 +552,8 @@ fn format_json_report(r: &RunReport<'_>) -> String {
     let policy_str = policy_name(r.policy);
     let mut extra_fields = String::new();
     if let Some(lazy) = r.lazy_summary {
-        extra_fields.push_str(&format!(", \"waves\": {}, \"verified_stripped_proofs\": {}, \"peak_exprs\": {}, \"reclaimed_exprs\": {}, \"retained_exprs\": {}",
-            lazy.waves, lazy.theorems_verified_and_stripped, lazy.peak_expr_nodes, lazy.total_exprs_reclaimed, lazy.retained_expr_nodes));
+        extra_fields.push_str(&format!(", \"waves\": {}, \"verification_attempts\": {}, \"verified_stripped_proofs\": {}, \"peak_exprs\": {}, \"reclaimed_exprs\": {}, \"retained_exprs\": {}",
+            lazy.waves, lazy.verification_attempts, lazy.theorems_verified_and_stripped, lazy.peak_expr_nodes, lazy.total_exprs_reclaimed, lazy.retained_expr_nodes));
     }
     if !r.modules.is_empty() {
         append_json_str_array_field(&mut extra_fields, "modules", r.modules);

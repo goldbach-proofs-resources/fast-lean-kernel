@@ -559,7 +559,8 @@ fn verified_waves_use_prior_declarations_and_reclaim_checked_proofs() {
     assert_eq!(stats.safe_checked, baseline.safe_checked);
     assert_eq!(stats.total_decls, 7);
     assert_eq!(summary.waves, 3);
-    assert_eq!(summary.theorems_verified_and_stripped, 5);
+    assert_eq!(summary.theorems_verified_and_stripped, 6);
+    assert_eq!(summary.verification_attempts, 1);
     assert!(summary.total_exprs_reclaimed > 0);
     assert!(summary.retained_expr_nodes < eager.num_exprs());
 }
@@ -639,6 +640,20 @@ fn later_ill_typed_proof_and_distinct_reexport_are_checked() {
     write_mod(lib, "B", &OleanBuilder::build_chain_module(&["A"], None, "P", "A", 1, 1));
     assert!(matches!(verify_lazy_closure(&search, &["B"], &opts, cfg),
         Err(KernelOutcome::Rejected(_))));
+}
+
+#[test]
+fn forward_reference_restarts_with_a_joint_wave() {
+    let dir = TempDir::new("verified-forward");
+    let lib = dir.path();
+    write_mod(lib, "A", &OleanBuilder::build_chain_module(&[], None, "P", "A", 1, 2));
+    write_mod(lib, "B", &OleanBuilder::build_chain_module(&["A"], Some("P"), "P", "B", 0, 0));
+    let search = OleanSearchPath::new(vec![lib.to_owned()]);
+    let (opts, cfg) = verify_options();
+    let (summary, stats) = verify_lazy_closure(&search, &["B"], &opts, cfg).unwrap();
+    assert_eq!(summary.verification_attempts, 2);
+    assert_eq!(summary.waves, 1);
+    assert_eq!(stats.safe_checked, 2);
 }
 
 #[test]
