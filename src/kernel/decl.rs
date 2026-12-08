@@ -1441,15 +1441,16 @@ fn validate_inductive_block_spans(arena: &GlobalArena) -> Result<(), KernelError
     Ok(())
 }
 
-fn check_dag_duplicates(
+fn check_dag_duplicates_from(
     arena: &GlobalArena,
     dag: &DeclDag,
+    start_decl: usize,
     policy: CheckPolicy,
 ) -> Option<KernelOutcome> {
     let first_dup = dag.duplicates().first()?;
     if policy == CheckPolicy::StrictArena {
         let well_known = WellKnownNames::from_arena(arena);
-        for i in 0..(first_dup.repeated.0 as usize) {
+        for i in start_decl..(first_dup.repeated.0 as usize) {
             if let Decl::Axiom { name, .. } = &arena.decls[i] {
                 if well_known.is_decline_axiom(*name) {
                     return Some(KernelOutcome::Declined(format!(
@@ -1498,7 +1499,10 @@ fn execute_dag_parallel_into(
     let profile_enabled = top_k > 0;
 
     let exec_res = {
-        let env = KernelEnv::new_parallel(arena, parallel_env, session_cache, config.policy);
+        let env_policy = session_cache
+            .and_then(MonotonicSessionCache::policy)
+            .unwrap_or(config.policy);
+        let env = KernelEnv::new_parallel(arena, parallel_env, session_cache, env_policy);
         ParallelDagExecutor::new(num_threads).execute_weighted_with_worker(
             &schedule,
             |_, node, worker_id| {
@@ -1631,7 +1635,7 @@ fn check_arena_dag_parallel(
     stats.dag_nodes = dag.stats().nodes;
     stats.dag_edges = dag.stats().edges;
 
-    if let Some(dup_outcome) = check_dag_duplicates(arena, &dag, config.policy) {
+    if let Some(dup_outcome) = check_dag_duplicates_from(arena, &dag, 0, config.policy) {
         stats.dag_time = dag_start.elapsed();
         return (dup_outcome, stats, Vec::new());
     }
@@ -1703,7 +1707,7 @@ impl IncrementalCheckSession {
         stats.dag_nodes = dag.stats().nodes;
         stats.dag_edges = dag.stats().edges;
 
-        if let Some(dup_outcome) = check_dag_duplicates(arena, &dag, config.policy) {
+        if let Some(dup_outcome) = check_dag_duplicates_from(arena, &dag, 0, config.policy) {
             stats.dag_time = dag_start.elapsed();
             return (Err(dup_outcome), stats);
         }
@@ -1796,6 +1800,26 @@ impl IncrementalCheckSession {
         extra_theorems: &[Decl],
         upgraded_base_indices: &[usize],
     ) -> (KernelOutcome, CheckStats) {
+        self.check_delta_with_policy(
+            arena,
+            num_threads,
+            extra_theorems,
+            upgraded_base_indices,
+            self.policy,
+        )
+    }
+
+    /// Incrementally verify delta declarations in `self.base_decl_len..arena.decls.len()` under an
+    /// explicit `delta_policy` (e.g., `CheckPolicy::StrictArena` on untrusted `.kproof` overlays
+    /// loaded atop an `OleanLibrary` `.olean` base).
+    pub fn check_delta_with_policy(
+        &mut self,
+        arena: &GlobalArena,
+        num_threads: usize,
+        extra_theorems: &[Decl],
+        upgraded_base_indices: &[usize],
+        delta_policy: CheckPolicy,
+    ) -> (KernelOutcome, CheckStats) {
         let effective_threads = if num_threads == 0 {
             std::thread::available_parallelism().map_or(1, |n| n.get())
         } else {
@@ -1870,7 +1894,9 @@ impl IncrementalCheckSession {
         stats.dag_nodes = dag.stats().nodes;
         stats.dag_edges = dag.stats().edges;
 
-        if let Some(dup_outcome) = check_dag_duplicates(arena, &dag, self.policy) {
+        if let Some(dup_outcome) =
+            check_dag_duplicates_from(arena, &dag, self.base_decl_len, delta_policy)
+        {
             stats.dag_time = dag_start.elapsed();
             return (dup_outcome, stats);
         }
@@ -1921,7 +1947,7 @@ impl IncrementalCheckSession {
 
         let config = CheckConfig {
             num_threads: effective_threads,
-            policy: self.policy,
+            policy: delta_policy,
             cache_shard_limit: 0,
         };
         let mut exec_res = if upgraded_base_indices.is_empty() {
@@ -1956,7 +1982,7 @@ impl IncrementalCheckSession {
         };
 
         if exec_res.is_ok() && !extra_theorems.is_empty() {
-            let env = KernelEnv::new_parallel(arena, &self.parallel_env, None, self.policy);
+            let env = KernelEnv::new_parallel(arena, &self.parallel_env, None, delta_policy);
             let mut tc = TcState::new(arena);
             let mut extra_checked = 0usize;
             let cutoff = arena.decls.len() as u32;
@@ -2368,7 +2394,9 @@ impl StreamingOleanSession {
         wave_stats.dag_nodes = dag.stats().nodes;
         wave_stats.dag_edges = dag.stats().edges;
 
-        if let Some(dup_outcome) = check_dag_duplicates(arena, &dag, self.config.policy) {
+        if let Some(dup_outcome) =
+            check_dag_duplicates_from(arena, &dag, wave_decl_start, self.config.policy)
+        {
             wave_stats.dag_time = dag_start.elapsed();
             self.accumulate_wave_stats(&wave_stats);
             self.failed = true;
@@ -2713,6 +2741,25 @@ impl StreamingOleanSession {
         materialized_theorem_slots: &[usize],
         extra_theorems: &[Decl],
     ) -> KernelOutcome {
+        self.verify_wave_with_extras_and_policy(
+            arena,
+            wave_decl_start,
+            materialized_theorem_slots,
+            extra_theorems,
+            self.config.policy,
+        )
+    }
+
+    /// Like `verify_wave_with_extras`, enforcing an explicit `wave_policy` (e.g.,
+    /// `CheckPolicy::StrictArena` for untrusted `.kproof` overlays atop an `OleanLibrary` base).
+    pub fn verify_wave_with_extras_and_policy(
+        &mut self,
+        arena: &GlobalArena,
+        wave_decl_start: usize,
+        materialized_theorem_slots: &[usize],
+        extra_theorems: &[Decl],
+        wave_policy: CheckPolicy,
+    ) -> KernelOutcome {
         if self.failed {
             return KernelOutcome::Rejected(KernelError::new(
                 "SESSION_FAILED",
@@ -2789,7 +2836,9 @@ impl StreamingOleanSession {
         wave_stats.dag_nodes = dag.stats().nodes;
         wave_stats.dag_edges = dag.stats().edges;
 
-        if let Some(dup_outcome) = check_dag_duplicates(arena, &dag, self.config.policy) {
+        if let Some(dup_outcome) =
+            check_dag_duplicates_from(arena, &dag, wave_decl_start, wave_policy)
+        {
             wave_stats.dag_time = dag_start.elapsed();
             self.accumulate_wave_stats(&wave_stats);
             self.failed = true;
@@ -2855,13 +2904,18 @@ impl StreamingOleanSession {
             self.config.num_threads
         };
 
+        let wave_config = CheckConfig {
+            policy: wave_policy,
+            ..self.config
+        };
+
         let mut exec_res = if upgraded_base_indices.is_empty() {
             let (res, _) = execute_dag_parallel_into(
                 arena,
                 &dag,
                 &mut self.parallel_env,
                 self.session_cache.as_ref(),
-                self.config,
+                wave_config,
                 effective_threads,
                 0,
                 wave_decl_start,
@@ -2880,7 +2934,7 @@ impl StreamingOleanSession {
                 arena,
                 &dag,
                 &mut self.parallel_env,
-                self.config,
+                wave_config,
                 wave_decl_start,
                 &self.base_compiler_partials,
                 &upgraded_base_indices,
@@ -2889,7 +2943,7 @@ impl StreamingOleanSession {
         };
 
         if exec_res.is_ok() && !extra_theorems.is_empty() {
-            let env = KernelEnv::new_parallel(arena, &self.parallel_env, None, self.config.policy);
+            let env = KernelEnv::new_parallel(arena, &self.parallel_env, None, wave_policy);
             let mut tc = TcState::new(arena);
             let mut extra_checked = 0usize;
             let cutoff = arena.decls.len() as u32;
@@ -2915,7 +2969,7 @@ impl StreamingOleanSession {
                     if matches!(decl, Decl::Theorem { .. }) {
                         wave_thm_slots.push(idx);
                     }
-                    if self.config.policy == CheckPolicy::OleanLibrary
+                    if wave_policy == CheckPolicy::OleanLibrary
                         && is_compiler_partial(arena, decl)
                     {
                         self.base_compiler_partials

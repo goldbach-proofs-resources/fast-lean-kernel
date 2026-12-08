@@ -2090,10 +2090,12 @@ fn serve_kproof_daemon_preloads_olean_and_handles_25_mixed_requests_without_leak
                 );
             }
             3 => {
-                assert_eq!(resp.get("ok").and_then(JsonVal::as_bool), Some(true), "i={i}");
-                assert_eq!(resp.get("outcome").and_then(JsonVal::as_str), Some("accepted"), "i={i}");
+                // Client attempting to widen server `--allowed-axioms propext` to allow
+                // `Base.HiddenAx` MUST be rejected (server whitelist is an un-widenable ceiling).
+                assert_eq!(resp.get("ok").and_then(JsonVal::as_bool), Some(false), "i={i}");
+                assert_eq!(resp.get("outcome").and_then(JsonVal::as_str), Some("rejected"), "i={i}");
                 assert_eq!(
-                    resp.get("used_axioms").and_then(JsonVal::as_str_vec),
+                    resp.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
                     Some(vec!["Base.HiddenAx"]),
                     "i={i}"
                 );
@@ -2127,8 +2129,8 @@ fn serve_kproof_daemon_preloads_olean_and_handles_25_mixed_requests_without_leak
     let stats = parse_json(lines[26]);
     assert_eq!(stats.get("cmd").and_then(JsonVal::as_str), Some("stats"));
     assert_eq!(stats.get("requests").and_then(JsonVal::as_f64), Some(27.0));
-    assert_eq!(stats.get("accepted").and_then(JsonVal::as_f64), Some(11.0));
-    assert_eq!(stats.get("rejected").and_then(JsonVal::as_f64), Some(12.0));
+    assert_eq!(stats.get("accepted").and_then(JsonVal::as_f64), Some(7.0));
+    assert_eq!(stats.get("rejected").and_then(JsonVal::as_f64), Some(16.0));
     assert_eq!(stats.get("errors").and_then(JsonVal::as_f64), Some(2.0));
 
     let bye = parse_json(lines[27]);
@@ -3023,4 +3025,65 @@ fn serve_kproof_clamps_extreme_request_threads_without_aborting() {
     let r0 = parse_json(lines[0]);
     assert_eq!(r0.get("ok").and_then(JsonVal::as_bool), Some(true));
     assert_eq!(r0.get("decls").and_then(JsonVal::as_f64), Some(512.0));
+}
+
+#[test]
+fn cli_check_axioms_of_resolves_colliding_normal_and_numeric_root_names() {
+    let dir = TempDir::new("cli-colliding-roots");
+    let lib = dir.path().join("lib");
+
+    // Base .olean defines BOTH:
+    //   - `Coll."1"` (normal Str segment `"1"`): clean theorem `∀ (Q : Prop), Q -> Q` (0 axioms)
+    //   - `Coll.1` (numeric Num segment `1`): Axiom `Coll.1 : Prop`
+    // Both format to `"Coll.1"`. CLI `--check-axioms-of Coll.1 --allowed-axioms ""` must
+    // inspect BOTH declarations and catch the numeric axiom `Coll.1`.
+    let mut ob = OleanBuilder::new();
+    let e_prop = ob.expr_sort_prop();
+    let n_q = ob.name(["Q"]);
+    let n_x = ob.name(["x"]);
+    let eb0 = ob.expr_bvar(0);
+    let eb1 = ob.expr_bvar(1);
+    let e_q_to_q = ob.expr_forall0(n_x, eb0, eb1);
+    let e_poly_id_ty = ob.expr_forall0(n_q, e_prop, e_q_to_q);
+    let e_lam_x = ob.expr_lam0(n_x, eb0, eb0);
+    let e_poly_id_val = ob.expr_lam0(n_q, e_prop, e_lam_x);
+
+    let n_str_1 = ob.name(["Coll", "1"]);
+    let n_parent = ob.name(["Coll"]);
+    let n_num_1 = ob.ctor(2, &[n_parent, (1 << 1) | 1], &[0; 8]);
+
+    let d_str_1 = ob.thm_decl(n_str_1, e_poly_id_ty, e_poly_id_val);
+    let d_num_1 = ob.axiom_decl(n_num_1, e_prop);
+    write_olean_bytes(
+        &lib,
+        "CliColl.Base",
+        &ob.finish_module(&[(n_str_1, d_str_1), (n_num_1, d_num_1)]),
+    );
+
+    let out = run_bin(
+        &[
+            "--olean",
+            "CliColl.Base",
+            "--lean-path",
+            lib.to_str().unwrap(),
+            "--check-axioms-of",
+            "Coll.1",
+            "--allowed-axioms",
+            "",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "CLI --check-axioms-of must not skip colliding numeric root Coll.1: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let (_root, run) = parse_first_run(&out);
+    assert_eq!(
+        run.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["Coll.1"]),
+    );
 }

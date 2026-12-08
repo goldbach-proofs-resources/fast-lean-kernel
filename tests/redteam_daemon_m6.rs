@@ -3744,3 +3744,473 @@ fn redteam_cat8_pure_jsonl_stdout_contract_under_stats_and_all_outcomes() {
     assert_eq!(st.get("errors").and_then(JsonVal::as_u64), Some(3));
     assert_eq!(parsed[9].get("cmd").and_then(JsonVal::as_str), Some("shutdown"));
 }
+
+// =============================================================================
+// CATEGORY 9 (Issue #234): P0 Layered Policy, Daemon Audit Bypass & Mutual info.all
+// =============================================================================
+
+#[test]
+fn redteam_issue234_layered_policy_blocks_unsafe_partial_and_compiler_axioms_in_kproof() {
+    let dir = TempDir::new("issue234-layered-policy");
+    let lib = dir.path().join("lib");
+
+    // Base .olean (loaded under `OleanLibrary`) contains `propext`, compiler axioms, AND an
+    // `unsafe` base axiom (`Base.UnsafeBase`) to prove base `.olean` still loads under OleanLibrary
+    // while every `.kproof` delta declaration is strictly enforced under `StrictArena`.
+    let mut ob = OleanBuilder::new();
+    let n_p = ob.name(["propext"]);
+    let n_tc = ob.name(["Lean", "trustCompiler"]);
+    let n_rb = ob.name(["Lean", "ofReduceBool"]);
+    let n_ub = ob.name(["Base", "UnsafeBase"]);
+    let e_prop = ob.expr_sort_prop();
+    let d_p = ob.axiom_decl(n_p, e_prop);
+    let d_tc = ob.axiom_decl(n_tc, e_prop);
+    let d_rb = ob.axiom_decl(n_rb, e_prop);
+    let d_ub_common = ob.ctor(0, &[n_ub, 1, e_prop], &[]);
+    let d_ub_val = ob.ctor(0, &[d_ub_common], &[1]); // is_unsafe = true
+    let d_ub = ob.ctor(0, &[d_ub_val], &[]);
+    write_olean_bytes(
+        &lib,
+        "Layered234.Base",
+        &ob.finish_module(&[(n_p, d_p), (n_tc, d_tc), (n_rb, d_rb), (n_ub, d_ub)]),
+    );
+
+    // 1. Standalone `unsafe def Evil.Goal : (∀ P : Prop, P) := Evil.Goal` (no safe ref!)
+    let unsafe_def_kp = {
+        let mut b = KProofBuilder::new();
+        let m = b.name_path(&["Evil234", "UnsafeDef"]);
+        let n_g = b.name_path(&["Evil", "UnsafeGoal"]);
+        let n_p = b.name_path(&["P"]);
+        let e_prop = b.expr_sort(0);
+        let eb0 = b.expr_bvar(0);
+        let e_false = b.expr_forall(n_p, e_prop, eb0, 0);
+        let e_g = b.expr_const(n_g, &[]);
+        b.decl_defn(n_g, &[], e_false, e_g, 0, 0, 0, &[n_g]); // safety=0 (Unsafe)
+        dir.write_file("unsafe_def.kproof", &b.finish(m, &[n_g]))
+    };
+
+    // 2. Standalone self-recursive `partial def Evil.Loop : (∀ P : Prop, P) := Evil.Loop`
+    let partial_def_kp = {
+        let mut b = KProofBuilder::new();
+        let m = b.name_path(&["Evil234", "PartialDef"]);
+        let n_g = b.name_path(&["Evil", "PartialGoal"]);
+        let n_p = b.name_path(&["P"]);
+        let e_prop = b.expr_sort(0);
+        let eb0 = b.expr_bvar(0);
+        let e_false = b.expr_forall(n_p, e_prop, eb0, 0);
+        let e_g = b.expr_const(n_g, &[]);
+        b.decl_defn(n_g, &[], e_false, e_g, 0, 0, 2, &[n_g]); // safety=2 (Partial)
+        dir.write_file("partial_def.kproof", &b.finish(m, &[n_g]))
+    };
+
+    // 3. Standalone `unsafe axiom Evil.UA : (∀ P : Prop, P)`
+    let unsafe_ax_kp = {
+        let mut b = KProofBuilder::new();
+        let m = b.name_path(&["Evil234", "UnsafeAx"]);
+        let n_g = b.name_path(&["Evil", "UnsafeAx"]);
+        let n_p = b.name_path(&["P"]);
+        let e_prop = b.expr_sort(0);
+        let eb0 = b.expr_bvar(0);
+        let e_false = b.expr_forall(n_p, e_prop, eb0, 0);
+        b.decl_axiom(n_g, &[], e_false, true);
+        dir.write_file("unsafe_ax.kproof", &b.finish(m, &[n_g]))
+    };
+
+    // 4. Safe theorem in `.kproof` using base `Lean.trustCompiler` (even WITHOUT --allowed-axioms!)
+    let uses_base_trust_kp = dir.write_file(
+        "uses_base_trust.kproof",
+        &build_base_ax_dep_kproof("Evil234Trust", "goal", &["Lean", "trustCompiler"], false),
+    );
+
+    // 5. Clean safe theorem in `.kproof` using base `propext`
+    let clean_kp = dir.write_file(
+        "clean.kproof",
+        &build_base_ax_dep_kproof("Clean234", "ok", &["propext"], false),
+    );
+
+    let lib_s = lib.to_str().unwrap();
+
+    // Verify one-shot `--olean + --kproof` (eager AND `--lazy-proofs`):
+    for lazy in [false, true] {
+        let tag = if lazy { "lazy" } else { "eager" };
+        for (label, kp) in [
+            ("unsafe_def", &unsafe_def_kp),
+            ("partial_def", &partial_def_kp),
+            ("unsafe_ax", &unsafe_ax_kp),
+        ] {
+            let mut args = vec!["--olean", "Layered234.Base", "--lean-path", lib_s];
+            if lazy {
+                args.push("--lazy-proofs");
+            }
+            args.extend(["--kproof", kp.to_str().unwrap(), "--json"]);
+            let out = run_bin(&args, None);
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "{tag} --olean+--kproof must REJECT {label} (exit 1), got {:?}: stdout={} stderr={}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+        }
+
+        // Using base `Lean.trustCompiler` without --allowed-axioms must DECLINE (exit 2), never accept!
+        let mut args_tc = vec!["--olean", "Layered234.Base", "--lean-path", lib_s];
+        if lazy {
+            args_tc.push("--lazy-proofs");
+        }
+        args_tc.extend(["--kproof", uses_base_trust_kp.to_str().unwrap(), "--json"]);
+        let out_tc = run_bin(&args_tc, None);
+        assert_eq!(
+            out_tc.status.code(),
+            Some(2),
+            "{tag} --olean+--kproof using base Lean.trustCompiler must DECLINE (exit 2), got {:?}: stdout={}",
+            out_tc.status.code(),
+            String::from_utf8_lossy(&out_tc.stdout),
+        );
+
+        // Clean safe `.kproof` on top of base `.olean` (which has `Base.UnsafeBase`) must ACCEPT!
+        let mut args_ok = vec!["--olean", "Layered234.Base", "--lean-path", lib_s];
+        if lazy {
+            args_ok.push("--lazy-proofs");
+        }
+        args_ok.extend(["--kproof", clean_kp.to_str().unwrap(), "--json"]);
+        let out_ok = run_bin(&args_ok, None);
+        assert_eq!(
+            out_ok.status.code(),
+            Some(0),
+            "{tag} clean --olean+--kproof must ACCEPT, got {:?}: stdout={} stderr={}",
+            out_ok.status.code(),
+            String::from_utf8_lossy(&out_ok.stdout),
+            String::from_utf8_lossy(&out_ok.stderr),
+        );
+    }
+
+    // Verify daemon `--serve-kproof --olean Layered234.Base` (without --strict-arena and without --allowed-axioms):
+    let script = format!(
+        "{{\"id\":\"udef\",\"kproof\":{}}}\n\
+         {{\"id\":\"pdef\",\"kproof\":{}}}\n\
+         {{\"id\":\"uax\",\"kproof\":{}}}\n\
+         {{\"id\":\"trust\",\"kproof\":{}}}\n\
+         {{\"id\":\"clean\",\"kproof\":{}}}\n\
+         {{\"cmd\":\"shutdown\"}}\n",
+        json_quote_path(&unsafe_def_kp),
+        json_quote_path(&partial_def_kp),
+        json_quote_path(&unsafe_ax_kp),
+        json_quote_path(&uses_base_trust_kp),
+        json_quote_path(&clean_kp),
+    );
+    let out = run_bin(
+        &[
+            "--serve-kproof",
+            "--olean",
+            "Layered234.Base",
+            "--lean-path",
+            lib_s,
+        ],
+        Some(script.as_bytes()),
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    let lines = parse_jsonl(&out);
+    assert_eq!(lines.len(), 6);
+    assert_rejected(&lines[0], "daemon must reject standalone unsafe def in .kproof");
+    assert_rejected(&lines[1], "daemon must reject standalone partial def in .kproof");
+    assert_rejected(&lines[2], "daemon must reject standalone unsafe axiom in .kproof");
+    assert_declined(&lines[3], "daemon must decline .kproof using base Lean.trustCompiler");
+    assert_accepted(&lines[4], "daemon must accept clean .kproof on OleanLibrary base");
+}
+
+#[test]
+fn redteam_issue234_daemon_blocks_empty_roots_and_server_whitelist_widening() {
+    let dir = TempDir::new("issue234-daemon-audit-bypass");
+    let lib = dir.path().join("lib");
+
+    let mut ob = OleanBuilder::new();
+    let n_p = ob.name(["propext"]);
+    let n_s = ob.name(["sorryAx"]);
+    let e_prop = ob.expr_sort_prop();
+    let d_p = ob.axiom_decl(n_p, e_prop);
+    let d_s = ob.axiom_decl(n_s, e_prop);
+    write_olean_bytes(
+        &lib,
+        "Audit234.Base",
+        &ob.finish_module(&[(n_p, d_p), (n_s, d_s)]),
+    );
+
+    // `.kproof` containing BOTH a clean helper (`CleanHelper` using 0 axioms) and
+    // `Main` using `sorryAx`.
+    let cheat_kp = {
+        let mut b = KProofBuilder::new();
+        let m = b.name_path(&["Audit234", "Cheat"]);
+        let n_s = b.name_path(&["sorryAx"]);
+        let n_main = b.name_path(&["Main"]);
+        let n_clean = b.name_path(&["CleanHelper"]);
+        let n_q = b.name_path(&["Q"]);
+        let n_x = b.name_path(&["x"]);
+        let e_prop = b.expr_sort(0);
+        let eb0 = b.expr_bvar(0);
+        let eb1 = b.expr_bvar(1);
+        let e_s = b.expr_const(n_s, &[]);
+        let e_s_imp = b.expr_forall(n_x, e_s, e_s, 0);
+        let e_s_lam = b.expr_lam(n_x, e_s, eb0, 0);
+        let e_q2q = b.expr_forall(n_x, eb0, eb1, 0);
+        let e_id_ty = b.expr_forall(n_q, e_prop, e_q2q, 0);
+        let e_lam_x = b.expr_lam(n_x, eb0, eb0, 0);
+        let e_id_val = b.expr_lam(n_q, e_prop, e_lam_x, 0);
+        b.decl_thm(n_clean, &[], e_id_ty, e_id_val, &[n_clean]);
+        b.decl_thm(n_main, &[], e_s_imp, e_s_lam, &[n_main]);
+        dir.write_file("cheat.kproof", &b.finish(m, &[n_clean, n_main]))
+    };
+
+    let clean_main_kp = {
+        let mut b = KProofBuilder::new();
+        let m = b.name_path(&["Audit234", "Clean"]);
+        let n_p = b.name_path(&["propext"]);
+        let n_main = b.name_path(&["Main"]);
+        let n_x = b.name_path(&["x"]);
+        let eb0 = b.expr_bvar(0);
+        let e_p = b.expr_const(n_p, &[]);
+        let e_imp = b.expr_forall(n_x, e_p, e_p, 0);
+        let e_lam = b.expr_lam(n_x, e_p, eb0, 0);
+        b.decl_thm(n_main, &[], e_imp, e_lam, &[n_main]);
+        dir.write_file("clean_main.kproof", &b.finish(m, &[n_main]))
+    };
+
+    let q_cheat = json_quote_path(&cheat_kp);
+    let q_clean = json_quote_path(&clean_main_kp);
+    let script = format!(
+        // 1. Attempt empty roots bypass (`"roots": []`)
+        "{{\"id\":\"empty-roots\",\"kproof\":{q_cheat},\"roots\":[]}}\n\
+         // 2. Attempt widening server `--allowed-axioms propext` to allow `sorryAx`
+         {{\"id\":\"widen-allow\",\"kproof\":{q_cheat},\"allowed_axioms\":[\"propext\",\"sorryAx\"]}}\n\
+         // 3. Attempt dodging server `--check-axioms-of Main` by sending only `CleanHelper`
+         {{\"id\":\"dodge-roots\",\"kproof\":{q_cheat},\"roots\":[\"CleanHelper\"]}}\n\
+         // 4. Legitimate narrowing (`allowed_axioms: []` on propext proof -> must reject propext!)
+         {{\"id\":\"narrow-allow\",\"kproof\":{q_clean},\"allowed_axioms\":[]}}\n\
+         // 5. Clean Main using only propext -> must accept
+         {{\"id\":\"ok\",\"kproof\":{q_clean}}}\n\
+         {{\"cmd\":\"shutdown\"}}\n"
+    );
+    // Strip comment lines before piping JSONL.
+    let clean_script: String = script
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+
+    let out = run_bin(
+        &[
+            "--serve-kproof",
+            "--olean",
+            "Audit234.Base",
+            "--lean-path",
+            lib.to_str().unwrap(),
+            "--allowed-axioms",
+            "propext",
+            "--check-axioms-of",
+            "Main",
+        ],
+        Some(clean_script.as_bytes()),
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    let lines = parse_jsonl(&out);
+    assert_eq!(lines.len(), 6);
+    assert_rejected(&lines[0], "empty roots: [] must NEVER bypass daemon axiom audit");
+    assert_rejected(&lines[1], "client allowed_axioms must NEVER widen server --allowed-axioms");
+    assert_eq!(
+        lines[1].get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["sorryAx"])
+    );
+    assert_rejected(&lines[2], "client roots must NEVER drop server --check-axioms-of Main");
+    assert_eq!(
+        lines[2].get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["sorryAx"])
+    );
+    assert_rejected(&lines[3], "client narrowing allowed_axioms to [] must reject propext");
+    assert_eq!(
+        lines[3].get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["propext"])
+    );
+    assert_accepted(&lines[4], "clean Main using only propext must accept");
+}
+
+#[test]
+fn redteam_issue234_mutual_inductive_info_all_catches_sibling_sorry_axiom() {
+    let dir = TempDir::new("issue234-mutual-ind-all");
+    let lib = dir.path().join("lib");
+
+    let mut ob = OleanBuilder::new();
+    let n_s = ob.name(["sorryAx"]);
+    let e_prop = ob.expr_sort_prop();
+    let d_s = ob.axiom_decl(n_s, e_prop);
+    write_olean_bytes(&lib, "Mut234.Base", &ob.finish_module(&[(n_s, d_s)]));
+
+    // Build a valid mutual inductive block `{ MutA, MutB }` in `.kproof`:
+    //   inductive MutA : Type 0 | mkA : MutA
+    //   inductive MutB : Type 0 | mkB : sorryAx -> MutB
+    // and theorem `Goal : MutA -> MutA := fun x => MutA.mkA` (only mentions `MutA`/`MutA.mkA`,
+    // NEVER `MutB` or `MutB.mkB`!). Transitive axiom audit of `Goal` must traverse `info.all`
+    // and catch `sorryAx` hidden inside sibling `MutB`!
+    let mut_kp = {
+        let mut b = KProofBuilder::new();
+        let m = b.name_path(&["Mut234", "Pkg"]);
+        let n_u = b.name_path(&["u"]);
+        let n_s = b.name_path(&["sorryAx"]);
+        let n_ma = b.name_path(&["MutA"]);
+        let n_mb = b.name_path(&["MutB"]);
+        let n_mka = b.name_path(&["MutA", "mkA"]);
+        let n_mkb = b.name_path(&["MutB", "mkB"]);
+        let n_reca = b.name_path(&["MutA", "rec"]);
+        let n_recb = b.name_path(&["MutB", "rec"]);
+        let n_goal = b.name_path(&["Goal"]);
+        let n_m1 = b.name_path(&["motive_1"]);
+        let n_m2 = b.name_path(&["motive_2"]);
+        let n_h1 = b.name_path(&["minor_1"]);
+        let n_h2 = b.name_path(&["minor_2"]);
+        let n_a = b.name_path(&["a"]);
+        let n_t = b.name_path(&["t"]);
+
+        let l_one = b.level_succ(0); // level 1 (Type 0 = Sort 1)
+        let l_u = b.level_param(n_u); // level param u
+
+        let e_type0 = b.expr_sort(l_one);
+        let e_sort_u = b.expr_sort(l_u);
+        let e_s = b.expr_const(n_s, &[]);
+        let e_ma = b.expr_const(n_ma, &[]);
+        let e_mb = b.expr_const(n_mb, &[]);
+        let e_mka = b.expr_const(n_mka, &[]);
+        let e_mkb = b.expr_const(n_mkb, &[]);
+        let eb0 = b.expr_bvar(0);
+        let eb1 = b.expr_bvar(1);
+        let eb2 = b.expr_bvar(2);
+        let eb3 = b.expr_bvar(3);
+        let eb4 = b.expr_bvar(4);
+
+        // MutB.mkB : sorryAx -> MutB
+        let e_mkb_ty = b.expr_forall(n_a, e_s, e_mb, 0);
+
+        // Motives: (motive_1 : MutA -> Sort u), (motive_2 : MutB -> Sort u)
+        let e_m1_ty = b.expr_forall(n_t, e_ma, e_sort_u, 0);
+        let e_m2_ty = b.expr_forall(n_t, e_mb, e_sort_u, 0);
+
+        // Under [motive_1 (b1), motive_2 (b0)]:
+        // minor_1 : motive_1 MutA.mkA
+        let e_h1_ty = b.expr_app(eb1, e_mka);
+        // Under [motive_1 (b2), motive_2 (b1), minor_1 (b0)]:
+        // minor_2 : (a : sorryAx) -> motive_2 (MutB.mkB a)
+        // Inside forall a: sorryAx, motive_2 is b2, a is b0!
+        let e_mkb_a = b.expr_app(e_mkb, eb0);
+        let e_m2_mkb_a = b.expr_app(eb2, e_mkb_a);
+        let e_h2_ty = b.expr_forall(n_a, e_s, e_m2_mkb_a, 0);
+
+        // MutA.rec : (m1) -> (m2) -> (h1) -> (h2) -> (t : MutA) -> m1 t
+        // Under [m1(b4), m2(b3), h1(b2), h2(b1), t(b0)] -> m1 t = App(b4, b0)
+        let e_reca_ret = b.expr_app(eb4, eb0);
+        let e_reca_t = b.expr_forall(n_t, e_ma, e_reca_ret, 0);
+        let e_reca_4 = b.expr_forall(n_h2, e_h2_ty, e_reca_t, 0);
+        let e_reca_3 = b.expr_forall(n_h1, e_h1_ty, e_reca_4, 0);
+        let e_reca_2 = b.expr_forall(n_m2, e_m2_ty, e_reca_3, 1);
+        let e_reca_ty = b.expr_forall(n_m1, e_m1_ty, e_reca_2, 1);
+
+        // MutB.rec : (m1) -> (m2) -> (h1) -> (h2) -> (t : MutB) -> m2 t
+        // Under [m1(b4), m2(b3), h1(b2), h2(b1), t(b0)] -> m2 t = App(b3, b0)
+        let e_recb_ret = b.expr_app(eb3, eb0);
+        let e_recb_t = b.expr_forall(n_t, e_mb, e_recb_ret, 0);
+        let e_recb_4 = b.expr_forall(n_h2, e_h2_ty, e_recb_t, 0);
+        let e_recb_3 = b.expr_forall(n_h1, e_h1_ty, e_recb_4, 0);
+        let e_recb_2 = b.expr_forall(n_m2, e_m2_ty, e_recb_3, 1);
+        let e_recb_ty = b.expr_forall(n_m1, e_m1_ty, e_recb_2, 1);
+
+        // Rule RHS for MutA.mkA (0 fields): fun m1 m2 h1 h2 => h1 (b1)
+        let e_r1_4 = b.expr_lam(n_h2, e_h2_ty, eb1, 0);
+        let e_r1_3 = b.expr_lam(n_h1, e_h1_ty, e_r1_4, 0);
+        let e_r1_2 = b.expr_lam(n_m2, e_m2_ty, e_r1_3, 1);
+        let e_r1_rhs = b.expr_lam(n_m1, e_m1_ty, e_r1_2, 1);
+
+        // Rule RHS for MutB.mkB (1 field `a`): fun m1 m2 h1 h2 a => h2 a = App(b1, b0)
+        let e_h2_a = b.expr_app(eb1, eb0);
+        let e_r2_5 = b.expr_lam(n_a, e_s, e_h2_a, 0);
+        let e_r2_4 = b.expr_lam(n_h2, e_h2_ty, e_r2_5, 0);
+        let e_r2_3 = b.expr_lam(n_h1, e_h1_ty, e_r2_4, 0);
+        let e_r2_2 = b.expr_lam(n_m2, e_m2_ty, e_r2_3, 1);
+        let e_r2_rhs = b.expr_lam(n_m1, e_m1_ty, e_r2_2, 1);
+
+        // Order: types [MutA, MutB], ctors [MutA.mkA, MutB.mkB], recs [MutA.rec, MutB.rec]
+        b.decl_induct(n_ma, &[], e_type0, 0, 0, &[n_ma, n_mb], &[n_mka], 0, false, false, false);
+        b.decl_induct(n_mb, &[], e_type0, 0, 0, &[n_ma, n_mb], &[n_mkb], 0, false, false, false);
+        b.decl_ctor(n_mka, &[], e_ma, n_ma, 0, 0, 0, false);
+        b.decl_ctor(n_mkb, &[], e_mkb_ty, n_mb, 0, 0, 1, false);
+        b.decl_rec(n_reca, &[n_u], e_reca_ty, &[n_ma, n_mb], 0, 0, 2, 2, &[(n_mka, 0, e_r1_rhs)], false, false);
+        b.decl_rec(n_recb, &[n_u], e_recb_ty, &[n_ma, n_mb], 0, 0, 2, 2, &[(n_mkb, 1, e_r2_rhs)], false, false);
+
+        // Goal : MutA -> MutA := fun (_ : MutA) => MutA.mkA (never mentions MutB!)
+        let e_goal_ty = b.expr_forall(n_t, e_ma, e_ma, 0);
+        let e_goal_val = b.expr_lam(n_t, e_ma, e_mka, 0);
+        b.decl_defn(n_goal, &[], e_goal_ty, e_goal_val, 1, 0, 1, &[n_goal]);
+
+        dir.write_file(
+            "mutual_smuggle.kproof",
+            &b.finish(m, &[n_ma, n_mb, n_mka, n_mkb, n_reca, n_recb, n_goal]),
+        )
+    };
+
+    let lib_s = lib.to_str().unwrap();
+    let kp_s = mut_kp.to_str().unwrap();
+
+    // 1. One-shot CLI: --check-axioms-of Goal --allowed-axioms "" MUST catch `sorryAx` via MutA.all!
+    let cli_out = run_bin(
+        &[
+            "--olean",
+            "Mut234.Base",
+            "--lean-path",
+            lib_s,
+            "--kproof",
+            kp_s,
+            "--check-axioms-of",
+            "Goal",
+            "--allowed-axioms",
+            "",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(
+        cli_out.status.code(),
+        Some(1),
+        "CLI transitive axiom audit must traverse mutual inductive info.all: stdout={} stderr={}",
+        String::from_utf8_lossy(&cli_out.stdout),
+        String::from_utf8_lossy(&cli_out.stderr),
+    );
+    let cli_json = parse_json(std::str::from_utf8(&cli_out.stdout).unwrap().trim());
+    let run0 = &cli_json.get("runs").unwrap().as_array().unwrap()[0];
+    assert_eq!(
+        run0.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["sorryAx"]),
+        "CLI must report sibling sorryAx: {cli_json:?}"
+    );
+
+    // 2. Daemon mode: `"roots": ["Goal"], "allowed_axioms": []` MUST also catch `sorryAx`!
+    let script = format!(
+        "{{\"id\":\"mut\",\"kproof\":{},\"roots\":[\"Goal\"],\"allowed_axioms\":[]}}\n\
+         {{\"cmd\":\"shutdown\"}}\n",
+        json_quote_path(&mut_kp),
+    );
+    let d_out = run_bin(
+        &[
+            "--serve-kproof",
+            "--olean",
+            "Mut234.Base",
+            "--lean-path",
+            lib_s,
+        ],
+        Some(script.as_bytes()),
+    );
+    assert_eq!(d_out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&d_out.stderr));
+    let d_lines = parse_jsonl(&d_out);
+    assert_eq!(d_lines.len(), 2);
+    assert_rejected(&d_lines[0], "daemon transitive axiom audit must traverse mutual info.all");
+    assert_eq!(
+        d_lines[0].get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["sorryAx"])
+    );
+}
