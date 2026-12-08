@@ -1197,10 +1197,9 @@ impl KProofDaemonBackend {
         &self,
         delta_name_to_decls: &FxHashMap<NameId, Vec<usize>>,
         targets: &[String],
-    ) -> (Vec<usize>, Vec<String>, HashSet<NameId>) {
+    ) -> (Vec<usize>, Vec<String>) {
         let mut roots = Vec::new();
         let mut missing = Vec::new();
-        let mut matched_names = HashSet::new();
         let mut unresolved = Vec::new();
 
         for (idx, target) in targets.iter().enumerate() {
@@ -1211,7 +1210,6 @@ impl KProofDaemonBackend {
                         let before = roots.len();
                         self.lookup_decls_by_name(delta_name_to_decls, nid, &mut roots);
                         if roots.len() > before {
-                            matched_names.insert(nid);
                             continue;
                         }
                     }
@@ -1223,30 +1221,24 @@ impl KProofDaemonBackend {
         if !unresolved.is_empty() {
             let target_set: HashSet<&str> =
                 unresolved.iter().map(|&i| targets[i].as_str()).collect();
-            let mut by_formatted: FxHashMap<String, Vec<(usize, NameId)>> = FxHashMap::default();
+            let mut by_formatted: FxHashMap<String, Vec<usize>> = FxHashMap::default();
             for (idx, decl) in self.arena.decls.iter().enumerate() {
                 let formatted = self.arena.format_name(decl.name());
                 if target_set.contains(formatted.as_str()) {
-                    by_formatted
-                        .entry(formatted)
-                        .or_default()
-                        .push((idx, decl.name()));
+                    by_formatted.entry(formatted).or_default().push(idx);
                 }
             }
             for t_idx in unresolved {
                 let target = &targets[t_idx];
                 if let Some(entries) = by_formatted.get(target.as_str()) {
-                    for &(idx, nid) in entries {
-                        roots.push(idx);
-                        matched_names.insert(nid);
-                    }
+                    roots.extend_from_slice(entries);
                 } else {
                     missing.push(target.clone());
                 }
             }
         }
 
-        (roots, missing, matched_names)
+        (roots, missing)
     }
 
     fn audit_daemon_axioms(
@@ -1266,9 +1258,20 @@ impl KProofDaemonBackend {
                 .push(base_decls + off);
         }
 
-        let (mut roots, missing_roots, root_name_set) = if let Some(explicit) = req_roots {
+        let mut extra_theorems_by_name: FxHashMap<NameId, Vec<(ExprId, ExprId)>> =
+            FxHashMap::default();
+        for extra in extra_theorems {
+            if let Decl::Theorem { name, ty, val, .. } = extra {
+                extra_theorems_by_name
+                    .entry(*name)
+                    .or_default()
+                    .push((*ty, *val));
+            }
+        }
+
+        let (mut roots, missing_roots) = if let Some(explicit) = req_roots {
             if explicit.is_empty() {
-                (Vec::new(), Vec::new(), HashSet::new())
+                (Vec::new(), Vec::new())
             } else {
                 self.resolve_daemon_roots(&delta_name_to_decls, explicit)
             }
@@ -1277,13 +1280,13 @@ impl KProofDaemonBackend {
             self.resolve_daemon_roots(&delta_name_to_decls, &defaults)
         } else {
             let mut r = Vec::new();
-            let mut name_set = HashSet::with_capacity(kproof_root_names.len());
+            let mut seen_names = HashSet::with_capacity(kproof_root_names.len());
             for &nid in kproof_root_names {
-                if name_set.insert(nid) {
+                if seen_names.insert(nid) {
                     self.lookup_decls_by_name(&delta_name_to_decls, nid, &mut r);
                 }
             }
-            (r, Vec::new(), name_set)
+            (r, Vec::new())
         };
 
         roots.sort_unstable();
@@ -1300,21 +1303,6 @@ impl KProofDaemonBackend {
                 if *slot != gen {
                     *slot = gen;
                     decl_stack.push(root);
-                }
-            }
-        }
-
-        for extra in extra_theorems {
-            if let Decl::Theorem { name, ty, val, .. } = extra {
-                if root_name_set.contains(name) {
-                    for &eid in &[*ty, *val] {
-                        if let Some(slot) = self.visited_expr_gen.get_mut(eid.0 as usize) {
-                            if *slot != gen {
-                                *slot = gen;
-                                expr_stack.push(eid);
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -1401,9 +1389,17 @@ impl KProofDaemonBackend {
                     }
                     push_expr(*ty, &mut self.visited_expr_gen, &mut expr_stack);
                 }
-                Decl::Definition { ty, val, .. }
-                | Decl::Theorem { ty, val, .. }
-                | Decl::Opaque { ty, val, .. } => {
+                Decl::Theorem { name, ty, val, .. } => {
+                    push_expr(*ty, &mut self.visited_expr_gen, &mut expr_stack);
+                    push_expr(*val, &mut self.visited_expr_gen, &mut expr_stack);
+                    if let Some(extras) = extra_theorems_by_name.get(name) {
+                        for &(extra_ty, extra_val) in extras {
+                            push_expr(extra_ty, &mut self.visited_expr_gen, &mut expr_stack);
+                            push_expr(extra_val, &mut self.visited_expr_gen, &mut expr_stack);
+                        }
+                    }
+                }
+                Decl::Definition { ty, val, .. } | Decl::Opaque { ty, val, .. } => {
                     push_expr(*ty, &mut self.visited_expr_gen, &mut expr_stack);
                     push_expr(*val, &mut self.visited_expr_gen, &mut expr_stack);
                 }
@@ -1547,14 +1543,12 @@ impl DaemonBackend for KProofDaemonBackend {
     }
 
     fn rollback_after_check(&mut self) {
-        let min_upgraded = self
-            .pending_merge_delta
-            .as_ref()
-            .and_then(ReexportMergeDelta::min_upgraded_decl_id);
         if let Some(mut delta) = self.pending_merge_delta.take() {
             delta.restore_base(&mut self.arena);
         }
-        self.session.rollback_delta(min_upgraded);
+        // Upgraded-axiom requests bypass `session_cache` in `check_delta`, so the verified
+        // base cache `< base_decl_len` is never polluted and never needs a full base wipe.
+        self.session.rollback_delta(None);
         self.arena.rollback(self.base_ckpt);
         self.visited_decl_gen.truncate(self.base_ckpt.decls_len);
         self.visited_expr_gen.truncate(self.base_ckpt.exprs_len);

@@ -9,8 +9,8 @@ use std::{
     hash::{BuildHasher, Hash},
     sync::{
         atomic::{
-            AtomicU64, AtomicUsize,
-            Ordering::{Acquire, Relaxed, Release},
+            AtomicU32, AtomicU64, AtomicUsize,
+            Ordering::{AcqRel, Acquire, Relaxed, Release},
         },
         RwLock,
     },
@@ -66,6 +66,22 @@ pub struct DetailedCacheStats {
     pub whnf: TableCacheStats,
     pub infer_type: TableCacheStats,
     pub defeq_true: TableCacheStats,
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetainStats {
+    pub shards_scanned: usize,
+    pub entries_visited: usize,
+    pub entries_evicted: usize,
+}
+
+impl RetainStats {
+    #[inline]
+    fn add_assign(&mut self, other: Self) {
+        self.shards_scanned += other.shards_scanned;
+        self.entries_visited += other.entries_visited;
+        self.entries_evicted += other.entries_evicted;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -158,6 +174,8 @@ struct Table<K> {
     shards: Box<[Shard<K>]>,
     readers: Box<[ReadStats]>,
     limit: usize,
+    base_cutoff: AtomicU32,
+    dirty_shards: AtomicU64,
 }
 impl<K: MemoKey> Table<K> {
     fn new(kind: TableKind, limit: usize) -> Self {
@@ -189,7 +207,13 @@ impl<K: MemoKey> Table<K> {
             shards,
             readers: (0..SHARDS).map(|_| ReadStats::default()).collect(),
             limit,
+            base_cutoff: AtomicU32::new(u32::MAX),
+            dirty_shards: AtomicU64::new(0),
         }
+    }
+    fn mark_base_cutoff(&self, base_decl_id: u32) {
+        self.base_cutoff.store(base_decl_id, Release);
+        self.dirty_shards.store(0, Release);
     }
     fn get(&self, key: K, current: DeclId, same_arena: bool) -> Option<ExprId> {
         let outcome = if same_arena && self.limit != 0 {
@@ -255,7 +279,8 @@ impl<K: MemoKey> Table<K> {
             return;
         }
         let hash = FxBuildHasher.hash_one(key) as usize;
-        let shard = &self.shards[hash % SHARDS];
+        let shard_idx = hash % SHARDS;
+        let shard = &self.shards[shard_idx];
         let key_bits = key.bits();
         let covered_by_tls = self.kind.with_memo(|slots| {
             if let Some(m) = slots[hash % MEMOS].get() {
@@ -303,6 +328,12 @@ impl<K: MemoKey> Table<K> {
             }
             full
         };
+        if valid_from.0 >= self.base_cutoff.load(Relaxed) {
+            let bit = 1u64 << shard_idx;
+            if (self.dirty_shards.load(Relaxed) & bit) == 0 {
+                self.dirty_shards.fetch_or(bit, Release);
+            }
+        }
         if revised {
             // Only positive lookups are memoized. An insertion without eviction
             // leaves all existing witnesses valid. Saturation permanently disables hits.
@@ -310,15 +341,28 @@ impl<K: MemoKey> Table<K> {
             shard.revision.0.store(revision, Release);
         }
     }
-    fn retain_below(&self, base_decl_id: u32) {
+    fn retain_below_with_stats(&self, base_decl_id: u32) -> RetainStats {
+        let mut stats = RetainStats::default();
         if self.limit == 0 {
-            return;
+            return stats;
         }
-        for shard in &self.shards {
+        const _: () = assert!(SHARDS == 64);
+        let cutoff = self.base_cutoff.load(Acquire);
+        let mut mask = if base_decl_id >= cutoff {
+            self.dirty_shards.swap(0, AcqRel)
+        } else {
+            self.dirty_shards.store(0, Release);
+            u64::MAX
+        };
+        while mask != 0 {
+            let shard_idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let shard = &self.shards[shard_idx];
             if shard.len.load(Acquire) == 0 {
                 continue;
             }
             let mut guard = shard.entries.write().expect("session cache retain");
+            stats.shards_scanned += 1;
             let Entries {
                 map,
                 fifo,
@@ -329,17 +373,20 @@ impl<K: MemoKey> Table<K> {
             if before == 0 {
                 continue;
             }
+            stats.entries_visited += before;
             map.retain(|_, entry| entry.valid_from.0 < base_decl_id);
             let after = map.len();
             let removed = before - after;
             if removed > 0 {
                 fifo.retain(|k| map.contains_key(k));
                 *evictions += removed as u64;
+                stats.entries_evicted += removed;
                 shard.len.store(after, Release);
                 let revision = shard.revision.0.load(Relaxed).saturating_add(1);
                 shard.revision.0.store(revision, Release);
             }
         }
+        stats
     }
     fn stats(&self) -> TableCacheStats {
         let mut s = TableCacheStats::default();
@@ -461,13 +508,25 @@ impl MonotonicSessionCache {
                 .insert((a.id.min(b.id), a.id.max(b.id)), a.id, valid_from)
         }
     }
+    /// Record the verified base declaration boundary so subsequent `retain_below(base_decl_id)`
+    /// calls only lock and scan shards that received entries with `valid_from >= base_decl_id`.
+    pub fn mark_base_cutoff(&self, base_decl_id: u32) {
+        self.whnf.mark_base_cutoff(base_decl_id);
+        self.infer_type.mark_base_cutoff(base_decl_id);
+        self.defeq_true.mark_base_cutoff(base_decl_id);
+    }
     /// Retain cached entries with `valid_from < DeclId(base_decl_id)` across all
     /// three tables, evicting entries with `valid_from >= DeclId(base_decl_id)` and
     /// bumping modified shard revisions to invalidate stale worker TLS memos.
     pub fn retain_below(&self, base_decl_id: u32) {
-        self.whnf.retain_below(base_decl_id);
-        self.infer_type.retain_below(base_decl_id);
-        self.defeq_true.retain_below(base_decl_id);
+        let _ = self.retain_below_with_stats(base_decl_id);
+    }
+    /// Like `retain_below`, returning cleanup scan/eviction counters.
+    pub fn retain_below_with_stats(&self, base_decl_id: u32) -> RetainStats {
+        let mut total = self.whnf.retain_below_with_stats(base_decl_id);
+        total.add_assign(self.infer_type.retain_below_with_stats(base_decl_id));
+        total.add_assign(self.defeq_true.retain_below_with_stats(base_decl_id));
+        total
     }
     /// Evict all cached entries across all three tables and invalidate TLS memos.
     pub fn clear(&self) {

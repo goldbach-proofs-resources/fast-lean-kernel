@@ -10,7 +10,7 @@ use crate::kernel::{
     ParallelEnvCheckpoint, TcState,
 };
 use crate::sched::{
-    CacheStats, DeclDag, MonotonicSessionCache, ParallelDagExecutor, WeightedSchedule,
+    CacheStats, DeclDag, MonotonicSessionCache, ParallelDagExecutor, RetainStats, WeightedSchedule,
 };
 use crate::types::{
     expr_flags, ConstructorInfo, Decl, DeclId, DefinitionSafety, ExprId, ExprTag, InductiveInfo,
@@ -1413,6 +1413,7 @@ fn execute_dag_parallel_into(
     num_threads: usize,
     top_k: usize,
     start_decl: usize,
+    base_compiler_partials: &[(NameId, DeclId)],
     stats: &mut CheckStats,
 ) -> (Result<(), KernelOutcome>, Vec<SlowDeclSample>) {
     let schedule = WeightedSchedule::from_arena(arena, dag);
@@ -1524,7 +1525,12 @@ fn execute_dag_parallel_into(
     let exec_res = exec_res.and_then(|()| {
         if config.policy == CheckPolicy::OleanLibrary {
             safe_checked.fetch_add(
-                check_compiler_partials_from(arena, parallel_env, start_decl)?,
+                check_compiler_partials_from(
+                    arena,
+                    parallel_env,
+                    start_decl,
+                    base_compiler_partials,
+                )?,
                 Ordering::Relaxed,
             );
         }
@@ -1582,6 +1588,7 @@ fn check_arena_dag_parallel(
         num_threads,
         top_k,
         0,
+        &[],
         &mut stats,
     );
 
@@ -1598,8 +1605,10 @@ fn check_arena_dag_parallel(
 /// decoupled `MonotonicSessionCache` alive across `&mut GlobalArena` delta overlays
 /// and rollbacks.
 pub struct IncrementalCheckSession {
+    arena_id: u64,
     policy: CheckPolicy,
     base_decl_len: usize,
+    base_compiler_partials: Vec<(NameId, DeclId)>,
     parallel_env: ParallelEnv,
     base_env_ckpt: ParallelEnvCheckpoint,
     session_cache: Option<MonotonicSessionCache>,
@@ -1651,16 +1660,34 @@ impl IncrementalCheckSession {
             effective_threads,
             0,
             0,
+            &[],
             &mut stats,
         );
 
         match exec_res {
             Ok(()) => {
+                let base_decl_len = arena.decls.len();
+                if let Some(cache) = &session_cache {
+                    cache.mark_base_cutoff(base_decl_len as u32);
+                }
+                let base_compiler_partials = if config.policy == CheckPolicy::OleanLibrary {
+                    arena
+                        .decls
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, decl)| is_compiler_partial(arena, decl))
+                        .map(|(idx, decl)| (decl.name(), DeclId(idx as u32)))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let base_env_ckpt = parallel_env.checkpoint();
                 (
                     Ok(Self {
+                        arena_id: arena.arena_id(),
                         policy: config.policy,
-                        base_decl_len: arena.decls.len(),
+                        base_decl_len,
+                        base_compiler_partials,
                         parallel_env,
                         base_env_ckpt,
                         session_cache,
@@ -1670,6 +1697,11 @@ impl IncrementalCheckSession {
             }
             Err(outcome) => (Err(outcome), stats),
         }
+    }
+
+    #[inline]
+    pub fn arena_id(&self) -> u64 {
+        self.arena_id
     }
 
     #[inline]
@@ -1711,6 +1743,21 @@ impl IncrementalCheckSession {
             ..CheckStats::default()
         };
 
+        if arena.arena_id() != self.arena_id {
+            stats.dag_time = dag_start.elapsed();
+            return (
+                KernelOutcome::Rejected(KernelError::new(
+                    "ARENA_MISMATCH",
+                    format!(
+                        "arena identity {} does not match incremental session arena {}",
+                        arena.arena_id(),
+                        self.arena_id
+                    ),
+                )),
+                stats,
+            );
+        }
+
         if arena.decls.len() < self.base_decl_len {
             stats.dag_time = dag_start.elapsed();
             return (
@@ -1719,6 +1766,23 @@ impl IncrementalCheckSession {
                     format!(
                         "arena decl count {} is below session base {}",
                         arena.decls.len(),
+                        self.base_decl_len
+                    ),
+                )),
+                stats,
+            );
+        }
+
+        if let Some(&bad_idx) = upgraded_base_indices
+            .iter()
+            .find(|&&idx| idx >= self.base_decl_len)
+        {
+            stats.dag_time = dag_start.elapsed();
+            return (
+                KernelOutcome::Rejected(KernelError::new(
+                    "INVALID_BASE_DECL",
+                    format!(
+                        "upgraded base decl index {bad_idx} exceeds session base {}",
                         self.base_decl_len
                     ),
                 )),
@@ -1746,6 +1810,15 @@ impl IncrementalCheckSession {
             return (dup_outcome, stats);
         }
 
+        if !upgraded_base_indices.is_empty() || !extra_theorems.is_empty() {
+            if let Err(err_outcome) =
+                check_reexport_and_upgrade_cycles(arena, upgraded_base_indices, extra_theorems)
+            {
+                stats.dag_time = dag_start.elapsed();
+                return (err_outcome, stats);
+            }
+        }
+
         self.parallel_env.extend_for_delta(arena, self.base_decl_len);
         stats.dag_time = dag_start.elapsed();
 
@@ -1754,15 +1827,23 @@ impl IncrementalCheckSession {
             policy: self.policy,
             cache_shard_limit: 0,
         };
+        // Isolate base-axiom upgrades from the shared base cache so delta checking neither
+        // reads stale pre-upgrade axiom WHNF entries nor pollutes `< base_decl_len` entries.
+        let active_cache = if upgraded_base_indices.is_empty() {
+            self.session_cache.as_ref()
+        } else {
+            None
+        };
         let (mut exec_res, _) = execute_dag_parallel_into(
             arena,
             &dag,
             &mut self.parallel_env,
-            self.session_cache.as_ref(),
+            active_cache,
             config,
             effective_threads,
             0,
             self.base_decl_len,
+            &self.base_compiler_partials,
             &mut stats,
         );
 
@@ -1770,33 +1851,20 @@ impl IncrementalCheckSession {
             let env = KernelEnv::new_parallel(arena, &self.parallel_env, None, self.policy);
             let mut tc = TcState::new(arena);
             let mut extra_checked = 0usize;
+            let cutoff = arena.decls.len() as u32;
+            tc.set_decl_context(cutoff, DeclId(cutoff));
 
             for &base_idx in upgraded_base_indices {
-                let decl_id = DeclId(base_idx as u32);
-                tc.set_decl_context(base_idx as u32, decl_id);
-                let safe_cnt = AtomicUsize::new(0);
-                let unsafe_cnt = AtomicUsize::new(0);
-                let trust_cnt = AtomicUsize::new(0);
-                if let Err(outcome) = check_single_decl_parallel(
-                    &env,
-                    &self.parallel_env,
-                    &mut tc,
-                    decl_id,
-                    base_idx as u32,
-                    self.policy,
-                    &safe_cnt,
-                    &unsafe_cnt,
-                    &trust_cnt,
-                ) {
+                if let Err(outcome) =
+                    check_reexported_theorem(arena, &env, &mut tc, &arena.decls[base_idx])
+                {
                     exec_res = Err(outcome);
                     break;
                 }
-                extra_checked += safe_cnt.load(Ordering::Relaxed);
+                extra_checked += 1;
             }
 
             if exec_res.is_ok() {
-                let cutoff = arena.decls.len() as u32;
-                tc.set_decl_context(cutoff, DeclId(cutoff));
                 for decl in extra_theorems {
                     if let Err(outcome) =
                         check_reexported_theorem(arena, &env, &mut tc, decl)
@@ -1820,13 +1888,203 @@ impl IncrementalCheckSession {
     /// Roll back delta visibility in `ParallelEnv` and evict delta entries from
     /// `MonotonicSessionCache` while retaining verified `< base_decl_len` cache entries.
     pub fn rollback_delta(&mut self, min_upgraded_base_decl: Option<u32>) {
+        let _ = self.rollback_delta_with_stats(min_upgraded_base_decl);
+    }
+
+    /// Like `rollback_delta`, returning session-cache cleanup scan/eviction counters.
+    pub fn rollback_delta_with_stats(
+        &mut self,
+        min_upgraded_base_decl: Option<u32>,
+    ) -> RetainStats {
         self.parallel_env.rollback(&self.base_env_ckpt);
         if let Some(cache) = &self.session_cache {
             let base = self.base_decl_len as u32;
             let retain_cutoff = min_upgraded_base_decl.map_or(base, |idx| idx.min(base));
-            cache.retain_below(retain_cutoff);
+            cache.retain_below_with_stats(retain_cutoff)
+        } else {
+            RetainStats::default()
         }
     }
+}
+
+fn collect_decl_dep_ids(
+    arena: &GlobalArena,
+    exprs: &[ExprId],
+    min_decl_id: usize,
+    out: &mut Vec<usize>,
+) {
+    let mut stack: Vec<ExprId> = exprs.to_vec();
+    let mut seen: FxHashSet<ExprId> = FxHashSet::default();
+    let mut seen_deps: FxHashSet<usize> = FxHashSet::default();
+    while let Some(eid) = stack.pop() {
+        if (eid.0 as usize) >= arena.num_exprs() || !seen.insert(eid) {
+            continue;
+        }
+        let e = arena.get_expr(eid);
+        match e.tag {
+            ExprTag::Const => {
+                if let Some(did) = arena.get_decl_id(NameId(e.a)) {
+                    let idx = did.0 as usize;
+                    if idx >= min_decl_id && seen_deps.insert(idx) {
+                        out.push(idx);
+                    }
+                }
+            }
+            ExprTag::Proj => {
+                if let Some(did) = arena.get_decl_id(NameId(e.a)) {
+                    let idx = did.0 as usize;
+                    if idx >= min_decl_id && seen_deps.insert(idx) {
+                        out.push(idx);
+                    }
+                }
+                stack.push(ExprId(e.c));
+            }
+            ExprTag::MData => stack.push(ExprId(e.a)),
+            ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                stack.extend([ExprId(e.a), ExprId(e.b)]);
+            }
+            ExprTag::LetE => stack.extend([ExprId(e.a), ExprId(e.b), ExprId(e.c)]),
+            ExprTag::BVar | ExprTag::Sort | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => {}
+        }
+    }
+}
+
+fn decl_root_exprs(decl: &Decl, out: &mut Vec<ExprId>) {
+    out.clear();
+    match decl {
+        Decl::Axiom { ty, .. } | Decl::Quot { ty, .. } => out.push(*ty),
+        Decl::Definition { ty, val, .. }
+        | Decl::Theorem { ty, val, .. }
+        | Decl::Opaque { ty, val, .. } => out.extend([*ty, *val]),
+        Decl::Inductive(info) => out.push(info.ty),
+        Decl::Constructor(info) => out.push(info.ty),
+        Decl::Recursor(info) => {
+            out.push(info.ty);
+            out.extend(info.rules.iter().map(|r| r.rhs));
+        }
+    }
+}
+
+/// Verify that temporarily upgraded base axioms and re-exported theorems with distinct proof
+/// bodies introduce neither direct self-references nor transitive dependency cycles across
+/// base/delta declarations.
+fn check_reexport_and_upgrade_cycles(
+    arena: &GlobalArena,
+    upgraded_base_indices: &[usize],
+    extra_theorems: &[Decl],
+) -> Result<(), KernelOutcome> {
+    let mut start_nodes: Vec<(usize, Option<&Decl>)> =
+        Vec::with_capacity(upgraded_base_indices.len() + extra_theorems.len());
+    let mut min_decl_id = usize::MAX;
+
+    for &idx in upgraded_base_indices {
+        min_decl_id = min_decl_id.min(idx);
+        start_nodes.push((idx, None));
+    }
+    for extra in extra_theorems {
+        if let Some(did) = arena.get_decl_id(extra.name()) {
+            let idx = did.0 as usize;
+            min_decl_id = min_decl_id.min(idx);
+            start_nodes.push((idx, Some(extra)));
+        }
+    }
+    if start_nodes.is_empty() {
+        return Ok(());
+    }
+
+    let mut exprs_buf = Vec::new();
+    let mut deps_buf = Vec::new();
+    // 1 = Gray (active DFS path), 2 = Black (proven acyclic).
+    let mut color: FxHashMap<usize, u8> = FxHashMap::default();
+    let mut dfs_stack: Vec<(usize, Vec<usize>, usize)> = Vec::new();
+
+    // First verify each extra re-exported theorem cannot reach its own base `DeclId`
+    // (either directly or through any base/delta declaration).
+    for &(start_idx, override_decl) in &start_nodes {
+        if let Some(extra) = override_decl {
+            color.clear();
+            dfs_stack.clear();
+            decl_root_exprs(extra, &mut exprs_buf);
+            deps_buf.clear();
+            collect_decl_dep_ids(arena, &exprs_buf, min_decl_id, &mut deps_buf);
+            color.insert(start_idx, 1);
+            dfs_stack.push((start_idx, std::mem::take(&mut deps_buf), 0));
+            while let Some((node, deps, next_pos)) = dfs_stack.last_mut() {
+                if *next_pos < deps.len() {
+                    let dep = deps[*next_pos];
+                    *next_pos += 1;
+                    match color.get(&dep).copied().unwrap_or(0) {
+                        1 => {
+                            let name = quot::name_to_string(arena, extra.name());
+                            let mut err = KernelError::new(
+                                "CYCLIC_DECL",
+                                format!("cyclic dependency in re-exported theorem {name}"),
+                            );
+                            prefix_decl_name(&mut err, &name);
+                            return Err(KernelOutcome::Rejected(err));
+                        }
+                        2 => continue,
+                        _ => {
+                            color.insert(dep, 1);
+                            decl_root_exprs(&arena.decls[dep], &mut exprs_buf);
+                            let mut child_deps = Vec::new();
+                            collect_decl_dep_ids(arena, &exprs_buf, min_decl_id, &mut child_deps);
+                            dfs_stack.push((dep, child_deps, 0));
+                        }
+                    }
+                } else {
+                    let finished = *node;
+                    color.insert(finished, 2);
+                    dfs_stack.pop();
+                }
+            }
+        }
+    }
+
+    // Next check full acyclicity of all upgraded base axioms jointly (catches self-reference,
+    // A -> delta_helper -> A, A -> later_base -> A, and mutual upgrade cycles A1 -> A2 -> A1).
+    color.clear();
+    dfs_stack.clear();
+    for &(start_idx, override_decl) in &start_nodes {
+        if override_decl.is_some() || color.get(&start_idx).copied().unwrap_or(0) == 2 {
+            continue;
+        }
+        color.insert(start_idx, 1);
+        decl_root_exprs(&arena.decls[start_idx], &mut exprs_buf);
+        let mut init_deps = Vec::new();
+        collect_decl_dep_ids(arena, &exprs_buf, min_decl_id, &mut init_deps);
+        dfs_stack.push((start_idx, init_deps, 0));
+        while let Some((node, deps, next_pos)) = dfs_stack.last_mut() {
+            if *next_pos < deps.len() {
+                let dep = deps[*next_pos];
+                *next_pos += 1;
+                match color.get(&dep).copied().unwrap_or(0) {
+                    1 => {
+                        let name = quot::name_to_string(arena, arena.decls[start_idx].name());
+                        let mut err = KernelError::new(
+                            "CYCLIC_DECL",
+                            format!("cyclic dependency in upgraded theorem {name}"),
+                        );
+                        prefix_decl_name(&mut err, &name);
+                        return Err(KernelOutcome::Rejected(err));
+                    }
+                    2 => continue,
+                    _ => {
+                        color.insert(dep, 1);
+                        decl_root_exprs(&arena.decls[dep], &mut exprs_buf);
+                        let mut child_deps = Vec::new();
+                        collect_decl_dep_ids(arena, &exprs_buf, min_decl_id, &mut child_deps);
+                        dfs_stack.push((dep, child_deps, 0));
+                    }
+                }
+            } else {
+                let finished = *node;
+                color.insert(finished, 2);
+                dfs_stack.pop();
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_reexported_theorem<'a>(
@@ -1878,6 +2136,7 @@ fn check_compiler_partials_from(
     arena: &GlobalArena,
     parallel_env: &mut ParallelEnv,
     start_decl: usize,
+    base_compiler_partials: &[(NameId, DeclId)],
 ) -> Result<usize, KernelOutcome> {
     let partials: Vec<_> = arena
         .decls
@@ -1912,10 +2171,15 @@ fn check_compiler_partials_from(
     }
 
     // Recursive implementation signatures are available only after logical checking is complete.
-    // Use a separate type checker without the cache shared by logical declarations, and restore
-    // `first_decl_by_name` afterwards so subsequent daemon delta checks never see compiler partials.
+    // Expose both verified base compiler partials and current delta compiler partials during
+    // body verification, then restore `first_decl_by_name` afterwards so logical declarations
+    // never observe `_unsafe_rec` implementations.
     drop(tc);
-    let mut saved_prev = Vec::with_capacity(partials.len());
+    let mut saved_prev = Vec::with_capacity(base_compiler_partials.len() + partials.len());
+    for &(name, did) in base_compiler_partials {
+        let prev = parallel_env.insert_compiler_partial(name, did);
+        saved_prev.push((name, prev));
+    }
     for &(idx, decl) in &partials {
         let prev = parallel_env.insert_compiler_partial(decl.name(), DeclId(idx as u32));
         saved_prev.push((decl.name(), prev));

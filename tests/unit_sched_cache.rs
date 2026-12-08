@@ -368,3 +368,253 @@ fn incremental_session_retains_base_cache_across_delta_rollbacks() {
         "persistent session cache must serve base hits across delta checks, got {final_stats:?}"
     );
 }
+
+#[test]
+fn incremental_session_rejects_different_arena_with_same_length() {
+    use fast_lean_kernel::{
+        arena::intern::ExprInput,
+        kernel::{
+            decl::{CheckConfig, IncrementalCheckSession},
+            CheckPolicy,
+        },
+        types::{Decl, KernelOutcome, LevelId, NameId},
+    };
+
+    let build_single_axiom_arena = |ax_name: &str| {
+        let mut a = GlobalArena::new();
+        let n = a.intern_name_str(NameId::ANONYMOUS, ax_name);
+        let prop = a.intern_expr(ExprInput::Sort(LevelId::ZERO));
+        a.push_decl(Decl::Axiom {
+            name: n,
+            level_params: Box::default(),
+            ty: prop,
+            is_unsafe: false,
+        });
+        a
+    };
+
+    let arena_a = build_single_axiom_arena("AxA");
+    let arena_b = build_single_axiom_arena("AxB");
+    assert_eq!(arena_a.decls.len(), arena_b.decls.len());
+    assert_ne!(arena_a.arena_id(), arena_b.arena_id());
+
+    let cfg = CheckConfig {
+        num_threads: 1,
+        policy: CheckPolicy::OleanLibrary,
+        cache_shard_limit: 16,
+    };
+    let (session_res, _) = IncrementalCheckSession::new(&arena_a, cfg);
+    let mut session = session_res.expect("base arena_a verifies");
+    assert_eq!(session.arena_id(), arena_a.arena_id());
+
+    let (outcome, _) = session.check_delta(&arena_b, 1, &[], &[]);
+    match outcome {
+        KernelOutcome::Rejected(err) => assert_eq!(err.code, "ARENA_MISMATCH"),
+        other => panic!("expected Rejected(ARENA_MISMATCH), got {other:?}"),
+    }
+}
+
+#[test]
+fn incremental_compiler_partials_see_base_partials_only_in_body_phase() {
+    use fast_lean_kernel::{
+        arena::intern::ExprInput,
+        kernel::{
+            decl::{CheckConfig, IncrementalCheckSession},
+            CheckPolicy,
+        },
+        types::{
+            BinderInfo, Decl, DefinitionSafety, KernelOutcome, LevelId, NameId, ReducibilityHints,
+        },
+    };
+
+    let mut arena = GlobalArena::new();
+    let n_p = arena.intern_name_str(NameId::ANONYMOUS, "P");
+    let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+    let n_base_parent = arena.intern_name_str(NameId::ANONYMOUS, "BaseImpl");
+    let n_base_rec = arena.intern_name_str(n_base_parent, "_unsafe_rec");
+
+    let e_prop = arena.intern_expr(ExprInput::Sort(LevelId::ZERO));
+    let e_b0 = arena.intern_expr(ExprInput::BVar(0));
+    let e_p = arena.intern_expr(ExprInput::Const {
+        name: n_p,
+        levels: &[],
+    });
+    let e_p_to_p = arena.intern_expr(ExprInput::ForallE {
+        binder_name: n_x,
+        domain_ty: e_p,
+        body: e_p,
+        binder_info: BinderInfo::Default,
+    });
+    let e_base_rec = arena.intern_expr(ExprInput::Const {
+        name: n_base_rec,
+        levels: &[],
+    });
+    let e_base_rec_app = arena.intern_expr(ExprInput::App {
+        fn_id: e_base_rec,
+        arg_id: e_b0,
+    });
+    let e_base_rec_val = arena.intern_expr(ExprInput::Lam {
+        binder_name: n_x,
+        domain_ty: e_p,
+        body: e_base_rec_app,
+        binder_info: BinderInfo::Default,
+    });
+
+    arena.push_decl(Decl::Axiom {
+        name: n_p,
+        level_params: Box::default(),
+        ty: e_prop,
+        is_unsafe: false,
+    });
+    arena.push_decl(Decl::Definition {
+        name: n_base_rec,
+        level_params: Box::default(),
+        ty: e_p_to_p,
+        val: e_base_rec_val,
+        hints: ReducibilityHints::Opaque,
+        safety: DefinitionSafety::Partial,
+        all: vec![n_base_rec].into(),
+    });
+
+    let base_ckpt = arena.checkpoint();
+    let cfg = CheckConfig {
+        num_threads: 2,
+        policy: CheckPolicy::OleanLibrary,
+        cache_shard_limit: 32,
+    };
+    let (session_res, _) = IncrementalCheckSession::new(&arena, cfg);
+    let mut session = session_res.expect("base with compiler partial verifies");
+
+    // 1. Phase 2 (body): delta compiler partial body referencing base compiler partial MUST pass.
+    let n_delta_parent = arena.intern_name_str(NameId::ANONYMOUS, "DeltaImpl");
+    let n_delta_rec = arena.intern_name_str(n_delta_parent, "_unsafe_rec");
+    arena.push_decl(Decl::Definition {
+        name: n_delta_rec,
+        level_params: Box::default(),
+        ty: e_p_to_p,
+        val: e_base_rec_val,
+        hints: ReducibilityHints::Opaque,
+        safety: DefinitionSafety::Partial,
+        all: vec![n_delta_rec].into(),
+    });
+    let (ok_delta, _) = session.check_delta(&arena, 2, &[], &[]);
+    assert!(
+        matches!(ok_delta, KernelOutcome::Accepted),
+        "delta compiler partial calling base compiler partial should be accepted, got {ok_delta:?}"
+    );
+    session.rollback_delta(None);
+    arena.rollback(base_ckpt);
+
+    // 2. Logical decl referencing base compiler partial MUST still be rejected.
+    let n_bad_thm = arena.intern_name_str(NameId::ANONYMOUS, "BadLogical");
+    arena.push_decl(Decl::Theorem {
+        name: n_bad_thm,
+        level_params: Box::default(),
+        ty: e_p_to_p,
+        val: e_base_rec_val,
+        all: vec![n_bad_thm].into(),
+    });
+    let (rej_logical, _) = session.check_delta(&arena, 2, &[], &[]);
+    assert!(
+        matches!(rej_logical, KernelOutcome::Rejected(_)),
+        "logical decl must not see base compiler partial, got {rej_logical:?}"
+    );
+    session.rollback_delta(None);
+    arena.rollback(base_ckpt);
+
+    // 3. Phase 1 (signature): delta compiler partial whose TYPE references base compiler partial
+    //    MUST still be rejected.
+    let n_pred = arena.intern_name_str(NameId::ANONYMOUS, "Pred");
+    let e_pred_ty = arena.intern_expr(ExprInput::ForallE {
+        binder_name: n_x,
+        domain_ty: e_p_to_p,
+        body: e_prop,
+        binder_info: BinderInfo::Default,
+    });
+    let e_pred = arena.intern_expr(ExprInput::Const {
+        name: n_pred,
+        levels: &[],
+    });
+    let e_bad_sig_ty = arena.intern_expr(ExprInput::App {
+        fn_id: e_pred,
+        arg_id: e_base_rec,
+    });
+    let n_bad_sig_parent = arena.intern_name_str(NameId::ANONYMOUS, "BadSig");
+    let n_bad_sig_rec = arena.intern_name_str(n_bad_sig_parent, "_unsafe_rec");
+    let e_bad_sig_const = arena.intern_expr(ExprInput::Const {
+        name: n_bad_sig_rec,
+        levels: &[],
+    });
+    arena.push_decl(Decl::Axiom {
+        name: n_pred,
+        level_params: Box::default(),
+        ty: e_pred_ty,
+        is_unsafe: false,
+    });
+    arena.push_decl(Decl::Definition {
+        name: n_bad_sig_rec,
+        level_params: Box::default(),
+        ty: e_bad_sig_ty,
+        val: e_bad_sig_const,
+        hints: ReducibilityHints::Opaque,
+        safety: DefinitionSafety::Partial,
+        all: vec![n_bad_sig_rec].into(),
+    });
+    let (rej_sig, _) = session.check_delta(&arena, 2, &[], &[]);
+    assert!(
+        matches!(rej_sig, KernelOutcome::Rejected(_)),
+        "delta compiler partial type signature must not see base compiler partial, got {rej_sig:?}"
+    );
+    session.rollback_delta(None);
+    arena.rollback(base_ckpt);
+}
+
+#[test]
+fn empty_delta_retain_below_skips_warmed_base_shards_across_sizes() {
+    use fast_lean_kernel::sched::RetainStats;
+
+    for base_entries in [128usize, 4096usize] {
+        let mut arena = GlobalArena::new();
+        let raw: Vec<_> = (0..(base_entries + 4))
+            .map(|n| arena.intern_nat_u64(n as u64))
+            .collect();
+        let ids: Vec<_> = raw
+            .iter()
+            .map(|&id| ClosedExprId::try_from_arena(&arena, id).unwrap())
+            .collect();
+
+        let cache = MonotonicSessionCache::new(&arena, 256);
+        let base_decl = 100u32;
+        for i in 0..base_entries {
+            cache.insert_whnf(ids[i], ids[i], DeclId(10));
+            cache.insert_infer_type(ids[i], ids[i], DeclId(10));
+        }
+        cache.mark_base_cutoff(base_decl);
+
+        // Empty delta (zero writes >= base_decl): must scan 0 shards and visit 0 entries!
+        let empty_stats = cache.retain_below_with_stats(base_decl);
+        assert_eq!(
+            empty_stats,
+            RetainStats {
+                shards_scanned: 0,
+                entries_visited: 0,
+                entries_evicted: 0,
+            },
+            "base_entries={base_entries}"
+        );
+
+        // Single delta write touches only 1 shard in 1 table.
+        let delta_key = ids[base_entries];
+        cache.insert_whnf(delta_key, ids[0], DeclId(base_decl));
+        let single_stats = cache.retain_below_with_stats(base_decl);
+        assert_eq!(single_stats.shards_scanned, 1, "base_entries={base_entries}");
+        assert_eq!(single_stats.entries_evicted, 1, "base_entries={base_entries}");
+        assert!(
+            single_stats.entries_visited < base_entries,
+            "single-shard cleanup must not scan full base cache (visited={}, base={base_entries})",
+            single_stats.entries_visited
+        );
+        assert_eq!(cache.get_whnf(delta_key, DeclId(base_decl + 5)), None);
+        assert_eq!(cache.get_whnf(ids[0], DeclId(base_decl + 5)), Some(ids[0]));
+    }
+}

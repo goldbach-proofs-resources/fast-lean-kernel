@@ -2,7 +2,7 @@
 use super::olean::load_olean_into_arena;
 use crate::arena::intern::GlobalArena;
 use crate::types::{Decl, DeclId, ExprId, ExprTag, KernelError, LevelId, NameId};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File};
@@ -1175,6 +1175,7 @@ pub(crate) fn merge_reexports_daemon(
         return Ok(ReexportMergeDelta::default());
     }
     let mut delta = ReexportMergeDelta::default();
+    let mut upgraded_seen = FxHashSet::default();
     let mut boundaries = Vec::with_capacity(end - start + 1);
     let mut write = start;
     for read in start..end {
@@ -1210,11 +1211,7 @@ pub(crate) fn merge_reexports_daemon(
                 }
             }
         } else if subsumes(a, &a.decls[read], &a.decls[first], read) {
-            if !delta
-                .upgraded_base_undo
-                .iter()
-                .any(|(idx, _, _)| *idx == first)
-            {
+            if upgraded_seen.insert(first) {
                 delta
                     .upgraded_base_undo
                     .push((first, a.decls[first].clone(), a.decl_meta[first]));
