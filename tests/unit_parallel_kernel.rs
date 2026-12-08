@@ -5928,3 +5928,241 @@ fn incremental_axiom_upgrade_referencing_nat_rec_matches_full_check() {
         "external cycle through inductive constructor must be rejected with CYCLIC_DECL, got {cyc_out:?}"
     );
 }
+
+#[test]
+fn incremental_upgraded_base_theorem_unfolded_by_delta_and_ordering_parity() {
+    use fast_lean_kernel::kernel::decl::{
+        topo_sort_arena_range_with_upgrades, topo_sort_olean_arena, IncrementalCheckSession,
+    };
+
+    let mut b = Builder::new();
+    let prop = b.sort(LevelId::ZERO);
+    let u = b.name(&["u"]);
+    let lu = b.l_param(u);
+    let sort_u = b.sort(lu);
+
+    let (true_n, intro_n) = b.add_true();
+    let true_c = b.cnst(true_n, &[]);
+    let intro_c = b.cnst(intro_n, &[]);
+
+    // Base Prop-structure `Box : Prop` with single ctor `Box.mk : True -> Box`.
+    let box_n = b.name(&["Box"]);
+    let box_mk_n = b.name(&["Box", "mk"]);
+    let box_rec_n = b.name(&["Box", "rec"]);
+    let box_c = b.cnst(box_n, &[]);
+    let box_mk_c = b.cnst(box_mk_n, &[]);
+    let box_mk_ty = b.pi(&[true_c], box_c);
+    let b0 = b.bvar(0);
+    let b1 = b.bvar(1);
+    let b2 = b.bvar(2);
+    let mot_ty = b.pi(&[box_c], sort_u);
+    let mk_b0 = b.app(box_mk_c, &[b0]);
+    let minor_ret = b.app(b1, &[mk_b0]);
+    let minor_ty = b.pi(&[true_c], minor_ret);
+    let rec_ret = b.app(b2, &[b0]);
+    let rec_ty = b.pi(&[mot_ty, minor_ty, box_c], rec_ret);
+    let rhs_body = b.app(b1, &[b0]);
+    let rhs = b.lam(&[mot_ty, minor_ty, true_c], rhs_body);
+    b.arena.push_inductive_block(
+        vec![InductiveInfo {
+            name: box_n,
+            level_params: Box::new([]),
+            ty: prop,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([box_n]),
+            ctors: Box::new([box_mk_n]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: box_mk_n,
+            level_params: Box::new([]),
+            ty: box_mk_ty,
+            indep_ind: box_n,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 1,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: box_rec_n,
+            level_params: Box::new([u]),
+            ty: rec_ty,
+            all: Box::new([box_n]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: box_mk_n,
+                nfields: 1,
+                rhs,
+            }]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    // Base axiom `h_base : Box` and non-upgraded base wrapper `def wrap_h : Box := h_base`.
+    let h_base_n = b.name(&["h_base"]);
+    let h_base_c = b.cnst(h_base_n, &[]);
+    let h_base_did = b.arena.push_decl(Decl::Axiom {
+        name: h_base_n,
+        level_params: Box::new([]),
+        ty: box_c,
+        is_unsafe: false,
+    });
+    let h_base_idx = h_base_did.0 as usize;
+
+    let wrap_h_n = b.name(&["wrap_h"]);
+    let wrap_h_c = b.cnst(wrap_h_n, &[]);
+    b.arena.push_decl(Decl::Definition {
+        name: wrap_h_n,
+        level_params: Box::new([]),
+        ty: box_c,
+        val: h_base_c,
+        hints: ReducibilityHints::Regular(0),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([wrap_h_n]),
+    });
+
+    let cfg = CheckConfig {
+        num_threads: 2,
+        policy: CheckPolicy::OleanLibrary,
+        cache_shard_limit: 64,
+    };
+    let (sess_res, _) = IncrementalCheckSession::new(&b.arena, cfg);
+    let mut session = sess_res.expect("base with Box + h_base + wrap_h verifies");
+    let base_ckpt = b.arena.checkpoint();
+    let orig_h_base = b.arena.decls[h_base_idx].clone();
+    let orig_h_meta = b.arena.decl_meta[h_base_idx];
+
+    // Delta in REVERSE order:
+    //   base+0: `delta_use` projects `Box` through `wrap_h -> h_base -> Box.mk delta_dep`
+    //   base+1: `delta_dep : True := True.intro`
+    let delta_dep_n = b.name(&["delta_dep"]);
+    let delta_dep_c = b.cnst(delta_dep_n, &[]);
+    let delta_use_n = b.name(&["delta_use"]);
+    let proj_wrap = b.arena.intern_proj(box_n, 0, wrap_h_c);
+    b.arena.push_decl(Decl::Theorem {
+        name: delta_use_n,
+        level_params: Box::new([]),
+        ty: true_c,
+        val: proj_wrap,
+        all: Box::new([delta_use_n]),
+    });
+    b.arena.push_decl(Decl::Theorem {
+        name: delta_dep_n,
+        level_params: Box::new([]),
+        ty: true_c,
+        val: intro_c,
+        all: Box::new([delta_dep_n]),
+    });
+
+    // Upgrade `h_base` in-place to `theorem h_base : Box := Box.mk delta_dep`.
+    let upgraded_val = b.app(box_mk_c, &[delta_dep_c]);
+    b.arena.decls[h_base_idx] = Decl::Theorem {
+        name: h_base_n,
+        level_params: Box::new([]),
+        ty: box_c,
+        val: upgraded_val,
+        all: Box::new([h_base_n]),
+    };
+
+    // Upgrade-aware range topo-sort must reorder `delta_dep` BEFORE `delta_use` despite the
+    // dependency flowing through base `wrap_h -> upgraded h_base -> delta_dep`.
+    topo_sort_arena_range_with_upgrades(&mut b.arena, base_ckpt.decls_len, &[h_base_idx])
+        .expect("topo_sort_arena_range_with_upgrades succeeds");
+    assert_eq!(
+        b.arena.decls[base_ckpt.decls_len].name(),
+        delta_dep_n,
+        "delta_dep must be ordered before delta_use through wrap_h -> h_base"
+    );
+    assert_eq!(
+        b.arena.decls[base_ckpt.decls_len + 1].name(),
+        delta_use_n
+    );
+
+    let (inc_out, _) = session.check_delta(&b.arena, 2, &[], &[h_base_idx]);
+    assert!(
+        matches!(inc_out, KernelOutcome::Accepted),
+        "incremental check_delta must accept delta unfolding upgraded base theorem, got {inc_out:?}"
+    );
+
+    // Roll back and verify an ill-typed upgraded base theorem is rejected BEFORE any dependent
+    // delta declaration executes or unfolds it.
+    session.rollback_delta(None);
+    b.arena.decls[h_base_idx] = orig_h_base;
+    b.arena.decl_meta[h_base_idx] = orig_h_meta;
+    b.arena.rollback(base_ckpt);
+
+    let bad_delta_n = b.name(&["bad_delta_consumer"]);
+    let proj_wrap2 = b.arena.intern_proj(box_n, 0, wrap_h_c);
+    // Consumer references `wrap_h` (hence `h_base`) and also has an intentional type mismatch (`prop`).
+    b.arena.push_decl(Decl::Theorem {
+        name: bad_delta_n,
+        level_params: Box::new([]),
+        ty: prop,
+        val: proj_wrap2,
+        all: Box::new([bad_delta_n]),
+    });
+    // Upgrade `h_base` with a well-scoped but ill-typed proof (`val = prop : Type 0`, expected `Box`).
+    b.arena.decls[h_base_idx] = Decl::Theorem {
+        name: h_base_n,
+        level_params: Box::new([]),
+        ty: box_c,
+        val: prop,
+        all: Box::new([h_base_n]),
+    };
+    let (bad_out, _) = session.check_delta(&b.arena, 2, &[], &[h_base_idx]);
+    assert!(
+        matches!(bad_out, KernelOutcome::Rejected(ref e) if e.code == "TYPE_MISMATCH" && e.detail.contains("h_base")),
+        "ill-typed upgraded base theorem must fail before dependent delta runs, got {bad_out:?}"
+    );
+
+    // Full-arena parity check on the valid upgraded arena (`topo_sort_olean_arena + check_arena_with_config`).
+    session.rollback_delta(None);
+    b.arena.decls[h_base_idx] = Decl::Theorem {
+        name: h_base_n,
+        level_params: Box::new([]),
+        ty: box_c,
+        val: b.app(box_mk_c, &[intro_c]),
+        all: Box::new([h_base_n]),
+    };
+    b.arena.rollback(base_ckpt);
+    let delta_dep_n2 = b.name(&["delta_dep_full"]);
+    let delta_dep_c2 = b.cnst(delta_dep_n2, &[]);
+    let delta_use_n2 = b.name(&["delta_use_full"]);
+    let proj_wrap_full = b.arena.intern_proj(box_n, 0, wrap_h_c);
+    b.arena.push_decl(Decl::Theorem {
+        name: delta_use_n2,
+        level_params: Box::new([]),
+        ty: true_c,
+        val: proj_wrap_full,
+        all: Box::new([delta_use_n2]),
+    });
+    b.arena.push_decl(Decl::Theorem {
+        name: delta_dep_n2,
+        level_params: Box::new([]),
+        ty: true_c,
+        val: intro_c,
+        all: Box::new([delta_dep_n2]),
+    });
+    let full_upgraded_val = b.app(box_mk_c, &[delta_dep_c2]);
+    b.arena.decls[h_base_idx] = Decl::Theorem {
+        name: h_base_n,
+        level_params: Box::new([]),
+        ty: box_c,
+        val: full_upgraded_val,
+        all: Box::new([h_base_n]),
+    };
+    topo_sort_olean_arena(&mut b.arena).expect("full topo sort succeeds");
+    let (full_out, _) = check_arena_with_config(&b.arena, cfg);
+    assert!(
+        matches!(full_out, KernelOutcome::Accepted),
+        "full check must accept upgraded arena, got {full_out:?}"
+    );
+}

@@ -2905,3 +2905,80 @@ fn serve_kproof_resolves_numeric_name_roots_in_base_and_delta() {
         .unwrap_or("")
         .contains("Definitely.Missing"));
 }
+
+#[test]
+fn serve_kproof_resolves_colliding_normal_and_numeric_root_names() {
+    let dir = TempDir::new("daemon-colliding-roots");
+    let lib = dir.path().join("lib");
+
+    // Base .olean defines BOTH:
+    //   - `Coll."1"` (normal Str segment `"1"`): clean theorem `∀ (Q : Prop), Q -> Q` (0 axioms)
+    //   - `Coll.1` (numeric Num segment `1`): Axiom `Coll.1 : Prop`
+    // Both format to `"Coll.1"`. Querying `roots: ["Coll.1"]` with `allowed_axioms: []` must
+    // inspect BOTH declarations and catch the numeric axiom `Coll.1`.
+    let mut ob = OleanBuilder::new();
+    let e_prop = ob.expr_sort_prop();
+    let n_q = ob.name(["Q"]);
+    let n_x = ob.name(["x"]);
+    let eb0 = ob.expr_bvar(0);
+    let eb1 = ob.expr_bvar(1);
+    let e_q_to_q = ob.expr_forall0(n_x, eb0, eb1);
+    let e_poly_id_ty = ob.expr_forall0(n_q, e_prop, e_q_to_q);
+    let e_lam_x = ob.expr_lam0(n_x, eb0, eb0);
+    let e_poly_id_val = ob.expr_lam0(n_q, e_prop, e_lam_x);
+
+    let n_str_1 = ob.name(["Coll", "1"]);
+    let n_parent = ob.name(["Coll"]);
+    let n_num_1 = ob.ctor(2, &[n_parent, (1 << 1) | 1], &[0; 8]);
+
+    let d_str_1 = ob.thm_decl(n_str_1, e_poly_id_ty, e_poly_id_val);
+    let d_num_1 = ob.axiom_decl(n_num_1, e_prop);
+    write_olean_bytes(
+        &lib,
+        "CollRoots.Base",
+        &ob.finish_module(&[(n_str_1, d_str_1), (n_num_1, d_num_1)]),
+    );
+
+    // Clean delta .kproof defining a separate theorem `DeltaClean`.
+    let mut kb = KProofBuilder::new();
+    let n_mod = kb.name_path(&["CollRoots", "Delta"]);
+    let k_clean = kb.name_path(&["DeltaClean"]);
+    let k_q = kb.name_path(&["Q"]);
+    let k_x = kb.name_path(&["x"]);
+    let k_prop = kb.expr_sort(0);
+    let kb0 = kb.expr_bvar(0);
+    let kb1 = kb.expr_bvar(1);
+    let k_q2q = kb.expr_forall(k_x, kb0, kb1, 0);
+    let k_ty = kb.expr_forall(k_q, k_prop, k_q2q, 0);
+    let k_lamx = kb.expr_lam(k_x, kb0, kb0, 0);
+    let k_val = kb.expr_lam(k_q, k_prop, k_lamx, 0);
+    kb.decl_thm(k_clean, &[], k_ty, k_val, &[k_clean]);
+    let kp_path = dir.write_file("clean_delta.kproof", &kb.finish(n_mod, &[k_clean]));
+    let q_kp = json_quote_path(&kp_path);
+
+    let input = format!(
+        "{{\"id\":\"coll\",\"kproof\":{q_kp},\"roots\":[\"Coll.1\"],\"allowed_axioms\":[]}}\n\
+         {{\"cmd\":\"shutdown\"}}\n"
+    );
+    let out = run_bin(
+        &[
+            "--serve-kproof",
+            "--olean",
+            "CollRoots.Base",
+            "--lean-path",
+            lib.to_str().unwrap(),
+        ],
+        Some(input.as_bytes()),
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "stdout=\n{stdout}");
+
+    let r0 = parse_json(lines[0]);
+    assert_eq!(r0.get("ok").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(
+        r0.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["Coll.1"])
+    );
+}

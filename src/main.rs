@@ -4,7 +4,7 @@ use fast_lean_kernel::daemon::{
 };
 use fast_lean_kernel::kernel::decl::{
     check_arena_with_config, check_file_with_config, check_ndjson_bytes_with_config,
-    topo_sort_arena_range, topo_sort_olean_arena, CheckConfig, CheckStats,
+    topo_sort_arena_range_with_upgrades, topo_sort_olean_arena, CheckConfig, CheckStats,
     IncrementalCheckSession,
 };
 use fast_lean_kernel::kernel::CheckPolicy;
@@ -1226,59 +1226,33 @@ impl KProofDaemonBackend {
     fn resolve_daemon_roots(
         &self,
         delta_name_to_decls: &FxHashMap<NameId, Vec<usize>>,
+        delta_special_formatted_names: &FxHashMap<String, Vec<usize>>,
         targets: &[String],
     ) -> (Vec<usize>, Vec<String>) {
         let mut roots = Vec::new();
         let mut missing = Vec::new();
-        let mut unresolved = Vec::new();
 
-        for (idx, target) in targets.iter().enumerate() {
+        for target in targets {
+            let before = roots.len();
             if !target.is_empty() && target != "[anonymous]" {
                 let parts: Vec<&str> = target.split('.').collect();
                 if let Some(nid) = self.arena.lookup_name_path(&parts) {
                     if self.arena.format_name(nid) == *target {
-                        let before = roots.len();
                         self.lookup_decls_by_name(delta_name_to_decls, nid, &mut roots);
-                        if roots.len() > before {
-                            continue;
-                        }
                     }
                 }
             }
-            unresolved.push(idx);
-        }
-
-        if !unresolved.is_empty() {
-            // O(delta) fallback: base declarations with numeric/dotted components are pre-indexed
-            // at startup, so missing/misspelled roots never scan or format the preloaded base.
-            let target_set: HashSet<&str> =
-                unresolved.iter().map(|&i| targets[i].as_str()).collect();
-            let base_decls = self.base_ckpt.decls_len;
-            let mut delta_formatted: FxHashMap<String, Vec<usize>> = FxHashMap::default();
-            for (off, decl) in self.arena.decls[base_decls..].iter().enumerate() {
-                let nid = decl.name();
-                if name_needs_formatted_fallback(&self.arena, nid) {
-                    let formatted = self.arena.format_name(nid);
-                    if target_set.contains(formatted.as_str()) {
-                        delta_formatted
-                            .entry(formatted)
-                            .or_default()
-                            .push(base_decls + off);
-                    }
-                }
+            // Also check O(1) pre-indexed special-formatted names (numeric/dotted/anonymous) in
+            // base and delta so collisions with normal-segment names are never missed and
+            // missing/misspelled roots never scan the preloaded base.
+            if let Some(entries) = self.base_special_formatted_names.get(target.as_str()) {
+                roots.extend_from_slice(entries);
             }
-            for t_idx in unresolved {
-                let target = &targets[t_idx];
-                let before = roots.len();
-                if let Some(entries) = self.base_special_formatted_names.get(target.as_str()) {
-                    roots.extend_from_slice(entries);
-                }
-                if let Some(entries) = delta_formatted.get(target.as_str()) {
-                    roots.extend_from_slice(entries);
-                }
-                if roots.len() == before {
-                    missing.push(target.clone());
-                }
+            if let Some(entries) = delta_special_formatted_names.get(target.as_str()) {
+                roots.extend_from_slice(entries);
+            }
+            if roots.len() == before {
+                missing.push(target.clone());
             }
         }
 
@@ -1295,11 +1269,19 @@ impl KProofDaemonBackend {
     ) -> (Vec<String>, Vec<String>) {
         let base_decls = self.base_ckpt.decls_len;
         let mut delta_name_to_decls: FxHashMap<NameId, Vec<usize>> = FxHashMap::default();
+        let mut delta_special_formatted_names: FxHashMap<String, Vec<usize>> = FxHashMap::default();
         for (off, decl) in self.arena.decls[base_decls..].iter().enumerate() {
+            let nid = decl.name();
             delta_name_to_decls
-                .entry(decl.name())
+                .entry(nid)
                 .or_default()
                 .push(base_decls + off);
+            if name_needs_formatted_fallback(&self.arena, nid) {
+                delta_special_formatted_names
+                    .entry(self.arena.format_name(nid))
+                    .or_default()
+                    .push(base_decls + off);
+            }
         }
 
         let mut extra_theorems_by_name: FxHashMap<NameId, Vec<(ExprId, ExprId)>> =
@@ -1317,11 +1299,19 @@ impl KProofDaemonBackend {
             if explicit.is_empty() {
                 (Vec::new(), Vec::new())
             } else {
-                self.resolve_daemon_roots(&delta_name_to_decls, explicit)
+                self.resolve_daemon_roots(
+                    &delta_name_to_decls,
+                    &delta_special_formatted_names,
+                    explicit,
+                )
             }
         } else if !self.default_check_axioms_of.is_empty() {
             let defaults = self.default_check_axioms_of.clone();
-            self.resolve_daemon_roots(&delta_name_to_decls, &defaults)
+            self.resolve_daemon_roots(
+                &delta_name_to_decls,
+                &delta_special_formatted_names,
+                &defaults,
+            )
         } else {
             let mut r = Vec::new();
             let mut seen_names = HashSet::with_capacity(kproof_root_names.len());
@@ -1539,7 +1529,11 @@ impl DaemonBackend for KProofDaemonBackend {
             .collect();
         self.pending_merge_delta = Some(merge_delta);
 
-        if let Err(err) = topo_sort_arena_range(&mut self.arena, self.base_ckpt.decls_len) {
+        if let Err(err) = topo_sort_arena_range_with_upgrades(
+            &mut self.arena,
+            self.base_ckpt.decls_len,
+            &upgraded_indices,
+        ) {
             let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
             return CheckResponse {
                 outcome: CheckOutcome::Rejected,

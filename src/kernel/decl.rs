@@ -887,6 +887,17 @@ pub fn topo_sort_arena_range(
     arena: &mut GlobalArena,
     base_decl_len: usize,
 ) -> Result<(), KernelError> {
+    topo_sort_arena_range_with_upgrades(arena, base_decl_len, &[])
+}
+
+/// Topologically reorder delta declarations in `base_decl_len..arena.decls.len()`,
+/// additionally respecting transitive delta dependencies flowing through temporarily
+/// upgraded base axioms in `upgraded_base_indices` (and any base declarations referencing them).
+pub fn topo_sort_arena_range_with_upgrades(
+    arena: &mut GlobalArena,
+    base_decl_len: usize,
+    upgraded_base_indices: &[usize],
+) -> Result<(), KernelError> {
     if base_decl_len == 0 {
         return topo_sort_olean_arena(arena);
     }
@@ -955,6 +966,15 @@ pub fn topo_sort_arena_range(
     if num_units <= 1 {
         return Ok(());
     }
+    let min_upgraded_unit = upgraded_base_indices
+        .iter()
+        .copied()
+        .filter(|&idx| idx < base_decl_len)
+        .map(|idx| decl_unit_span(arena, idx).0)
+        .min()
+        .unwrap_or(usize::MAX);
+    let mut base_to_delta_memo: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+    let mut base_visiting: FxHashSet<usize> = FxHashSet::default();
     let wk = WellKnownNames::from_arena(arena);
 
     let mut succs: Vec<Vec<usize>> = vec![Vec::new(); num_units];
@@ -1061,15 +1081,58 @@ pub fn topo_sort_arena_range(
                         if dep != u_idx {
                             deps.insert(dep);
                         }
+                    } else if min_upgraded_unit < base_decl_len {
+                        if let Some(did) = arena.get_decl_id(cname) {
+                            if (did.0 as usize) < base_decl_len {
+                                let (b_unit, _, _) = decl_unit_span(arena, did.0 as usize);
+                                if b_unit >= min_upgraded_unit {
+                                    for req_d in collect_delta_deps_through_base(
+                                        arena,
+                                        base_decl_len,
+                                        min_upgraded_unit,
+                                        &unit_of_name,
+                                        b_unit,
+                                        &mut base_to_delta_memo,
+                                        &mut base_visiting,
+                                    ) {
+                                        if req_d != u_idx {
+                                            deps.insert(req_d);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     if Some(cname) == wk.nat_beq || Some(cname) == wk.nat_ble {
                         saw_nat_cmp = true;
                     }
                 }
                 ExprTag::Proj => {
-                    if let Some(&dep) = unit_of_name.get(&NameId(e.a)) {
+                    let sname = NameId(e.a);
+                    if let Some(&dep) = unit_of_name.get(&sname) {
                         if dep != u_idx {
                             deps.insert(dep);
+                        }
+                    } else if min_upgraded_unit < base_decl_len {
+                        if let Some(did) = arena.get_decl_id(sname) {
+                            if (did.0 as usize) < base_decl_len {
+                                let (b_unit, _, _) = decl_unit_span(arena, did.0 as usize);
+                                if b_unit >= min_upgraded_unit {
+                                    for req_d in collect_delta_deps_through_base(
+                                        arena,
+                                        base_decl_len,
+                                        min_upgraded_unit,
+                                        &unit_of_name,
+                                        b_unit,
+                                        &mut base_to_delta_memo,
+                                        &mut base_visiting,
+                                    ) {
+                                        if req_d != u_idx {
+                                            deps.insert(req_d);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     stack.push(ExprId(e.c));
@@ -1813,25 +1876,35 @@ impl IncrementalCheckSession {
         }
 
         if !upgraded_base_indices.is_empty() || !extra_theorems.is_empty() {
-            // Pre-validate headers of temporarily upgraded base theorems before delta DAG
-            // execution so no delta declaration can unfold an upgraded theorem with loose
-            // BVars, out-of-bounds ExprIds, or undeclared universe parameters.
+            // Pre-validate headers of temporarily upgraded base theorems before delta execution
+            // so no upgraded slot can hold a non-Theorem or ill-scoped expression.
             for &base_idx in upgraded_base_indices {
-                if let Decl::Theorem {
-                    name,
-                    level_params,
-                    ty,
-                    val,
-                    ..
-                } = &arena.decls[base_idx]
-                {
-                    if let Err(err_outcome) = map_kernel_outcome(
-                        arena,
-                        *name,
-                        check_header_without_dup(arena, *name, level_params, &[*ty, *val]),
-                    ) {
+                match &arena.decls[base_idx] {
+                    Decl::Theorem {
+                        name,
+                        level_params,
+                        ty,
+                        val,
+                        ..
+                    } => {
+                        if let Err(err_outcome) = map_kernel_outcome(
+                            arena,
+                            *name,
+                            check_header_without_dup(arena, *name, level_params, &[*ty, *val]),
+                        ) {
+                            stats.dag_time = dag_start.elapsed();
+                            return (err_outcome, stats);
+                        }
+                    }
+                    other => {
+                        let name = quot::name_to_string(arena, other.name());
+                        let mut err = KernelError::new(
+                            "INVALID_UPGRADED_BASE",
+                            format!("upgraded base declaration {name} must be a Theorem"),
+                        );
+                        prefix_decl_name(&mut err, &name);
                         stats.dag_time = dag_start.elapsed();
-                        return (err_outcome, stats);
+                        return (KernelOutcome::Rejected(err), stats);
                     }
                 }
             }
@@ -1851,53 +1924,50 @@ impl IncrementalCheckSession {
             policy: self.policy,
             cache_shard_limit: 0,
         };
-        // Isolate base-axiom upgrades from the shared base cache so delta checking neither
-        // reads stale pre-upgrade axiom WHNF entries nor pollutes `< base_decl_len` entries.
-        let active_cache = if upgraded_base_indices.is_empty() {
-            self.session_cache.as_ref()
+        let mut exec_res = if upgraded_base_indices.is_empty() {
+            let (res, _) = execute_dag_parallel_into(
+                arena,
+                &dag,
+                &mut self.parallel_env,
+                self.session_cache.as_ref(),
+                config,
+                effective_threads,
+                0,
+                self.base_decl_len,
+                &self.base_compiler_partials,
+                &mut stats,
+            );
+            res
         } else {
-            None
+            // When base axioms are temporarily upgraded to theorems, isolate execution from the
+            // shared base cache and interleave upgraded theorems with delta units in exact
+            // topological order so every upgraded theorem is type-checked AFTER its delta
+            // prerequisites and BEFORE any delta declaration can delta-unfold it.
+            execute_dag_with_upgrades(
+                arena,
+                &dag,
+                &mut self.parallel_env,
+                config,
+                self.base_decl_len,
+                &self.base_compiler_partials,
+                upgraded_base_indices,
+                &mut stats,
+            )
         };
-        let (mut exec_res, _) = execute_dag_parallel_into(
-            arena,
-            &dag,
-            &mut self.parallel_env,
-            active_cache,
-            config,
-            effective_threads,
-            0,
-            self.base_decl_len,
-            &self.base_compiler_partials,
-            &mut stats,
-        );
 
-        if exec_res.is_ok() && (!upgraded_base_indices.is_empty() || !extra_theorems.is_empty()) {
+        if exec_res.is_ok() && !extra_theorems.is_empty() {
             let env = KernelEnv::new_parallel(arena, &self.parallel_env, None, self.policy);
             let mut tc = TcState::new(arena);
             let mut extra_checked = 0usize;
             let cutoff = arena.decls.len() as u32;
             tc.set_decl_context(cutoff, DeclId(cutoff));
 
-            for &base_idx in upgraded_base_indices {
-                if let Err(outcome) =
-                    check_reexported_theorem(arena, &env, &mut tc, &arena.decls[base_idx])
-                {
+            for decl in extra_theorems {
+                if let Err(outcome) = check_reexported_theorem(arena, &env, &mut tc, decl) {
                     exec_res = Err(outcome);
                     break;
                 }
                 extra_checked += 1;
-            }
-
-            if exec_res.is_ok() {
-                for decl in extra_theorems {
-                    if let Err(outcome) =
-                        check_reexported_theorem(arena, &env, &mut tc, decl)
-                    {
-                        exec_res = Err(outcome);
-                        break;
-                    }
-                    extra_checked += 1;
-                }
             }
             stats.safe_checked += extra_checked;
         }
@@ -2000,6 +2070,28 @@ fn collect_decl_unit_deps(
         }
     }
 
+    let add_name_dep = |cname: NameId, seen_units: &mut FxHashSet<usize>, out: &mut Vec<usize>| {
+        if let Some(did) = arena.get_decl_id(cname) {
+            let (dep_unit, _, _) = decl_unit_span(arena, did.0 as usize);
+            if dep_unit >= min_unit_start
+                && !(is_inductive_block && dep_unit == unit_start)
+                && seen_units.insert(dep_unit)
+            {
+                out.push(dep_unit);
+            }
+        }
+    };
+
+    let wk = WellKnownNames::from_arena(arena);
+    if matches!(decl, Decl::Quot { .. }) {
+        if let Some(eq_name) = wk.eq {
+            add_name_dep(eq_name, seen_units, out);
+        }
+    }
+
+    let mut saw_lit_nat = false;
+    let mut saw_lit_str = false;
+    let mut saw_nat_cmp = false;
     let mut seen_exprs: FxHashSet<ExprId> = FxHashSet::default();
     while let Some(eid) = stack.pop() {
         if (eid.0 as usize) >= arena.num_exprs() || !seen_exprs.insert(eid) {
@@ -2008,26 +2100,14 @@ fn collect_decl_unit_deps(
         let e = arena.get_expr(eid);
         match e.tag {
             ExprTag::Const => {
-                if let Some(did) = arena.get_decl_id(NameId(e.a)) {
-                    let (dep_unit, _, _) = decl_unit_span(arena, did.0 as usize);
-                    if dep_unit >= min_unit_start
-                        && !(is_inductive_block && dep_unit == unit_start)
-                        && seen_units.insert(dep_unit)
-                    {
-                        out.push(dep_unit);
-                    }
+                let cname = NameId(e.a);
+                add_name_dep(cname, seen_units, out);
+                if Some(cname) == wk.nat_beq || Some(cname) == wk.nat_ble {
+                    saw_nat_cmp = true;
                 }
             }
             ExprTag::Proj => {
-                if let Some(did) = arena.get_decl_id(NameId(e.a)) {
-                    let (dep_unit, _, _) = decl_unit_span(arena, did.0 as usize);
-                    if dep_unit >= min_unit_start
-                        && !(is_inductive_block && dep_unit == unit_start)
-                        && seen_units.insert(dep_unit)
-                    {
-                        out.push(dep_unit);
-                    }
-                }
+                add_name_dep(NameId(e.a), seen_units, out);
                 stack.push(ExprId(e.c));
             }
             ExprTag::MData => stack.push(ExprId(e.a)),
@@ -2035,9 +2115,397 @@ fn collect_decl_unit_deps(
                 stack.extend([ExprId(e.a), ExprId(e.b)]);
             }
             ExprTag::LetE => stack.extend([ExprId(e.a), ExprId(e.b), ExprId(e.c)]),
-            ExprTag::BVar | ExprTag::Sort | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => {}
+            ExprTag::LitNat => saw_lit_nat = true,
+            ExprTag::LitStr => saw_lit_str = true,
+            ExprTag::BVar | ExprTag::Sort | ExprTag::FVar => {}
         }
     }
+
+    if saw_lit_nat {
+        if let Some(n) = wk.nat {
+            add_name_dep(n, seen_units, out);
+        }
+    }
+    if saw_lit_str {
+        for opt in [
+            wk.string,
+            wk.string_of_list,
+            wk.string_mk,
+            wk.list,
+            wk.char_,
+            wk.char_of_nat,
+            wk.nat,
+        ] {
+            if let Some(n) = opt {
+                add_name_dep(n, seen_units, out);
+            }
+        }
+    }
+    if saw_nat_cmp {
+        if let Some(n) = wk.bool_ {
+            add_name_dep(n, seen_units, out);
+        }
+    }
+}
+
+fn unit_is_unsafe_block(arena: &GlobalArena, u_start: usize, u_end: usize, is_ind_block: bool) -> bool {
+    if !is_ind_block {
+        return false;
+    }
+    (u_start..u_end).any(|d| match &arena.decls[d] {
+        Decl::Inductive(i) => i.is_unsafe,
+        Decl::Constructor(c) => c.is_unsafe,
+        Decl::Recursor(r) => r.is_unsafe,
+        _ => false,
+    })
+}
+
+fn collect_unit_direct_deps(
+    arena: &GlobalArena,
+    unit_start: usize,
+    min_unit_start: usize,
+) -> Vec<usize> {
+    let (u_start, u_end, is_ind_block) = decl_unit_span(arena, unit_start);
+    if unit_is_unsafe_block(arena, u_start, u_end, is_ind_block) {
+        return Vec::new();
+    }
+    let mut seen_units = FxHashSet::default();
+    let mut deps = Vec::new();
+    for idx in u_start..u_end {
+        collect_decl_unit_deps(
+            arena,
+            &arena.decls[idx],
+            u_start,
+            is_ind_block,
+            min_unit_start,
+            &mut seen_units,
+            &mut deps,
+        );
+    }
+    deps
+}
+
+fn collect_delta_deps_through_base(
+    arena: &GlobalArena,
+    base_decl_len: usize,
+    min_upgraded_unit: usize,
+    unit_of_name: &FxHashMap<NameId, usize>,
+    base_unit: usize,
+    memo: &mut FxHashMap<usize, Vec<usize>>,
+    visiting: &mut FxHashSet<usize>,
+) -> Vec<usize> {
+    if let Some(cached) = memo.get(&base_unit) {
+        return cached.clone();
+    }
+    if base_unit < min_upgraded_unit || !visiting.insert(base_unit) {
+        return Vec::new();
+    }
+    let mut acc: FxHashSet<usize> = FxHashSet::default();
+    for dep_unit in collect_unit_direct_deps(arena, base_unit, min_upgraded_unit) {
+        if dep_unit >= base_decl_len {
+            let name = arena.decls[dep_unit].name();
+            if let Some(&delta_u) = unit_of_name.get(&name) {
+                acc.insert(delta_u);
+            }
+        } else if dep_unit >= min_upgraded_unit {
+            for req in collect_delta_deps_through_base(
+                arena,
+                base_decl_len,
+                min_upgraded_unit,
+                unit_of_name,
+                dep_unit,
+                memo,
+                visiting,
+            ) {
+                acc.insert(req);
+            }
+        }
+    }
+    visiting.remove(&base_unit);
+    let mut out: Vec<usize> = acc.into_iter().collect();
+    out.sort_unstable();
+    memo.insert(base_unit, out.clone());
+    out
+}
+
+fn collect_schedule_targets_from_base(
+    arena: &GlobalArena,
+    dag: &DeclDag,
+    base_decl_len: usize,
+    min_upgraded_unit: usize,
+    upgrade_node_of_unit: &FxHashMap<usize, usize>,
+    base_unit: usize,
+    expand_self_if_upgrade: bool,
+    memo: &mut FxHashMap<usize, Vec<usize>>,
+    visiting: &mut FxHashSet<usize>,
+) -> Vec<usize> {
+    if !expand_self_if_upgrade {
+        if let Some(&up_node) = upgrade_node_of_unit.get(&base_unit) {
+            return vec![up_node];
+        }
+        if let Some(cached) = memo.get(&base_unit) {
+            return cached.clone();
+        }
+    }
+    if base_unit < min_upgraded_unit || !visiting.insert(base_unit) {
+        return Vec::new();
+    }
+    let mut acc: FxHashSet<usize> = FxHashSet::default();
+    for dep_unit in collect_unit_direct_deps(arena, base_unit, min_upgraded_unit) {
+        if dep_unit >= base_decl_len {
+            if let Ok(delta_node) = dag
+                .nodes()
+                .binary_search_by_key(&(dep_unit as u32), |n| n.declarations.start)
+            {
+                acc.insert(delta_node);
+            }
+        } else if let Some(&up_node) = upgrade_node_of_unit.get(&dep_unit) {
+            acc.insert(up_node);
+        } else if dep_unit >= min_upgraded_unit {
+            for target in collect_schedule_targets_from_base(
+                arena,
+                dag,
+                base_decl_len,
+                min_upgraded_unit,
+                upgrade_node_of_unit,
+                dep_unit,
+                false,
+                memo,
+                visiting,
+            ) {
+                acc.insert(target);
+            }
+        }
+    }
+    visiting.remove(&base_unit);
+    let mut out: Vec<usize> = acc.into_iter().collect();
+    out.sort_unstable();
+    if !expand_self_if_upgrade {
+        memo.insert(base_unit, out.clone());
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_dag_with_upgrades(
+    arena: &GlobalArena,
+    dag: &DeclDag,
+    parallel_env: &mut ParallelEnv,
+    config: CheckConfig,
+    base_decl_len: usize,
+    base_compiler_partials: &[(NameId, DeclId)],
+    upgraded_base_indices: &[usize],
+    stats: &mut CheckStats,
+) -> Result<(), KernelOutcome> {
+    let check_start = Instant::now();
+    let num_delta = dag.nodes().len();
+    let mut unique_upgrades: Vec<usize> = Vec::with_capacity(upgraded_base_indices.len());
+    let mut upgrade_node_of_unit: FxHashMap<usize, usize> = FxHashMap::default();
+    for &idx in upgraded_base_indices {
+        let (unit_start, _, _) = decl_unit_span(arena, idx);
+        if let std::collections::hash_map::Entry::Vacant(e) =
+            upgrade_node_of_unit.entry(unit_start)
+        {
+            let node_id = num_delta + unique_upgrades.len();
+            e.insert(node_id);
+            unique_upgrades.push(idx);
+        }
+    }
+    let total_nodes = num_delta + unique_upgrades.len();
+    let min_upgraded_unit = upgrade_node_of_unit
+        .keys()
+        .copied()
+        .min()
+        .unwrap_or(usize::MAX);
+
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); total_nodes];
+    let mut in_deg: Vec<usize> = vec![0; total_nodes];
+    let mut memo: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+    let mut visiting: FxHashSet<usize> = FxHashSet::default();
+
+    for (j, node) in dag.nodes().iter().enumerate() {
+        let mut preds: FxHashSet<usize> = node.predecessors.iter().copied().collect();
+        let unit_start = node.declarations.start as usize;
+        for dep_unit in collect_unit_direct_deps(arena, unit_start, min_upgraded_unit) {
+            if dep_unit < base_decl_len && dep_unit >= min_upgraded_unit {
+                for target in collect_schedule_targets_from_base(
+                    arena,
+                    dag,
+                    base_decl_len,
+                    min_upgraded_unit,
+                    &upgrade_node_of_unit,
+                    dep_unit,
+                    false,
+                    &mut memo,
+                    &mut visiting,
+                ) {
+                    if target != j {
+                        preds.insert(target);
+                    }
+                }
+            }
+        }
+        in_deg[j] = preds.len();
+        for pred in preds {
+            succs[pred].push(j);
+        }
+    }
+
+    for (u_off, &base_idx) in unique_upgrades.iter().enumerate() {
+        let node_id = num_delta + u_off;
+        let (unit_start, _, _) = decl_unit_span(arena, base_idx);
+        let preds = collect_schedule_targets_from_base(
+            arena,
+            dag,
+            base_decl_len,
+            min_upgraded_unit,
+            &upgrade_node_of_unit,
+            unit_start,
+            true,
+            &mut memo,
+            &mut visiting,
+        );
+        let mut count = 0usize;
+        for pred in preds {
+            if pred != node_id {
+                succs[pred].push(node_id);
+                count += 1;
+            }
+        }
+        in_deg[node_id] = count;
+    }
+
+    // Priority 0: ready upgraded base theorems (verified before any dependent delta unit).
+    // Priority 1: ready delta units in ascending declaration order.
+    let mut ready: BinaryHeap<Reverse<(u8, usize)>> = BinaryHeap::new();
+    for (nid, &deg) in in_deg.iter().enumerate() {
+        if deg == 0 {
+            let prio = if nid >= num_delta { 0 } else { 1 };
+            ready.push(Reverse((prio, nid)));
+        }
+    }
+    let mut order = Vec::with_capacity(total_nodes);
+    let mut emitted = vec![false; total_nodes];
+    while let Some(Reverse((_, nid))) = ready.pop() {
+        emitted[nid] = true;
+        order.push(nid);
+        for &next in &succs[nid] {
+            in_deg[next] -= 1;
+            if in_deg[next] == 0 {
+                let prio = if next >= num_delta { 0 } else { 1 };
+                ready.push(Reverse((prio, next)));
+            }
+        }
+    }
+    for (nid, &was_emitted) in emitted.iter().enumerate() {
+        if !was_emitted {
+            order.push(nid);
+        }
+    }
+
+    let safe_checked = AtomicUsize::new(0);
+    let inductive_blocks = AtomicUsize::new(0);
+    let unsafe_skipped = AtomicUsize::new(0);
+    let trust_axioms = AtomicUsize::new(0);
+    let mut ind_scratch = InductiveScratch::default();
+
+    let mut exec_res: Result<(), KernelOutcome> = {
+        let env = KernelEnv::new_parallel(arena, parallel_env, None, config.policy);
+        let mut tc = TcState::new(arena);
+        let full_cutoff = arena.decls.len() as u32;
+        let mut res = Ok(());
+        for nid in order {
+            if nid >= num_delta {
+                let base_idx = unique_upgrades[nid - num_delta];
+                tc.set_decl_context(full_cutoff, DeclId(full_cutoff));
+                if let Err(outcome) =
+                    check_reexported_theorem(arena, &env, &mut tc, &arena.decls[base_idx])
+                {
+                    res = Err(outcome);
+                    break;
+                }
+                safe_checked.fetch_add(1, Ordering::Relaxed);
+            } else {
+                let node = &dag.nodes()[nid];
+                let cutoff = node.declarations.start;
+                let decl_id = DeclId(cutoff);
+                tc.set_decl_context(cutoff, decl_id);
+                if config.policy == CheckPolicy::OleanLibrary
+                    && is_compiler_partial(arena, arena.get_decl(decl_id))
+                {
+                    continue;
+                }
+                let step = if matches!(arena.decls[cutoff as usize], Decl::Inductive(_)) {
+                    if let Ok(span_idx) = arena
+                        .inductive_blocks
+                        .binary_search_by_key(&cutoff, |s| s.types_start)
+                    {
+                        let span = arena.inductive_blocks[span_idx];
+                        check_inductive_span_parallel(
+                            &env,
+                            parallel_env,
+                            &mut tc,
+                            &mut ind_scratch,
+                            span,
+                            config.policy,
+                            &safe_checked,
+                            &inductive_blocks,
+                            &unsafe_skipped,
+                        )
+                    } else {
+                        check_single_decl_parallel(
+                            &env,
+                            parallel_env,
+                            &mut tc,
+                            decl_id,
+                            cutoff,
+                            config.policy,
+                            &safe_checked,
+                            &unsafe_skipped,
+                            &trust_axioms,
+                        )
+                    }
+                } else {
+                    check_single_decl_parallel(
+                        &env,
+                        parallel_env,
+                        &mut tc,
+                        decl_id,
+                        cutoff,
+                        config.policy,
+                        &safe_checked,
+                        &unsafe_skipped,
+                        &trust_axioms,
+                    )
+                };
+                if let Err(outcome) = step {
+                    res = Err(outcome);
+                    break;
+                }
+            }
+        }
+        res
+    };
+
+    if exec_res.is_ok() && config.policy == CheckPolicy::OleanLibrary {
+        match check_compiler_partials_from(arena, parallel_env, base_decl_len, base_compiler_partials)
+        {
+            Ok(n) => {
+                safe_checked.fetch_add(n, Ordering::Relaxed);
+            }
+            Err(outcome) => {
+                exec_res = Err(outcome);
+            }
+        }
+    }
+
+    stats.check_time = check_start.elapsed();
+    stats.safe_checked = safe_checked.load(Ordering::Relaxed);
+    stats.inductive_blocks = inductive_blocks.load(Ordering::Relaxed);
+    stats.unsafe_skipped = unsafe_skipped.load(Ordering::Relaxed);
+    stats.trust_axioms = trust_axioms.load(Ordering::Relaxed);
+    stats.cache_stats = CacheStats::default();
+    exec_res
 }
 
 /// Verify that temporarily upgraded base axioms and re-exported theorems with distinct proof
@@ -2080,6 +2548,9 @@ fn check_reexport_and_upgrade_cycles(
 
     let collect_merged_unit_deps = |unit_start: usize| -> Vec<usize> {
         let (u_start, u_end, is_ind_block) = decl_unit_span(arena, unit_start);
+        if unit_is_unsafe_block(arena, u_start, u_end, is_ind_block) {
+            return Vec::new();
+        }
         let mut seen_units = FxHashSet::default();
         let mut deps = Vec::new();
         for idx in u_start..u_end {
@@ -2164,7 +2635,13 @@ fn check_reexported_theorem<'a>(
         ..
     } = decl
     else {
-        return Ok(());
+        let name = quot::name_to_string(arena, decl.name());
+        let mut err = KernelError::new(
+            "INVALID_EXTRA_THEOREM",
+            format!("re-exported declaration {name} must be a Theorem"),
+        );
+        prefix_decl_name(&mut err, &name);
+        return Err(KernelOutcome::Rejected(err));
     };
     map_kernel_outcome(
         arena,
