@@ -9,7 +9,8 @@ use crate::arena::intern::NativeNatBinOp;
 use crate::arena::scratch::{GenMap, TypedBumpArena};
 use crate::kernel::expr_pool::ExprPool;
 use crate::kernel::nat_fast::{
-    gcd_big_ref, gcd_u64, mul_big_ref, mul_big_small_ref, pow_big_u32_ref, rem_big_ref, NatVal,
+    big_rem_u64, big_shr_to_u128, big_shr_to_u64, big_to_u128, gcd_big_ref, gcd_u64, mul_big_ref,
+    mul_big_small_ref, pow_big_u32_ref, rem_big_ref, shift_left_big_u32_checked, NatVal,
 };
 use crate::kernel::{defeq, infer, ExprStore, KernelEnv, TcState};
 use crate::sched::ClosedExprId;
@@ -121,7 +122,7 @@ fn eval_and_readback_with_rollback<'a>(
     eval_and_readback_with_rollback_impl(env, tc, mode, e, false)
 }
 
-#[inline]
+#[inline(never)]
 fn eval_and_readback_with_rollback_impl<'a>(
     env: &KernelEnv<'a>,
     tc: &mut TcState<'a>,
@@ -132,10 +133,27 @@ fn eval_and_readback_with_rollback_impl<'a>(
     let nbe_mark = tc.nbe.mark();
     let level_mark = tc.scratch.level_buf.len();
     let big_nat_mark = tc.scratch.big_nats.len();
-    let res = match eval_to_val(env, tc, mode, e, force_root_proj) {
-        Ok(val_id) => readback_val(env, tc, val_id),
+    let val_mark = tc.scratch.val_buf.len();
+    let previous = tc.nbe.begin_reuse_scope();
+    let previous_big = std::mem::take(&mut tc.scratch.big_nat_free);
+    let mut ws = tc.scratch.take_whnf_eval_scratch();
+    let res = match eval_to_val_inner(env, tc, mode, e, force_root_proj, &mut ws) {
+        Ok(val_id) => {
+            if ws.closed_memo.len() >= 16
+                && ws.closed_memo.len().saturating_mul(16) >= ws.closed_memo.capacity()
+                && !is_trivial_readback_atom(tc.nbe.get_val(val_id))
+            {
+                readback_val_with_closed_harvest(tc, val_id, &ws.closed_memo)
+            } else {
+                readback_val_no_env(tc, val_id)
+            }
+        }
         Err(err) => Err(err),
     };
+    tc.scratch.return_whnf_eval_scratch(ws);
+    tc.nbe.end_reuse_scope(previous);
+    tc.scratch.big_nat_free = previous_big;
+    tc.scratch.val_buf.truncate(val_mark);
     tc.nbe.rollback(nbe_mark);
     tc.scratch.level_buf.truncate(level_mark);
     tc.scratch.big_nats.truncate(big_nat_mark);
@@ -270,7 +288,7 @@ fn try_fast_beta_whnf_inner<'a>(
         if hot.tag == ExprTag::App {
             tc.scratch.expr_buf.truncate(expr_mark);
             let Ok(head) = unwrap_app_spine_into(&tc.pool, clean, &mut tc.scratch.expr_buf) else {
-                return if did_step { Some(*cur) } else { None };
+                return None;
             };
             let args_len = tc.scratch.expr_buf.len() - expr_mark;
             let hhot = tc.pool.get_expr(head)?;
@@ -1280,6 +1298,7 @@ fn is_already_lit_nat(tc: &TcState<'_>, val: ValId) -> bool {
     }
 }
 
+#[cfg(test)]
 fn eval_to_val<'a>(
     env: &KernelEnv<'a>,
     tc: &mut TcState<'a>,
@@ -3649,70 +3668,6 @@ fn try_k_like_compare_types<'a>(
     Ok(true)
 }
 
-#[inline(always)]
-fn big_to_u128_ref(b: &BigUint) -> Option<u128> {
-    let mut it = b.iter_u64_digits();
-    match it.len() {
-        2 => {
-            let lo = it.next().unwrap();
-            let hi = it.next().unwrap();
-            Some((lo as u128) | ((hi as u128) << 64))
-        }
-        0 => Some(0),
-        1 => Some(it.next().unwrap() as u128),
-        _ => None,
-    }
-}
-
-#[inline(always)]
-fn big_shr_to_u64_ref(a: &BigUint, s: u64) -> u64 {
-    let word = (s / 64) as usize;
-    let bit = (s % 64) as u32;
-    let mut it = a.iter_u64_digits();
-    let lo = it.nth(word).unwrap_or(0);
-    if bit == 0 {
-        lo
-    } else {
-        let hi = it.next().unwrap_or(0);
-        (lo >> bit) | (hi << (64 - bit))
-    }
-}
-
-#[inline(always)]
-fn big_shr_to_u128_ref(a: &BigUint, s: u64) -> u128 {
-    let word = (s / 64) as usize;
-    let bit = (s % 64) as u32;
-    let mut it = a.iter_u64_digits();
-    let d0 = it.nth(word).unwrap_or(0);
-    let d1 = it.next().unwrap_or(0);
-    if bit == 0 {
-        (d0 as u128) | ((d1 as u128) << 64)
-    } else {
-        let d2 = it.next().unwrap_or(0);
-        let lo = (d0 >> bit) | (d1 << (64 - bit));
-        let hi = (d1 >> bit) | (d2 << (64 - bit));
-        (lo as u128) | ((hi as u128) << 64)
-    }
-}
-
-#[inline]
-fn big_rem_u64_ref(a: &BigUint, b: u64) -> u64 {
-    debug_assert!(b != 0);
-    if b == 1 {
-        return 0;
-    }
-    if b.is_power_of_two() {
-        return a.iter_u64_digits().next().unwrap_or(0) & (b - 1);
-    }
-    if let Some(a128) = big_to_u128_ref(a) {
-        return (a128 % (b as u128)) as u64;
-    }
-    if b <= u32::MAX as u64 {
-        return (a % (b as u32)).to_u64().unwrap_or(0);
-    }
-    (a % b).to_u64().unwrap_or(0)
-}
-
 #[inline]
 fn bool_const_val(env: &KernelEnv<'_>, tc: &mut TcState<'_>, b: bool) -> Option<ValId> {
     let b_name = if b {
@@ -3752,7 +3707,7 @@ fn eval_native_nat_binop_args(
             (NatArg::Big(i), NatArg::Small(s)) | (NatArg::Small(s), NatArg::Big(i)) => {
                 let res = {
                     let b = &tc.scratch.big_nats[i as usize];
-                    if let Some(bv) = big_to_u128_ref(b) {
+                    if let Some(bv) = big_to_u128(b) {
                         if let Some(sum) = bv.checked_add(s as u128) {
                             BigUint::from(sum)
                         } else {
@@ -3768,7 +3723,7 @@ fn eval_native_nat_binop_args(
                 let res = {
                     let a = &tc.scratch.big_nats[i0 as usize];
                     let b = &tc.scratch.big_nats[i1 as usize];
-                    if let (Some(av), Some(bv)) = (big_to_u128_ref(a), big_to_u128_ref(b)) {
+                    if let (Some(av), Some(bv)) = (big_to_u128(a), big_to_u128(b)) {
                         if let Some(sum) = av.checked_add(bv) {
                             BigUint::from(sum)
                         } else {
@@ -3789,7 +3744,7 @@ fn eval_native_nat_binop_args(
             (NatArg::Big(_), NatArg::Small(0)) => Some(v0),
             (NatArg::Big(i), NatArg::Small(s)) => {
                 let b = &tc.scratch.big_nats[i as usize];
-                if let Some(bv) = big_to_u128_ref(b) {
+                if let Some(bv) = big_to_u128(b) {
                     return Some(alloc_nat_val(tc, NatVal::from_u128(bv - (s as u128))));
                 }
                 let res = b - s;
@@ -3798,7 +3753,7 @@ fn eval_native_nat_binop_args(
             (NatArg::Big(i0), NatArg::Big(i1)) => {
                 let a = &tc.scratch.big_nats[i0 as usize];
                 let b = &tc.scratch.big_nats[i1 as usize];
-                if let (Some(av), Some(bv)) = (big_to_u128_ref(a), big_to_u128_ref(b)) {
+                if let (Some(av), Some(bv)) = (big_to_u128(a), big_to_u128(b)) {
                     return Some(alloc_nat_val(tc, NatVal::from_u128(av.saturating_sub(bv))));
                 }
                 if i0 == i1 || a <= b {
@@ -3849,16 +3804,16 @@ fn eval_native_nat_binop_args(
                     let sh = s.trailing_zeros() as u64;
                     let bits = a.bits();
                     if bits - sh <= 64 {
-                        return Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(big_shr_to_u64_ref(a, sh))));
+                        return Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(big_shr_to_u64(a, sh))));
                     }
                     if bits - sh <= 128 {
-                        let res = BigUint::from(big_shr_to_u128_ref(a, sh));
+                        let res = BigUint::from(big_shr_to_u128(a, sh));
                         return Some(alloc_big_nat_val(tc, res));
                     }
                     let res = a >> (sh as usize);
                     return Some(alloc_big_nat_val(tc, res));
                 }
-                if let Some(av) = big_to_u128_ref(a) {
+                if let Some(av) = big_to_u128(a) {
                     return Some(alloc_nat_val(tc, NatVal::from_u128(av / (s as u128))));
                 }
                 let res = if s <= u32::MAX as u64 {
@@ -3874,7 +3829,7 @@ fn eval_native_nat_binop_args(
                 }
                 let a = &tc.scratch.big_nats[i0 as usize];
                 let b = &tc.scratch.big_nats[i1 as usize];
-                if let (Some(av), Some(bv)) = (big_to_u128_ref(a), big_to_u128_ref(b)) {
+                if let (Some(av), Some(bv)) = (big_to_u128(a), big_to_u128(b)) {
                     return Some(alloc_nat_val(tc, NatVal::from_u128(av / bv)));
                 }
                 if a < b {
@@ -3894,7 +3849,7 @@ fn eval_native_nat_binop_args(
             (NatArg::Small(_), NatArg::Big(_)) => Some(v0),
             (_, NatArg::Small(1)) => Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(0))),
             (NatArg::Big(i), NatArg::Small(s)) => {
-                let r = big_rem_u64_ref(&tc.scratch.big_nats[i as usize], s);
+                let r = big_rem_u64(&tc.scratch.big_nats[i as usize], s);
                 Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(r)))
             }
             (NatArg::Big(i0), NatArg::Big(i1)) => {
@@ -3903,7 +3858,7 @@ fn eval_native_nat_binop_args(
                 }
                 let a = &tc.scratch.big_nats[i0 as usize];
                 let b = &tc.scratch.big_nats[i1 as usize];
-                if let (Some(av), Some(bv)) = (big_to_u128_ref(a), big_to_u128_ref(b)) {
+                if let (Some(av), Some(bv)) = (big_to_u128(a), big_to_u128(b)) {
                     return Some(alloc_nat_val(tc, NatVal::from_u128(av % bv)));
                 }
                 if a < b {
@@ -3938,7 +3893,7 @@ fn eval_native_nat_binop_args(
             (NatArg::Small(0), NatArg::Big(_)) => Some(v1),
             (NatArg::Big(_), NatArg::Small(0)) => Some(v0),
             (NatArg::Small(s), NatArg::Big(i)) | (NatArg::Big(i), NatArg::Small(s)) => {
-                let r = big_rem_u64_ref(&tc.scratch.big_nats[i as usize], s);
+                let r = big_rem_u64(&tc.scratch.big_nats[i as usize], s);
                 Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(gcd_u64(s, r))))
             }
             (NatArg::Big(i0), NatArg::Big(i1)) => {
@@ -3973,7 +3928,7 @@ fn eval_native_nat_binop_args(
                 }
                 let a = &tc.scratch.big_nats[i0 as usize];
                 let b = &tc.scratch.big_nats[i1 as usize];
-                if let (Some(av), Some(bv)) = (big_to_u128_ref(a), big_to_u128_ref(b)) {
+                if let (Some(av), Some(bv)) = (big_to_u128(a), big_to_u128(b)) {
                     return Some(alloc_nat_val(tc, NatVal::from_u128(av & bv)));
                 }
                 let mut ia = a.iter_u64_digits();
@@ -3995,7 +3950,7 @@ fn eval_native_nat_binop_args(
             (NatArg::Small(s), NatArg::Big(i)) | (NatArg::Big(i), NatArg::Small(s)) => {
                 let res = {
                     let b = &tc.scratch.big_nats[i as usize];
-                    if let Some(bv) = big_to_u128_ref(b) {
+                    if let Some(bv) = big_to_u128(b) {
                         BigUint::from(bv | (s as u128))
                     } else {
                         b | &BigUint::from(s)
@@ -4020,7 +3975,7 @@ fn eval_native_nat_binop_args(
             (NatArg::Small(s), NatArg::Big(i)) | (NatArg::Big(i), NatArg::Small(s)) => {
                 let res = {
                     let b = &tc.scratch.big_nats[i as usize];
-                    if let Some(bv) = big_to_u128_ref(b) {
+                    if let Some(bv) = big_to_u128(b) {
                         BigUint::from(bv ^ (s as u128))
                     } else {
                         b ^ &BigUint::from(s)
@@ -4034,7 +3989,7 @@ fn eval_native_nat_binop_args(
                 }
                 let a = &tc.scratch.big_nats[i0 as usize];
                 let b = &tc.scratch.big_nats[i1 as usize];
-                if let (Some(av), Some(bv)) = (big_to_u128_ref(a), big_to_u128_ref(b)) {
+                if let (Some(av), Some(bv)) = (big_to_u128(a), big_to_u128(b)) {
                     return Some(alloc_nat_val(tc, NatVal::from_u128(av ^ bv)));
                 }
                 let mut ia = a.iter_u64_digits();
@@ -4064,22 +4019,7 @@ fn eval_native_nat_binop_args(
             }
             (NatArg::Big(i), NatArg::Small(s_u64)) => {
                 let s_u32 = u32::try_from(s_u64).ok()?;
-                let res = {
-                    let a = &tc.scratch.big_nats[i as usize];
-                    if s_u32 < 64 {
-                        if let Some(av) = big_to_u128_ref(a) {
-                            if av.leading_zeros() >= s_u32 {
-                                BigUint::from(av << s_u32)
-                            } else {
-                                a << (s_u32 as usize)
-                            }
-                        } else {
-                            a << (s_u32 as usize)
-                        }
-                    } else {
-                        a << (s_u32 as usize)
-                    }
-                };
+                let res = shift_left_big_u32_checked(&tc.scratch.big_nats[i as usize], s_u32)?;
                 Some(alloc_big_nat_val(tc, res))
             }
             (_, NatArg::Big(_)) => None,
@@ -4097,9 +4037,9 @@ fn eval_native_nat_binop_args(
                 if s >= bits {
                     Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(0)))
                 } else if bits - s <= 64 {
-                    Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(big_shr_to_u64_ref(a, s))))
+                    Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(big_shr_to_u64(a, s))))
                 } else if bits - s <= 128 {
-                    let res = BigUint::from(big_shr_to_u128_ref(a, s));
+                    let res = BigUint::from(big_shr_to_u128(a, s));
                     Some(alloc_big_nat_val(tc, res))
                 } else {
                     let res = a >> (s as usize);
@@ -4289,6 +4229,200 @@ fn readback_val<'a>(
     tc.scratch.return_rb_scratch(rs);
     tc.scratch.val_buf.truncate(val_mark);
     Ok(res)
+}
+
+#[inline]
+fn is_trivial_readback_atom(val: &NbeVal) -> bool {
+    matches!(
+        *val,
+        NbeVal::Sort(_)
+            | NbeVal::LitNatSmall(_)
+            | NbeVal::LitNatBig(_)
+            | NbeVal::LitStr(_)
+            | NbeVal::ConstLazy {
+                spine: EMPTY_SPINE,
+                ..
+            }
+            | NbeVal::NeutralFVar {
+                spine: EMPTY_SPINE,
+                ..
+            }
+            | NbeVal::NeutralBVar {
+                spine: EMPTY_SPINE,
+                ..
+            }
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn readback_val_with_closed_harvest<'a>(
+    tc: &mut TcState<'a>,
+    root_val: ValId,
+    closed_memo: &GenMap<u64, ValId>,
+) -> Result<ExprId, KernelError> {
+    let val_mark = tc.scratch.val_buf.len();
+    let mut rs = tc.scratch.take_rb_scratch();
+    let res = readback_val_inner(tc, root_val, &mut rs);
+    let full_tag = DeltaMode::Full as u64;
+    let mut harvested = 0usize;
+    for (&key, &vid) in closed_memo.entries_current() {
+        if (key & 3) != full_tag {
+            continue;
+        }
+        if !matches!(*tc.nbe.get_val(vid), NbeVal::ConstLazy { .. }) {
+            continue;
+        }
+        let expr = ExprId((key >> 2) as u32);
+        if tc.scratch.whnf_cache.contains_key(&expr.0) {
+            continue;
+        }
+        let Some(hot) = tc.pool.get_expr(expr) else {
+            continue;
+        };
+        if hot.tag != ExprTag::App
+            || hot.loose_bvar_range != 0
+            || (hot.flags & (expr_flags::HAS_LEVEL_PARAM | expr_flags::HAS_FVAR)) != 0
+        {
+            continue;
+        }
+        if let Some(res_e) = try_readback_shallow_from_memo(tc, vid, &rs.memo) {
+            if res_e != expr {
+                tc.scratch.whnf_cache.insert(expr.0, res_e.0);
+                harvested += 1;
+                if harvested >= 4_096 {
+                    break;
+                }
+            }
+        }
+    }
+    tc.scratch.return_rb_scratch(rs);
+    tc.scratch.val_buf.truncate(val_mark);
+    Ok(res)
+}
+
+fn readback_val_no_env<'a>(tc: &mut TcState<'a>, root_val: ValId) -> Result<ExprId, KernelError> {
+    match *tc.nbe.get_val(root_val) {
+        NbeVal::Sort(lvl) => return Ok(tc.pool.mk_sort(lvl)),
+        NbeVal::LitNatSmall(n) => return Ok(tc.pool.mk_nat_u64(n)),
+        NbeVal::LitNatBig(idx) => {
+            return Ok(tc.pool.mk_nat_big(&tc.scratch.big_nats[idx as usize]));
+        }
+        NbeVal::LitStr(expr) => return Ok(expr),
+        NbeVal::ConstLazy {
+            name,
+            levels,
+            spine,
+        } if spine == EMPTY_SPINE => {
+            return Ok(tc
+                .pool
+                .mk_const(name, get_level_slice(&tc.scratch.level_buf, levels)));
+        }
+        NbeVal::NeutralFVar { fvar, spine } if spine == EMPTY_SPINE => {
+            return Ok(tc.pool.mk_fvar(fvar));
+        }
+        NbeVal::NeutralBVar { idx, spine } if spine == EMPTY_SPINE => {
+            return Ok(tc.pool.mk_bvar(idx));
+        }
+        _ => {}
+    }
+    let val_mark = tc.scratch.val_buf.len();
+    let mut rs = tc.scratch.take_rb_scratch();
+    let res = readback_val_inner(tc, root_val, &mut rs);
+    tc.scratch.return_rb_scratch(rs);
+    tc.scratch.val_buf.truncate(val_mark);
+    Ok(res)
+}
+
+/// Zero-recursion O(1) materialization of `vid` when `vid` itself or all of its immediate
+/// `ConstLazy` spine arguments are already present in `memo` (or trivial atoms).
+fn try_readback_shallow_from_memo<'a>(
+    tc: &mut TcState<'a>,
+    vid: ValId,
+    memo: &FxHashMap<ValId, ExprId>,
+) -> Option<ExprId> {
+    if let Some(&e) = memo.get(&vid) {
+        return Some(e);
+    }
+    match *tc.nbe.get_val(vid) {
+        NbeVal::Sort(lvl) => Some(tc.pool.mk_sort(lvl)),
+        NbeVal::LitNatSmall(n) => Some(tc.pool.mk_nat_u64(n)),
+        NbeVal::LitStr(expr) => Some(expr),
+        NbeVal::ConstLazy {
+            name,
+            levels,
+            spine,
+        } => {
+            if spine == EMPTY_SPINE {
+                let ls = get_level_slice(&tc.scratch.level_buf, levels);
+                return Some(tc.pool.mk_const(name, ls));
+            }
+            let sp_mark = tc.scratch.val_buf.len();
+            let mut cur = spine;
+            let mut all_ready = true;
+            while cur != EMPTY_SPINE {
+                let node = *tc.nbe.get_spine(cur);
+                let arg = node.arg;
+                let ready = memo.contains_key(&arg)
+                    || matches!(
+                        *tc.nbe.get_val(arg),
+                        NbeVal::Sort(_)
+                            | NbeVal::LitNatSmall(_)
+                            | NbeVal::LitStr(_)
+                            | NbeVal::ConstLazy {
+                                spine: EMPTY_SPINE,
+                                ..
+                            }
+                            | NbeVal::Thunk {
+                                env: EMPTY_ENV,
+                                level_params: EMPTY_LEVEL_SLICE,
+                                ..
+                            }
+                    );
+                if !ready {
+                    all_ready = false;
+                    break;
+                }
+                tc.scratch.val_buf.push(arg);
+                cur = node.prev;
+            }
+            if !all_ready {
+                tc.scratch.val_buf.truncate(sp_mark);
+                return None;
+            }
+            let ls = get_level_slice(&tc.scratch.level_buf, levels);
+            let mut acc = tc.pool.mk_const(name, ls);
+            let sp_end = tc.scratch.val_buf.len();
+            for i in sp_mark..sp_end {
+                let arg = tc.scratch.val_buf[i];
+                let arg_e = if let Some(&e) = memo.get(&arg) {
+                    e
+                } else {
+                    match *tc.nbe.get_val(arg) {
+                        NbeVal::Sort(lvl) => tc.pool.mk_sort(lvl),
+                        NbeVal::LitNatSmall(n) => tc.pool.mk_nat_u64(n),
+                        NbeVal::LitStr(expr) => expr,
+                        NbeVal::ConstLazy {
+                            name: cn,
+                            levels: cl,
+                            spine: EMPTY_SPINE,
+                        } => tc.pool.mk_const(cn, get_level_slice(&tc.scratch.level_buf, cl)),
+                        NbeVal::Thunk {
+                            expr,
+                            env: EMPTY_ENV,
+                            level_params: EMPTY_LEVEL_SLICE,
+                            ..
+                        } => expr,
+                        _ => unreachable!("verified ready above"),
+                    }
+                };
+                acc = tc.pool.mk_app(acc, arg_e);
+            }
+            tc.scratch.val_buf.truncate(sp_mark);
+            Some(acc)
+        }
+        _ => None,
+    }
 }
 
 fn readback_val_inner<'a>(
@@ -6936,5 +7070,32 @@ mod tests {
             tc.pool.mk_app(t3, ax_wrap_e)
         };
         assert_eq!(whnf(&env, &mut tc, wr).unwrap(), wr);
+    }
+
+    #[test]
+    fn issue239_fast_beta_whnf_does_not_swallow_invalid_expr_after_step() {
+        use crate::types::ExprHot;
+        let mut arena = GlobalArena::new();
+        let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+        let prop = arena.intern_sort(LevelId::ZERO);
+        // Push a malformed `App(ExprId(999_999), Prop)` directly into `arena.expr_hot`
+        // (out-of-bounds fn ExprId), then wrap it in `(fun (x : Prop) => invalid_app) Prop`.
+        let bad_app_id = ExprId(arena.expr_hot.len() as u32);
+        arena.expr_hot.push(ExprHot {
+            tag: ExprTag::App,
+            flags: 0,
+            loose_bvar_range: 0,
+            a: 999_999,
+            b: prop.0,
+            c: 0,
+        });
+        let lam = arena.intern_lam(n_x, prop, bad_app_id, BinderInfo::Default);
+        let redex = arena.intern_app(lam, prop);
+
+        let env = KernelEnv::new(&arena);
+        let mut tc = TcState::new(&arena);
+        let err = whnf(&env, &mut tc, redex)
+            .expect_err("try_fast_beta_whnf must not swallow INVALID_EXPR after taking a beta step");
+        assert_eq!(err.code, "INVALID_EXPR", "err={err:?}");
     }
 }

@@ -221,6 +221,19 @@ fn enter_and_list_buf(
     }
 }
 
+#[inline]
+fn closed_no_level_param(
+    arena: &crate::arena::intern::GlobalArena,
+    id: ExprId,
+) -> Option<ClosedExprId<'_>> {
+    let ce = ClosedExprId::try_from_arena(arena, id)?;
+    if (arena.get_expr(id).flags & expr_flags::HAS_LEVEL_PARAM) == 0 {
+        Some(ce)
+    } else {
+        None
+    }
+}
+
 fn is_def_eq_iter<'a>(
     env: &KernelEnv<'a>,
     tc: &mut TcState<'a>,
@@ -242,8 +255,8 @@ fn is_def_eq_iter<'a>(
     }
     if let Some(sc) = env.session_cache {
         if let (Some(c1), Some(c2)) = (
-            ClosedExprId::try_from_arena(env.arena, t1),
-            ClosedExprId::try_from_arena(env.arena, t2),
+            closed_no_level_param(env.arena, t1),
+            closed_no_level_param(env.arena, t2),
         ) {
             if sc.get_defeq_true(c1, c2, tc.current_decl_id) {
                 tc.scratch.defeq_cache.insert(cache_key, true);
@@ -305,8 +318,8 @@ fn is_def_eq_loop<'a>(
                 }
                 if let Some(sc) = env.session_cache {
                     if let (Some(c1), Some(c2)) = (
-                        ClosedExprId::try_from_arena(env.arena, t1),
-                        ClosedExprId::try_from_arena(env.arena, t2),
+                        closed_no_level_param(env.arena, t1),
+                        closed_no_level_param(env.arena, t2),
                     ) {
                         if sc.get_defeq_true(c1, c2, tc.current_decl_id) {
                             tc.scratch.defeq_cache.insert(cache_key, true);
@@ -1200,8 +1213,8 @@ fn is_def_eq_loop<'a>(
                         if res {
                             if let Some(sc) = env.session_cache {
                                 if let (Some(c1), Some(c2)) = (
-                                    ClosedExprId::try_from_arena(env.arena, ExprId(cache_key.0)),
-                                    ClosedExprId::try_from_arena(env.arena, ExprId(cache_key.1)),
+                                    closed_no_level_param(env.arena, ExprId(cache_key.0)),
+                                    closed_no_level_param(env.arena, ExprId(cache_key.1)),
                                 ) {
                                     sc.insert_defeq_true(c1, c2, tc.current_decl_id);
                                 }
@@ -5602,5 +5615,38 @@ mod tests {
             (impl_r.0, impl_l.0)
         };
         assert!(tc.scratch.defeq_cache.get(&impl_key).is_none());
+    }
+
+    #[test]
+    fn issue239_defeq_session_cache_guards_has_level_param() {
+        use crate::sched::session_cache::{ClosedExprId, MonotonicSessionCache};
+        use crate::types::DeclId;
+
+        let mut arena = GlobalArena::new();
+        let n_u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+        let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+        let lu = arena.intern_level(LevelNode::Param(n_u));
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let sort_u = arena.intern_sort(lu);
+        // `let x : Type 0 := Prop; Sort u` is defeq to `Sort u`, both are global closed arena exprs
+        // WITH `HAS_LEVEL_PARAM` set.
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = arena.intern_sort(l1);
+        let let_sort_u = arena.intern_let(n_x, type0, prop, sort_u, false);
+
+        let cache = MonotonicSessionCache::new(&arena, 1024);
+        let mut env = KernelEnv::new(&arena);
+        env.session_cache = Some(&cache);
+        let mut tc = TcState::new(&arena);
+        tc.reset_for_decl(&env, &[n_u]);
+        tc.set_decl_context(0, DeclId(0));
+
+        assert!(is_def_eq(&env, &mut tc, sort_u, let_sort_u).unwrap());
+        let c1 = ClosedExprId::try_from_arena(&arena, sort_u).unwrap();
+        let c2 = ClosedExprId::try_from_arena(&arena, let_sort_u).unwrap();
+        assert!(
+            !cache.get_defeq_true(c1, c2, DeclId(0)),
+            "defeq must NOT publish HAS_LEVEL_PARAM expressions into MonotonicSessionCache"
+        );
     }
 }

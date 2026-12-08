@@ -327,12 +327,14 @@ pub fn infer_type<'a>(
     if res.is_err() {
         tc.local_ctx.pop_to(entry_ctx_len);
     } else if let Ok(ty) = res {
-        if let Some(sc) = env.session_cache {
-            if let Some(ce) = ClosedExprId::try_from_arena(env.arena, e) {
-                let hot = env.arena.get_expr(e);
-                if (hot.flags & expr_flags::HAS_LEVEL_PARAM) == 0 {
-                    if let Some(cty) = ClosedExprId::try_from_arena(env.arena, ty) {
-                        sc.insert_infer_type(ce, cty, tc.current_decl_id);
+        if tc.temp_inds.is_empty() {
+            if let Some(sc) = env.session_cache {
+                if let Some(ce) = ClosedExprId::try_from_arena(env.arena, e) {
+                    let hot = env.arena.get_expr(e);
+                    if (hot.flags & expr_flags::HAS_LEVEL_PARAM) == 0 {
+                        if let Some(cty) = ClosedExprId::try_from_arena(env.arena, ty) {
+                            sc.insert_infer_type(ce, cty, tc.current_decl_id);
+                        }
                     }
                 }
             }
@@ -2945,6 +2947,53 @@ mod tests {
         assert_eq!(
             infer_type(&env, &mut tc, deep_bad).unwrap_err().code,
             "LOOSE_BVAR"
+        );
+    }
+
+    #[test]
+    fn issue239_infer_type_does_not_publish_session_cache_while_temp_inds_non_empty() {
+        use crate::sched::session_cache::{ClosedExprId, MonotonicSessionCache};
+        use crate::types::{DeclId, InductiveInfo};
+
+        let mut arena = GlobalArena::new();
+        let n_p = arena.intern_name_str(NameId::ANONYMOUS, "P");
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let p_c = arena.intern_const(n_p, &[]);
+        arena.push_decl(Decl::Axiom {
+            name: n_p,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        let cache = MonotonicSessionCache::new(&arena, 1024);
+        let mut env = KernelEnv::new(&arena);
+        env.session_cache = Some(&cache);
+        env.registered.insert(n_p, DeclId(0));
+        let mut tc = TcState::new(&arena);
+        tc.set_decl_context(1, DeclId(1));
+
+        // Simulate `check_inductive_block` phase 2 with speculative `temp_inds` present.
+        tc.temp_inds.insert(
+            n_p,
+            InductiveInfo {
+                name: n_p,
+                level_params: Box::new([]),
+                ty: prop,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([n_p]),
+                ctors: Box::new([]),
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+                num_nested: 0,
+            },
+        );
+        assert_eq!(infer_type(&env, &mut tc, p_c).unwrap(), prop);
+        let ce = ClosedExprId::try_from_arena(&arena, p_c).unwrap();
+        assert!(
+            cache.get_infer_type(ce, DeclId(1)).is_none(),
+            "infer_type must NOT publish into MonotonicSessionCache while tc.temp_inds is non-empty"
         );
     }
 }

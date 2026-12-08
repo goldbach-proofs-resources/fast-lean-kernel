@@ -126,18 +126,44 @@ fn parse_u64_up_to_19(mut bytes: &[u8]) -> Option<u64> {
     Some(acc)
 }
 
+/// Maximum permitted result bit-width (`16,777,216` bits = `2 MiB`) for native `Nat.pow` and
+/// `Nat.shiftLeft` reduction in the kernel, preventing OOM-abort DoS on adversarial inputs such as
+/// `(2^64) ^ u32::MAX` or `1 <<< u32::MAX` while remaining generous for legitimate big-integer proofs.
+pub const MAX_NAT_RESULT_BITS: u64 = 1 << 24;
+
+#[inline(always)]
+fn pow_result_exceeds_bit_cap(base_bits: u64, exp: u32, is_power_of_two: bool) -> bool {
+    if base_bits <= 1 || exp <= 1 {
+        return false;
+    }
+    let e = exp as u64;
+    if is_power_of_two {
+        return (base_bits - 1)
+            .checked_mul(e)
+            .is_none_or(|shift| shift >= MAX_NAT_RESULT_BITS);
+    }
+    // Lower bound: a >= 2^(base_bits - 1) + 1 => bits(a^e) >= (base_bits - 1) * e + 1.
+    if (base_bits - 1)
+        .checked_mul(e)
+        .is_none_or(|lb| lb >= MAX_NAT_RESULT_BITS)
+    {
+        return true;
+    }
+    // Tight guard for `base == 3` (`base_bits == 2`, log2(3) > 1.58496).
+    if base_bits == 2 && e.saturating_mul(158) / 100 >= MAX_NAT_RESULT_BITS {
+        return true;
+    }
+    false
+}
+
 /// Fast, zero-allocation conversion of a `BigUint` to `u128` when it fits in `<= 2` 64-bit limbs.
 #[inline(always)]
 pub fn big_to_u128(b: &BigUint) -> Option<u128> {
     let mut it = b.iter_u64_digits();
-    match it.len() {
-        2 => {
-            let lo = it.next().unwrap();
-            let hi = it.next().unwrap();
-            Some((lo as u128) | ((hi as u128) << 64))
-        }
-        0 => Some(0),
-        1 => Some(it.next().unwrap() as u128),
+    match (it.next(), it.next(), it.next()) {
+        (None, _, _) => Some(0),
+        (Some(lo), None, _) => Some(lo as u128),
+        (Some(lo), Some(hi), None) => Some((lo as u128) | ((hi as u128) << 64)),
         _ => None,
     }
 }
@@ -1885,7 +1911,8 @@ fn pow_odd_u64_finish_limbs(
 }
 
 /// Fast `Big ^ e` (`e: u32`) using squaring fast path, power-of-two shift extraction,
-/// and left-to-right limb-native binary exponentiation (returns `None` on `usize` bit-length overflow).
+/// and left-to-right limb-native binary exponentiation.
+/// Returns `None` if the result would exceed [`MAX_NAT_RESULT_BITS`] (DoS / OOM protection).
 pub fn pow_big_u32_ref(a: &BigUint, e: u32) -> Option<BigUint> {
     if e == 0 || a.is_one() {
         return Some(BigUint::ONE);
@@ -1896,14 +1923,19 @@ pub fn pow_big_u32_ref(a: &BigUint, e: u32) -> Option<BigUint> {
     if e == 1 {
         return Some(a.clone());
     }
+    let bits = a.bits();
+    let tz = a.trailing_zeros().unwrap_or(0);
+    let is_pow2 = tz == bits - 1;
+    if pow_result_exceeds_bit_cap(bits, e, is_pow2) {
+        return None;
+    }
     if e == 2 {
         return Some(sqr_big_ref(a));
     }
-    let bits = a.bits();
-    let tz = a.trailing_zeros().unwrap_or(0);
-    if tz == bits - 1 {
+    if is_pow2 {
         let shift = (bits - 1)
             .checked_mul(e as u64)
+            .filter(|&s| s < MAX_NAT_RESULT_BITS)
             .and_then(|s| usize::try_from(s).ok())?;
         return Some(BigUint::ONE << shift);
     }
@@ -1911,6 +1943,7 @@ pub fn pow_big_u32_ref(a: &BigUint, e: u32) -> Option<BigUint> {
         0usize
     } else {
         tz.checked_mul(e as u64)
+            .filter(|&s| s < MAX_NAT_RESULT_BITS)
             .and_then(|s| usize::try_from(s).ok())?
     };
     let odd_owned;
@@ -1921,30 +1954,42 @@ pub fn pow_big_u32_ref(a: &BigUint, e: u32) -> Option<BigUint> {
         &odd_owned
     };
     if let Some(u) = base_ref.to_u64() {
-        return Some(pow_odd_u64_shifted(u, e, total_shift));
+        let res = pow_odd_u64_shifted(u, e, total_shift);
+        return (res.bits() <= MAX_NAT_RESULT_BITS).then_some(res);
     }
 
-    let res = with_mul_scratch(|sc| {
+    let max_limbs = (MAX_NAT_RESULT_BITS as usize).div_ceil(64);
+    let res = with_mul_scratch(|sc| -> Option<BigUint> {
         let base_limbs: Vec<u64> = base_ref.iter_u64_digits().collect();
         let mut acc = base_limbs.clone();
         let mut tmp = Vec::new();
         let mut bit = 31 - e.leading_zeros();
         while bit > 0 {
             bit -= 1;
+            if acc.len().saturating_mul(2) > max_limbs + 1 {
+                return None;
+            }
             sqr_limbs_into(sc, &acc, &mut tmp);
             std::mem::swap(&mut acc, &mut tmp);
             if (e >> bit) & 1 == 1 {
+                if acc.len().saturating_add(base_limbs.len()) > max_limbs + 1 {
+                    return None;
+                }
                 mul_limbs_into(sc, &acc, &base_limbs, &mut tmp);
                 std::mem::swap(&mut acc, &mut tmp);
             }
         }
-        limbs_to_biguint_with_pack(&acc, &mut sc.u32_pack)
-    });
-    Some(if total_shift == 0 {
+        Some(limbs_to_biguint_with_pack(&acc, &mut sc.u32_pack))
+    })?;
+    let shifted = if total_shift == 0 {
         res
     } else {
+        if res.bits().checked_add(total_shift as u64).is_none_or(|b| b > MAX_NAT_RESULT_BITS) {
+            return None;
+        }
         res << total_shift
-    })
+    };
+    (shifted.bits() <= MAX_NAT_RESULT_BITS).then_some(shifted)
 }
 
 /// Compute `dst = u * cu - v * cv` in a single fused pass over little-endian `u64` limbs
@@ -2441,28 +2486,50 @@ fn mul_big_small(b: &BigUint, a: u64) -> NatVal {
 }
 
 #[inline(never)]
-fn shift_left_u64_overflow(a: u64, s_u32: u32) -> NatVal {
+fn shift_left_u64_overflow(a: u64, s_u32: u32) -> Option<NatVal> {
+    let a_bits = (64 - a.leading_zeros()) as u64;
+    if a_bits
+        .checked_add(s_u32 as u64)
+        .is_none_or(|b| b > MAX_NAT_RESULT_BITS)
+    {
+        return None;
+    }
     if s_u32 < 128 && (a as u128).leading_zeros() >= s_u32 {
-        NatVal::Big(BigUint::from((a as u128) << s_u32))
+        Some(NatVal::Big(BigUint::from((a as u128) << s_u32)))
     } else {
         let big = BigUint::from(a) << (s_u32 as usize);
         debug_assert!(big.to_u64().is_none());
-        NatVal::Big(big)
+        Some(NatVal::Big(big))
     }
 }
 
+/// Checked `Big << s_u32` enforcing [`MAX_NAT_RESULT_BITS`] before allocating.
 #[inline(never)]
-fn shift_left_big_u32(a: &BigUint, s_u32: u32) -> NatVal {
+pub fn shift_left_big_u32_checked(a: &BigUint, s_u32: u32) -> Option<BigUint> {
+    if a.is_zero() {
+        return Some(BigUint::ZERO);
+    }
+    if a.bits()
+        .checked_add(s_u32 as u64)
+        .is_none_or(|b| b > MAX_NAT_RESULT_BITS)
+    {
+        return None;
+    }
     if s_u32 < 64 {
         if let Some(av) = big_to_u128(a) {
             if av.leading_zeros() >= s_u32 {
-                return NatVal::Big(BigUint::from(av << s_u32));
+                return Some(BigUint::from(av << s_u32));
             }
         }
     }
-    let big = a << (s_u32 as usize);
+    Some(a << (s_u32 as usize))
+}
+
+#[inline(never)]
+fn shift_left_big_u32(a: &BigUint, s_u32: u32) -> Option<NatVal> {
+    let big = shift_left_big_u32_checked(a, s_u32)?;
     debug_assert!(big.to_u64().is_none());
-    NatVal::Big(big)
+    Some(NatVal::Big(big))
 }
 
 /// Out-of-line `Big(a).checked_pow(e)` helper so `Small × Small` `checked_pow` stays register-only.
@@ -2477,8 +2544,15 @@ fn pow_big_u32(a: &BigUint, e: u32) -> Option<NatVal> {
 #[cold]
 #[inline(never)]
 fn pow_u64_overflow(a: u64, e: u32) -> Option<NatVal> {
+    let a_bits = (64 - a.leading_zeros()) as u64;
+    if pow_result_exceeds_bit_cap(a_bits, e, a.is_power_of_two()) {
+        return None;
+    }
     if a.is_power_of_two() {
         let shift = (a.trailing_zeros() as u64) * (e as u64);
+        if shift >= MAX_NAT_RESULT_BITS {
+            return None;
+        }
         if shift < 128 {
             return Some(NatVal::Big(BigUint::from(1u128 << shift)));
         }
@@ -2500,9 +2574,16 @@ fn pow_u64_overflow(a: u64, e: u32) -> Option<NatVal> {
     let shift = if tz == 0 {
         0usize
     } else {
-        usize::try_from((tz as u64) * (e as u64)).ok()?
+        let s = (tz as u64).checked_mul(e as u64)?;
+        if s >= MAX_NAT_RESULT_BITS {
+            return None;
+        }
+        usize::try_from(s).ok()?
     };
     let big = pow_odd_u64_shifted(odd, e, shift);
+    if big.bits() > MAX_NAT_RESULT_BITS {
+        return None;
+    }
     debug_assert!(big.to_u64().is_none());
     Some(NatVal::Big(big))
 }
@@ -3024,14 +3105,14 @@ impl NatVal {
                 if s_u32 < 64 && a.leading_zeros() >= s_u32 {
                     Some(Self::Small(*a << s_u32))
                 } else {
-                    Some(shift_left_u64_overflow(*a, s_u32))
+                    shift_left_u64_overflow(*a, s_u32)
                 }
             }
             (Self::Small(_), Self::Big(_)) => None,
             (Self::Big(a), Self::Small(0)) => Some(Self::Big(a.clone())),
             (Self::Big(a), Self::Small(s_u64)) => {
                 let s_u32 = u32::try_from(*s_u64).ok()?;
-                Some(shift_left_big_u32(a, s_u32))
+                shift_left_big_u32(a, s_u32)
             }
             (Self::Big(_), Self::Big(_)) => None,
         }

@@ -1131,6 +1131,81 @@ fn differential_ltr_pow_and_large_decimal_stack_boundaries() {
 }
 
 #[test]
+fn issue237_pow_and_shift_left_enforce_result_bit_width_dos_cap() {
+    use fast_lean_kernel::kernel::nat_fast::{shift_left_big_u32_checked, MAX_NAT_RESULT_BITS};
+    use std::time::Instant;
+
+    let t0 = Instant::now();
+    // Result bit-width above MAX_NAT_RESULT_BITS (16,777,216 bits = 2 MiB) MUST return None in O(1)
+    // with zero OOM and zero panic.
+    let cap_exceed = NatVal::from_u64(MAX_NAT_RESULT_BITS + 1);
+    let u32_max = NatVal::from_u64(u32::MAX as u64);
+    let big_2_64 = BigUint::from(1u128 << 64);
+    let nat_big_2_64 = NatVal::from_biguint(big_2_64.clone());
+
+    assert_eq!(
+        NatVal::from_u64(1).checked_shift_left(&cap_exceed),
+        None,
+        "1 <<< (MAX_NAT_RESULT_BITS + 1) must be capped and return None"
+    );
+    assert_eq!(
+        NatVal::from_u64(1).checked_shift_left(&u32_max),
+        None,
+        "1 <<< u32::MAX must return None without OOM"
+    );
+    assert_eq!(
+        nat_big_2_64.checked_shift_left(&u32_max),
+        None,
+        "(2^64) <<< u32::MAX must return None without OOM"
+    );
+    assert_eq!(
+        shift_left_big_u32_checked(&big_2_64, u32::MAX),
+        None,
+        "shift_left_big_u32_checked(2^64, u32::MAX) must return None without OOM"
+    );
+    assert_eq!(
+        NatVal::from_u64(2).checked_pow(&cap_exceed),
+        None,
+        "2 ^ (MAX_NAT_RESULT_BITS + 1) must return None"
+    );
+    assert_eq!(
+        NatVal::from_u64(3).checked_pow(&NatVal::from_u64(12_000_000)),
+        None,
+        "3 ^ 12_000_000 (~19M bits) must return None"
+    );
+    assert_eq!(
+        pow_big_u32_ref(&big_2_64, u32::MAX),
+        None,
+        "(2^64) ^ u32::MAX must return None without OOM"
+    );
+    assert_eq!(
+        nat_big_2_64.checked_pow(&u32_max),
+        None,
+        "NatVal (2^64) ^ u32::MAX must return None without OOM"
+    );
+    assert_eq!(
+        pow_big_u32_ref(&big_2_64, 524_288),
+        None,
+        "(2^64) ^ 524_288 (33.5M bits) must return None"
+    );
+    assert!(
+        t0.elapsed().as_millis() < 50,
+        "DoS bit-cap checks must run in O(1), took {:?}",
+        t0.elapsed()
+    );
+
+    // Legitimate values well within the bit cap still compute exact results.
+    assert_eq!(
+        NatVal::from_u64(1).checked_shift_left(&NatVal::from_u64(1024)),
+        Some(NatVal::from_biguint(BigUint::ONE << 1024))
+    );
+    assert_eq!(
+        pow_big_u32_ref(&big_2_64, 100),
+        Some(BigUint::ONE << 6400)
+    );
+}
+
+#[test]
 #[ignore = "microbenchmark: run with --release -- --ignored --nocapture"]
 fn bench_nat_bigint_u64_mul_ab() {
     use std::hint::black_box;

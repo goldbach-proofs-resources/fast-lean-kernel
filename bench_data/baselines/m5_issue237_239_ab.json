@@ -1,0 +1,108 @@
+{
+  "schema": "fast-lean-kernel-ab-v1",
+  "generated_utc": "2026-12-08T21:06:13Z",
+  "host": {
+    "machine": "x86_64",
+    "system": "Linux",
+    "cpus": 12
+  },
+  "commits": {
+    "pre_229": "df5b641",
+    "base_main": "ed1abc4",
+    "new_branch": "fix/issue-237-239-hardening-perf"
+  },
+  "flags": [
+    "--strict-arena",
+    "-j",
+    "1",
+    "--json"
+  ],
+  "methodology": "1 warmup + interleaved median of reps across SHA256-distinct release binaries built in isolated CARGO_TARGET_DIRs on idle host",
+  "unsound": [],
+  "cases": [
+    {
+      "case": "good/perf/shared-subterm.ndjson",
+      "reps": 11,
+      "pre_229_wall_s": 0.2941,
+      "pre_229_rss_mib": 5.88,
+      "base_wall_s": 0.2923,
+      "base_rss_mib": 6.0,
+      "new_wall_s": 0.0084,
+      "new_rss_mib": 6.0,
+      "speedup_vs_pre_229": 35.1,
+      "speedup_vs_base": 34.89
+    },
+    {
+      "case": "good/perf/gf3-matrix-product.ndjson",
+      "reps": 5,
+      "pre_229_wall_s": 1.3169,
+      "pre_229_rss_mib": 20.16,
+      "base_wall_s": 0.4629,
+      "base_rss_mib": 20.08,
+      "new_wall_s": 0.4691,
+      "new_rss_mib": 20.42,
+      "speedup_vs_pre_229": 2.81,
+      "speedup_vs_base": 0.99
+    },
+    {
+      "case": "good/perf/grind-field-kernel-cancel.ndjson",
+      "reps": 3,
+      "pre_229_wall_s": 3.8834,
+      "pre_229_rss_mib": 17.46,
+      "base_wall_s": 3.8879,
+      "base_rss_mib": 17.46,
+      "new_wall_s": 4.0,
+      "new_rss_mib": 17.34,
+      "speedup_vs_pre_229": 0.97,
+      "speedup_vs_base": 0.97
+    },
+    {
+      "case": "good/perf/magma-list-deep-n21.ndjson",
+      "reps": 5,
+      "pre_229_wall_s": 0.8151,
+      "pre_229_rss_mib": 43.42,
+      "base_wall_s": 0.8088,
+      "base_rss_mib": 43.3,
+      "new_wall_s": 0.842,
+      "new_rss_mib": 43.3,
+      "speedup_vs_pre_229": 0.97,
+      "speedup_vs_base": 0.96
+    },
+    {
+      "case": "good/perf/fueled-chain.ndjson",
+      "reps": 11,
+      "pre_229_wall_s": 0.0293,
+      "pre_229_rss_mib": 8.14,
+      "base_wall_s": 0.0277,
+      "base_rss_mib": 8.27,
+      "new_wall_s": 0.0289,
+      "new_rss_mib": 8.28,
+      "speedup_vs_pre_229": 1.01,
+      "speedup_vs_base": 0.96
+    },
+    {
+      "case": "good/perf/app-lam.ndjson",
+      "reps": 15,
+      "pre_229_wall_s": 0.0101,
+      "pre_229_rss_mib": 10.56,
+      "base_wall_s": 0.0099,
+      "base_rss_mib": 10.57,
+      "new_wall_s": 0.0098,
+      "new_rss_mib": 10.57,
+      "speedup_vs_pre_229": 1.03,
+      "speedup_vs_base": 1.02
+    },
+    {
+      "case": "good/init-prelude.ndjson",
+      "reps": 11,
+      "pre_229_wall_s": 0.0593,
+      "pre_229_rss_mib": 11.49,
+      "base_wall_s": 0.0567,
+      "base_rss_mib": 11.62,
+      "new_wall_s": 0.0592,
+      "new_rss_mib": 11.61,
+      "speedup_vs_pre_229": 1.0,
+      "speedup_vs_base": 0.96
+    }
+  ]
+}

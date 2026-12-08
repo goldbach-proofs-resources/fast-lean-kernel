@@ -111,6 +111,15 @@ impl<K: Eq, V> GenMap<K, V> {
         })
     }
 
+    /// Enumerate only live `(key, value)` pairs; stale generations may contain recycled handles.
+    pub(crate) fn entries_current(&self) -> impl Iterator<Item = (&K, &V)> {
+        let slots = if self.len == 0 { &[][..] } else { &self.slots[..] };
+        slots.iter().filter_map(move |slot| match slot {
+            Some((generation, key, value)) if *generation == self.gen => Some((key, value)),
+            _ => None,
+        })
+    }
+
     #[inline]
     pub fn capacity(&self) -> usize {
         self.slots.len()
@@ -192,15 +201,13 @@ impl<K: Eq + Hash, V> GenMap<K, V> {
         let mut new_slots = Vec::with_capacity(new_cap);
         new_slots.resize_with(new_cap, || None);
         let cur_gen = self.gen;
-        for entry in self.slots.drain(..) {
-            if let Some((g, k, v)) = entry {
-                if g == cur_gen {
-                    let mut idx = hash_key(&k) & new_mask;
-                    while new_slots[idx].is_some() {
-                        idx = (idx + 1) & new_mask;
-                    }
-                    new_slots[idx] = Some((1, k, v));
+        for (g, k, v) in self.slots.drain(..).flatten() {
+            if g == cur_gen {
+                let mut idx = hash_key(&k) & new_mask;
+                while new_slots[idx].is_some() {
+                    idx = (idx + 1) & new_mask;
                 }
+                new_slots[idx] = Some((1, k, v));
             }
         }
         self.slots = new_slots;
