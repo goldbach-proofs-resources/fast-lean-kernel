@@ -158,12 +158,14 @@ fi
 RUSTC_LLVM_VERSION="$(rustc_llvm_version || true)"
 RUSTC_HOST="$("$RUSTC_BIN" -vV | sed -n 's/^host: //p')"
 PROFILE_RUNTIME_FLAGS=()
+PROFILE_USE_FLAGS=()
 PROFILE_SUFFIX=""
 if [[ "$RUSTC_HOST" == *-windows-* ]]; then
   # The checker calls process::exit. On Windows its CRT exit handler may never
   # flush a profile. Continuous counters survive exit; LLVM's continuous
   # mode cannot serialize value profiles.
-  PROFILE_RUNTIME_FLAGS=(-Cllvm-args=-runtime-counter-relocation -Cllvm-args=-disable-vp=true)
+  PROFILE_USE_FLAGS=(-Cllvm-args=-disable-vp=true)
+  PROFILE_RUNTIME_FLAGS=(-Cllvm-args=-runtime-counter-relocation "${PROFILE_USE_FLAGS[@]}")
   PROFILE_SUFFIX="%c"
 fi
 LLVM_PROFDATA_BIN=""
@@ -414,7 +416,7 @@ fi
 echo "[pgo] Stage 3/3: building PGO-optimized release binary..."
 (
   cd "$REPO_ROOT"
-  RUSTFLAGS="${BASE_RUSTFLAGS:+$BASE_RUSTFLAGS }-Cprofile-use=${MERGED_PROFDATA} -Ctarget-cpu=native" \
+  RUSTFLAGS="${BASE_RUSTFLAGS:+$BASE_RUSTFLAGS }-Cprofile-use=${MERGED_PROFDATA} -Ctarget-cpu=native ${PROFILE_USE_FLAGS[*]}" \
     CARGO_TARGET_DIR="$TARGET_DIR" \
     "$CARGO_BIN" build --release ${CARGO_BUILD_ARGS[@]+"${CARGO_BUILD_ARGS[@]}"}
 )
