@@ -1956,6 +1956,7 @@ impl IncrementalCheckSession {
         };
 
         if exec_res.is_ok() && !extra_theorems.is_empty() {
+            let extra_start = Instant::now();
             let env = KernelEnv::new_parallel(arena, &self.parallel_env, None, self.policy);
             let mut tc = TcState::new(arena);
             let mut extra_checked = 0usize;
@@ -1970,6 +1971,7 @@ impl IncrementalCheckSession {
                 extra_checked += 1;
             }
             stats.safe_checked += extra_checked;
+            stats.check_time += extra_start.elapsed();
         }
 
         let outcome = match exec_res {

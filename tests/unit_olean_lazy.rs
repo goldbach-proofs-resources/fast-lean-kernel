@@ -632,6 +632,13 @@ fn later_ill_typed_proof_and_distinct_reexport_are_checked() {
         };
         assert!(err.detail.contains(&format!("{prefix}.thm_0")), "{err:?}");
     }
+    // The canonical slot now has the good body. The earlier, noncanonical proof
+    // must still pass the same kernel check.
+    write_mod(lib, "A", &OleanBuilder::build_chain_with_proof(
+        &[], Some("P"), "P", "A", 1, 0, |_, _, prop| prop));
+    write_mod(lib, "B", &OleanBuilder::build_chain_module(&["A"], None, "P", "A", 1, 1));
+    assert!(matches!(verify_lazy_closure(&search, &["B"], &opts, cfg),
+        Err(KernelOutcome::Rejected(_))));
 }
 
 #[test]

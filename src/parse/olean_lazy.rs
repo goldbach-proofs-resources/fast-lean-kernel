@@ -659,31 +659,6 @@ impl SelectiveRemap {
         ExprId(self.exprs[root.0 as usize])
     }
 
-    fn copy_theorem(
-        &mut self,
-        src: &GlobalArena,
-        dst: &mut GlobalArena,
-        decl: &Decl,
-    ) -> Option<Decl> {
-        let Decl::Theorem {
-            name,
-            level_params,
-            ty,
-            val,
-            all,
-        } = decl
-        else {
-            return None;
-        };
-        Some(Decl::Theorem {
-            name: self.copy_name(src, dst, *name),
-            level_params: self.copy_names(src, dst, level_params),
-            ty: self.copy_expr(src, dst, *ty),
-            val: self.copy_expr(src, dst, *val),
-            all: self.copy_names(src, dst, all),
-        })
-    }
-
     fn copy_names(&mut self, src: &GlobalArena, dst: &mut GlobalArena, xs: &[NameId]) -> Box<[NameId]> {
         xs.iter().map(|&n| self.copy_name(src, dst, n)).collect()
     }
@@ -775,9 +750,6 @@ where
 struct ProofPlan {
     referenced: FxHashSet<String>,
     repeated: FxHashSet<String>,
-    bodies: GlobalArena,
-    variants: FxHashMap<String, Vec<Decl>>,
-    promotions: FxHashSet<String>,
 }
 
 fn referenced_names(src: &GlobalArena) -> FxHashSet<NameId> {
@@ -792,7 +764,6 @@ impl ProofPlan {
     fn discover(
         plan: &LazyClosurePlan,
         options: &LazyLoadOptions,
-        arena: &mut GlobalArena,
     ) -> Result<(Self, Vec<std::ops::Range<usize>>)> {
         let mut result = Self::default();
         let mut first_decl: FxHashMap<String, usize> = FxHashMap::default();
@@ -803,12 +774,6 @@ impl ProofPlan {
             let shard = decode_lazy_module(module, options.include_private)
                 .map_err(|e| context(&module.name, e))?;
             let src = &shard.arena;
-            // Give the session a stable universe prefix for all imported levels, including
-            // levels that first occur in a proof. Workers can then reuse arena level IDs.
-            let mut remap = SelectiveRemap::new(src);
-            for idx in 0..src.num_levels() {
-                remap.copy_level(src, arena, LevelId(idx as u32));
-            }
             for name in referenced_names(src) {
                 let name = src.format_name(name);
                 first_use.entry(name.clone()).or_insert(idx);
@@ -835,6 +800,7 @@ impl ProofPlan {
                 by_module[idx].insert(name.as_str());
             }
         }
+        let mut bodies = GlobalArena::new();
         let mut canonical = FxHashMap::<String, Option<ExprId>>::default();
         for (idx, names) in by_module.into_iter().enumerate() {
             if names.is_empty() {
@@ -847,86 +813,18 @@ impl ProofPlan {
                 if !names.contains(name.as_str()) {
                     continue;
                 }
-                let theorem = remap.copy_theorem(&src, &mut result.bodies, decl);
-                let val = match &theorem {
-                    Some(Decl::Theorem { val, .. }) => Some(*val),
+                let val = match decl {
+                    Decl::Theorem { val, .. } => Some(remap.copy_expr(&src, &mut bodies, *val)),
                     _ => None,
                 };
                 if let Some(prev) = canonical.get_mut(&name) {
-                    if prev.is_none() && val.is_some() {
-                        result.promotions.insert(name.clone());
-                        result
-                            .variants
-                            .entry(name.clone())
-                            .or_default()
-                            .push(theorem.expect("theorem body"));
+                    if val.is_some() && *prev != val {
+                        let first = first_decl[&name];
+                        through[first] = through[first].max(idx);
                         *prev = val;
-                    } else if val.is_some() && val != *prev {
-                        let variants = result.variants.entry(name).or_default();
-                        if !variants
-                            .iter()
-                            .any(|d| matches!(d, Decl::Theorem {val: v, ..} if Some(*v) == val))
-                        {
-                            variants.push(theorem.expect("theorem body"));
-                        }
                     }
                 } else {
                     canonical.insert(name, val);
-                }
-            }
-        }
-        // Check alternate proofs together with their first canonical declaration. A
-        // physically later re-export only needs its header and body identity reconciled.
-        // Compute when each alternate's dependencies become available in import order.
-        let mut available: Vec<usize> = Vec::with_capacity(result.bodies.num_exprs());
-        let named = |name: &str| first_decl.get(name).copied().unwrap_or(0);
-        let nat = named("Nat");
-        let string = [
-            "String",
-            "String.mk",
-            "String.ofList",
-            "List",
-            "Char",
-            "Char.ofNat",
-            "Nat",
-        ]
-        .iter()
-        .map(|n| named(n))
-        .max()
-        .unwrap_or(0);
-        for e in &result.bodies.expr_hot {
-            let at = match e.tag {
-                ExprTag::Const | ExprTag::Proj => {
-                    let name = result.bodies.format_name(NameId(e.a));
-                    let mut at = named(&name);
-                    if e.tag == ExprTag::Proj {
-                        at = at.max(available[e.c as usize]);
-                    }
-                    if name == "Nat.beq" || name == "Nat.ble" {
-                        at = at.max(named("Bool"));
-                    }
-                    at
-                }
-                ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
-                    available[e.a as usize].max(available[e.b as usize])
-                }
-                ExprTag::LetE => available[e.a as usize]
-                    .max(available[e.b as usize])
-                    .max(available[e.c as usize]),
-                ExprTag::MData => available[e.a as usize],
-                ExprTag::LitNat => nat,
-                ExprTag::LitStr => string,
-                _ => 0,
-            };
-            available.push(at);
-        }
-        for (name, variants) in &result.variants {
-            let first = first_decl[name];
-            for decl in variants {
-                if let Decl::Theorem { ty, val, .. } = decl {
-                    through[first] = through[first]
-                        .max(available[ty.0 as usize])
-                        .max(available[val.0 as usize]);
                 }
             }
         }
@@ -936,20 +834,32 @@ impl ProofPlan {
             }
         }
         let mut waves = Vec::new();
-        let mut pending =
-            partition_into_waves(&plan.load_order, options.wave_budget_bytes).into_iter();
-        while let Some(mut range) = pending.next() {
-            let mut i = range.start;
-            while i < range.end {
-                while through[i] >= range.end {
-                    range.end = pending
-                        .next()
-                        .expect("dependency belongs to the closure")
-                        .end;
-                }
+        let mut start = 0;
+        let mut bytes = 0u64;
+        let mut next = 0;
+        while next < through.len() {
+            // Find the smallest contiguous group that does not split a proof upgrade
+            // or a forward dependency. Pack complete groups into the byte budget.
+            let mut end = next;
+            let mut i = next;
+            let mut group_bytes = 0u64;
+            while i <= end {
+                end = end.max(through[i]);
+                group_bytes =
+                    group_bytes.saturating_add(plan.load_order[i].total_bytes().max(4096));
                 i += 1;
             }
-            waves.push(range);
+            if start < next && bytes.saturating_add(group_bytes) > options.wave_budget_bytes.max(1)
+            {
+                waves.push(start..next);
+                start = next;
+                bytes = 0;
+            }
+            bytes = bytes.saturating_add(group_bytes);
+            next = end + 1;
+        }
+        if start < next {
+            waves.push(start..next);
         }
         Ok((result, waves))
     }
@@ -975,10 +885,6 @@ where
         num_threads
     };
 
-    let mut staged = FxHashSet::default();
-    let mut promotions = FxHashSet::default();
-    let mut checked_variants = FxHashSet::default();
-    let mut variant_remap = proofs.map(|p| SelectiveRemap::new(&p.bodies));
     let mut verified_theorems: FxHashSet<NameId> = FxHashSet::default();
     let mut summary = LazyClosureSummary {
         modules: plan.load_order.len(),
@@ -1055,27 +961,6 @@ where
                     if arena.get_decl_id(name).is_some() && !plan.repeated.contains(&key) {
                         return Err(invalid("unplanned repeated declaration").into());
                     }
-                    if let Some(variants) = plan.variants.get(&key) {
-                        if staged.insert(name) {
-                            for (idx, variant) in variants.iter().enumerate() {
-                                let alt = variant_remap
-                                    .as_mut()
-                                    .expect("verified loader")
-                                    .copy_theorem(&plan.bodies, &mut arena, variant)
-                                    .expect("planned theorem");
-                                if alt.name() == name {
-                                    if idx == 0
-                                        && plan.promotions.contains(&key)
-                                        && matches!(d, Decl::Axiom { .. })
-                                    {
-                                        arena.push_decl(alt.clone());
-                                        promotions.insert(name);
-                                    }
-                                    reexports.push(alt);
-                                }
-                            }
-                        }
-                    }
                 }
                 match d {
                     Decl::Theorem {
@@ -1092,7 +977,6 @@ where
                         if let Some(plan) = proofs {
                             let formatted = src.format_name(*name);
                             let repeated = plan.repeated.contains(&formatted);
-                            promotions.remove(&r_name);
                             if repeated || plan.referenced.contains(&formatted) {
                                 let val = remap.copy_expr(src, &mut arena, *val);
                                 let theorem = Decl::Theorem {
@@ -1316,8 +1200,7 @@ where
         // Reconcile cross-module re-exports across the newly appended persistent wave suffix.
         if proofs.is_some() {
             let delta = merge_reexports_daemon(&mut arena, wave_decl_start, wave_block_start)?;
-            if !delta.upgraded_base_undo.is_empty() || delta.extra_theorems.iter().any(|d|
-                !matches!(d, Decl::Theorem { name, val, .. } if checked_variants.contains(&(*name, *val)))) {
+            if !delta.upgraded_base_undo.is_empty() || !delta.extra_theorems.is_empty() {
                 return Err(invalid("re-export changed after wave planning").into());
             }
         } else {
@@ -1326,13 +1209,12 @@ where
 
         let mut proof_decl_start = wave_decl_start;
         if proofs.is_some() {
+            let mut seen = FxHashSet::default();
             reexports.retain(|decl| {
-            if let Decl::Theorem { name, val, .. } = decl {
-                if !checked_variants.insert((*name, *val)) { return false; }
-            }
-            let canonical = arena.get_decl_id(decl.name()).map(|id| arena.get_decl(id));
-            !matches!((canonical, decl), (Some(Decl::Theorem { val: a, .. }), Decl::Theorem { val: b, .. }) if a == b)
-        });
+                let Decl::Theorem { name, val, .. } = decl else { return false };
+                let canonical = arena.get_decl_id(*name).map(|id| arena.get_decl(id));
+                seen.insert((*name, *val)) && !matches!(canonical, Some(Decl::Theorem { val: v, .. }) if v == val)
+            });
             let durable = LazyWaveContext {
                 wave_index,
                 module_names: &wave_mod_names,
@@ -1459,9 +1341,6 @@ where
         });
     }
 
-    if !promotions.is_empty() {
-        return Err(invalid("missing planned theorem upgrade").into());
-    }
     summary.total_decls = arena.num_decls();
     summary.retained_expr_nodes = arena.num_exprs();
     if summary.retained_expr_nodes > summary.peak_expr_nodes {
@@ -1501,9 +1380,8 @@ pub fn verify_lazy_closure(
     let start = Instant::now();
     let plan = plan_lazy_closure(search, entries, options, config.num_threads)
         .map_err(KernelOutcome::Rejected)?;
-    let mut arena = GlobalArena::new();
-    let (proofs, waves) =
-        ProofPlan::discover(&plan, options, &mut arena).map_err(KernelOutcome::Rejected)?;
+    let (proofs, waves) = ProofPlan::discover(&plan, options).map_err(KernelOutcome::Rejected)?;
+    let arena = GlobalArena::new();
     let (session, mut stats) = IncrementalCheckSession::new(&arena, config);
     let mut session = session?;
     let result = stream_plan(
