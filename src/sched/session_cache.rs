@@ -178,7 +178,7 @@ struct Table<K> {
     dirty_shards: AtomicU64,
 }
 impl<K: MemoKey> Table<K> {
-    fn new(kind: TableKind, limit: usize) -> Self {
+    fn new(kind: TableKind, limit: usize, base_cutoff: u32) -> Self {
         static NEXT_TABLE: std::sync::Mutex<u64> = std::sync::Mutex::new(1);
         // On exhaustion disable memoization for new tables, never reuse an ID.
         let id = {
@@ -207,13 +207,30 @@ impl<K: MemoKey> Table<K> {
             shards,
             readers: (0..SHARDS).map(|_| ReadStats::default()).collect(),
             limit,
-            base_cutoff: AtomicU32::new(u32::MAX),
+            base_cutoff: AtomicU32::new(base_cutoff),
             dirty_shards: AtomicU64::new(0),
         }
     }
     fn mark_base_cutoff(&self, base_decl_id: u32) {
         self.base_cutoff.store(base_decl_id, Release);
-        self.dirty_shards.store(0, Release);
+        if self.limit == 0 {
+            self.dirty_shards.store(0, Release);
+            return;
+        }
+        // Preserve soundness for callers that already inserted entries with
+        // `valid_from >= base_decl_id` before calling `mark_base_cutoff`:
+        // compute exact dirty bits under read locks so `retain_below` never misses them.
+        let mut mask = 0u64;
+        for (shard_idx, shard) in self.shards.iter().enumerate() {
+            if shard.len.load(Acquire) == 0 {
+                continue;
+            }
+            let guard = shard.entries.read().expect("session cache cutoff scan");
+            if guard.map.values().any(|e| e.valid_from.0 >= base_decl_id) {
+                mask |= 1u64 << shard_idx;
+            }
+        }
+        self.dirty_shards.store(mask, Release);
     }
     fn get(&self, key: K, current: DeclId, same_arena: bool) -> Option<ExprId> {
         let outcome = if same_arena && self.limit != 0 {
@@ -419,7 +436,7 @@ impl MonotonicSessionCache {
     /// persistent daemon sessions to mutably append/roll back `GlobalArena` between
     /// requests while retaining `< base_decl_id` cache entries via `retain_below`.
     pub fn new(arena: &GlobalArena, max_entries_per_shard: usize) -> Self {
-        Self::build(arena.arena_id(), None, max_entries_per_shard)
+        Self::build(arena.arena_id(), None, max_entries_per_shard, u32::MAX)
     }
 
     /// Create a session cache tagged with a specific `CheckPolicy` so mismatched
@@ -429,16 +446,37 @@ impl MonotonicSessionCache {
         max_entries_per_shard: usize,
         policy: CheckPolicy,
     ) -> Self {
-        Self::build(arena.arena_id(), Some(policy), max_entries_per_shard)
+        Self::build(arena.arena_id(), Some(policy), max_entries_per_shard, u32::MAX)
     }
 
-    fn build(arena_id: u64, policy: Option<CheckPolicy>, max_entries_per_shard: usize) -> Self {
+    /// Create a policy-tagged session cache with a known base declaration boundary so
+    /// base inserts (`valid_from < base_decl_id`) never mark delta dirty bits.
+    pub fn new_with_policy_and_base_cutoff(
+        arena: &GlobalArena,
+        max_entries_per_shard: usize,
+        policy: CheckPolicy,
+        base_decl_id: u32,
+    ) -> Self {
+        Self::build(
+            arena.arena_id(),
+            Some(policy),
+            max_entries_per_shard,
+            base_decl_id,
+        )
+    }
+
+    fn build(
+        arena_id: u64,
+        policy: Option<CheckPolicy>,
+        max_entries_per_shard: usize,
+        base_cutoff: u32,
+    ) -> Self {
         Self {
             arena_id,
             policy,
-            whnf: Table::new(TableKind::Whnf, max_entries_per_shard),
-            infer_type: Table::new(TableKind::InferType, max_entries_per_shard),
-            defeq_true: Table::new(TableKind::DefeqTrue, max_entries_per_shard),
+            whnf: Table::new(TableKind::Whnf, max_entries_per_shard, base_cutoff),
+            infer_type: Table::new(TableKind::InferType, max_entries_per_shard, base_cutoff),
+            defeq_true: Table::new(TableKind::DefeqTrue, max_entries_per_shard, base_cutoff),
         }
     }
 

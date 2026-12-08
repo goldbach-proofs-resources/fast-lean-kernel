@@ -618,3 +618,133 @@ fn empty_delta_retain_below_skips_warmed_base_shards_across_sizes() {
         assert_eq!(cache.get_whnf(ids[0], DeclId(base_decl + 5)), Some(ids[0]));
     }
 }
+
+#[test]
+fn mark_base_cutoff_preserves_dirty_bits_for_preexisting_delta_entries() {
+    let mut arena = GlobalArena::new();
+    let base_raw = arena.intern_nat_u64(11);
+    let delta_raw = arena.intern_nat_u64(22);
+    let base_id = ClosedExprId::try_from_arena(&arena, base_raw).unwrap();
+    let delta_id = ClosedExprId::try_from_arena(&arena, delta_raw).unwrap();
+
+    let cache = MonotonicSessionCache::new(&arena, 16);
+    cache.insert_whnf(base_id, base_id, DeclId(10));
+    cache.insert_whnf(delta_id, base_id, DeclId(150));
+
+    // Marking base cutoff AFTER a `>= 100` entry was already inserted must preserve that
+    // entry until `retain_below(100)` and accurately mark its shard dirty so cleanup evicts it.
+    cache.mark_base_cutoff(100);
+    assert_eq!(cache.get_whnf(delta_id, DeclId(200)), Some(base_id));
+
+    let stats = cache.retain_below_with_stats(100);
+    assert_eq!(stats.entries_evicted, 1);
+    assert_eq!(cache.get_whnf(delta_id, DeclId(200)), None);
+    assert_eq!(cache.get_whnf(base_id, DeclId(200)), Some(base_id));
+
+    // Second empty cleanup scans zero shards.
+    let empty = cache.retain_below_with_stats(100);
+    assert_eq!(empty.shards_scanned, 0);
+    assert_eq!(empty.entries_visited, 0);
+}
+
+#[test]
+fn topo_sort_arena_range_reorders_out_of_order_delta_without_touching_base() {
+    use fast_lean_kernel::{
+        arena::intern::ExprInput,
+        kernel::{
+            decl::{topo_sort_arena_range, CheckConfig, IncrementalCheckSession},
+            CheckPolicy,
+        },
+        types::{
+            BinderInfo, Decl, DefinitionSafety, KernelOutcome, LevelId, NameId, ReducibilityHints,
+        },
+    };
+
+    let mut arena = GlobalArena::new();
+    let n_p = arena.intern_name_str(NameId::ANONYMOUS, "BaseP");
+    let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+    let e_prop = arena.intern_expr(ExprInput::Sort(LevelId::ZERO));
+    let e_b0 = arena.intern_expr(ExprInput::BVar(0));
+    let e_p = arena.intern_expr(ExprInput::Const {
+        name: n_p,
+        levels: &[],
+    });
+    let e_imp = arena.intern_expr(ExprInput::ForallE {
+        binder_name: n_x,
+        domain_ty: e_p,
+        body: e_p,
+        binder_info: BinderInfo::Default,
+    });
+    arena.push_decl(Decl::Axiom {
+        name: n_p,
+        level_params: Box::default(),
+        ty: e_prop,
+        is_unsafe: false,
+    });
+
+    let base_ckpt = arena.checkpoint();
+    let cfg = CheckConfig {
+        num_threads: 2,
+        policy: CheckPolicy::OleanLibrary,
+        cache_shard_limit: 32,
+    };
+    let (session_res, _) = IncrementalCheckSession::new(&arena, cfg);
+    let mut session = session_res.expect("base verifies");
+
+    // Append out-of-order delta: `delta_thm` appears BEFORE `delta_helper` that it calls.
+    let n_thm = arena.intern_name_str(NameId::ANONYMOUS, "delta_thm");
+    let n_helper = arena.intern_name_str(NameId::ANONYMOUS, "delta_helper");
+    let e_helper = arena.intern_expr(ExprInput::Const {
+        name: n_helper,
+        levels: &[],
+    });
+    let e_app = arena.intern_expr(ExprInput::App {
+        fn_id: e_helper,
+        arg_id: e_b0,
+    });
+    let e_thm_val = arena.intern_expr(ExprInput::Lam {
+        binder_name: n_x,
+        domain_ty: e_p,
+        body: e_app,
+        binder_info: BinderInfo::Default,
+    });
+    let e_helper_val = arena.intern_expr(ExprInput::Lam {
+        binder_name: n_x,
+        domain_ty: e_p,
+        body: e_b0,
+        binder_info: BinderInfo::Default,
+    });
+
+    arena.push_decl(Decl::Theorem {
+        name: n_thm,
+        level_params: Box::default(),
+        ty: e_imp,
+        val: e_thm_val,
+        all: vec![n_thm].into(),
+    });
+    arena.push_decl(Decl::Definition {
+        name: n_helper,
+        level_params: Box::default(),
+        ty: e_imp,
+        val: e_helper_val,
+        hints: ReducibilityHints::Abbrev,
+        safety: DefinitionSafety::Safe,
+        all: vec![n_helper].into(),
+    });
+
+    topo_sort_arena_range(&mut arena, base_ckpt.decls_len).expect("delta topo sort");
+    assert_eq!(arena.decls[0].name(), n_p);
+    assert_eq!(arena.decls[1].name(), n_helper);
+    assert_eq!(arena.decls[2].name(), n_thm);
+    assert_eq!(arena.get_decl_id(n_helper), Some(DeclId(1)));
+    assert_eq!(arena.get_decl_id(n_thm), Some(DeclId(2)));
+
+    let (outcome, _) = session.check_delta(&arena, 2, &[], &[]);
+    assert!(
+        matches!(outcome, KernelOutcome::Accepted),
+        "reordered delta should be accepted, got {outcome:?}"
+    );
+    session.rollback_delta(None);
+    arena.rollback(base_ckpt);
+    assert_eq!(arena.checkpoint(), base_ckpt);
+}

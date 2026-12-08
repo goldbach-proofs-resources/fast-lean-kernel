@@ -1646,8 +1646,14 @@ impl IncrementalCheckSession {
         }
 
         let mut parallel_env = ParallelEnv::new(arena);
+        let base_decl_len = arena.decls.len();
         let session_cache = (config.cache_shard_limit > 0).then(|| {
-            MonotonicSessionCache::new_with_policy(arena, config.cache_shard_limit, config.policy)
+            MonotonicSessionCache::new_with_policy_and_base_cutoff(
+                arena,
+                config.cache_shard_limit,
+                config.policy,
+                base_decl_len as u32,
+            )
         });
         stats.dag_time = dag_start.elapsed();
 
@@ -1666,10 +1672,6 @@ impl IncrementalCheckSession {
 
         match exec_res {
             Ok(()) => {
-                let base_decl_len = arena.decls.len();
-                if let Some(cache) = &session_cache {
-                    cache.mark_base_cutoff(base_decl_len as u32);
-                }
                 let base_compiler_partials = if config.policy == CheckPolicy::OleanLibrary {
                     arena
                         .decls
@@ -1811,6 +1813,28 @@ impl IncrementalCheckSession {
         }
 
         if !upgraded_base_indices.is_empty() || !extra_theorems.is_empty() {
+            // Pre-validate headers of temporarily upgraded base theorems before delta DAG
+            // execution so no delta declaration can unfold an upgraded theorem with loose
+            // BVars, out-of-bounds ExprIds, or undeclared universe parameters.
+            for &base_idx in upgraded_base_indices {
+                if let Decl::Theorem {
+                    name,
+                    level_params,
+                    ty,
+                    val,
+                    ..
+                } = &arena.decls[base_idx]
+                {
+                    if let Err(err_outcome) = map_kernel_outcome(
+                        arena,
+                        *name,
+                        check_header_without_dup(arena, *name, level_params, &[*ty, *val]),
+                    ) {
+                        stats.dag_time = dag_start.elapsed();
+                        return (err_outcome, stats);
+                    }
+                }
+            }
             if let Err(err_outcome) =
                 check_reexport_and_upgrade_cycles(arena, upgraded_base_indices, extra_theorems)
             {
@@ -1907,17 +1931,40 @@ impl IncrementalCheckSession {
     }
 }
 
-fn collect_decl_dep_ids(
+fn collect_decl_node_deps(
     arena: &GlobalArena,
-    exprs: &[ExprId],
+    decl: &Decl,
     min_decl_id: usize,
+    seen_deps: &mut FxHashSet<usize>,
     out: &mut Vec<usize>,
 ) {
-    let mut stack: Vec<ExprId> = exprs.to_vec();
-    let mut seen: FxHashSet<ExprId> = FxHashSet::default();
-    let mut seen_deps: FxHashSet<usize> = FxHashSet::default();
+    let mut stack: Vec<ExprId> = Vec::new();
+    match decl {
+        Decl::Axiom { ty, .. } | Decl::Quot { ty, .. } => stack.push(*ty),
+        Decl::Definition { ty, val, .. }
+        | Decl::Theorem { ty, val, .. }
+        | Decl::Opaque { ty, val, .. } => stack.extend([*ty, *val]),
+        Decl::Inductive(info) => {
+            stack.push(info.ty);
+            for &ctor_name in &info.ctors {
+                if let Some(did) = arena.get_decl_id(ctor_name) {
+                    let idx = did.0 as usize;
+                    if idx >= min_decl_id && seen_deps.insert(idx) {
+                        out.push(idx);
+                    }
+                }
+            }
+        }
+        Decl::Constructor(info) => stack.push(info.ty),
+        Decl::Recursor(info) => {
+            stack.push(info.ty);
+            stack.extend(info.rules.iter().map(|r| r.rhs));
+        }
+    }
+
+    let mut seen_exprs: FxHashSet<ExprId> = FxHashSet::default();
     while let Some(eid) = stack.pop() {
-        if (eid.0 as usize) >= arena.num_exprs() || !seen.insert(eid) {
+        if (eid.0 as usize) >= arena.num_exprs() || !seen_exprs.insert(eid) {
             continue;
         }
         let e = arena.get_expr(eid);
@@ -1949,111 +1996,70 @@ fn collect_decl_dep_ids(
     }
 }
 
-fn decl_root_exprs(decl: &Decl, out: &mut Vec<ExprId>) {
-    out.clear();
-    match decl {
-        Decl::Axiom { ty, .. } | Decl::Quot { ty, .. } => out.push(*ty),
-        Decl::Definition { ty, val, .. }
-        | Decl::Theorem { ty, val, .. }
-        | Decl::Opaque { ty, val, .. } => out.extend([*ty, *val]),
-        Decl::Inductive(info) => out.push(info.ty),
-        Decl::Constructor(info) => out.push(info.ty),
-        Decl::Recursor(info) => {
-            out.push(info.ty);
-            out.extend(info.rules.iter().map(|r| r.rhs));
-        }
-    }
-}
-
 /// Verify that temporarily upgraded base axioms and re-exported theorems with distinct proof
 /// bodies introduce neither direct self-references nor transitive dependency cycles across
-/// base/delta declarations.
+/// base/delta declarations (including mutual cycles between re-exported theorems and cycles
+/// through inductive constructors).
 fn check_reexport_and_upgrade_cycles(
     arena: &GlobalArena,
     upgraded_base_indices: &[usize],
     extra_theorems: &[Decl],
 ) -> Result<(), KernelOutcome> {
-    let mut start_nodes: Vec<(usize, Option<&Decl>)> =
+    let mut extra_by_idx: FxHashMap<usize, Vec<&Decl>> = FxHashMap::default();
+    let mut start_indices: Vec<usize> =
         Vec::with_capacity(upgraded_base_indices.len() + extra_theorems.len());
+    let mut start_seen: FxHashSet<usize> = FxHashSet::default();
     let mut min_decl_id = usize::MAX;
 
     for &idx in upgraded_base_indices {
         min_decl_id = min_decl_id.min(idx);
-        start_nodes.push((idx, None));
+        if start_seen.insert(idx) {
+            start_indices.push(idx);
+        }
     }
     for extra in extra_theorems {
         if let Some(did) = arena.get_decl_id(extra.name()) {
             let idx = did.0 as usize;
             min_decl_id = min_decl_id.min(idx);
-            start_nodes.push((idx, Some(extra)));
-        }
-    }
-    if start_nodes.is_empty() {
-        return Ok(());
-    }
-
-    let mut exprs_buf = Vec::new();
-    let mut deps_buf = Vec::new();
-    // 1 = Gray (active DFS path), 2 = Black (proven acyclic).
-    let mut color: FxHashMap<usize, u8> = FxHashMap::default();
-    let mut dfs_stack: Vec<(usize, Vec<usize>, usize)> = Vec::new();
-
-    // First verify each extra re-exported theorem cannot reach its own base `DeclId`
-    // (either directly or through any base/delta declaration).
-    for &(start_idx, override_decl) in &start_nodes {
-        if let Some(extra) = override_decl {
-            color.clear();
-            dfs_stack.clear();
-            decl_root_exprs(extra, &mut exprs_buf);
-            deps_buf.clear();
-            collect_decl_dep_ids(arena, &exprs_buf, min_decl_id, &mut deps_buf);
-            color.insert(start_idx, 1);
-            dfs_stack.push((start_idx, std::mem::take(&mut deps_buf), 0));
-            while let Some((node, deps, next_pos)) = dfs_stack.last_mut() {
-                if *next_pos < deps.len() {
-                    let dep = deps[*next_pos];
-                    *next_pos += 1;
-                    match color.get(&dep).copied().unwrap_or(0) {
-                        1 => {
-                            let name = quot::name_to_string(arena, extra.name());
-                            let mut err = KernelError::new(
-                                "CYCLIC_DECL",
-                                format!("cyclic dependency in re-exported theorem {name}"),
-                            );
-                            prefix_decl_name(&mut err, &name);
-                            return Err(KernelOutcome::Rejected(err));
-                        }
-                        2 => continue,
-                        _ => {
-                            color.insert(dep, 1);
-                            decl_root_exprs(&arena.decls[dep], &mut exprs_buf);
-                            let mut child_deps = Vec::new();
-                            collect_decl_dep_ids(arena, &exprs_buf, min_decl_id, &mut child_deps);
-                            dfs_stack.push((dep, child_deps, 0));
-                        }
-                    }
-                } else {
-                    let finished = *node;
-                    color.insert(finished, 2);
-                    dfs_stack.pop();
-                }
+            extra_by_idx.entry(idx).or_default().push(extra);
+            if start_seen.insert(idx) {
+                start_indices.push(idx);
             }
         }
     }
+    if start_indices.is_empty() {
+        return Ok(());
+    }
 
-    // Next check full acyclicity of all upgraded base axioms jointly (catches self-reference,
-    // A -> delta_helper -> A, A -> later_base -> A, and mutual upgrade cycles A1 -> A2 -> A1).
-    color.clear();
-    dfs_stack.clear();
-    for &(start_idx, override_decl) in &start_nodes {
-        if override_decl.is_some() || color.get(&start_idx).copied().unwrap_or(0) == 2 {
+    let collect_merged_deps = |node_idx: usize| -> Vec<usize> {
+        let mut seen_deps = FxHashSet::default();
+        let mut deps = Vec::new();
+        collect_decl_node_deps(
+            arena,
+            &arena.decls[node_idx],
+            min_decl_id,
+            &mut seen_deps,
+            &mut deps,
+        );
+        if let Some(extras) = extra_by_idx.get(&node_idx) {
+            for extra in extras {
+                collect_decl_node_deps(arena, extra, min_decl_id, &mut seen_deps, &mut deps);
+            }
+        }
+        deps
+    };
+
+    // Unified 3-color DFS over the merged dependency graph (base/upgraded decls + all extra
+    // re-exported proof bodies + delta decls with `DeclId >= min_decl_id`).
+    // 1 = Gray (active DFS path), 2 = Black (proven acyclic).
+    let mut color: FxHashMap<usize, u8> = FxHashMap::default();
+    let mut dfs_stack: Vec<(usize, Vec<usize>, usize)> = Vec::new();
+    for &start_idx in &start_indices {
+        if color.get(&start_idx).copied().unwrap_or(0) == 2 {
             continue;
         }
         color.insert(start_idx, 1);
-        decl_root_exprs(&arena.decls[start_idx], &mut exprs_buf);
-        let mut init_deps = Vec::new();
-        collect_decl_dep_ids(arena, &exprs_buf, min_decl_id, &mut init_deps);
-        dfs_stack.push((start_idx, init_deps, 0));
+        dfs_stack.push((start_idx, collect_merged_deps(start_idx), 0));
         while let Some((node, deps, next_pos)) = dfs_stack.last_mut() {
             if *next_pos < deps.len() {
                 let dep = deps[*next_pos];
@@ -2063,7 +2069,7 @@ fn check_reexport_and_upgrade_cycles(
                         let name = quot::name_to_string(arena, arena.decls[start_idx].name());
                         let mut err = KernelError::new(
                             "CYCLIC_DECL",
-                            format!("cyclic dependency in upgraded theorem {name}"),
+                            format!("cyclic dependency involving {name}"),
                         );
                         prefix_decl_name(&mut err, &name);
                         return Err(KernelOutcome::Rejected(err));
@@ -2071,10 +2077,7 @@ fn check_reexport_and_upgrade_cycles(
                     2 => continue,
                     _ => {
                         color.insert(dep, 1);
-                        decl_root_exprs(&arena.decls[dep], &mut exprs_buf);
-                        let mut child_deps = Vec::new();
-                        collect_decl_dep_ids(arena, &exprs_buf, min_decl_id, &mut child_deps);
-                        dfs_stack.push((dep, child_deps, 0));
+                        dfs_stack.push((dep, collect_merged_deps(dep), 0));
                     }
                 }
             } else {

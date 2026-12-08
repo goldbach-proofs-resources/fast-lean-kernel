@@ -15,7 +15,7 @@ use fast_lean_kernel::parse::olean_loader::{
     LoadOptions, ModuleClosureSummary, OleanSearchPath, ReexportMergeDelta,
 };
 use fast_lean_kernel::parse::olean_private::load_module_closure_with_private;
-use fast_lean_kernel::types::{Decl, ExprId, ExprTag, KernelError, KernelOutcome, NameId};
+use fast_lean_kernel::types::{Decl, ExprId, ExprTag, KernelError, KernelOutcome, NameId, NameNode};
 use rustc_hash::FxHashMap;
 use std::collections::HashSet;
 use std::env;
@@ -1122,6 +1122,24 @@ fn check_ndjson_file_for_audit(
     check_ndjson_bytes_for_audit(&bytes, config, allowed, check_axioms_of)
 }
 
+fn name_needs_formatted_fallback(arena: &GlobalArena, mut nid: NameId) -> bool {
+    if nid == NameId::ANONYMOUS {
+        return true;
+    }
+    loop {
+        match arena.names.get(nid.0 as usize) {
+            Some(NameNode::Anonymous) => return false,
+            Some(NameNode::Num { .. }) | None => return true,
+            Some(NameNode::Str { parent, s }) => {
+                if s.is_empty() || s.contains('.') {
+                    return true;
+                }
+                nid = *parent;
+            }
+        }
+    }
+}
+
 struct KProofDaemonBackend {
     arena: GlobalArena,
     base_ckpt: ArenaCheckpoint,
@@ -1130,6 +1148,7 @@ struct KProofDaemonBackend {
     default_allowed_axioms: Option<Vec<String>>,
     default_check_axioms_of: Vec<String>,
     base_name_to_decls: FxHashMap<NameId, Vec<usize>>,
+    base_special_formatted_names: FxHashMap<String, Vec<usize>>,
     visited_decl_gen: Vec<u32>,
     visited_expr_gen: Vec<u32>,
     audit_gen: u32,
@@ -1146,6 +1165,16 @@ impl KProofDaemonBackend {
     ) -> Self {
         let base_ckpt = arena.checkpoint();
         let base_name_to_decls = build_name_to_decls(&arena);
+        let mut base_special_formatted_names: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+        for (idx, decl) in arena.decls.iter().enumerate() {
+            let nid = decl.name();
+            if name_needs_formatted_fallback(&arena, nid) {
+                base_special_formatted_names
+                    .entry(arena.format_name(nid))
+                    .or_default()
+                    .push(idx);
+            }
+        }
         let visited_decl_gen = vec![0u32; arena.decls.len()];
         let visited_expr_gen = vec![0u32; arena.expr_hot.len()];
         Self {
@@ -1156,6 +1185,7 @@ impl KProofDaemonBackend {
             default_allowed_axioms,
             default_check_axioms_of,
             base_name_to_decls,
+            base_special_formatted_names,
             visited_decl_gen,
             visited_expr_gen,
             audit_gen: 0,
@@ -1219,20 +1249,34 @@ impl KProofDaemonBackend {
         }
 
         if !unresolved.is_empty() {
+            // O(delta) fallback: base declarations with numeric/dotted components are pre-indexed
+            // at startup, so missing/misspelled roots never scan or format the preloaded base.
             let target_set: HashSet<&str> =
                 unresolved.iter().map(|&i| targets[i].as_str()).collect();
-            let mut by_formatted: FxHashMap<String, Vec<usize>> = FxHashMap::default();
-            for (idx, decl) in self.arena.decls.iter().enumerate() {
-                let formatted = self.arena.format_name(decl.name());
-                if target_set.contains(formatted.as_str()) {
-                    by_formatted.entry(formatted).or_default().push(idx);
+            let base_decls = self.base_ckpt.decls_len;
+            let mut delta_formatted: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+            for (off, decl) in self.arena.decls[base_decls..].iter().enumerate() {
+                let nid = decl.name();
+                if name_needs_formatted_fallback(&self.arena, nid) {
+                    let formatted = self.arena.format_name(nid);
+                    if target_set.contains(formatted.as_str()) {
+                        delta_formatted
+                            .entry(formatted)
+                            .or_default()
+                            .push(base_decls + off);
+                    }
                 }
             }
             for t_idx in unresolved {
                 let target = &targets[t_idx];
-                if let Some(entries) = by_formatted.get(target.as_str()) {
+                let before = roots.len();
+                if let Some(entries) = self.base_special_formatted_names.get(target.as_str()) {
                     roots.extend_from_slice(entries);
-                } else {
+                }
+                if let Some(entries) = delta_formatted.get(target.as_str()) {
+                    roots.extend_from_slice(entries);
+                }
+                if roots.len() == before {
                     missing.push(target.clone());
                 }
             }

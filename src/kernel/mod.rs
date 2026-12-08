@@ -356,9 +356,29 @@ impl ParallelEnv {
                 self.first_decl_by_name[name_idx] = prev;
             }
         }
+        if self.delta_first_decl_overrides.capacity() > 4_096 {
+            self.delta_first_decl_overrides.shrink_to(1_024);
+        }
         self.first_decl_by_name.truncate(ckpt.first_decl_by_name_len);
+        if self.first_decl_by_name.capacity()
+            > ckpt
+                .first_decl_by_name_len
+                .saturating_mul(2)
+                .saturating_add(65_536)
+        {
+            self.first_decl_by_name
+                .shrink_to(ckpt.first_decl_by_name_len);
+        }
         self.ind_slot_of_decl.truncate(ckpt.decls_len);
+        if self.ind_slot_of_decl.capacity()
+            > ckpt.decls_len.saturating_mul(2).saturating_add(65_536)
+        {
+            self.ind_slot_of_decl.shrink_to(ckpt.decls_len);
+        }
         self.ind_slots.truncate(ckpt.ind_slots_len);
+        if self.ind_slots.capacity() > ckpt.ind_slots_len.saturating_mul(2).saturating_add(4_096) {
+            self.ind_slots.shrink_to(ckpt.ind_slots_len);
+        }
 
         let reset_if_delta = |slot: &mut OnceLock<(NameId, DeclId)>| {
             if slot

@@ -2742,3 +2742,166 @@ fn serve_kproof_batch_independent_axiom_upgrades_restore_base_exactly() {
     );
     assert_eq!(parse_json(lines[2]).get("ok").and_then(JsonVal::as_bool), Some(true));
 }
+
+#[test]
+fn serve_kproof_rejects_mutual_reexported_theorem_cycle() {
+    let dir = TempDir::new("daemon-mutual-reexport-cycle");
+    let lib = dir.path().join("lib");
+
+    // Base .olean: `axiom propext : Prop`, and two valid theorems `Cyc.t1`, `Cyc.t2 : propext -> propext`.
+    let mut ob = OleanBuilder::new();
+    let n_p = ob.name(["propext"]);
+    let n_t1 = ob.name(["Cyc", "t1"]);
+    let n_t2 = ob.name(["Cyc", "t2"]);
+    let n_x = ob.name(["x"]);
+    let e_prop = ob.expr_sort_prop();
+    let e_b0 = ob.expr_bvar(0);
+    let e_p = ob.expr_const0(n_p);
+    let e_imp = ob.expr_forall0(n_x, e_p, e_p);
+    let e_id = ob.expr_lam0(n_x, e_p, e_b0);
+    let d_p = ob.axiom_decl(n_p, e_prop);
+    let d_t1 = ob.thm_decl(n_t1, e_imp, e_id);
+    let d_t2 = ob.thm_decl(n_t2, e_imp, e_id);
+    write_olean_bytes(
+        &lib,
+        "MutualCyc.Base",
+        &ob.finish_module(&[(n_p, d_p), (n_t1, d_t1), (n_t2, d_t2)]),
+    );
+
+    // Malicious .kproof: re-exports BOTH `Cyc.t1` and `Cyc.t2` with mutually cyclic proof bodies
+    // (`t1 := fun x => t2 x`, `t2 := fun x => t1 x`).
+    let mut kb = KProofBuilder::new();
+    let n_mod = kb.name_path(&["MutualCyc", "Bad"]);
+    let k_p = kb.name_path(&["propext"]);
+    let k_t1 = kb.name_path(&["Cyc", "t1"]);
+    let k_t2 = kb.name_path(&["Cyc", "t2"]);
+    let k_x = kb.name_path(&["x"]);
+    let eb0 = kb.expr_bvar(0);
+    let ep = kb.expr_const(k_p, &[]);
+    let eimp = kb.expr_forall(k_x, ep, ep, 0);
+    let et1 = kb.expr_const(k_t1, &[]);
+    let et2 = kb.expr_const(k_t2, &[]);
+    let eapp2 = kb.expr_app(et2, eb0);
+    let eapp1 = kb.expr_app(et1, eb0);
+    let eval1 = kb.expr_lam(k_x, ep, eapp2, 0);
+    let eval2 = kb.expr_lam(k_x, ep, eapp1, 0);
+    kb.decl_thm(k_t1, &[], eimp, eval1, &[k_t1]);
+    kb.decl_thm(k_t2, &[], eimp, eval2, &[k_t2]);
+    let bad_kp = dir.write_file("mutual_cyc.kproof", &kb.finish(n_mod, &[k_t1, k_t2]));
+
+    let input = format!(
+        "{{\"id\":\"cyc\",\"kproof\":{}}}\n{{\"cmd\":\"shutdown\"}}\n",
+        json_quote_path(&bad_kp)
+    );
+    let out = run_bin(
+        &[
+            "--serve-kproof",
+            "--olean",
+            "MutualCyc.Base",
+            "--lean-path",
+            lib.to_str().unwrap(),
+        ],
+        Some(input.as_bytes()),
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let r0 = parse_json(stdout.lines().next().unwrap());
+    assert_eq!(r0.get("ok").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(r0.get("outcome").and_then(JsonVal::as_str), Some("rejected"));
+    let err = r0.get("error").and_then(JsonVal::as_str).unwrap_or("");
+    assert!(err.contains("CYCLIC_DECL"), "err={err}");
+}
+
+#[test]
+fn serve_kproof_resolves_numeric_name_roots_in_base_and_delta() {
+    let dir = TempDir::new("daemon-numeric-roots");
+    let lib = dir.path().join("lib");
+
+    // Base .olean containing `axiom propext : Prop` and numeric-component `axiom BaseNum.7 : Prop`.
+    let mut ob = OleanBuilder::new();
+    let n_p = ob.name(["propext"]);
+    let n_base_num_parent = ob.name(["BaseNum"]);
+    // Name.num (tag 2): parent, nat=7 ((7 << 1) | 1 = 15)
+    let n_base_num = ob.ctor(2, &[n_base_num_parent, (7 << 1) | 1], &[0; 8]);
+    let e_prop = ob.expr_sort_prop();
+    let d_p = ob.axiom_decl(n_p, e_prop);
+    let d_num = ob.axiom_decl(n_base_num, e_prop);
+    write_olean_bytes(
+        &lib,
+        "NumRoots.Base",
+        &ob.finish_module(&[(n_p, d_p), (n_base_num, d_num)]),
+    );
+
+    // .kproof defining a numeric-component theorem `DeltaNum.3 : BaseNum.7 -> BaseNum.7`.
+    let mut kb = KProofBuilder::new();
+    let n_mod = kb.name_path(&["NumRoots", "Delta"]);
+    let k_base_parent = kb.name_path(&["BaseNum"]);
+    let k_base_num = {
+        let idx = kb.name_count;
+        kb.name_count += 1;
+        kb.name_buf.push(2);
+        put_var_u64(&mut kb.name_buf, k_base_parent);
+        put_var_u64(&mut kb.name_buf, 7);
+        idx
+    };
+    let k_delta_parent = kb.name_path(&["DeltaNum"]);
+    let k_delta_num = {
+        let idx = kb.name_count;
+        kb.name_count += 1;
+        kb.name_buf.push(2);
+        put_var_u64(&mut kb.name_buf, k_delta_parent);
+        put_var_u64(&mut kb.name_buf, 3);
+        idx
+    };
+    let k_x = kb.name_path(&["x"]);
+    let eb0 = kb.expr_bvar(0);
+    let ebnum = kb.expr_const(k_base_num, &[]);
+    let eimp = kb.expr_forall(k_x, ebnum, ebnum, 0);
+    let eid = kb.expr_lam(k_x, ebnum, eb0, 0);
+    kb.decl_thm(k_delta_num, &[], eimp, eid, &[k_delta_num]);
+    let kp_path = dir.write_file("num_delta.kproof", &kb.finish(n_mod, &[k_delta_num]));
+    let q_kp = json_quote_path(&kp_path);
+
+    let input = format!(
+        "{{\"id\":\"base-num\",\"kproof\":{q_kp},\"roots\":[\"BaseNum.7\"],\"allowed_axioms\":[\"BaseNum.7\"]}}\n\
+         {{\"id\":\"delta-num\",\"kproof\":{q_kp},\"roots\":[\"DeltaNum.3\"],\"allowed_axioms\":[\"propext\"]}}\n\
+         {{\"id\":\"missing\",\"kproof\":{q_kp},\"roots\":[\"Definitely.Missing\"]}}\n\
+         {{\"cmd\":\"shutdown\"}}\n"
+    );
+    let out = run_bin(
+        &[
+            "--serve-kproof",
+            "--olean",
+            "NumRoots.Base",
+            "--lean-path",
+            lib.to_str().unwrap(),
+        ],
+        Some(input.as_bytes()),
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 4, "stdout=\n{stdout}");
+
+    let r0 = parse_json(lines[0]);
+    assert_eq!(r0.get("ok").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(
+        r0.get("used_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["BaseNum.7"])
+    );
+
+    let r1 = parse_json(lines[1]);
+    assert_eq!(r1.get("ok").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(
+        r1.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["BaseNum.7"])
+    );
+
+    let r2 = parse_json(lines[2]);
+    assert_eq!(r2.get("ok").and_then(JsonVal::as_bool), Some(false));
+    assert!(r2
+        .get("error")
+        .and_then(JsonVal::as_str)
+        .unwrap_or("")
+        .contains("Definitely.Missing"));
+}
