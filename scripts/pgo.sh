@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Two-stage LLVM Profile-Guided Optimization (PGO) build driver for fast-lean-kernel.
+# Three-stage LLVM Profile-Guided Optimization (PGO) build driver for fast-lean-kernel.
 #
 # Usage:
 #   scripts/pgo.sh [--tests DIR] [--out-dir DIR] [--offline]
@@ -103,13 +103,12 @@ while [[ $# -gt 0 ]]; do
 done
 
 find_llvm_profdata() {
-  local sysroot host candidate version directory
+  local sysroot candidate version directory
   local candidates=() path_dirs=()
   sysroot="$("$RUSTC_BIN" --print sysroot 2>/dev/null || true)"
-  host="$("$RUSTC_BIN" -vV 2>/dev/null | sed -n 's/^host: //p' | head -n 1 || true)"
-  if [[ -n "$sysroot" && -n "$host" ]]; then
-    candidates+=("$sysroot/lib/rustlib/$host/bin/llvm-profdata"
-      "$sysroot/lib/rustlib/$host/bin/llvm-profdata.exe")
+  if [[ -n "$sysroot" && -n "$RUSTC_HOST" ]]; then
+    candidates+=("$sysroot/lib/rustlib/$RUSTC_HOST/bin/llvm-profdata"
+      "$sysroot/lib/rustlib/$RUSTC_HOST/bin/llvm-profdata.exe")
   fi
   if [[ -n "${LLVM_PROFDATA:-}" ]]; then
     candidate="$(command -v "$LLVM_PROFDATA" 2>/dev/null || true)"
@@ -157,6 +156,16 @@ if ! command -v "$RUSTC_BIN" >/dev/null 2>&1; then
 fi
 
 RUSTC_LLVM_VERSION="$(rustc_llvm_version || true)"
+RUSTC_HOST="$("$RUSTC_BIN" -vV | sed -n 's/^host: //p')"
+PROFILE_RUNTIME_FLAGS=()
+PROFILE_SUFFIX=""
+if [[ "$RUSTC_HOST" == *-windows-* ]]; then
+  # The checker calls process::exit. On Windows its CRT exit handler may never
+  # flush a profile. Continuous counters survive exit; LLVM's continuous
+  # mode cannot serialize value profiles.
+  PROFILE_RUNTIME_FLAGS=(-Cllvm-args=-runtime-counter-relocation -Cllvm-args=-disable-vp=true)
+  PROFILE_SUFFIX="%c"
+fi
 LLVM_PROFDATA_BIN=""
 LLVM_MATCH=0
 if LLVM_PROFDATA_BIN="$(find_llvm_profdata)"; then
@@ -248,10 +257,10 @@ fi
 probe_profile_compatibility() {
   local probe_dir
   probe_dir="$(mktemp -d "$OUT_DIR/compatibility.XXXXXX")"
-  printf 'fn main() { std::hint::black_box(1); }\n' > "$probe_dir/probe.rs"
+  printf 'fn main() { std::hint::black_box(1); std::process::exit(0); }\n' > "$probe_dir/probe.rs"
   if "$RUSTC_BIN" --crate-name pgo_probe -Cprofile-generate="$probe_dir" \
-      "$probe_dir/probe.rs" -o "$probe_dir/probe" &&
-    LLVM_PROFILE_FILE="$probe_dir/probe.profraw" "$probe_dir/probe" &&
+      "${PROFILE_RUNTIME_FLAGS[@]}" "$probe_dir/probe.rs" -o "$probe_dir/probe" &&
+    LLVM_PROFILE_FILE="$probe_dir/probe${PROFILE_SUFFIX}.profraw" "$probe_dir/probe" &&
     "$LLVM_PROFDATA_BIN" merge -o "$probe_dir/probe.profdata" "$probe_dir/probe.profraw"; then
     rm -rf "$probe_dir"
     return 0
@@ -358,21 +367,30 @@ fi
 echo "[pgo] Stage 1/3: building instrumented release binary..."
 (
   cd "$REPO_ROOT"
-  RUSTFLAGS="${BASE_RUSTFLAGS:+$BASE_RUSTFLAGS }-Cprofile-generate=${PROFRAW_DIR}" \
+  RUSTFLAGS="${BASE_RUSTFLAGS:+$BASE_RUSTFLAGS }-Ctarget-cpu=native ${PROFILE_RUNTIME_FLAGS[*]} -Cprofile-generate=${PROFRAW_DIR}" \
     CARGO_TARGET_DIR="$TARGET_DIR" \
     "$CARGO_BIN" build --release ${CARGO_BUILD_ARGS[@]+"${CARGO_BUILD_ARGS[@]}"}
 )
 
 echo "[pgo] Stage 2/3: running profiling workload (${#WORKLOAD_FILES[@]} NDJSON fixture(s))..."
+PROFRAW_FILES=()
+shopt -s nullglob
 run_workload_case() {
-  local extra_flags=("$@")
+  local extra_flags=("$@") profiles=()
+  local prefix="$PROFRAW_DIR/flk-${#PROFRAW_FILES[@]}-"
   local rc=0
-  LLVM_PROFILE_FILE="$PROFRAW_DIR/flk-%p-%m.profraw" \
+  LLVM_PROFILE_FILE="${prefix}%p-%m${PROFILE_SUFFIX}.profraw" \
     "$STAGE1_BIN" "${extra_flags[@]}" >/dev/null || rc=$?
   if [[ "$rc" -gt 2 ]]; then
     echo "error: profiling run exited abnormally ($rc): $STAGE1_BIN ${extra_flags[*]}" >&2
     exit "$rc"
   fi
+  profiles=("$prefix"*.profraw)
+  if [[ ${#profiles[@]} -eq 0 ]]; then
+    echo "error: checker produced no training profile: $STAGE1_BIN ${extra_flags[*]}" >&2
+    return 1
+  fi
+  PROFRAW_FILES+=("${profiles[@]}")
 }
 
 for fixture in "${WORKLOAD_FILES[@]}"; do
@@ -381,14 +399,7 @@ done
 # Also exercise the multi-threaded parallel DAG & session-cache path.
 run_workload_case -j 0 "${WORKLOAD_FILES[0]}"
 
-shopt -s nullglob
-PROFRAW_FILES=("$PROFRAW_DIR"/*.profraw)
 shopt -u nullglob
-
-if [[ "${#PROFRAW_FILES[@]}" -eq 0 ]]; then
-  echo "error: profiling workload generated no .profraw files in $PROFRAW_DIR" >&2
-  exit 1
-fi
 
 echo "[pgo] Merging ${#PROFRAW_FILES[@]} raw profile(s) with $LLVM_PROFDATA_BIN..."
 if ! "$LLVM_PROFDATA_BIN" merge -o "$MERGED_PROFDATA" "${PROFRAW_FILES[@]}"; then
