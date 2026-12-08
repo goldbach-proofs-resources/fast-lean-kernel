@@ -31,4 +31,4 @@ The archive supplies 98 bad and 140 good paths. The source tree supplies 28 stat
 
 Upstream assigns the static paths 20 reject, four accept and four either expectations. The parity checker on main at `319d503` groups these paths as `extra` and counts exit 0 or 1 as a pass for that group. A status summary from that checker alone cannot certify all 28 upstream expectations. Compare per-path exit codes against `static_outcomes` in `sources.json` for an upstream verdict.
 
-The six larger positive inputs tracked in `sources.json` are outside the 266 paths. Each entry records the upstream digest, size in bytes, timeout in seconds, exporter version and source recipe.
+The ten larger positive inputs tracked in `sources.json` are outside the 266 paths. The six prioritized in issue 238 are under `large_inputs`, and the remaining four under `additional_large_inputs`. Each entry records the upstream digest, size in bytes, timeout in seconds, exporter version and source recipe.

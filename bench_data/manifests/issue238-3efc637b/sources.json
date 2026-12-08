@@ -110,5 +110,47 @@
       "lean4export_version": "3.1.0",
       "yaml_file": "tests/perf/magma-string-pair-n9.yaml"
     }
+  },
+  "additional_large_inputs": {
+    "cslib": {
+      "sha256": "09d1225013197983fe16b7078f6475707ce13da8f7e92d7c41ab1bc354522567",
+      "size": 2500956112,
+      "outcome": "accept",
+      "timeout": 1600,
+      "lean_version": "4.36.0",
+      "lean_githash": "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9",
+      "lean4export_version": "3.1.0",
+      "yaml_file": "tests/cslib.yaml"
+    },
+    "mathlib": {
+      "sha256": "f749dfd084fc0727d107c7aaded7d492cebfc0b517cfaa7337d8a7578a6c0dec",
+      "size": 6326141213,
+      "outcome": "accept",
+      "timeout": 4120,
+      "lean_version": "4.36.0",
+      "lean_githash": "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9",
+      "lean4export_version": "3.1.0",
+      "yaml_file": "tests/mathlib.yaml"
+    },
+    "navier-stokes-euler": {
+      "sha256": "632943fca6795d48bc13e703aabfaef39931f9445f1275d2150a44f4de7b55e6",
+      "size": 1559685706,
+      "outcome": "accept",
+      "timeout": 1840,
+      "lean_version": "4.34.0-rc2",
+      "lean_githash": "6a10ac8c22beadecabdbb0919c2b50214762f91d",
+      "lean4export_version": "3.1.0",
+      "yaml_file": "tests/navier-stokes-euler.yaml"
+    },
+    "reachability": {
+      "sha256": "31d06d90f2cd6037bb03f98c771304b0530132be514ea1c63b31f3c975fda065",
+      "size": 19031110,
+      "outcome": "accept",
+      "timeout": 220,
+      "lean_version": "4.34.1",
+      "lean_githash": "5045d0056413266e57c625dcd7c365b10e377c52",
+      "lean4export_version": "3.1.0",
+      "yaml_file": "tests/reachability.yaml"
+    }
   }
 }

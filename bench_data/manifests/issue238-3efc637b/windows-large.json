@@ -1,0 +1,78 @@
+{
+  "kind": "single-host candidate pilot on official positive inputs",
+  "checker_commit": "76c9c486fb464c15e6b702262d4d0aeed38c7360",
+  "checker_binary_sha256": "7bc18ebbf6fb4e9781848236a3f78e13c653c705385310f5edd40df14305c2f2",
+  "checker_args": [
+    "--strict-arena",
+    "-j",
+    "4",
+    "INPUT.ndjson"
+  ],
+  "build": {
+    "profile": "cargo release",
+    "target": "x86_64-pc-windows-gnullvm",
+    "rustflags": []
+  },
+  "host": {
+    "os": "Windows 11 build 26300",
+    "cpu": "Intel Core i5-12400",
+    "physical_memory_bytes": 34088599552
+  },
+  "method": {
+    "repetitions_per_case": 1,
+    "checker_concurrency": 1,
+    "input_check": "SHA-256 and size verified before timing; warm filesystem cache possible",
+    "wall_s": "perf_counter from before process launch through wait including forced termination on timeout",
+    "peak_working_set_mib": "GetProcessMemoryInfo.PeakWorkingSetSize on retained process handle after exit / 2^20",
+    "timeout_s": "upstream per-case limit monitored at approximately 100 ms intervals",
+    "local_memory_guard": "terminate checker if its RSS exceeds 6500 MiB or available host memory falls below 2048 MiB",
+    "host_load": "Other processes were allowed, including concurrent preparation of Lean inputs during early rows. Durations are observations on a shared desktop."
+  },
+  "cases": [
+    {
+      "case": "init",
+      "sha256": "93b61a432ed4241b1d2184de65354e0b98333bf4403a8d63922da18e10b430ba",
+      "bytes": 347772063,
+      "timeout_s": 370,
+      "status": "accept",
+      "exit_code": 0,
+      "wall_s": 14.6216,
+      "peak_working_set_mib": 614.27,
+      "stderr_tail": []
+    },
+    {
+      "case": "std",
+      "sha256": "15b659c12c14eb5c104b169ff288dcbd35baaff51412f43c9a078f79e9cf2f7d",
+      "bytes": 584315500,
+      "timeout_s": 600,
+      "status": "accept",
+      "exit_code": 0,
+      "wall_s": 21.8477,
+      "peak_working_set_mib": 962.652,
+      "stderr_tail": []
+    },
+    {
+      "case": "perf/magma-string-n4",
+      "sha256": "b63ebfd31193fbbfc7d8aa4314971d4231c86fb2c261c31e1aea8e4feeb3d612",
+      "bytes": 17461675,
+      "timeout_s": 70,
+      "status": "accept",
+      "exit_code": 0,
+      "wall_s": 14.8399,
+      "peak_working_set_mib": 388.348,
+      "stderr_tail": []
+    },
+    {
+      "case": "perf/magma-string-pair-n9",
+      "sha256": "ed9a15a45140b12a52c196cc97e8bca39d0fa98896859f564d98348e0af6b350",
+      "bytes": 17463066,
+      "timeout_s": 120,
+      "status": "timeout",
+      "wall_s": 120.2109,
+      "peak_working_set_mib": 2269.5,
+      "stderr_tail": [],
+      "exit_code_after_termination": 1,
+      "exit_code": null
+    }
+  ]
+}
