@@ -87,11 +87,20 @@ fn run_bin(args: &[&str], stdin_bytes: Option<&[u8]>) -> Output {
     }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().expect("spawn fast-lean-kernel");
-    if let Some(bytes) = stdin_bytes {
+    let writer = stdin_bytes.map(|bytes| {
         let mut stdin = child.stdin.take().expect("piped stdin");
-        stdin.write_all(bytes).expect("write stdin");
+        let owned = bytes.to_vec();
+        std::thread::spawn(move || match stdin.write_all(&owned) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+            Err(e) => panic!("write stdin: {e}"),
+        })
+    });
+    let output = child.wait_with_output().expect("wait fast-lean-kernel");
+    if let Some(handle) = writer {
+        handle.join().expect("stdin writer thread");
     }
-    child.wait_with_output().expect("wait fast-lean-kernel")
+    output
 }
 
 fn json_quote(raw: &str) -> String {
