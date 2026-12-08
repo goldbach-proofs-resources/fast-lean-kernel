@@ -1,0 +1,39 @@
+name: Windows checker PGO
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - scripts/pgo.sh
+      - scripts/test_windows_pgo.sh
+      - .github/workflows/windows-pgo.yml
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: windows-2025
+    env:
+      RUSTUP_TOOLCHAIN: 1.99.1-x86_64-pc-windows-gnullvm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install gnullvm host and matching Rust LLVM tools
+        shell: bash
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --force-non-host --profile minimal --component llvm-tools-preview
+          cd "$RUNNER_TEMP"
+          archive=llvm-mingw-20261202-ucrt-x86_64.zip
+          curl -fsSL --retry 3 -o "$archive" "https://github.com/mstorsjo/llvm-mingw/releases/download/20261202/$archive"
+          echo "89853ceeae5863c9e69b13576d0da910b586aff5b250a3a4c2951cd71b497158  $archive" | sha256sum --check --strict
+          7z x -bd -bso0 "$archive"
+          cygpath -aw "${archive%.zip}/bin" >> "$GITHUB_PATH"
+
+      - name: Reject training without a checker profile
+        shell: bash
+        run: bash scripts/test_windows_pgo.sh missing-profile
+
+      - name: Train and verify the optimized checker
+        shell: bash
+        run: bash scripts/test_windows_pgo.sh positive
