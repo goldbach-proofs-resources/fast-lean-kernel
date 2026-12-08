@@ -1,0 +1,309 @@
+{
+  "kernel": "fast-lean-kernel",
+  "wall_source": "external process wall",
+  "started_utc": "2026-12-08T19:35:28+00:00",
+  "cpu_model": "12th Gen Intel(R) Core(TM) i5-12400",
+  "platform": "Windows-11-10.0.26300-SP0",
+  "binary_sha256": "4dfe192367c395d3b4abe965e90e58b2527e928280ec0d2269873f1edf9144b9",
+  "binary_version": "bcea35e27c195d33d83bd2619299b35920e9053f (kernel tree ed31908); cargo build --release --offline --locked; rustc 1.99.1 x86_64-pc-windows-gnullvm",
+  "arguments": "--olean MODULE --lean-path LIB --threads 1 --json",
+  "constants_source": "checker JSON runs[0].constants",
+  "library": "Lean 4.36.0 Windows x86-64; LEAN_PATH=LIB; LEAN_SYSROOT points to the same toolchain",
+  "method": "LEAN_NUM_THREADS=1 and inherited affinity to one logical CPU, queried on each child. Each invocation is a fresh process. Per module: round 0 warm-up excluded; rounds 1..4 alternate first checker, no OS cache flushing. wall_s = median external perf_counter_ns from before Popen to wait completion. peak_rss_mib = max Windows GetProcessMemoryInfo.PeakWorkingSetSize on retained process handle / 2^20.",
+  "runs": [
+    {
+      "module": "Init.Prelude",
+      "threads": 1,
+      "constants": 2352,
+      "ok": true,
+      "wall_s": 0.1143614,
+      "peak_rss_mib": 15.03125,
+      "observations": [
+        {
+          "round": 0,
+          "position_in_pair": 1,
+          "exit_code": 0,
+          "wall_ns": 630752100,
+          "peak_working_set_bytes": 16363520,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 2352,
+          "checker_wall_s": 0.098841
+        },
+        {
+          "round": 1,
+          "position_in_pair": 2,
+          "exit_code": 0,
+          "wall_ns": 157824500,
+          "peak_working_set_bytes": 15736832,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 2352,
+          "checker_wall_s": 0.144235
+        },
+        {
+          "round": 2,
+          "position_in_pair": 1,
+          "exit_code": 0,
+          "wall_ns": 112101600,
+          "peak_working_set_bytes": 15757312,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 2352,
+          "checker_wall_s": 0.101238
+        },
+        {
+          "round": 3,
+          "position_in_pair": 2,
+          "exit_code": 0,
+          "wall_ns": 116621200,
+          "peak_working_set_bytes": 15736832,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 2352,
+          "checker_wall_s": 0.102746
+        },
+        {
+          "round": 4,
+          "position_in_pair": 1,
+          "exit_code": 0,
+          "wall_ns": 101273100,
+          "peak_working_set_bytes": 15761408,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 2352,
+          "checker_wall_s": 0.084852
+        }
+      ]
+    },
+    {
+      "module": "Init.Core",
+      "threads": 1,
+      "constants": 4487,
+      "ok": true,
+      "wall_s": 0.2473483,
+      "peak_rss_mib": 19.09375,
+      "observations": [
+        {
+          "round": 0,
+          "position_in_pair": 2,
+          "exit_code": 0,
+          "wall_ns": 277849600,
+          "peak_working_set_bytes": 19861504,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 4487,
+          "checker_wall_s": 0.261263
+        },
+        {
+          "round": 1,
+          "position_in_pair": 1,
+          "exit_code": 0,
+          "wall_ns": 287756000,
+          "peak_working_set_bytes": 19980288,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 4487,
+          "checker_wall_s": 0.270883
+        },
+        {
+          "round": 2,
+          "position_in_pair": 2,
+          "exit_code": 0,
+          "wall_ns": 251212200,
+          "peak_working_set_bytes": 20021248,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 4487,
+          "checker_wall_s": 0.23893
+        },
+        {
+          "round": 3,
+          "position_in_pair": 1,
+          "exit_code": 0,
+          "wall_ns": 232870000,
+          "peak_working_set_bytes": 19980288,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 4487,
+          "checker_wall_s": 0.220204
+        },
+        {
+          "round": 4,
+          "position_in_pair": 2,
+          "exit_code": 0,
+          "wall_ns": 243484400,
+          "peak_working_set_bytes": 19996672,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 4487,
+          "checker_wall_s": 0.232424
+        }
+      ]
+    },
+    {
+      "module": "Init.Data.Nat.Basic",
+      "threads": 1,
+      "constants": 5349,
+      "ok": true,
+      "wall_s": 0.33636545,
+      "peak_rss_mib": 19.95703125,
+      "observations": [
+        {
+          "round": 0,
+          "position_in_pair": 1,
+          "exit_code": 0,
+          "wall_ns": 369286400,
+          "peak_working_set_bytes": 20860928,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 5349,
+          "checker_wall_s": 0.346197
+        },
+        {
+          "round": 1,
+          "position_in_pair": 2,
+          "exit_code": 0,
+          "wall_ns": 482288800,
+          "peak_working_set_bytes": 20836352,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 5349,
+          "checker_wall_s": 0.462742
+        },
+        {
+          "round": 2,
+          "position_in_pair": 1,
+          "exit_code": 0,
+          "wall_ns": 310676600,
+          "peak_working_set_bytes": 20926464,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 5349,
+          "checker_wall_s": 0.299579
+        },
+        {
+          "round": 3,
+          "position_in_pair": 2,
+          "exit_code": 0,
+          "wall_ns": 322365700,
+          "peak_working_set_bytes": 20869120,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 5349,
+          "checker_wall_s": 0.312163
+        },
+        {
+          "round": 4,
+          "position_in_pair": 1,
+          "exit_code": 0,
+          "wall_ns": 350365200,
+          "peak_working_set_bytes": 20615168,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 5349,
+          "checker_wall_s": 0.335086
+        }
+      ]
+    },
+    {
+      "module": "Init.Data.List.Basic",
+      "threads": 1,
+      "constants": 6102,
+      "ok": true,
+      "wall_s": 0.41839855,
+      "peak_rss_mib": 21.70703125,
+      "observations": [
+        {
+          "round": 0,
+          "position_in_pair": 2,
+          "exit_code": 0,
+          "wall_ns": 363622200,
+          "peak_working_set_bytes": 22306816,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 6102,
+          "checker_wall_s": 0.348572
+        },
+        {
+          "round": 1,
+          "position_in_pair": 1,
+          "exit_code": 0,
+          "wall_ns": 510907700,
+          "peak_working_set_bytes": 22761472,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 6102,
+          "checker_wall_s": 0.496929
+        },
+        {
+          "round": 2,
+          "position_in_pair": 2,
+          "exit_code": 0,
+          "wall_ns": 402618200,
+          "peak_working_set_bytes": 22753280,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 6102,
+          "checker_wall_s": 0.388829
+        },
+        {
+          "round": 3,
+          "position_in_pair": 1,
+          "exit_code": 0,
+          "wall_ns": 434178900,
+          "peak_working_set_bytes": 22749184,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 6102,
+          "checker_wall_s": 0.420877
+        },
+        {
+          "round": 4,
+          "position_in_pair": 2,
+          "exit_code": 0,
+          "wall_ns": 348309700,
+          "peak_working_set_bytes": 22753280,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 6102,
+          "checker_wall_s": 0.338497
+        }
+      ]
+    }
+  ],
+  "target_module_file_sha256": {
+    "Init/Core.olean": "3443384b9163d62486aebc4933c07926b951a8f428fc4a9ce925945b0d5eb113",
+    "Init/Core.olean.private": "2475af966d50087a245904b513d81d89120293a64d1991523c87086b20966f24",
+    "Init/Core.olean.server": "829e72c17e2b8fd4a57eeb72b384b4f8ea6d03d6b0dcea1e2f127b997f99904d",
+    "Init/Data/List/Basic.olean": "942c5eaa5e59fe326dc3d6530f49dc7c6780f3e4a9e7c6b96d567b07a2641608",
+    "Init/Data/List/Basic.olean.private": "51cf9d56f6691fef69e29862788613fd130c172c53d35f0113c9341ebcf8c74a",
+    "Init/Data/List/Basic.olean.server": "1029d0e5b845ed3bcc4d96c8fae99799f6b085ccd0ccce76d6ae009972c8c88e",
+    "Init/Data/Nat/Basic.olean": "8232099aa5abe38414e5b78f757f79c42b9fde7534680c170ad337a0dbec1806",
+    "Init/Data/Nat/Basic.olean.private": "9ea5200d32382ae25b371c8607eaa52b757e65f1dfe9c7d4500aca6be981d8ca",
+    "Init/Data/Nat/Basic.olean.server": "3ac1ee88387d200b1f87247de88203fe08447ba1033f72c608b5c6bd367225d5",
+    "Init/Prelude.olean": "55b2c984cd2ec4e3b4a9f45afb0f05e110abc9c036444db4a780878d507f1ddf",
+    "Init/Prelude.olean.private": "d3ed78462585be34b995ee9442ca4a041c6330c08c9a5b92df9752542a2da4ee",
+    "Init/Prelude.olean.server": "ef109da310c5febfa2096317b7128982c047d463e686f7fa7cc25736ac7cdd65"
+  }
+}
