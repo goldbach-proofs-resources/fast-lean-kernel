@@ -2017,6 +2017,175 @@ impl IncrementalCheckSession {
 ///    in parallel with `valid_from = DeclId(durable_end)`, then unconditionally calls
 ///    `session_cache.retain_below(durable_end)` before Phase-D proof demotion and
 ///    `GlobalArena::rollback(proof_ckpt)` so zero rolled-back `ExprId`s can ever leak across waves.
+#[derive(Clone, Copy, Debug)]
+struct ElidedDepChunk {
+    start: u32,
+    len: u32,
+    next: u32,
+}
+
+/// Compact flat-pool dependency graph retaining direct unit dependencies of verified theorem
+/// proof bodies (`val`) after Phase-D demotion & rollback strips them from `GlobalArena`.
+///
+/// This guarantees cross-wave cycle detection remains 100% sound even if a later wave upgrades
+/// an earlier `Decl::Axiom` to a `Decl::Theorem` (or adds a re-exported `extra_theorem` proof
+/// body) that transitively references an already-stripped earlier theorem (`A -> ... -> T -> A`).
+#[derive(Default)]
+struct ElidedProofDepGraph {
+    heads: Vec<u32>,
+    chunks: Vec<ElidedDepChunk>,
+    pool: Vec<u32>,
+}
+
+impl ElidedProofDepGraph {
+    fn record_theorem_vals(
+        &mut self,
+        arena: &GlobalArena,
+        slots: &[usize],
+        extra_theorems: &[Decl],
+    ) {
+        if slots.is_empty() && extra_theorems.is_empty() {
+            return;
+        }
+        let wk = WellKnownNames::from_arena(arena);
+        let mut expr_stack: Vec<ExprId> = Vec::new();
+        let mut seen_exprs: FxHashSet<ExprId> = FxHashSet::default();
+        let mut seen_units: FxHashSet<u32> = FxHashSet::default();
+        let mut deps: Vec<u32> = Vec::new();
+
+        let mut record_one = |slot: usize, val: ExprId| {
+            expr_stack.clear();
+            seen_exprs.clear();
+            seen_units.clear();
+            deps.clear();
+            expr_stack.push(val);
+
+            let add_name_dep =
+                |cname: NameId, seen_units: &mut FxHashSet<u32>, deps: &mut Vec<u32>| {
+                    if let Some(did) = arena.get_decl_id(cname) {
+                        let (dep_unit, _, _) = decl_unit_span(arena, did.0 as usize);
+                        let dep_u32 = dep_unit as u32;
+                        if seen_units.insert(dep_u32) {
+                            deps.push(dep_u32);
+                        }
+                    }
+                };
+
+            let mut saw_lit_nat = false;
+            let mut saw_lit_str = false;
+            let mut saw_nat_cmp = false;
+            while let Some(eid) = expr_stack.pop() {
+                if (eid.0 as usize) >= arena.num_exprs() || !seen_exprs.insert(eid) {
+                    continue;
+                }
+                let e = arena.get_expr(eid);
+                match e.tag {
+                    ExprTag::Const => {
+                        let cname = NameId(e.a);
+                        add_name_dep(cname, &mut seen_units, &mut deps);
+                        if Some(cname) == wk.nat_beq || Some(cname) == wk.nat_ble {
+                            saw_nat_cmp = true;
+                        }
+                    }
+                    ExprTag::Proj => {
+                        add_name_dep(NameId(e.a), &mut seen_units, &mut deps);
+                        expr_stack.push(ExprId(e.c));
+                    }
+                    ExprTag::MData => expr_stack.push(ExprId(e.a)),
+                    ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                        expr_stack.extend([ExprId(e.a), ExprId(e.b)]);
+                    }
+                    ExprTag::LetE => {
+                        expr_stack.extend([ExprId(e.a), ExprId(e.b), ExprId(e.c)]);
+                    }
+                    ExprTag::LitNat => saw_lit_nat = true,
+                    ExprTag::LitStr => saw_lit_str = true,
+                    ExprTag::BVar | ExprTag::Sort | ExprTag::FVar => {}
+                }
+            }
+            if saw_lit_nat {
+                if let Some(n) = wk.nat {
+                    add_name_dep(n, &mut seen_units, &mut deps);
+                }
+            }
+            if saw_lit_str {
+                for n in [
+                    wk.string,
+                    wk.string_of_list,
+                    wk.string_mk,
+                    wk.list,
+                    wk.char_,
+                    wk.char_of_nat,
+                    wk.nat,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    add_name_dep(n, &mut seen_units, &mut deps);
+                }
+            }
+            if saw_nat_cmp {
+                if let Some(n) = wk.bool_ {
+                    add_name_dep(n, &mut seen_units, &mut deps);
+                }
+            }
+
+            if deps.is_empty() {
+                return;
+            }
+            if slot >= self.heads.len() {
+                self.heads.resize(slot + 1, u32::MAX);
+            }
+            let start = self.pool.len() as u32;
+            let len = deps.len() as u32;
+            self.pool.extend_from_slice(&deps);
+            let chunk_idx = self.chunks.len() as u32;
+            let prev = self.heads[slot];
+            self.chunks.push(ElidedDepChunk {
+                start,
+                len,
+                next: prev,
+            });
+            self.heads[slot] = chunk_idx;
+        };
+
+        for &slot in slots {
+            if let Some(Decl::Theorem { val, .. }) = arena.decls.get(slot) {
+                record_one(slot, *val);
+            }
+        }
+        for extra in extra_theorems {
+            if let Decl::Theorem { name, val, .. } = extra {
+                if let Some(did) = arena.get_decl_id(*name) {
+                    record_one(did.0 as usize, *val);
+                }
+            }
+        }
+    }
+
+    fn extend_deps_for_decl(
+        &self,
+        decl_idx: usize,
+        min_unit_start: usize,
+        seen_units: &mut FxHashSet<usize>,
+        out: &mut Vec<usize>,
+    ) {
+        let mut cur = self.heads.get(decl_idx).copied().unwrap_or(u32::MAX);
+        while cur != u32::MAX {
+            let chunk = self.chunks[cur as usize];
+            let start = chunk.start as usize;
+            let end = start + chunk.len as usize;
+            for &dep_u32 in &self.pool[start..end] {
+                let dep = dep_u32 as usize;
+                if dep >= min_unit_start && seen_units.insert(dep) {
+                    out.push(dep);
+                }
+            }
+            cur = chunk.next;
+        }
+    }
+}
+
 pub struct StreamingOleanSession {
     arena_id: Option<u64>,
     config: CheckConfig,
@@ -2024,6 +2193,7 @@ pub struct StreamingOleanSession {
     base_compiler_partials: Vec<(NameId, DeclId)>,
     parallel_env: ParallelEnv,
     session_cache: Option<MonotonicSessionCache>,
+    elided_proof_deps: ElidedProofDepGraph,
     stats: CheckStats,
     weighted_speedup_num: f64,
     waves_verified: usize,
@@ -2045,6 +2215,7 @@ impl StreamingOleanSession {
             base_compiler_partials: Vec::new(),
             parallel_env: ParallelEnv::new(&empty),
             session_cache: None,
+            elided_proof_deps: ElidedProofDepGraph::default(),
             stats: CheckStats::default(),
             weighted_speedup_num: 0.0,
             waves_verified: 0,
@@ -2410,6 +2581,7 @@ impl StreamingOleanSession {
             wave_decl_start,
             materialized_theorem_slots,
             extra_theorems,
+            &self.elided_proof_deps,
         ) {
             self.stats.dag_time += dag_start.elapsed();
             self.failed = true;
@@ -2509,6 +2681,11 @@ impl StreamingOleanSession {
             self.failed = true;
             outcome
         } else {
+            self.elided_proof_deps.record_theorem_vals(
+                arena,
+                materialized_theorem_slots,
+                extra_theorems,
+            );
             self.waves_verified += 1;
             KernelOutcome::Accepted
         }
@@ -2659,6 +2836,7 @@ impl StreamingOleanSession {
                 wave_decl_start,
                 &upgraded_base_indices,
                 extra_theorems,
+                &self.elided_proof_deps,
             ) {
                 wave_stats.dag_time = dag_start.elapsed();
                 self.accumulate_wave_stats(&wave_stats);
@@ -2731,14 +2909,24 @@ impl StreamingOleanSession {
 
         match exec_res {
             Ok(()) => {
-                if self.config.policy == CheckPolicy::OleanLibrary {
-                    for (off, decl) in arena.decls[wave_decl_start..].iter().enumerate() {
-                        if is_compiler_partial(arena, decl) {
-                            self.base_compiler_partials
-                                .push((decl.name(), DeclId((wave_decl_start + off) as u32)));
-                        }
+                let mut wave_thm_slots: Vec<usize> = upgraded_base_indices;
+                for (off, decl) in arena.decls[wave_decl_start..].iter().enumerate() {
+                    let idx = wave_decl_start + off;
+                    if matches!(decl, Decl::Theorem { .. }) {
+                        wave_thm_slots.push(idx);
+                    }
+                    if self.config.policy == CheckPolicy::OleanLibrary
+                        && is_compiler_partial(arena, decl)
+                    {
+                        self.base_compiler_partials
+                            .push((decl.name(), DeclId(idx as u32)));
                     }
                 }
+                self.elided_proof_deps.record_theorem_vals(
+                    arena,
+                    &wave_thm_slots,
+                    extra_theorems,
+                );
                 self.verified_decl_len = arena.decls.len();
                 self.waves_verified += 1;
                 KernelOutcome::Accepted
@@ -2783,34 +2971,72 @@ fn check_wave_theorem_cycles(
     wave_decl_start: usize,
     materialized_theorem_slots: &[usize],
     extra_theorems: &[Decl],
+    elided_proof_deps: &ElidedProofDepGraph,
 ) -> Result<(), KernelOutcome> {
     if materialized_theorem_slots.is_empty() && extra_theorems.is_empty() {
         return Ok(());
     }
     let mut extra_by_idx: FxHashMap<usize, Vec<&Decl>> = FxHashMap::default();
-    let mut start_units: Vec<usize> =
-        Vec::with_capacity(materialized_theorem_slots.len() + extra_theorems.len());
+    let mut wave_start_units: Vec<usize> = Vec::new();
+    let mut cross_wave_start_units: Vec<usize> = Vec::new();
     let mut start_seen: FxHashSet<usize> = FxHashSet::default();
-    let mut min_unit_start = wave_decl_start;
     for &idx in materialized_theorem_slots {
         let (unit_start, _, _) = decl_unit_span(arena, idx);
-        min_unit_start = min_unit_start.min(unit_start);
         if start_seen.insert(unit_start) {
-            start_units.push(unit_start);
+            if unit_start >= wave_decl_start {
+                wave_start_units.push(unit_start);
+            } else {
+                cross_wave_start_units.push(unit_start);
+            }
         }
     }
     for extra in extra_theorems {
         if let Some(did) = arena.get_decl_id(extra.name()) {
             let idx = did.0 as usize;
             let (unit_start, _, _) = decl_unit_span(arena, idx);
-            min_unit_start = min_unit_start.min(unit_start);
             extra_by_idx.entry(idx).or_default().push(extra);
             if start_seen.insert(unit_start) {
-                start_units.push(unit_start);
+                if unit_start >= wave_decl_start {
+                    wave_start_units.push(unit_start);
+                } else {
+                    cross_wave_start_units.push(unit_start);
+                }
             }
         }
     }
 
+    if !wave_start_units.is_empty() {
+        run_wave_cycle_dfs(
+            arena,
+            &wave_start_units,
+            wave_decl_start,
+            &extra_by_idx,
+            elided_proof_deps,
+        )?;
+    }
+    if !cross_wave_start_units.is_empty() {
+        // Cross-wave axiom upgrades or re-exported extra theorems (`unit_start < wave_decl_start`)
+        // can close cycles dipping below `unit_start` (through forward intra-wave proof edges or
+        // earlier-wave stripped theorems retained in `elided_proof_deps`), so traverse all units
+        // (`min_unit_start = 0`) starting strictly from the cross-wave units.
+        run_wave_cycle_dfs(
+            arena,
+            &cross_wave_start_units,
+            0,
+            &extra_by_idx,
+            elided_proof_deps,
+        )?;
+    }
+    Ok(())
+}
+
+fn run_wave_cycle_dfs(
+    arena: &GlobalArena,
+    start_units: &[usize],
+    min_unit_start: usize,
+    extra_by_idx: &FxHashMap<usize, Vec<&Decl>>,
+    elided_proof_deps: &ElidedProofDepGraph,
+) -> Result<(), KernelOutcome> {
     let collect_merged_unit_deps = |unit_start: usize| -> Vec<usize> {
         let (u_start, u_end, is_ind_block) = decl_unit_span(arena, unit_start);
         if unit_is_unsafe_block(arena, u_start, u_end, is_ind_block) {
@@ -2828,6 +3054,7 @@ fn check_wave_theorem_cycles(
                 &mut seen_units,
                 &mut deps,
             );
+            elided_proof_deps.extend_deps_for_decl(idx, min_unit_start, &mut seen_units, &mut deps);
             if let Some(extras) = extra_by_idx.get(&idx) {
                 for extra in extras {
                     collect_decl_unit_deps(
@@ -2846,11 +3073,11 @@ fn check_wave_theorem_cycles(
     };
 
     // Explicit iterative 3-color DFS over all unit dependencies (materialized theorems +
-    // duplicate/re-exported extra theorem bodies) with `unit_start >= min_unit_start`
-    // (1 = Gray active path, 2 = Black proven acyclic).
+    // duplicate/re-exported extra theorem bodies + retained elided proof edges from prior waves)
+    // with `unit_start >= min_unit_start` (1 = Gray active path, 2 = Black proven acyclic).
     let mut color: FxHashMap<usize, u8> = FxHashMap::default();
     let mut dfs_stack: Vec<(usize, Vec<usize>, usize)> = Vec::new();
-    for &start_unit in &start_units {
+    for &start_unit in start_units {
         if color.get(&start_unit).copied().unwrap_or(0) == 2 {
             continue;
         }

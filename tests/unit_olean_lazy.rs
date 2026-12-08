@@ -1934,6 +1934,249 @@ fn duplicate_theorem_reexport_axiom_audit_catches_cross_wave_disallowed_axiom() 
     );
 }
 
+#[test]
+fn cross_wave_axiom_upgrade_and_extra_theorem_cycles_through_stripped_proofs_rejected() {
+    // Red-team cross-wave cycle regression tests proving `StreamingOleanSession` retains elided
+    // proof-body dependency edges across Phase-D proof stripping so later waves cannot close
+    // hidden dependency cycles through stripped earlier theorems:
+    //   1. Direct 2-hop upgrade cycle:  W0 (`axiom A : P`, `theorem T : P := A` stripped) -> W1 (`theorem A : P := T`)
+    //   2. Multi-hop def + stripped thm: W0 (`axiom A : P`, `theorem T : P := A`, `def D : P := T`) -> W1 (`theorem A : P := D`)
+    //   3. Forward-slot-order cycle:    W0 (`theorem T : P := A` at slot 1, `axiom A : P` at slot 2) -> W1 (`theorem A : P := T`)
+    //   4. Cross-wave extra_theorem cycle: W0 (`theorem T0 := BaseAx`, `theorem T1 := T0`) -> W1 (`theorem T0 := T1`)
+
+    // Helper verifying that a 2-module closure (`W0` -> `W1`) is rejected with `CYCLIC_DECL`
+    // across two-phase API, single-phase API, and CLI `--lazy-proofs --wave-budget-mib 1`.
+    let assert_cross_wave_cycle_rejected = |label: &str, w0_bytes: &[u8], w1_bytes: &[u8]| {
+        let dir = TempDir::new(&format!("cross-wave-cycle-{label}"));
+        let lib = dir.path();
+        write_mod(lib, "W0", w0_bytes);
+        write_mod(lib, "W1", w1_bytes);
+        let search = OleanSearchPath::new(vec![lib.to_path_buf()]);
+        let opts = LazyLoadOptions {
+            base: LoadOptions::default(),
+            wave_budget_bytes: 1, // Force W0 and W1 into distinct waves
+            include_private: true,
+        };
+
+        // 1. Two-phase streaming API MUST reject with CYCLIC_DECL in Wave 1.
+        let mut two_phase = StreamingOleanSession::new(CheckConfig {
+            num_threads: 2,
+            policy: CheckPolicy::OleanLibrary,
+            ..CheckConfig::default()
+        });
+        let mut captured_tp: Option<KernelOutcome> = None;
+        let res_tp = load_closure_lazy_with_two_phase_hooks(
+            &search,
+            &["W1"],
+            &opts,
+            2,
+            |a, stage| match stage {
+                LazyWaveStage::Durable(dctx) => {
+                    let out = two_phase.verify_wave_durable(a, dctx.wave_decl_start);
+                    if !matches!(out, KernelOutcome::Accepted) {
+                        captured_tp = Some(out);
+                        return Err(KernelError::new("WAVE_REJECTED", "durable rejected"));
+                    }
+                    Ok(())
+                }
+                LazyWaveStage::Theorems(tctx) => {
+                    let out = two_phase.verify_wave_theorems_with_extras(
+                        a,
+                        tctx.wave_decl_start,
+                        tctx.materialized_theorem_slots,
+                        tctx.extra_theorems,
+                    );
+                    if !matches!(out, KernelOutcome::Accepted) {
+                        captured_tp = Some(out);
+                        return Err(KernelError::new("WAVE_REJECTED", "theorem rejected"));
+                    }
+                    Ok(())
+                }
+            },
+        );
+        assert!(res_tp.is_err(), "{label}: two-phase must reject cycle");
+        assert!(
+            matches!(captured_tp, Some(KernelOutcome::Rejected(ref e)) if e.code == "CYCLIC_DECL"),
+            "{label}: two-phase expected CYCLIC_DECL, got {captured_tp:?}"
+        );
+
+        // 2. Single-phase streaming API MUST also reject with CYCLIC_DECL.
+        let mut single = StreamingOleanSession::new(CheckConfig {
+            num_threads: 2,
+            policy: CheckPolicy::OleanLibrary,
+            ..CheckConfig::default()
+        });
+        let mut captured_sp: Option<KernelOutcome> = None;
+        let res_sp = load_closure_lazy_with_hook(&search, &["W1"], &opts, 2, |a, ctx| {
+            let out = single.verify_wave_with_extras(
+                a,
+                ctx.wave_decl_start,
+                ctx.materialized_theorem_slots,
+                ctx.extra_theorems,
+            );
+            if !matches!(out, KernelOutcome::Accepted) {
+                captured_sp = Some(out);
+                return Err(KernelError::new("WAVE_REJECTED", "wave rejected"));
+            }
+            Ok(())
+        });
+        assert!(res_sp.is_err(), "{label}: single-phase must reject cycle");
+        assert!(
+            matches!(captured_sp, Some(KernelOutcome::Rejected(ref e)) if e.code == "CYCLIC_DECL"),
+            "{label}: single-phase expected CYCLIC_DECL, got {captured_sp:?}"
+        );
+
+        // 3. End-to-end CLI `--lazy-proofs --wave-budget-mib 1` (W0 is padded > 1 MiB) MUST exit 1.
+        let cli = Command::new(BIN)
+            .args([
+                "--olean",
+                "W1",
+                "--lean-path",
+                lib.to_str().unwrap(),
+                "--lazy-proofs",
+                "--wave-budget-mib",
+                "1",
+                "--threads",
+                "2",
+                "--json",
+            ])
+            .output()
+            .expect("run fast-lean-kernel");
+        assert_eq!(
+            cli.status.code(),
+            Some(1),
+            "{label}: CLI must exit 1 on cross-wave cycle; stdout={} stderr={}",
+            String::from_utf8_lossy(&cli.stdout),
+            String::from_utf8_lossy(&cli.stderr),
+        );
+        let stdout = String::from_utf8_lossy(&cli.stdout);
+        assert!(
+            stdout.contains("[CYCLIC_DECL]"),
+            "{label}: CLI JSON must report [CYCLIC_DECL], got {stdout}"
+        );
+        assert!(
+            stdout.contains("\"waves\": 2"),
+            "{label}: CLI JSON must run across 2 distinct waves, got {stdout}"
+        );
+    };
+
+    // Case 1: Direct 2-hop cross-wave upgrade cycle (`W0: A, T := A` -> `W1: A := T`).
+    {
+        let w0 = {
+            let mut b = OleanBuilder::new();
+            let _ = b.string(&"p".repeat(1_100_000));
+            let sort_prop = b.ctor(3, &[1], &[0; 8]);
+            let ax_p = b.axiom_entry(&["P"], sort_prop, false);
+            let n_p = b.name(&["P"]);
+            let e_p = b.ctor(4, &[n_p, 1], &[0; 8]);
+            let ax_a = b.axiom_entry(&["A"], e_p, false);
+            let n_a = b.name(&["A"]);
+            let e_a = b.ctor(4, &[n_a, 1], &[0; 8]);
+            let thm_t = b.theorem_entry(&["T"], e_p, e_a);
+            b.finish(&[], &[ax_p, ax_a, thm_t])
+        };
+        let w1 = {
+            let mut b = OleanBuilder::new();
+            let n_p = b.name(&["P"]);
+            let e_p = b.ctor(4, &[n_p, 1], &[0; 8]);
+            let n_t = b.name(&["T"]);
+            let e_t = b.ctor(4, &[n_t, 1], &[0; 8]);
+            let thm_a = b.theorem_entry(&["A"], e_p, e_t);
+            b.finish(&["W0"], &[thm_a])
+        };
+        assert_cross_wave_cycle_rejected("direct-2hop", &w0, &w1);
+    }
+
+    // Case 2: Multi-hop cycle through durable `Definition D := T` and stripped `Theorem T := A`.
+    {
+        let w0 = {
+            let mut b = OleanBuilder::new();
+            let _ = b.string(&"p".repeat(1_100_000));
+            let sort_prop = b.ctor(3, &[1], &[0; 8]);
+            let ax_p = b.axiom_entry(&["P"], sort_prop, false);
+            let n_p = b.name(&["P"]);
+            let e_p = b.ctor(4, &[n_p, 1], &[0; 8]);
+            let ax_a = b.axiom_entry(&["A"], e_p, false);
+            let n_a = b.name(&["A"]);
+            let e_a = b.ctor(4, &[n_a, 1], &[0; 8]);
+            let thm_t = b.theorem_entry(&["T"], e_p, e_a);
+            let n_t = b.name(&["T"]);
+            let e_t = b.ctor(4, &[n_t, 1], &[0; 8]);
+            let def_d = b.safe_abbrev_def_entry(&["D"], e_p, e_t);
+            b.finish(&[], &[ax_p, ax_a, thm_t, def_d])
+        };
+        let w1 = {
+            let mut b = OleanBuilder::new();
+            let n_p = b.name(&["P"]);
+            let e_p = b.ctor(4, &[n_p, 1], &[0; 8]);
+            let n_d = b.name(&["D"]);
+            let e_d = b.ctor(4, &[n_d, 1], &[0; 8]);
+            let thm_a = b.theorem_entry(&["A"], e_p, e_d);
+            b.finish(&["W0"], &[thm_a])
+        };
+        assert_cross_wave_cycle_rejected("multihop-def", &w0, &w1);
+    }
+
+    // Case 3: Forward-slot-order cycle (`W0` declares `T := A` at slot 1 BEFORE `axiom A` at slot 2;
+    // `W1` upgrades `A` at slot 2 to `A := T` at slot 1, dipping below `slot_A`!).
+    {
+        let w0 = {
+            let mut b = OleanBuilder::new();
+            let _ = b.string(&"p".repeat(1_100_000));
+            let sort_prop = b.ctor(3, &[1], &[0; 8]);
+            let ax_p = b.axiom_entry(&["P"], sort_prop, false);
+            let n_p = b.name(&["P"]);
+            let e_p = b.ctor(4, &[n_p, 1], &[0; 8]);
+            let n_a = b.name(&["A"]);
+            let e_a = b.ctor(4, &[n_a, 1], &[0; 8]);
+            let thm_t = b.theorem_entry(&["T"], e_p, e_a);
+            let ax_a = b.axiom_entry(&["A"], e_p, false);
+            b.finish(&[], &[ax_p, thm_t, ax_a])
+        };
+        let w1 = {
+            let mut b = OleanBuilder::new();
+            let n_p = b.name(&["P"]);
+            let e_p = b.ctor(4, &[n_p, 1], &[0; 8]);
+            let n_t = b.name(&["T"]);
+            let e_t = b.ctor(4, &[n_t, 1], &[0; 8]);
+            let thm_a = b.theorem_entry(&["A"], e_p, e_t);
+            b.finish(&["W0"], &[thm_a])
+        };
+        assert_cross_wave_cycle_rejected("forward-slot", &w0, &w1);
+    }
+
+    // Case 4: Cross-wave re-exported `extra_theorem` cycle through a stripped proof
+    // (`W0: BaseAx, T0 := BaseAx, T1 := T0` -> `W1: T0 := T1`).
+    {
+        let w0 = {
+            let mut b = OleanBuilder::new();
+            let _ = b.string(&"p".repeat(1_100_000));
+            let sort_prop = b.ctor(3, &[1], &[0; 8]);
+            let ax_p = b.axiom_entry(&["P"], sort_prop, false);
+            let n_p = b.name(&["P"]);
+            let e_p = b.ctor(4, &[n_p, 1], &[0; 8]);
+            let ax_base = b.axiom_entry(&["BaseAx"], e_p, false);
+            let n_base = b.name(&["BaseAx"]);
+            let e_base = b.ctor(4, &[n_base, 1], &[0; 8]);
+            let thm_t0 = b.theorem_entry(&["T0"], e_p, e_base);
+            let n_t0 = b.name(&["T0"]);
+            let e_t0 = b.ctor(4, &[n_t0, 1], &[0; 8]);
+            let thm_t1 = b.theorem_entry(&["T1"], e_p, e_t0);
+            b.finish(&[], &[ax_p, ax_base, thm_t0, thm_t1])
+        };
+        let w1 = {
+            let mut b = OleanBuilder::new();
+            let n_p = b.name(&["P"]);
+            let e_p = b.ctor(4, &[n_p, 1], &[0; 8]);
+            let n_t1 = b.name(&["T1"]);
+            let e_t1 = b.ctor(4, &[n_t1, 1], &[0; 8]);
+            let thm_t0_cyc = b.theorem_entry(&["T0"], e_p, e_t1);
+            b.finish(&["W0"], &[thm_t0_cyc])
+        };
+        assert_cross_wave_cycle_rejected("extra-reexport", &w0, &w1);
+    }
+}
+
 fn read_rss_mib() -> (f64, f64) {
     let mut rss = 0.0;
     let mut hwm = 0.0;
