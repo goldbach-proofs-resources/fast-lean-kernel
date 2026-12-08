@@ -1127,6 +1127,126 @@ fn subsumes(a: &GlobalArena, first: &Decl, second: &Decl, before: usize) -> bool
         _ => false,
     }
 }
+/// Rollback-safe metadata produced when merging a `.kproof` overlay onto a pre-verified base.
+#[derive(Clone, Debug, Default)]
+pub struct ReexportMergeDelta {
+    /// Re-exported theorems matching a verified base theorem's signature but carrying a distinct
+    /// proof body (`val`) that must still be type-checked and axiom-audited without mutating base.
+    pub extra_theorems: Vec<Decl>,
+    /// Base `Axiom` slots temporarily upgraded to `Theorem` by the overlay, stored as
+    /// `(base_decl_idx, original_decl, original_meta)` for exact restoration on rollback.
+    pub upgraded_base_undo: Vec<(usize, Decl, crate::arena::intern::DeclMeta)>,
+}
+
+impl ReexportMergeDelta {
+    /// Restore any temporarily upgraded base declarations back to their pre-overlay state.
+    pub fn restore_base(&mut self, a: &mut GlobalArena) {
+        for (idx, decl, meta) in self.upgraded_base_undo.drain(..).rev() {
+            if idx < a.decls.len() {
+                a.decls[idx] = decl;
+            }
+            if idx < a.decl_meta.len() {
+                a.decl_meta[idx] = meta;
+            }
+        }
+    }
+
+    /// Smallest upgraded base `DeclId` (if any), used to tighten session cache invalidation.
+    pub fn min_upgraded_decl_id(&self) -> Option<u32> {
+        self.upgraded_base_undo
+            .iter()
+            .map(|(idx, _, _)| *idx as u32)
+            .min()
+    }
+}
+
+/// Like `merge_reexports`, but preserves `a.decls[..start]` for daemon rollback safety:
+/// - Identical base theorems/axioms are dropped without mutating `a.decls[..start]`.
+/// - Re-exported theorems with a different proof term are collected in `extra_theorems`.
+/// - Base `Axiom` -> `Theorem` upgrades are recorded in `upgraded_base_undo` and rolled back
+///   automatically if merging fails later in the same overlay.
+pub(crate) fn merge_reexports_daemon(
+    a: &mut GlobalArena,
+    start: usize,
+    first_block: usize,
+) -> Result<ReexportMergeDelta> {
+    let end = a.num_decls();
+    if (start..end).all(|i| a.get_decl_id(a.decls[i].name()) == Some(DeclId(i as u32))) {
+        return Ok(ReexportMergeDelta::default());
+    }
+    let mut delta = ReexportMergeDelta::default();
+    let mut boundaries = Vec::with_capacity(end - start + 1);
+    let mut write = start;
+    for read in start..end {
+        boundaries.push(write as u32);
+        let name = a.decls[read].name();
+        let Some(first_id) = a.get_decl_id(name) else {
+            delta.restore_base(a);
+            return Err(format_error("missing declaration index"));
+        };
+        let first = first_id.0 as usize;
+        if first == read {
+            a.decls.swap(read, write);
+            a.decl_meta.swap(read, write);
+            a.decl_by_name.insert(name, DeclId(write as u32));
+            write += 1;
+        } else if first >= start {
+            if subsumes(a, &a.decls[read], &a.decls[first], read) {
+                a.decls.swap(first, read);
+                a.decl_meta.swap(first, read);
+            } else if !subsumes(a, &a.decls[first], &a.decls[read], read) {
+                delta.restore_base(a);
+                return Err(KernelError::new(
+                    "olean_duplicate_constant",
+                    a.format_name(name),
+                ));
+            }
+        } else if subsumes(a, &a.decls[first], &a.decls[read], read) {
+            if let (Decl::Theorem { val: v_base, .. }, Decl::Theorem { val: v_new, .. }) =
+                (&a.decls[first], &a.decls[read])
+            {
+                if v_base != v_new {
+                    delta.extra_theorems.push(a.decls[read].clone());
+                }
+            }
+        } else if subsumes(a, &a.decls[read], &a.decls[first], read) {
+            if !delta
+                .upgraded_base_undo
+                .iter()
+                .any(|(idx, _, _)| *idx == first)
+            {
+                delta
+                    .upgraded_base_undo
+                    .push((first, a.decls[first].clone(), a.decl_meta[first]));
+            }
+            a.decls.swap(first, read);
+            a.decl_meta.swap(first, read);
+        } else {
+            delta.restore_base(a);
+            return Err(KernelError::new(
+                "olean_duplicate_constant",
+                a.format_name(name),
+            ));
+        }
+    }
+    boundaries.push(write as u32);
+    a.decls.truncate(write);
+    a.decl_meta.truncate(write);
+    for span in &mut a.inductive_blocks[first_block..] {
+        for edge in [
+            &mut span.types_start,
+            &mut span.types_end,
+            &mut span.ctors_start,
+            &mut span.ctors_end,
+            &mut span.recs_start,
+            &mut span.recs_end,
+        ] {
+            *edge = boundaries[*edge as usize - start];
+        }
+    }
+    Ok(delta)
+}
+
 // Compact only the newly appended suffix. Moving a canonical theorem into the
 // previous slot preserves DeclIds already referenced by earlier modules.
 pub(crate) fn merge_reexports(a: &mut GlobalArena, start: usize, first_block: usize) -> Result<()> {

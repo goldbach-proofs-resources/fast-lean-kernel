@@ -9,6 +9,15 @@ use num_bigint::BigUint;
 use num_traits::ToPrimitive;
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_ARENA_ID: AtomicU64 = AtomicU64::new(1);
+
+fn alloc_arena_id() -> u64 {
+    let id = NEXT_ARENA_ID.fetch_add(1, Ordering::Relaxed);
+    assert!(id != 0 && id != u64::MAX, "GlobalArena identity counter exhausted");
+    id
+}
 
 // Re-verify frozen 16-byte cache-line layout invariant.
 const _: () = assert!(std::mem::size_of::<ExprHot>() == 16);
@@ -576,6 +585,8 @@ pub struct GlobalArena {
     name_table: InternTable,
     level_table: InternTable,
     expr_table: InternTable,
+    /// Monotonically assigned, non-reusable identity for cross-arena cache isolation.
+    arena_id: u64,
 }
 
 impl Default for GlobalArena {
@@ -621,7 +632,20 @@ impl GlobalArena {
             name_table: InternTable::with_capacity(names_cap),
             level_table: InternTable::with_capacity(levels_cap),
             expr_table: InternTable::with_capacity(exprs_cap),
+            arena_id: alloc_arena_id(),
         }
+    }
+
+    /// Stable, unique identity for this arena instance (preserved across moves and rollbacks).
+    #[inline]
+    pub fn arena_id(&self) -> u64 {
+        self.arena_id
+    }
+
+    /// Preserve the logical arena identity when replacing an empty staged arena in place.
+    #[inline]
+    pub(crate) fn copy_arena_id_from(&mut self, other: &GlobalArena) {
+        self.arena_id = other.arena_id;
     }
 
     // -------------------------------------------------------------------------

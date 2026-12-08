@@ -237,3 +237,134 @@ fn a_warmed_memo_observes_replacement_eviction_and_table_identity() {
     assert_eq!(cache.get_whnf(x, DeclId(10)), None);
     assert_eq!(cache.stats().evictions, 1);
 }
+
+#[test]
+fn incremental_session_retains_base_cache_across_delta_rollbacks() {
+    use fast_lean_kernel::{
+        arena::intern::ExprInput,
+        kernel::{
+            decl::{CheckConfig, IncrementalCheckSession},
+            CheckPolicy,
+        },
+        types::{BinderInfo, Decl, DefinitionSafety, KernelOutcome, LevelId, NameId, ReducibilityHints},
+    };
+
+    let mut arena = GlobalArena::new();
+    let n_p = arena.intern_name_str(NameId::ANONYMOUS, "BaseP");
+    let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+    let n_id = arena.intern_name_str(NameId::ANONYMOUS, "base_id");
+    let n_base_thm = arena.intern_name_str(NameId::ANONYMOUS, "base_thm");
+
+    let e_prop = arena.intern_expr(ExprInput::Sort(LevelId::ZERO));
+    let e_b0 = arena.intern_expr(ExprInput::BVar(0));
+    let e_p = arena.intern_expr(ExprInput::Const {
+        name: n_p,
+        levels: &[],
+    });
+    let e_imp = arena.intern_expr(ExprInput::ForallE {
+        binder_name: n_x,
+        domain_ty: e_p,
+        body: e_p,
+        binder_info: BinderInfo::Default,
+    });
+    let e_lam = arena.intern_expr(ExprInput::Lam {
+        binder_name: n_x,
+        domain_ty: e_p,
+        body: e_b0,
+        binder_info: BinderInfo::Default,
+    });
+    let e_id = arena.intern_expr(ExprInput::Const {
+        name: n_id,
+        levels: &[],
+    });
+    let e_app = arena.intern_expr(ExprInput::App {
+        fn_id: e_id,
+        arg_id: e_b0,
+    });
+    let e_proof = arena.intern_expr(ExprInput::Lam {
+        binder_name: n_x,
+        domain_ty: e_p,
+        body: e_app,
+        binder_info: BinderInfo::Default,
+    });
+
+    arena.push_decl(Decl::Axiom {
+        name: n_p,
+        level_params: Box::default(),
+        ty: e_prop,
+        is_unsafe: false,
+    });
+    arena.push_decl(Decl::Definition {
+        name: n_id,
+        level_params: Box::default(),
+        ty: e_imp,
+        val: e_lam,
+        hints: ReducibilityHints::Abbrev,
+        safety: DefinitionSafety::Safe,
+        all: vec![n_id].into(),
+    });
+    arena.push_decl(Decl::Theorem {
+        name: n_base_thm,
+        level_params: Box::default(),
+        ty: e_imp,
+        val: e_proof,
+        all: vec![n_base_thm].into(),
+    });
+
+    let base_ckpt = arena.checkpoint();
+    let cfg = CheckConfig {
+        num_threads: 2,
+        policy: CheckPolicy::OleanLibrary,
+        cache_shard_limit: 64,
+    };
+    let (session_res, base_stats) = IncrementalCheckSession::new(&arena, cfg);
+    let mut session = session_res.expect("base arena must verify");
+    assert_eq!(base_stats.total_decls, 3);
+    assert_eq!(session.base_decl_len(), 3);
+
+    let inserts_after_base = session.cache_stats().inserts;
+    assert!(inserts_after_base > 0, "base check should warm session cache");
+
+    for round in 0..5u64 {
+        let thm_name = arena.intern_name_str(NameId::ANONYMOUS, &format!("delta_thm_{round}"));
+        if round % 2 == 0 {
+            arena.push_decl(Decl::Theorem {
+                name: thm_name,
+                level_params: Box::default(),
+                ty: e_imp,
+                val: e_proof,
+                all: vec![thm_name].into(),
+            });
+            let (outcome, delta_stats) = session.check_delta(&arena, 2, &[], &[]);
+            assert!(
+                matches!(outcome, KernelOutcome::Accepted),
+                "round {round} expected Accepted, got {outcome:?}"
+            );
+            assert_eq!(delta_stats.total_decls, 1);
+        } else {
+            // Ill-typed theorem: Prop instead of BaseP -> BaseP.
+            arena.push_decl(Decl::Theorem {
+                name: thm_name,
+                level_params: Box::default(),
+                ty: e_imp,
+                val: e_prop,
+                all: vec![thm_name].into(),
+            });
+            let (outcome, _) = session.check_delta(&arena, 2, &[], &[]);
+            assert!(
+                matches!(outcome, KernelOutcome::Rejected(_)),
+                "round {round} expected Rejected, got {outcome:?}"
+            );
+        }
+
+        session.rollback_delta(None);
+        arena.rollback(base_ckpt);
+        assert_eq!(arena.checkpoint(), base_ckpt);
+    }
+
+    let final_stats = session.cache_stats();
+    assert!(
+        final_stats.hits > 0,
+        "persistent session cache must serve base hits across delta checks, got {final_stats:?}"
+    );
+}

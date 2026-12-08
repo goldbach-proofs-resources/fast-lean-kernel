@@ -1,5 +1,6 @@
-//! Shared positive results for a single immutable declaration environment.
+//! Shared positive results for a single declaration environment.
 use crate::arena::intern::GlobalArena;
+use crate::kernel::CheckPolicy;
 use crate::types::{expr_flags::HAS_FVAR, DeclId, ExprId};
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use std::{
@@ -35,7 +36,7 @@ impl<'a> ClosedExprId<'a> {
 }
 impl PartialEq for ClosedExprId<'_> {
     fn eq(&self, rhs: &Self) -> bool {
-        self.id == rhs.id && std::ptr::eq(self.arena, rhs.arena)
+        self.id == rhs.id && self.arena.arena_id() == rhs.arena.arena_id()
     }
 }
 impl Eq for ClosedExprId<'_> {}
@@ -356,54 +357,79 @@ impl<K: MemoKey> Table<K> {
     }
 }
 
-pub struct MonotonicSessionCache<'a> {
-    arena: &'a GlobalArena,
+pub struct MonotonicSessionCache {
+    arena_id: u64,
+    policy: Option<CheckPolicy>,
     whnf: Table<ExprId>,
     infer_type: Table<ExprId>,
     defeq_true: Table<(ExprId, ExprId)>,
 }
-impl<'a> MonotonicSessionCache<'a> {
+impl MonotonicSessionCache {
     /// Each of the three tables has 64 independent, FIFO-bounded shards.
     /// A zero capacity disables storage while retaining lookup statistics.
-    pub fn new(arena: &'a GlobalArena, max_entries_per_shard: usize) -> Self {
+    ///
+    /// Bound to `arena.arena_id()` rather than borrowing `&GlobalArena`, allowing
+    /// persistent daemon sessions to mutably append/roll back `GlobalArena` between
+    /// requests while retaining `< base_decl_id` cache entries via `retain_below`.
+    pub fn new(arena: &GlobalArena, max_entries_per_shard: usize) -> Self {
+        Self::build(arena.arena_id(), None, max_entries_per_shard)
+    }
+
+    /// Create a session cache tagged with a specific `CheckPolicy` so mismatched
+    /// policy reuse is rejected when attached to a `KernelEnv`.
+    pub fn new_with_policy(
+        arena: &GlobalArena,
+        max_entries_per_shard: usize,
+        policy: CheckPolicy,
+    ) -> Self {
+        Self::build(arena.arena_id(), Some(policy), max_entries_per_shard)
+    }
+
+    fn build(arena_id: u64, policy: Option<CheckPolicy>, max_entries_per_shard: usize) -> Self {
         Self {
-            arena,
+            arena_id,
+            policy,
             whnf: Table::new(TableKind::Whnf, max_entries_per_shard),
             infer_type: Table::new(TableKind::InferType, max_entries_per_shard),
             defeq_true: Table::new(TableKind::DefeqTrue, max_entries_per_shard),
         }
     }
+
+    #[inline]
+    pub fn arena_id(&self) -> u64 {
+        self.arena_id
+    }
+
+    #[inline]
+    pub fn policy(&self) -> Option<CheckPolicy> {
+        self.policy
+    }
+
     fn owns(&self, id: ClosedExprId<'_>) -> bool {
-        std::ptr::eq(self.arena, id.arena)
+        self.arena_id == id.arena.arena_id()
     }
-    fn closed(&self, id: ExprId) -> ClosedExprId<'a> {
-        ClosedExprId {
-            arena: self.arena,
-            id,
-        }
-    }
-    pub fn get_whnf(
+    pub fn get_whnf<'a>(
         &self,
-        key: ClosedExprId<'_>,
+        key: ClosedExprId<'a>,
         current_decl: DeclId,
     ) -> Option<ClosedExprId<'a>> {
         self.whnf
             .get(key.id, current_decl, self.owns(key))
-            .map(|id| self.closed(id))
+            .and_then(|id| ClosedExprId::try_from_arena(key.arena, id))
     }
     pub fn insert_whnf(&self, key: ClosedExprId<'_>, value: ClosedExprId<'_>, valid_from: DeclId) {
         if self.owns(key) && self.owns(value) {
             self.whnf.insert(key.id, value.id, valid_from)
         }
     }
-    pub fn get_infer_type(
+    pub fn get_infer_type<'a>(
         &self,
-        key: ClosedExprId<'_>,
+        key: ClosedExprId<'a>,
         current_decl: DeclId,
     ) -> Option<ClosedExprId<'a>> {
         self.infer_type
             .get(key.id, current_decl, self.owns(key))
-            .map(|id| self.closed(id))
+            .and_then(|id| ClosedExprId::try_from_arena(key.arena, id))
     }
     pub fn insert_infer_type(
         &self,
@@ -442,6 +468,10 @@ impl<'a> MonotonicSessionCache<'a> {
         self.whnf.retain_below(base_decl_id);
         self.infer_type.retain_below(base_decl_id);
         self.defeq_true.retain_below(base_decl_id);
+    }
+    /// Evict all cached entries across all three tables and invalidate TLS memos.
+    pub fn clear(&self) {
+        self.retain_below(0);
     }
     /// Per-table, per-counter relaxed snapshots; exact once workers have joined.
     pub fn detailed_stats(&self) -> DetailedCacheStats {
@@ -821,5 +851,54 @@ mod tests {
         let w = cache.detailed_stats().whnf;
         assert_eq!(w.inserts, 4);
         assert_eq!(w.evictions, 2);
+    }
+
+    #[test]
+    fn decoupled_cache_survives_arena_mutation_and_rollback() {
+        let mut arena = GlobalArena::new();
+        let base_a = arena.intern_nat_u64(100);
+        let base_b = arena.intern_nat_u64(200);
+        let base_ckpt = arena.checkpoint();
+
+        let cache = MonotonicSessionCache::new_with_policy(&arena, 8, CheckPolicy::OleanLibrary);
+        assert_eq!(cache.arena_id(), arena.arena_id());
+        assert_eq!(cache.policy(), Some(CheckPolicy::OleanLibrary));
+
+        {
+            let ca = ClosedExprId::try_from_arena(&arena, base_a).unwrap();
+            let cb = ClosedExprId::try_from_arena(&arena, base_b).unwrap();
+            cache.insert_whnf(ca, cb, DeclId(3));
+            cache.insert_infer_type(ca, cb, DeclId(3));
+            cache.insert_defeq_true(ca, cb, DeclId(3));
+        }
+
+        // Mutate `arena` while `cache` remains alive (impossible when `cache` borrowed `&arena`).
+        let delta_x = arena.intern_nat_u64(999);
+        {
+            let ca = ClosedExprId::try_from_arena(&arena, base_a).unwrap();
+            let cb = ClosedExprId::try_from_arena(&arena, base_b).unwrap();
+            let cx = ClosedExprId::try_from_arena(&arena, delta_x).unwrap();
+            cache.insert_whnf(cx, cb, DeclId(10));
+            cache.insert_defeq_true(ca, cx, DeclId(10));
+            assert_eq!(cache.get_whnf(ca, DeclId(12)), Some(cb));
+            assert_eq!(cache.get_whnf(cx, DeclId(12)), Some(cb));
+            assert!(cache.get_defeq_true(ca, cx, DeclId(12)));
+        }
+
+        // Roll back delta declarations and arena while keeping base cache entries.
+        cache.retain_below(10);
+        arena.rollback(base_ckpt);
+
+        let ca = ClosedExprId::try_from_arena(&arena, base_a).unwrap();
+        let cb = ClosedExprId::try_from_arena(&arena, base_b).unwrap();
+        assert_eq!(cache.get_whnf(ca, DeclId(12)), Some(cb));
+        assert_eq!(cache.get_infer_type(ca, DeclId(12)), Some(cb));
+        assert!(cache.get_defeq_true(ca, cb, DeclId(12)));
+        assert!(ClosedExprId::try_from_arena(&arena, delta_x).is_none());
+
+        cache.clear();
+        assert_eq!(cache.get_whnf(ca, DeclId(12)), None);
+        assert_eq!(cache.get_infer_type(ca, DeclId(12)), None);
+        assert!(!cache.get_defeq_true(ca, cb, DeclId(12)));
     }
 }

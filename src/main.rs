@@ -1,13 +1,19 @@
-use fast_lean_kernel::arena::intern::GlobalArena;
+use fast_lean_kernel::arena::intern::{ArenaCheckpoint, GlobalArena};
+use fast_lean_kernel::daemon::{
+    serve_stdio, CheckOutcome, CheckRequest, CheckResponse, DaemonBackend,
+};
 use fast_lean_kernel::kernel::decl::{
     check_arena_with_config, check_file_with_config, check_ndjson_bytes_with_config,
-    topo_sort_olean_arena, CheckConfig, CheckStats,
+    topo_sort_arena_range, topo_sort_olean_arena, CheckConfig, CheckStats,
+    IncrementalCheckSession,
 };
 use fast_lean_kernel::kernel::CheckPolicy;
-use fast_lean_kernel::parse::kproof::load_kproof_overlay;
+use fast_lean_kernel::parse::kproof::{load_kproof_overlay, load_kproof_overlay_daemon};
 use fast_lean_kernel::parse::ndjson::parse_ndjson;
 use fast_lean_kernel::parse::olean_fast::load_module_closure_parallel;
-use fast_lean_kernel::parse::olean_loader::{LoadOptions, ModuleClosureSummary, OleanSearchPath};
+use fast_lean_kernel::parse::olean_loader::{
+    LoadOptions, ModuleClosureSummary, OleanSearchPath, ReexportMergeDelta,
+};
 use fast_lean_kernel::parse::olean_private::load_module_closure_with_private;
 use fast_lean_kernel::types::{Decl, ExprId, ExprTag, KernelError, KernelOutcome, NameId};
 use rustc_hash::FxHashMap;
@@ -28,6 +34,7 @@ struct CliArgs {
     check_axioms_of: Vec<String>,
     threads: Option<usize>,
     policy: Option<CheckPolicy>,
+    serve_kproof: bool,
     public_only: bool,
     stats: bool,
     json: bool,
@@ -61,6 +68,7 @@ fn print_usage() {
          \x20 [FILE.ndjson]            Verify a Lean4Lean NDJSON export (or $IN env var, or stdin)\n\
          \x20 --olean <Module>         Verify Lean 4 .olean module closure (repeatable)\n\
          \x20 --kproof <File>          Verify Goldbach \"KPRF\\x01\" binary proof bundle (repeatable; combinable with --olean)\n\
+         \x20 --serve-kproof           Run persistent JSONL daemon over stdin/stdout (combinable with --olean)\n\
          \n\
          Options:\n\
          \x20 -j, --threads <N>        Worker threads (0 = all cores; default 1 for NDJSON, 0 for --olean/--kproof)\n\
@@ -112,6 +120,7 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
         check_axioms_of: Vec::new(),
         threads: None,
         policy: None,
+        serve_kproof: false,
         public_only: false,
         stats: false,
         json: false,
@@ -140,6 +149,9 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
             }
             "--allow-unsafe" => {
                 cli.policy = Some(CheckPolicy::OleanLibrary);
+            }
+            "--serve-kproof" => {
+                cli.serve_kproof = true;
             }
             "--public-only" => {
                 cli.public_only = true;
@@ -226,6 +238,15 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
     }
     if !cli.kproof_files.is_empty() && cli.input_file.is_some() {
         return Err("cannot combine --kproof with a positional NDJSON file".to_string());
+    }
+    if cli.serve_kproof && cli.input_file.is_some() {
+        return Err("cannot combine --serve-kproof with a positional NDJSON file".to_string());
+    }
+    if cli.serve_kproof && !cli.kproof_files.is_empty() {
+        return Err(
+            "cannot combine --serve-kproof with --kproof; pass kproof paths via stdin JSONL"
+                .to_string(),
+        );
     }
 
     Ok(cli)
@@ -1101,6 +1122,567 @@ fn check_ndjson_file_for_audit(
     check_ndjson_bytes_for_audit(&bytes, config, allowed, check_axioms_of)
 }
 
+struct KProofDaemonBackend {
+    arena: GlobalArena,
+    base_ckpt: ArenaCheckpoint,
+    session: IncrementalCheckSession,
+    default_threads: usize,
+    default_allowed_axioms: Option<Vec<String>>,
+    default_check_axioms_of: Vec<String>,
+    base_name_to_decls: FxHashMap<NameId, Vec<usize>>,
+    visited_decl_gen: Vec<u32>,
+    visited_expr_gen: Vec<u32>,
+    audit_gen: u32,
+    pending_merge_delta: Option<ReexportMergeDelta>,
+}
+
+impl KProofDaemonBackend {
+    fn new(
+        arena: GlobalArena,
+        session: IncrementalCheckSession,
+        default_threads: usize,
+        default_allowed_axioms: Option<Vec<String>>,
+        default_check_axioms_of: Vec<String>,
+    ) -> Self {
+        let base_ckpt = arena.checkpoint();
+        let base_name_to_decls = build_name_to_decls(&arena);
+        let visited_decl_gen = vec![0u32; arena.decls.len()];
+        let visited_expr_gen = vec![0u32; arena.expr_hot.len()];
+        Self {
+            arena,
+            base_ckpt,
+            session,
+            default_threads,
+            default_allowed_axioms,
+            default_check_axioms_of,
+            base_name_to_decls,
+            visited_decl_gen,
+            visited_expr_gen,
+            audit_gen: 0,
+            pending_merge_delta: None,
+        }
+    }
+
+    fn next_audit_gen(&mut self) -> u32 {
+        self.audit_gen = self.audit_gen.wrapping_add(1);
+        if self.audit_gen == 0 {
+            self.visited_decl_gen.fill(0);
+            self.visited_expr_gen.fill(0);
+            self.audit_gen = 1;
+        }
+        if self.visited_decl_gen.len() < self.arena.decls.len() {
+            self.visited_decl_gen.resize(self.arena.decls.len(), 0);
+        }
+        if self.visited_expr_gen.len() < self.arena.expr_hot.len() {
+            self.visited_expr_gen.resize(self.arena.expr_hot.len(), 0);
+        }
+        self.audit_gen
+    }
+
+    fn lookup_decls_by_name(
+        &self,
+        delta_name_to_decls: &FxHashMap<NameId, Vec<usize>>,
+        name: NameId,
+        out: &mut Vec<usize>,
+    ) {
+        if let Some(indices) = self.base_name_to_decls.get(&name) {
+            out.extend_from_slice(indices);
+        }
+        if let Some(indices) = delta_name_to_decls.get(&name) {
+            out.extend_from_slice(indices);
+        }
+    }
+
+    fn resolve_daemon_roots(
+        &self,
+        delta_name_to_decls: &FxHashMap<NameId, Vec<usize>>,
+        targets: &[String],
+    ) -> (Vec<usize>, Vec<String>, HashSet<NameId>) {
+        let mut roots = Vec::new();
+        let mut missing = Vec::new();
+        let mut matched_names = HashSet::new();
+        let mut unresolved = Vec::new();
+
+        for (idx, target) in targets.iter().enumerate() {
+            if !target.is_empty() && target != "[anonymous]" {
+                let parts: Vec<&str> = target.split('.').collect();
+                if let Some(nid) = self.arena.lookup_name_path(&parts) {
+                    if self.arena.format_name(nid) == *target {
+                        let before = roots.len();
+                        self.lookup_decls_by_name(delta_name_to_decls, nid, &mut roots);
+                        if roots.len() > before {
+                            matched_names.insert(nid);
+                            continue;
+                        }
+                    }
+                }
+            }
+            unresolved.push(idx);
+        }
+
+        if !unresolved.is_empty() {
+            let target_set: HashSet<&str> =
+                unresolved.iter().map(|&i| targets[i].as_str()).collect();
+            let mut by_formatted: FxHashMap<String, Vec<(usize, NameId)>> = FxHashMap::default();
+            for (idx, decl) in self.arena.decls.iter().enumerate() {
+                let formatted = self.arena.format_name(decl.name());
+                if target_set.contains(formatted.as_str()) {
+                    by_formatted
+                        .entry(formatted)
+                        .or_default()
+                        .push((idx, decl.name()));
+                }
+            }
+            for t_idx in unresolved {
+                let target = &targets[t_idx];
+                if let Some(entries) = by_formatted.get(target.as_str()) {
+                    for &(idx, nid) in entries {
+                        roots.push(idx);
+                        matched_names.insert(nid);
+                    }
+                } else {
+                    missing.push(target.clone());
+                }
+            }
+        }
+
+        (roots, missing, matched_names)
+    }
+
+    fn audit_daemon_axioms(
+        &mut self,
+        kproof_root_names: &[NameId],
+        req_allowed: Option<&[String]>,
+        req_roots: Option<&[String]>,
+        extra_theorems: &[Decl],
+        outcome: &mut KernelOutcome,
+    ) -> (Vec<String>, Vec<String>) {
+        let base_decls = self.base_ckpt.decls_len;
+        let mut delta_name_to_decls: FxHashMap<NameId, Vec<usize>> = FxHashMap::default();
+        for (off, decl) in self.arena.decls[base_decls..].iter().enumerate() {
+            delta_name_to_decls
+                .entry(decl.name())
+                .or_default()
+                .push(base_decls + off);
+        }
+
+        let (mut roots, missing_roots, root_name_set) = if let Some(explicit) = req_roots {
+            if explicit.is_empty() {
+                (Vec::new(), Vec::new(), HashSet::new())
+            } else {
+                self.resolve_daemon_roots(&delta_name_to_decls, explicit)
+            }
+        } else if !self.default_check_axioms_of.is_empty() {
+            let defaults = self.default_check_axioms_of.clone();
+            self.resolve_daemon_roots(&delta_name_to_decls, &defaults)
+        } else {
+            let mut r = Vec::new();
+            let mut name_set = HashSet::with_capacity(kproof_root_names.len());
+            for &nid in kproof_root_names {
+                if name_set.insert(nid) {
+                    self.lookup_decls_by_name(&delta_name_to_decls, nid, &mut r);
+                }
+            }
+            (r, Vec::new(), name_set)
+        };
+
+        roots.sort_unstable();
+        roots.dedup();
+
+        let gen = self.next_audit_gen();
+        let mut decl_stack = Vec::with_capacity(roots.len());
+        let mut expr_stack = Vec::new();
+        let mut used_axioms = Vec::new();
+        let mut seen_axiom_names = HashSet::new();
+
+        for &root in &roots {
+            if let Some(slot) = self.visited_decl_gen.get_mut(root) {
+                if *slot != gen {
+                    *slot = gen;
+                    decl_stack.push(root);
+                }
+            }
+        }
+
+        for extra in extra_theorems {
+            if let Decl::Theorem { name, ty, val, .. } = extra {
+                if root_name_set.contains(name) {
+                    for &eid in &[*ty, *val] {
+                        if let Some(slot) = self.visited_expr_gen.get_mut(eid.0 as usize) {
+                            if *slot != gen {
+                                *slot = gen;
+                                expr_stack.push(eid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let enqueue_name = |name: NameId,
+                            base_map: &FxHashMap<NameId, Vec<usize>>,
+                            delta_map: &FxHashMap<NameId, Vec<usize>>,
+                            visited_decl: &mut [u32],
+                            stack: &mut Vec<usize>| {
+            for map in [base_map, delta_map] {
+                if let Some(indices) = map.get(&name) {
+                    for &idx in indices {
+                        if let Some(slot) = visited_decl.get_mut(idx) {
+                            if *slot != gen {
+                                *slot = gen;
+                                stack.push(idx);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        let push_expr = |eid: ExprId, visited_expr: &mut [u32], stack: &mut Vec<ExprId>| {
+            if let Some(slot) = visited_expr.get_mut(eid.0 as usize) {
+                if *slot != gen {
+                    *slot = gen;
+                    stack.push(eid);
+                }
+            }
+        };
+
+        loop {
+            while let Some(eid) = expr_stack.pop() {
+                let hot = self.arena.get_expr(eid);
+                match hot.tag {
+                    ExprTag::Const => {
+                        enqueue_name(
+                            NameId(hot.a),
+                            &self.base_name_to_decls,
+                            &delta_name_to_decls,
+                            &mut self.visited_decl_gen,
+                            &mut decl_stack,
+                        );
+                    }
+                    ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                        push_expr(ExprId(hot.a), &mut self.visited_expr_gen, &mut expr_stack);
+                        push_expr(ExprId(hot.b), &mut self.visited_expr_gen, &mut expr_stack);
+                    }
+                    ExprTag::LetE => {
+                        push_expr(ExprId(hot.a), &mut self.visited_expr_gen, &mut expr_stack);
+                        push_expr(ExprId(hot.b), &mut self.visited_expr_gen, &mut expr_stack);
+                        push_expr(ExprId(hot.c), &mut self.visited_expr_gen, &mut expr_stack);
+                    }
+                    ExprTag::Proj => {
+                        enqueue_name(
+                            NameId(hot.a),
+                            &self.base_name_to_decls,
+                            &delta_name_to_decls,
+                            &mut self.visited_decl_gen,
+                            &mut decl_stack,
+                        );
+                        push_expr(ExprId(hot.c), &mut self.visited_expr_gen, &mut expr_stack);
+                    }
+                    ExprTag::MData => {
+                        push_expr(ExprId(hot.a), &mut self.visited_expr_gen, &mut expr_stack);
+                    }
+                    ExprTag::BVar
+                    | ExprTag::Sort
+                    | ExprTag::LitNat
+                    | ExprTag::LitStr
+                    | ExprTag::FVar => {}
+                }
+            }
+
+            let Some(decl_idx) = decl_stack.pop() else {
+                break;
+            };
+            match &self.arena.decls[decl_idx] {
+                Decl::Axiom { name, ty, .. } => {
+                    let formatted = self.arena.format_name(*name);
+                    if seen_axiom_names.insert(formatted.clone()) {
+                        used_axioms.push(formatted);
+                    }
+                    push_expr(*ty, &mut self.visited_expr_gen, &mut expr_stack);
+                }
+                Decl::Definition { ty, val, .. }
+                | Decl::Theorem { ty, val, .. }
+                | Decl::Opaque { ty, val, .. } => {
+                    push_expr(*ty, &mut self.visited_expr_gen, &mut expr_stack);
+                    push_expr(*val, &mut self.visited_expr_gen, &mut expr_stack);
+                }
+                Decl::Quot { ty, .. } => {
+                    push_expr(*ty, &mut self.visited_expr_gen, &mut expr_stack);
+                }
+                Decl::Inductive(info) => {
+                    push_expr(info.ty, &mut self.visited_expr_gen, &mut expr_stack);
+                    for &ctor_name in &info.ctors {
+                        enqueue_name(
+                            ctor_name,
+                            &self.base_name_to_decls,
+                            &delta_name_to_decls,
+                            &mut self.visited_decl_gen,
+                            &mut decl_stack,
+                        );
+                    }
+                }
+                Decl::Constructor(info) => {
+                    push_expr(info.ty, &mut self.visited_expr_gen, &mut expr_stack);
+                }
+                Decl::Recursor(info) => {
+                    push_expr(info.ty, &mut self.visited_expr_gen, &mut expr_stack);
+                    for rule in &info.rules {
+                        push_expr(rule.rhs, &mut self.visited_expr_gen, &mut expr_stack);
+                    }
+                }
+            }
+        }
+
+        used_axioms.sort();
+
+        let effective_allowed = req_allowed.or(self.default_allowed_axioms.as_deref());
+        let disallowed_axioms = effective_allowed
+            .map(|allowed_list| {
+                let allowed_set: HashSet<&str> = allowed_list.iter().map(String::as_str).collect();
+                used_axioms
+                    .iter()
+                    .filter(|ax| !allowed_set.contains(ax.as_str()))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
+        if matches!(outcome, KernelOutcome::Accepted) {
+            if !missing_roots.is_empty() {
+                *outcome = unknown_decl_roots_error(&missing_roots);
+            } else if !disallowed_axioms.is_empty() {
+                *outcome = disallowed_axioms_error(&disallowed_axioms);
+            }
+        }
+
+        (used_axioms, disallowed_axioms)
+    }
+}
+
+impl DaemonBackend for KProofDaemonBackend {
+    fn check_kproof(&mut self, req: &CheckRequest) -> CheckResponse {
+        let started = Instant::now();
+        let mut kproof_root_names = Vec::new();
+        let (kp_stats, merge_delta) = match load_kproof_overlay_daemon(
+            Path::new(&req.kproof),
+            &mut self.arena,
+            &mut kproof_root_names,
+        ) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                let outcome = if err.code == "kproof_io" {
+                    CheckOutcome::Error
+                } else {
+                    CheckOutcome::Rejected
+                };
+                return CheckResponse {
+                    outcome,
+                    decls: 0,
+                    elapsed_ms,
+                    parse_ms: 0,
+                    used_axioms: Vec::new(),
+                    disallowed_axioms: Vec::new(),
+                    error: Some(err.to_string()),
+                };
+            }
+        };
+
+        let decls = kp_stats.constants as u64;
+        let parse_ms = json_non_neg_f64(kp_stats.parse_ms).round() as u64;
+        let extra_theorems = merge_delta.extra_theorems.clone();
+        let upgraded_indices: Vec<usize> = merge_delta
+            .upgraded_base_undo
+            .iter()
+            .map(|(idx, _, _)| *idx)
+            .collect();
+        self.pending_merge_delta = Some(merge_delta);
+
+        if let Err(err) = topo_sort_arena_range(&mut self.arena, self.base_ckpt.decls_len) {
+            let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            return CheckResponse {
+                outcome: CheckOutcome::Rejected,
+                decls,
+                elapsed_ms,
+                parse_ms,
+                used_axioms: Vec::new(),
+                disallowed_axioms: Vec::new(),
+                error: Some(err.to_string()),
+            };
+        }
+
+        let req_threads = req.threads.unwrap_or(self.default_threads);
+        let (mut kernel_outcome, _stats) = self.session.check_delta(
+            &self.arena,
+            req_threads,
+            &extra_theorems,
+            &upgraded_indices,
+        );
+
+        let (used_axioms, disallowed_axioms) = self.audit_daemon_axioms(
+            &kproof_root_names,
+            req.allowed_axioms.as_deref(),
+            req.roots.as_deref(),
+            &extra_theorems,
+            &mut kernel_outcome,
+        );
+
+        let (outcome, error) = match kernel_outcome {
+            KernelOutcome::Accepted => (CheckOutcome::Accepted, None),
+            KernelOutcome::Rejected(err) => (CheckOutcome::Rejected, Some(err.to_string())),
+            KernelOutcome::Declined(reason) => (CheckOutcome::Declined, Some(reason)),
+        };
+        let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+
+        CheckResponse {
+            outcome,
+            decls,
+            elapsed_ms,
+            parse_ms,
+            used_axioms,
+            disallowed_axioms,
+            error,
+        }
+    }
+
+    fn rollback_after_check(&mut self) {
+        let min_upgraded = self
+            .pending_merge_delta
+            .as_ref()
+            .and_then(ReexportMergeDelta::min_upgraded_decl_id);
+        if let Some(mut delta) = self.pending_merge_delta.take() {
+            delta.restore_base(&mut self.arena);
+        }
+        self.session.rollback_delta(min_upgraded);
+        self.arena.rollback(self.base_ckpt);
+        self.visited_decl_gen.truncate(self.base_ckpt.decls_len);
+        self.visited_expr_gen.truncate(self.base_ckpt.exprs_len);
+        let max_decl_cap = self.base_ckpt.decls_len.saturating_mul(2).saturating_add(65_536);
+        if self.visited_decl_gen.capacity() > max_decl_cap {
+            self.visited_decl_gen.shrink_to(self.base_ckpt.decls_len);
+        }
+        let max_expr_cap = self.base_ckpt.exprs_len.saturating_mul(2).saturating_add(65_536);
+        if self.visited_expr_gen.capacity() > max_expr_cap {
+            self.visited_expr_gen.shrink_to(self.base_ckpt.exprs_len);
+        }
+    }
+}
+
+fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
+    let req_threads = cli.threads.unwrap_or(0);
+    let eff_threads = effective_thread_count(req_threads);
+    let policy = cli.policy.unwrap_or(if cli.olean_modules.is_empty() {
+        CheckPolicy::StrictArena
+    } else {
+        CheckPolicy::OleanLibrary
+    });
+    let preload_start = Instant::now();
+
+    let mut arena = GlobalArena::new();
+    let mut load_summary: Option<ModuleClosureSummary> = None;
+    if !cli.olean_modules.is_empty() {
+        let search = build_search_path(&cli.lean_paths);
+        let load_res: Result<(GlobalArena, ModuleClosureSummary), KernelError> = if cli.public_only {
+            load_module_closure_parallel(
+                &search,
+                &cli.olean_modules,
+                LoadOptions::default(),
+                req_threads,
+            )
+        } else {
+            load_module_closure_with_private(
+                &search,
+                &cli.olean_modules,
+                LoadOptions::default(),
+                req_threads,
+            )
+            .map(|(loaded, priv_summary)| (loaded, priv_summary.base))
+        };
+        match load_res {
+            Ok((loaded, summary)) => {
+                arena = loaded;
+                load_summary = Some(summary);
+            }
+            Err(err) => {
+                exit_for_outcome(&KernelOutcome::Rejected(err));
+            }
+        }
+    }
+
+    if let Err(err) = topo_sort_olean_arena(&mut arena) {
+        exit_for_outcome(&KernelOutcome::Rejected(err));
+    }
+
+    let config = CheckConfig {
+        num_threads: req_threads,
+        policy,
+        ..CheckConfig::default()
+    };
+    let (session_res, base_stats) = IncrementalCheckSession::new(&arena, config);
+    let session = match session_res {
+        Ok(s) => s,
+        Err(outcome) => exit_for_outcome(&outcome),
+    };
+
+    if cli.stats {
+        eprintln!(
+            "[fast-lean-kernel] daemon ready | base_modules=[{}] base_decls={} policy={:?} threads={} preload={:.3}s rss={:.1}MiB",
+            cli.olean_modules.join(","),
+            base_stats.total_decls,
+            policy,
+            eff_threads,
+            preload_start.elapsed().as_secs_f64(),
+            peak_rss_mib(),
+        );
+        if let Some(load) = &load_summary {
+            eprintln!(
+                "  preload: modules={} bytes={} exprs={} elapsed={:.3}s",
+                load.modules,
+                load.total_bytes,
+                load.expr_nodes,
+                load.elapsed.as_secs_f64(),
+            );
+        }
+    }
+
+    let mut backend = KProofDaemonBackend::new(
+        arena,
+        session,
+        req_threads,
+        cli.allowed_axioms.clone(),
+        cli.check_axioms_of.clone(),
+    );
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut stdout_lock = stdout.lock();
+    match serve_stdio(stdin.lock(), &mut stdout_lock, &mut backend) {
+        Ok(summary) => {
+            if cli.stats {
+                let cache = backend.session.cache_stats();
+                eprintln!(
+                    "[fast-lean-kernel] daemon exit | requests={} accepted={} rejected={} declined={} errors={} uptime_ms={} cache_hits={} cache_misses={} rss={:.1}MiB",
+                    summary.requests,
+                    summary.accepted,
+                    summary.rejected,
+                    summary.declined,
+                    summary.errors,
+                    summary.uptime_ms,
+                    cache.hits,
+                    cache.misses,
+                    peak_rss_mib(),
+                );
+            }
+            process::exit(0);
+        }
+        Err(err) => {
+            eprintln!("I/O error in --serve-kproof: {err}");
+            process::exit(2);
+        }
+    }
+}
+
 fn main() {
     let cli = match parse_args() {
         Ok(c) => c,
@@ -1114,6 +1696,10 @@ fn main() {
     if cli.help {
         print_usage();
         process::exit(0);
+    }
+
+    if cli.serve_kproof {
+        run_serve_kproof_mode(&cli);
     }
 
     if !cli.olean_modules.is_empty() || !cli.kproof_files.is_empty() {
@@ -1299,6 +1885,37 @@ mod tests {
                 .map(String::from),
         );
         assert!(missing_check_target.is_err());
+
+        let daemon = parse_args_from(
+            [
+                "--serve-kproof",
+                "--olean",
+                "Init.Core",
+                "--allowed-axioms",
+                "propext",
+                "-j",
+                "4",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .expect("valid daemon args");
+        assert!(daemon.serve_kproof);
+        assert_eq!(daemon.olean_modules, vec!["Init.Core"]);
+        assert_eq!(daemon.threads, Some(4));
+
+        assert!(parse_args_from(
+            ["--serve-kproof", "--kproof", "a.kproof"]
+                .into_iter()
+                .map(String::from),
+        )
+        .is_err());
+        assert!(parse_args_from(
+            ["--serve-kproof", "file.ndjson"]
+                .into_iter()
+                .map(String::from),
+        )
+        .is_err());
     }
 
     #[test]
