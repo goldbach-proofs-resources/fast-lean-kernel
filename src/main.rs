@@ -36,6 +36,8 @@ struct CliArgs {
     policy: Option<CheckPolicy>,
     serve_kproof: bool,
     public_only: bool,
+    lazy_proofs: bool,
+    wave_budget_bytes: Option<u64>,
     stats: bool,
     json: bool,
     help: bool,
@@ -66,6 +68,8 @@ fn print_usage() {
          \n\
          Modes:\n\
          \x20 [FILE.ndjson]            Verify a Lean4Lean NDJSON export (or $IN env var, or stdin)\n\
+         \x20 --wave-budget-mib N     Target lazy proof wave size in MiB (default 32)\n\
+         \x20 --lazy-proofs            Verify .olean proofs in memory-bounded waves (standalone --olean)\n\
          \x20 --olean <Module>         Verify Lean 4 .olean module closure (repeatable)\n\
          \x20 --kproof <File>          Verify Goldbach \"KPRF\\x01\" binary proof bundle (repeatable; combinable with --olean)\n\
          \x20 --serve-kproof           Run persistent JSONL daemon over stdin/stdout (combinable with --olean)\n\
@@ -82,6 +86,15 @@ fn print_usage() {
          \x20 --json                   Print benchmark JSON summary to stdout\n\
          \x20 -h, --help               Show this help message"
     );
+}
+
+fn parse_wave_budget(value: &str) -> Result<u64, String> {
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|&n| n > 0)
+        .and_then(|n| n.checked_mul(1024 * 1024))
+        .ok_or_else(|| "--wave-budget-mib requires a positive integer in range".to_owned())
 }
 
 fn parse_threads_value(val: &str) -> Result<usize, String> {
@@ -122,6 +135,8 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
         policy: None,
         serve_kproof: false,
         public_only: false,
+        lazy_proofs: false,
+        wave_budget_bytes: None,
         stats: false,
         json: false,
         help: false,
@@ -153,6 +168,16 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
             "--serve-kproof" => {
                 cli.serve_kproof = true;
             }
+            "--wave-budget-mib" => {
+                let value = it
+                    .next()
+                    .ok_or("--wave-budget-mib requires a positive integer")?;
+                cli.wave_budget_bytes = Some(parse_wave_budget(&value)?);
+            }
+            s if s.starts_with("--wave-budget-mib=") => {
+                cli.wave_budget_bytes = Some(parse_wave_budget(&s["--wave-budget-mib=".len()..])?);
+            }
+            "--lazy-proofs" => cli.lazy_proofs = true,
             "--public-only" => {
                 cli.public_only = true;
             }
@@ -249,6 +274,24 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
         );
     }
 
+    if cli.wave_budget_bytes.is_some() && !cli.lazy_proofs {
+        return Err("--wave-budget-mib requires --lazy-proofs".into());
+    }
+    if cli.lazy_proofs && cli.public_only {
+        return Err(
+            "--lazy-proofs requires private proof bodies and cannot be used with --public-only"
+                .into(),
+        );
+    }
+    if cli.lazy_proofs
+        && (cli.olean_modules.is_empty()
+            || cli.serve_kproof
+            || !cli.kproof_files.is_empty()
+            || cli.allowed_axioms.is_some()
+            || !cli.check_axioms_of.is_empty())
+    {
+        return Err("--lazy-proofs requires standalone --olean verification; overlays, daemon mode and axiom audits require retained proof bodies".into());
+    }
     Ok(cli)
 }
 
@@ -326,7 +369,32 @@ fn peak_rss_mib() -> f64 {
         }
         0.0
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        // Query the process high-water mark through the Windows inbox .NET runtime.
+        let query = format!(
+            "[Diagnostics.Process]::GetProcessById({}).PeakWorkingSet64",
+            process::id()
+        );
+        let Some(root) = env::var_os("SystemRoot") else {
+            return 0.0;
+        };
+        let powershell = PathBuf::from(root).join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        process::Command::new(powershell)
+            .args(["-NoProfile", "-NonInteractive", "-Command", &query])
+            .output()
+            .ok()
+            .filter(|r| r.status.success())
+            .and_then(|r| {
+                std::str::from_utf8(&r.stdout)
+                    .ok()?
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
+            .map_or(0.0, |bytes| bytes as f64 / 1048576.0)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         0.0
     }
@@ -374,6 +442,7 @@ struct RunReport<'a> {
     threads: usize,
     policy: CheckPolicy,
     load_summary: Option<&'a ModuleClosureSummary>,
+    lazy_summary: Option<&'a LazyClosureSummary>,
     stats: &'a CheckStats,
     total_wall: Duration,
     rss_mib: f64,
@@ -426,6 +495,10 @@ fn print_stats_stderr(r: &RunReport<'_>) {
             load.discovery_time.as_secs_f64(),
             load.loading_time.as_secs_f64(),
         );
+    }
+    if let Some(lazy) = r.lazy_summary {
+        eprintln!("  lazy: modules={} waves={} verified_stripped_proofs={} peak_exprs={} reclaimed_exprs={} retained_exprs={} peak_rss_mib={:.3}",
+            lazy.modules, lazy.waves, lazy.theorems_verified_and_stripped, lazy.peak_expr_nodes, lazy.total_exprs_reclaimed, lazy.retained_expr_nodes, r.rss_mib);
     }
     if !r.kproof_files.is_empty() {
         eprintln!(
@@ -482,18 +555,30 @@ fn format_json_report(r: &RunReport<'_>) -> String {
     let rss_mib = json_non_neg_f64(r.rss_mib);
     let kproof_parse_ms = json_non_neg_f64(r.kproof_parse_ms);
     let load_s = json_non_neg_f64(
-        r.load_summary.map_or(0.0, |l| l.elapsed.as_secs_f64()) + kproof_parse_ms / 1000.0,
+        r.lazy_summary.map_or_else(
+            || r.load_summary.map_or(0.0, |l| l.elapsed.as_secs_f64()),
+            |s| {
+                s.elapsed
+                    .saturating_sub(r.stats.dag_time + r.stats.check_time)
+                    .as_secs_f64()
+            },
+        ) + kproof_parse_ms / 1000.0,
     );
     let dag_s = json_non_neg_f64(r.stats.dag_time.as_secs_f64());
     let check_s = json_non_neg_f64(r.stats.check_time.as_secs_f64());
     let ideal_speedup = json_non_neg_f64(r.stats.ideal_weighted_speedup);
     let modules_loaded = if r.kproof_files.is_empty() {
-        r.load_summary.map_or(1, |l| l.modules)
+        r.lazy_summary
+            .map_or_else(|| r.load_summary.map_or(1, |l| l.modules), |s| s.modules)
     } else {
         r.load_summary.map_or(0, |l| l.modules) + r.kproof_modules.len()
     };
     let policy_str = policy_name(r.policy);
     let mut extra_fields = String::new();
+    if let Some(lazy) = r.lazy_summary {
+        extra_fields.push_str(&format!(", \"waves\": {}, \"verified_stripped_proofs\": {}, \"peak_exprs\": {}, \"reclaimed_exprs\": {}, \"retained_exprs\": {}",
+            lazy.waves, lazy.theorems_verified_and_stripped, lazy.peak_expr_nodes, lazy.total_exprs_reclaimed, lazy.retained_expr_nodes));
+    }
     if !r.modules.is_empty() {
         append_json_str_array_field(&mut extra_fields, "modules", r.modules);
     }
@@ -927,12 +1012,31 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
 
     let mut arena = GlobalArena::new();
     let mut load_summary: Option<ModuleClosureSummary> = None;
+    let mut lazy_summary = None;
     let mut kproof_modules = Vec::with_capacity(cli.kproof_files.len());
     let mut kproof_parse_ms = 0.0f64;
 
     let (outcome, stats, audit) = (|| {
         if !cli.olean_modules.is_empty() {
             let search = build_search_path(&cli.lean_paths);
+            if cli.lazy_proofs {
+                let mut options = LazyLoadOptions::default();
+                if let Some(bytes) = cli.wave_budget_bytes {
+                    options.wave_budget_bytes = bytes;
+                }
+                let config = CheckConfig {
+                    num_threads: req_threads,
+                    policy,
+                    ..Default::default()
+                };
+                return match verify_lazy_closure(&search, &cli.olean_modules, &options, config) {
+                    Ok((summary, stats)) => {
+                        lazy_summary = Some(summary);
+                        (KernelOutcome::Accepted, stats, None)
+                    }
+                    Err(outcome) => (outcome, CheckStats::default(), None),
+                };
+            }
             let load_res: Result<(GlobalArena, ModuleClosureSummary), KernelError> =
                 if cli.public_only {
                     load_module_closure_parallel(
@@ -1024,9 +1128,14 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
         threads: eff_threads,
         policy,
         load_summary: load_summary.as_ref(),
+        lazy_summary: lazy_summary.as_ref(),
         stats: &stats,
         total_wall: wall_start.elapsed(),
-        rss_mib: peak_rss_mib(),
+        rss_mib: if cli.stats || cli.json {
+            peak_rss_mib()
+        } else {
+            0.0
+        },
         outcome: &outcome,
         allowed_axioms: cli.allowed_axioms.as_deref(),
         used_axioms: audit.as_ref().map(|a| a.used_axioms.as_slice()),
@@ -1810,6 +1919,7 @@ fn main() {
         threads: eff_threads,
         policy,
         load_summary: None,
+        lazy_summary: None,
         stats: &stats,
         total_wall: wall_start.elapsed(),
         rss_mib: peak_rss_mib(),
@@ -1980,6 +2090,7 @@ mod tests {
             threads: 4,
             policy: CheckPolicy::OleanLibrary,
             load_summary: None,
+            lazy_summary: None,
             stats: &stats,
             total_wall: Duration::from_millis(25),
             rss_mib: f64::NEG_INFINITY,
@@ -2019,6 +2130,7 @@ mod tests {
             threads: 1,
             policy: CheckPolicy::StrictArena,
             load_summary: None,
+            lazy_summary: None,
             stats: &stats,
             total_wall: Duration::ZERO,
             rss_mib: -1.0,

@@ -1979,6 +1979,44 @@ impl IncrementalCheckSession {
         (outcome, stats)
     }
 
+    /// Commit a verified .olean suffix. The loader preserves names, levels and prefix
+    /// declarations and may erase expression IDs at or above the proof checkpoint.
+    pub(crate) fn check_wave_and_commit(
+        &mut self,
+        arena: &GlobalArena,
+        threads: usize,
+        reexports: &[Decl],
+        proof_checkpoint: usize,
+    ) -> Result<CheckStats, KernelOutcome> {
+        let start = self.base_decl_len;
+        let (outcome, stats) = self.check_delta(arena, threads, reexports, &[]);
+        if !matches!(outcome, KernelOutcome::Accepted) {
+            self.rollback_delta(None);
+            return Err(outcome);
+        }
+        let end = arena.num_decls();
+        if let Some(cache) = &mut self.session_cache {
+            // Delta entries carry their checking declaration ID. Purging this range
+            // removes both keys and values pointing into the reusable expression suffix.
+            if arena.num_exprs() > proof_checkpoint {
+                cache.retain_below(start as u32);
+            }
+            cache.mark_base_cutoff(end as u32);
+        }
+        if self.policy == CheckPolicy::OleanLibrary {
+            self.base_compiler_partials.extend(
+                arena.decls[start..]
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, decl)| is_compiler_partial(arena, decl))
+                    .map(|(i, decl)| (decl.name(), DeclId((start + i) as u32))),
+            );
+        }
+        self.base_decl_len = end;
+        self.base_env_ckpt = self.parallel_env.checkpoint();
+        Ok(stats)
+    }
+
     /// Roll back delta visibility in `ParallelEnv` and evict delta entries from
     /// `MonotonicSessionCache` while retaining verified `< base_decl_len` cache entries.
     pub fn rollback_delta(&mut self, min_upgraded_base_decl: Option<u32>) {

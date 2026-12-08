@@ -11,7 +11,7 @@ use fast_lean_kernel::{
     parse::{
         olean_lazy::{
             load_closure_lazy_with_hook, load_closure_stripped, partition_into_waves,
-            plan_lazy_closure, LazyLoadOptions,
+            plan_lazy_closure, verify_lazy_closure, LazyLoadOptions,
         },
         olean_loader::{LoadOptions, OleanSearchPath},
         olean_private::load_module_closure_with_private,
@@ -131,6 +131,26 @@ impl OleanBuilder {
         num_theorems: usize,
         proof_depth: usize,
     ) -> Vec<u8> {
+        Self::build_chain_with_proof(
+            imports,
+            ax_name,
+            prop_const,
+            thm_prefix,
+            num_theorems,
+            proof_depth,
+            |_, proof, _| proof,
+        )
+    }
+
+    fn build_chain_with_proof(
+        imports: &[&str],
+        ax_name: Option<&str>,
+        prop_const: &str,
+        thm_prefix: &str,
+        num_theorems: usize,
+        proof_depth: usize,
+        rewrite: impl Fn(&mut Self, u64, u64) -> u64,
+    ) -> Vec<u8> {
         let mut b = Self::new();
         let mut imp_items = Vec::new();
         for imp in imports {
@@ -177,6 +197,7 @@ impl OleanBuilder {
                 body = b.ctor(5, &[lam, body], &[0; 8]); // App lam body
             }
             let proof = b.ctor(6, &[n_x, e_p, body], &[0; 9]);
+            let proof = rewrite(&mut b, proof, sort_prop);
             let common = b.ctor(0, &[n_thm, 1, e_imp], &[]);
             let all_list = b.ctor(1, &[n_thm, 1], &[]);
             let thm_val = b.ctor(0, &[common, proof, all_list], &[]);
@@ -489,5 +510,208 @@ fn bench_real_corpus_lazy_reclaim_and_stripped_soundness() {
             rss_end,
             hwm_end,
         );
+    }
+}
+
+fn verify_options() -> (LazyLoadOptions, CheckConfig) {
+    (
+        LazyLoadOptions {
+            wave_budget_bytes: 1,
+            ..Default::default()
+        },
+        CheckConfig {
+            policy: CheckPolicy::OleanLibrary,
+            num_threads: 2,
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn verified_waves_use_prior_declarations_and_reclaim_checked_proofs() {
+    let dir = TempDir::new("verified-waves");
+    let lib = dir.path();
+    write_mod(
+        lib,
+        "A",
+        &OleanBuilder::build_chain_module(&[], Some("P"), "P", "A", 2, 3),
+    );
+    write_mod(
+        lib,
+        "B",
+        &OleanBuilder::build_chain_with_proof(&["A"], None, "P", "B", 1, 0, |b, _, _| {
+            let name = b.name(&["A", "thm_0"]);
+            b.ctor(4, &[name, 1], &[0; 8])
+        }),
+    );
+    write_mod(
+        lib,
+        "C",
+        &OleanBuilder::build_chain_module(&["B"], None, "P", "C", 3, 18),
+    );
+    let search = OleanSearchPath::new(vec![lib.to_owned()]);
+    let (opts, cfg) = verify_options();
+    let (mut eager, _) = load_module_closure_with_private(&search, &["C"], opts.base, 2).unwrap();
+    topo_sort_olean_arena(&mut eager).unwrap();
+    let (outcome, baseline) = check_arena_with_config(&eager, cfg);
+    assert!(matches!(outcome, KernelOutcome::Accepted));
+    let (summary, stats) = verify_lazy_closure(&search, &["C"], &opts, cfg).unwrap();
+    assert_eq!(stats.safe_checked, baseline.safe_checked);
+    assert_eq!(stats.total_decls, 7);
+    assert_eq!(summary.waves, 3);
+    assert_eq!(summary.theorems_verified_and_stripped, 5);
+    assert!(summary.total_exprs_reclaimed > 0);
+    assert!(summary.retained_expr_nodes < eager.num_exprs());
+}
+
+#[test]
+fn cross_wave_conversion_unfolds_a_persistent_definition() {
+    let dir = TempDir::new("verified-definition");
+    let lib = dir.path();
+    write_mod(
+        lib,
+        "A",
+        &OleanBuilder::build_chain_module(&[], Some("P"), "P", "A", 1, 0),
+    );
+    // Alias imports A and defines Q : Prop := P. B uses A's proof of P -> P at Q -> Q.
+    let mut b = OleanBuilder::new();
+    let module_a = b.name(&["A"]);
+    let import = b.ctor(0, &[module_a], &[0, 1, 0]);
+    let imports = b.array(&[import]);
+    let name = b.name(&["Q"]);
+    let prop = b.ctor(3, &[1], &[0; 8]);
+    let p = b.name(&["P"]);
+    let value = b.ctor(4, &[p, 1], &[0; 8]);
+    let header = b.ctor(0, &[name, 1, prop], &[]);
+    let all = b.ctor(1, &[name, 1], &[]);
+    let def = b.ctor(0, &[header, value, 3, all], &[1]);
+    let wrapper = b.ctor(1, &[def], &[]);
+    let names = b.array(&[name]);
+    let constants = b.array(&[wrapper]);
+    let empty = b.array(&[]);
+    let root = b.ctor(0, &[imports, names, constants, empty, empty], &[1]);
+    b.0[88..96].copy_from_slice(&root.to_le_bytes());
+    write_mod(lib, "Alias", &b.0);
+    write_mod(
+        lib,
+        "B",
+        &OleanBuilder::build_chain_with_proof(&["Alias"], None, "Q", "B", 1, 0, |b, _, _| {
+            let name = b.name(&["A", "thm_0"]);
+            b.ctor(4, &[name, 1], &[0; 8])
+        }),
+    );
+    let search = OleanSearchPath::new(vec![lib.to_owned()]);
+    let (opts, cfg) = verify_options();
+    let (summary, stats) = verify_lazy_closure(&search, &["B"], &opts, cfg).unwrap();
+    assert_eq!(summary.waves, 3);
+    assert_eq!(stats.safe_checked, 4);
+}
+
+#[test]
+fn later_ill_typed_proof_and_distinct_reexport_are_checked() {
+    let dir = TempDir::new("verified-bad-wave");
+    let lib = dir.path();
+    write_mod(
+        lib,
+        "A",
+        &OleanBuilder::build_chain_module(&[], Some("P"), "P", "A", 1, 2),
+    );
+    let search = OleanSearchPath::new(vec![lib.to_owned()]);
+    let (opts, cfg) = verify_options();
+    for prefix in ["B", "A"] {
+        write_mod(
+            lib,
+            "B",
+            &OleanBuilder::build_chain_with_proof(&["A"], None, "P", prefix, 1, 0, |_, _, prop| {
+                prop
+            }),
+        );
+        let Err(KernelOutcome::Rejected(err)) = verify_lazy_closure(&search, &["B"], &opts, cfg)
+        else {
+            panic!("invalid proof of {prefix}.thm_0 must be rejected")
+        };
+        assert!(err.detail.contains(&format!("{prefix}.thm_0")), "{err:?}");
+    }
+}
+
+#[test]
+fn lazy_cli_checks_exit_codes_and_reports_wave_metrics() {
+    let dir = TempDir::new("verified-cli");
+    let lib = dir.path();
+    let call = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_fast-lean-kernel"))
+            .args(["--lean-path"])
+            .arg(lib)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let args = [
+        "--olean",
+        "A",
+        "--lazy-proofs",
+        "--json",
+        "--stats",
+        "--wave-budget-mib",
+        "1",
+    ];
+    write_mod(
+        lib,
+        "A",
+        &OleanBuilder::build_chain_module(&[], Some("P"), "P", "A", 1, 3),
+    );
+    let ok = call(&args);
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let json = String::from_utf8(ok.stdout).unwrap();
+    for key in [
+        "waves",
+        "peak_exprs",
+        "retained_exprs",
+        "reclaimed_exprs",
+        "peak_rss_mib",
+    ] {
+        assert!(json.contains(&format!("\"{key}\"")), "{json}");
+        assert!(String::from_utf8_lossy(&ok.stderr).contains(key));
+    }
+    write_mod(
+        lib,
+        "A",
+        &OleanBuilder::build_chain_with_proof(&[], Some("P"), "P", "A", 1, 0, |_, _, prop| prop),
+    );
+    let bad = call(&args);
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bad.stdout).contains("\"rejected\""));
+    write_mod(
+        lib,
+        "A",
+        &OleanBuilder::build_chain_module(&[], Some("Lean.trustCompiler"), "P", "A", 0, 0),
+    );
+    let decline = call(&["--olean", "A", "--lazy-proofs", "--json", "--strict-arena"]);
+    assert_eq!(
+        decline.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&decline.stdout)
+    );
+    assert!(String::from_utf8_lossy(&decline.stdout).contains("\"declined\""));
+    for invalid in [
+        vec!["--olean", "A", "--lazy-proofs", "--public-only"],
+        vec!["--lazy-proofs", "input.ndjson"],
+        vec!["--olean", "A", "--wave-budget-mib", "1"],
+        vec!["--olean", "A", "--lazy-proofs", "--wave-budget-mib=0"],
+        vec![
+            "--olean",
+            "A",
+            "--lazy-proofs",
+            "--wave-budget-mib=18446744073709551615",
+        ],
+    ] {
+        let output = call(&invalid);
+        assert!(!output.status.success(), "{invalid:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--"));
     }
 }

@@ -16,14 +16,17 @@
 use super::{
     olean::{load_olean_into_arena, lower_private_parts},
     olean_loader::{
-        context, merge_reexports, metadata_with_private, LoadOptions, Metadata, OleanSearchPath,
-        ResolveCache, Toolchain,
+        context, merge_reexports, merge_reexports_daemon, metadata_with_private, LoadOptions,
+        Metadata, OleanSearchPath, ResolveCache, Toolchain,
     },
     olean_private::reconcile,
 };
 use crate::arena::intern::{DeclMeta, GlobalArena};
+use crate::kernel::decl::{
+    topo_sort_arena_range, CheckConfig, CheckStats, IncrementalCheckSession,
+};
 use crate::types::*;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
     collections::{HashMap, VecDeque},
     fs::{self, File},
@@ -656,6 +659,31 @@ impl SelectiveRemap {
         ExprId(self.exprs[root.0 as usize])
     }
 
+    fn copy_theorem(
+        &mut self,
+        src: &GlobalArena,
+        dst: &mut GlobalArena,
+        decl: &Decl,
+    ) -> Option<Decl> {
+        let Decl::Theorem {
+            name,
+            level_params,
+            ty,
+            val,
+            all,
+        } = decl
+        else {
+            return None;
+        };
+        Some(Decl::Theorem {
+            name: self.copy_name(src, dst, *name),
+            level_params: self.copy_names(src, dst, level_params),
+            ty: self.copy_expr(src, dst, *ty),
+            val: self.copy_expr(src, dst, *val),
+            all: self.copy_names(src, dst, all),
+        })
+    }
+
     fn copy_names(&mut self, src: &GlobalArena, dst: &mut GlobalArena, xs: &[NameId]) -> Box<[NameId]> {
         xs.iter().map(|&n| self.copy_name(src, dst, n)).collect()
     }
@@ -728,18 +756,229 @@ pub fn load_closure_lazy_with_hook<F>(
 where
     F: FnMut(&GlobalArena, &LazyWaveContext<'_>) -> Result<()>,
 {
+    let plan = plan_lazy_closure(search, entries, options, num_threads)?;
+    let waves = partition_into_waves(&plan.load_order, options.wave_budget_bytes);
+    stream_plan(
+        GlobalArena::new(),
+        &plan,
+        num_threads,
+        waves,
+        options.include_private,
+        None,
+        &mut |arena, ctx, _, _| verify_wave(arena, ctx),
+    )
+}
+
+// Re-exports and forward dependencies must be reconciled before a prefix can commit.
+// Keep bodies of referenced theorems: conversion may unfold them transitively.
+#[derive(Default)]
+struct ProofPlan {
+    referenced: FxHashSet<String>,
+    repeated: FxHashSet<String>,
+    bodies: GlobalArena,
+    variants: FxHashMap<String, Vec<Decl>>,
+    promotions: FxHashSet<String>,
+}
+
+fn referenced_names(src: &GlobalArena) -> FxHashSet<NameId> {
+    src.expr_hot
+        .iter()
+        .filter(|e| matches!(e.tag, ExprTag::Const | ExprTag::Proj))
+        .map(|e| NameId(e.a))
+        .collect()
+}
+
+impl ProofPlan {
+    fn discover(
+        plan: &LazyClosurePlan,
+        options: &LazyLoadOptions,
+        arena: &mut GlobalArena,
+    ) -> Result<(Self, Vec<std::ops::Range<usize>>)> {
+        let mut result = Self::default();
+        let mut first_decl: FxHashMap<String, usize> = FxHashMap::default();
+        let mut occurrences = FxHashMap::<String, Vec<usize>>::default();
+        let mut first_use = FxHashMap::default();
+        let mut through: Vec<usize> = (0..plan.load_order.len()).collect();
+        for (idx, module) in plan.load_order.iter().enumerate() {
+            let shard = decode_lazy_module(module, options.include_private)
+                .map_err(|e| context(&module.name, e))?;
+            let src = &shard.arena;
+            // Give the session a stable universe prefix for all imported levels, including
+            // levels that first occur in a proof. Workers can then reuse arena level IDs.
+            let mut remap = SelectiveRemap::new(src);
+            for idx in 0..src.num_levels() {
+                remap.copy_level(src, arena, LevelId(idx as u32));
+            }
+            for name in referenced_names(src) {
+                let name = src.format_name(name);
+                first_use.entry(name.clone()).or_insert(idx);
+                result.referenced.insert(name);
+            }
+            for decl in &src.decls {
+                let name = src.format_name(decl.name());
+                if let Some(&first) = first_decl.get(&name) {
+                    occurrences
+                        .entry(name.clone())
+                        .or_insert_with(|| vec![first])
+                        .push(idx);
+                    result.repeated.insert(name);
+                } else {
+                    first_decl.insert(name, idx);
+                }
+            }
+        }
+        // Byte-for-byte equivalent (after interning) theorem bodies can be re-exported
+        // across committed waves. Only an upgrade or a distinct proof needs joint checking.
+        let mut by_module = vec![FxHashSet::default(); plan.load_order.len()];
+        for (name, indices) in &occurrences {
+            for &idx in indices {
+                by_module[idx].insert(name.as_str());
+            }
+        }
+        let mut canonical = FxHashMap::<String, Option<ExprId>>::default();
+        for (idx, names) in by_module.into_iter().enumerate() {
+            if names.is_empty() {
+                continue;
+            }
+            let src = decode_lazy_module(&plan.load_order[idx], options.include_private)?.arena;
+            let mut remap = SelectiveRemap::new(&src);
+            for decl in &src.decls {
+                let name = src.format_name(decl.name());
+                if !names.contains(name.as_str()) {
+                    continue;
+                }
+                let theorem = remap.copy_theorem(&src, &mut result.bodies, decl);
+                let val = match &theorem {
+                    Some(Decl::Theorem { val, .. }) => Some(*val),
+                    _ => None,
+                };
+                if let Some(prev) = canonical.get_mut(&name) {
+                    if prev.is_none() && val.is_some() {
+                        result.promotions.insert(name.clone());
+                        result
+                            .variants
+                            .entry(name.clone())
+                            .or_default()
+                            .push(theorem.expect("theorem body"));
+                        *prev = val;
+                    } else if val.is_some() && val != *prev {
+                        let variants = result.variants.entry(name).or_default();
+                        if !variants
+                            .iter()
+                            .any(|d| matches!(d, Decl::Theorem {val: v, ..} if Some(*v) == val))
+                        {
+                            variants.push(theorem.expect("theorem body"));
+                        }
+                    }
+                } else {
+                    canonical.insert(name, val);
+                }
+            }
+        }
+        // Check alternate proofs together with their first canonical declaration. A
+        // physically later re-export only needs its header and body identity reconciled.
+        // Compute when each alternate's dependencies become available in import order.
+        let mut available: Vec<usize> = Vec::with_capacity(result.bodies.num_exprs());
+        let named = |name: &str| first_decl.get(name).copied().unwrap_or(0);
+        let nat = named("Nat");
+        let string = [
+            "String",
+            "String.mk",
+            "String.ofList",
+            "List",
+            "Char",
+            "Char.ofNat",
+            "Nat",
+        ]
+        .iter()
+        .map(|n| named(n))
+        .max()
+        .unwrap_or(0);
+        for e in &result.bodies.expr_hot {
+            let at = match e.tag {
+                ExprTag::Const | ExprTag::Proj => {
+                    let name = result.bodies.format_name(NameId(e.a));
+                    let mut at = named(&name);
+                    if e.tag == ExprTag::Proj {
+                        at = at.max(available[e.c as usize]);
+                    }
+                    if name == "Nat.beq" || name == "Nat.ble" {
+                        at = at.max(named("Bool"));
+                    }
+                    at
+                }
+                ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                    available[e.a as usize].max(available[e.b as usize])
+                }
+                ExprTag::LetE => available[e.a as usize]
+                    .max(available[e.b as usize])
+                    .max(available[e.c as usize]),
+                ExprTag::MData => available[e.a as usize],
+                ExprTag::LitNat => nat,
+                ExprTag::LitStr => string,
+                _ => 0,
+            };
+            available.push(at);
+        }
+        for (name, variants) in &result.variants {
+            let first = first_decl[name];
+            for decl in variants {
+                if let Decl::Theorem { ty, val, .. } = decl {
+                    through[first] = through[first]
+                        .max(available[ty.0 as usize])
+                        .max(available[val.0 as usize]);
+                }
+            }
+        }
+        for (name, first) in first_decl {
+            if let Some(&used) = first_use.get(&name) {
+                through[used] = through[used].max(first);
+            }
+        }
+        let mut waves = Vec::new();
+        let mut pending =
+            partition_into_waves(&plan.load_order, options.wave_budget_bytes).into_iter();
+        while let Some(mut range) = pending.next() {
+            let mut i = range.start;
+            while i < range.end {
+                while through[i] >= range.end {
+                    range.end = pending
+                        .next()
+                        .expect("dependency belongs to the closure")
+                        .end;
+                }
+                i += 1;
+            }
+            waves.push(range);
+        }
+        Ok((result, waves))
+    }
+}
+
+fn stream_plan<F, E>(
+    mut arena: GlobalArena,
+    plan: &LazyClosurePlan,
+    num_threads: usize,
+    waves: Vec<std::ops::Range<usize>>,
+    include_private: bool,
+    proofs: Option<&ProofPlan>,
+    verify_wave: &mut F,
+) -> std::result::Result<(GlobalArena, LazyClosureSummary), E>
+where
+    E: From<KernelError>,
+    F: FnMut(&mut GlobalArena, &LazyWaveContext<'_>, &[Decl], usize) -> std::result::Result<(), E>,
+{
     let total_start = Instant::now();
     let threads = if num_threads == 0 {
         thread::available_parallelism().map_or(1, |n| n.get())
     } else {
         num_threads
-    }
-    .max(1);
+    };
 
-    let plan = plan_lazy_closure(search, entries, options, threads)?;
-    let waves = partition_into_waves(&plan.load_order, options.wave_budget_bytes);
-
-    let mut arena = GlobalArena::new();
+    let mut staged = FxHashSet::default();
+    let mut promotions = FxHashSet::default();
+    let mut checked_variants = FxHashSet::default();
+    let mut variant_remap = proofs.map(|p| SelectiveRemap::new(&p.bodies));
     let mut verified_theorems: FxHashSet<NameId> = FxHashSet::default();
     let mut summary = LazyClosureSummary {
         modules: plan.load_order.len(),
@@ -750,6 +989,7 @@ where
 
     for (wave_index, range) in waves.into_iter().enumerate() {
         let wave_entries = &plan.load_order[range];
+        let mut reexports = Vec::new();
         let wave_mod_names: Vec<String> = wave_entries.iter().map(|e| e.name.clone()).collect();
 
         // 1. Decode only this wave's modules in parallel, releasing raw file bytes immediately.
@@ -766,7 +1006,7 @@ where
                     let Some(entry) = wave_entries.get(i) else {
                         break;
                     };
-                    let res = decode_lazy_module(entry, options.include_private)
+                    let res = decode_lazy_module(entry, include_private)
                         .map_err(|err| context(&entry.name, err));
                     shared_slots.lock().expect("wave decode slot")[i] = Some(res);
                 });
@@ -796,9 +1036,47 @@ where
         for (shard_idx, shard) in shards.iter().enumerate() {
             let src = &shard.arena;
             let remap = &mut remaps[shard_idx];
+            if proofs.is_some() {
+                for name in referenced_names(src) {
+                    let name = remap.copy_name(src, &mut arena, name);
+                    if verified_theorems.contains(&name) {
+                        return Err(
+                            invalid("module now references an earlier reclaimed proof").into()
+                        );
+                    }
+                }
+            }
             let mut boundaries = Vec::with_capacity(src.num_decls() + 1);
             for d in &src.decls {
                 boundaries.push(arena.num_decls() as u32);
+                if let Some(plan) = proofs {
+                    let name = remap.copy_name(src, &mut arena, d.name());
+                    let key = src.format_name(d.name());
+                    if arena.get_decl_id(name).is_some() && !plan.repeated.contains(&key) {
+                        return Err(invalid("unplanned repeated declaration").into());
+                    }
+                    if let Some(variants) = plan.variants.get(&key) {
+                        if staged.insert(name) {
+                            for (idx, variant) in variants.iter().enumerate() {
+                                let alt = variant_remap
+                                    .as_mut()
+                                    .expect("verified loader")
+                                    .copy_theorem(&plan.bodies, &mut arena, variant)
+                                    .expect("planned theorem");
+                                if alt.name() == name {
+                                    if idx == 0
+                                        && plan.promotions.contains(&key)
+                                        && matches!(d, Decl::Axiom { .. })
+                                    {
+                                        arena.push_decl(alt.clone());
+                                        promotions.insert(name);
+                                    }
+                                    reexports.push(alt);
+                                }
+                            }
+                        }
+                    }
+                }
                 match d {
                     Decl::Theorem {
                         name,
@@ -811,6 +1089,32 @@ where
                         let r_lps = remap.copy_names(src, &mut arena, level_params);
                         let r_ty = remap.copy_expr(src, &mut arena, *ty);
                         let r_all = remap.copy_names(src, &mut arena, all);
+                        if let Some(plan) = proofs {
+                            let formatted = src.format_name(*name);
+                            let repeated = plan.repeated.contains(&formatted);
+                            promotions.remove(&r_name);
+                            if repeated || plan.referenced.contains(&formatted) {
+                                let val = remap.copy_expr(src, &mut arena, *val);
+                                let theorem = Decl::Theorem {
+                                    name: r_name,
+                                    level_params: r_lps,
+                                    ty: r_ty,
+                                    val,
+                                    all: r_all,
+                                };
+                                if repeated {
+                                    reexports.push(theorem.clone());
+                                }
+                                arena.push_decl(theorem);
+                                continue;
+                            }
+                            if arena.get_decl_id(r_name).is_some() {
+                                return Err(invalid(
+                                    "unexpected duplicate theorem during lazy load",
+                                )
+                                .into());
+                            }
+                        }
                         // Reconcile identical re-exported theorem / public-stub signatures without
                         // forcing `is_prop_cheap` on stripped theorem stubs in `merge_reexports`.
                         let matched_existing_stub = arena.get_decl_id(r_name).is_some_and(|id| {
@@ -824,7 +1128,7 @@ where
                                 } if ex_lps.as_ref() == r_lps.as_ref() && *ex_ty == r_ty
                             )
                         });
-                        if !matched_existing_stub {
+                        if proofs.is_none() && !matched_existing_stub {
                             // Push proof-stripped persistent stub before checkpoint!
                             arena.push_decl(Decl::Axiom {
                                 name: r_name,
@@ -1010,11 +1314,52 @@ where
         }
 
         // Reconcile cross-module re-exports across the newly appended persistent wave suffix.
-        merge_reexports(&mut arena, wave_decl_start, wave_block_start)?;
+        if proofs.is_some() {
+            let delta = merge_reexports_daemon(&mut arena, wave_decl_start, wave_block_start)?;
+            if !delta.upgraded_base_undo.is_empty() || delta.extra_theorems.iter().any(|d|
+                !matches!(d, Decl::Theorem { name, val, .. } if checked_variants.contains(&(*name, *val)))) {
+                return Err(invalid("re-export changed after wave planning").into());
+            }
+        } else {
+            merge_reexports(&mut arena, wave_decl_start, wave_block_start)?;
+        }
 
+        let mut proof_decl_start = wave_decl_start;
+        if proofs.is_some() {
+            reexports.retain(|decl| {
+            if let Decl::Theorem { name, val, .. } = decl {
+                if !checked_variants.insert((*name, *val)) { return false; }
+            }
+            let canonical = arena.get_decl_id(decl.name()).map(|id| arena.get_decl(id));
+            !matches!((canonical, decl), (Some(Decl::Theorem { val: a, .. }), Decl::Theorem { val: b, .. }) if a == b)
+        });
+            let durable = LazyWaveContext {
+                wave_index,
+                module_names: &wave_mod_names,
+                wave_decl_start,
+                wave_decl_end: arena.num_decls(),
+                materialized_theorem_slots: &[],
+            };
+            let exprs = arena.num_exprs();
+            verify_wave(&mut arena, &durable, &reexports, exprs)?;
+            proof_decl_start = arena.num_decls();
+            // Populate the prefix cache with durable declarations before any scratch proof
+            // expressions exist. Leaf declarations have no incoming references in this closure.
+            for pt in &pending_proofs {
+                if arena.get_decl_id(pt.name).is_some() {
+                    return Err(invalid("duplicate pending proof").into());
+                }
+                arena.push_decl(Decl::Axiom {
+                    name: pt.name,
+                    level_params: pt.level_params.clone(),
+                    ty: pt.ty,
+                    is_unsafe: false,
+                });
+            }
+        }
         let persistent_decls_added = arena.num_decls() - wave_decl_start;
         // 3. Checkpoint AFTER all persistent signatures & defs, BEFORE any wave theorem proof terms!
-        let proof_ckpt = arena.checkpoint();
+        let mut proof_ckpt = arena.checkpoint();
 
         // 4. Phase B: Materialize wave theorem proof bodies strictly ABOVE `proof_ckpt`.
         let mut undo_slots: Vec<(usize, Decl, DeclMeta, NameId)> = Vec::with_capacity(pending_proofs.len());
@@ -1065,15 +1410,28 @@ where
         let wave_ctx = LazyWaveContext {
             wave_index,
             module_names: &wave_mod_names,
-            wave_decl_start,
+            wave_decl_start: proof_decl_start,
             wave_decl_end: arena.num_decls(),
             materialized_theorem_slots: &materialized_slots,
         };
-        let verify_res = verify_wave(&arena, &wave_ctx);
+        let verify_res = verify_wave(&mut arena, &wave_ctx, &[], proof_ckpt.exprs_len);
+        if proofs.is_some() {
+            // Verified environment metadata may retain interned names and universe parameters.
+            proof_ckpt.names_len = arena.num_names();
+            proof_ckpt.levels_len = arena.num_levels();
+        }
 
         // 6. Phase D: Unconditionally demote verified theorems back to proof-stripped stubs & reclaim!
         let theorems_materialized = undo_slots.len();
-        for (slot, stub_decl, stub_meta, thm_name) in undo_slots {
+        for (old_slot, stub_decl, stub_meta, thm_name) in undo_slots {
+            let slot = if proofs.is_some() {
+                arena
+                    .get_decl_id(thm_name)
+                    .expect("topologically sorted theorem")
+                    .0 as usize
+            } else {
+                old_slot
+            };
             arena.decls[slot] = stub_decl;
             arena.decl_meta[slot] = stub_meta;
             if verify_res.is_ok() {
@@ -1101,12 +1459,15 @@ where
         });
     }
 
+    if !promotions.is_empty() {
+        return Err(invalid("missing planned theorem upgrade").into());
+    }
     summary.total_decls = arena.num_decls();
     summary.retained_expr_nodes = arena.num_exprs();
     if summary.retained_expr_nodes > summary.peak_expr_nodes {
         summary.peak_expr_nodes = summary.retained_expr_nodes;
     }
-    summary.elapsed = total_start.elapsed();
+    summary.elapsed = plan.discovery_time + total_start.elapsed();
     Ok((arena, summary))
 }
 
@@ -1119,4 +1480,61 @@ pub fn load_closure_stripped(
     num_threads: usize,
 ) -> Result<(GlobalArena, LazyClosureSummary)> {
     load_closure_lazy_with_hook(search, entries, options, num_threads, |_arena, _ctx| Ok(()))
+}
+
+/// Verify each delta with its original theorem bodies before committing the prefix.
+pub fn verify_lazy_closure(
+    search: &OleanSearchPath,
+    entries: &[impl AsRef<str>],
+    options: &LazyLoadOptions,
+    config: CheckConfig,
+) -> std::result::Result<(LazyClosureSummary, CheckStats), KernelOutcome> {
+    enum Failure {
+        Load(KernelError),
+        Check(KernelOutcome),
+    }
+    impl From<KernelError> for Failure {
+        fn from(error: KernelError) -> Self {
+            Self::Load(error)
+        }
+    }
+    let start = Instant::now();
+    let plan = plan_lazy_closure(search, entries, options, config.num_threads)
+        .map_err(KernelOutcome::Rejected)?;
+    let mut arena = GlobalArena::new();
+    let (proofs, waves) =
+        ProofPlan::discover(&plan, options, &mut arena).map_err(KernelOutcome::Rejected)?;
+    let (session, mut stats) = IncrementalCheckSession::new(&arena, config);
+    let mut session = session?;
+    let result = stream_plan(
+        arena,
+        &plan,
+        config.num_threads,
+        waves,
+        options.include_private,
+        Some(&proofs),
+        &mut |arena, ctx, extras, checkpoint| -> std::result::Result<(), Failure> {
+            topo_sort_arena_range(arena, ctx.wave_decl_start)?;
+            let wave = session
+                .check_wave_and_commit(arena, config.num_threads, extras, checkpoint)
+                .map_err(Failure::Check)?;
+            stats.total_decls += wave.total_decls;
+            stats.safe_checked += wave.safe_checked;
+            stats.unsafe_skipped += wave.unsafe_skipped;
+            stats.trust_axioms += wave.trust_axioms;
+            stats.inductive_blocks += wave.inductive_blocks;
+            stats.dag_nodes += wave.dag_nodes;
+            stats.dag_edges += wave.dag_edges;
+            stats.dag_time += wave.dag_time;
+            stats.check_time += wave.check_time;
+            stats.cache_stats = session.cache_stats();
+            Ok(())
+        },
+    );
+    let (_, mut summary) = result.map_err(|e| match e {
+        Failure::Load(e) => KernelOutcome::Rejected(e),
+        Failure::Check(outcome) => outcome,
+    })?;
+    summary.elapsed = start.elapsed();
+    Ok((summary, stats))
 }
