@@ -1149,7 +1149,7 @@ fn run_retain_below_bench(
     let mut post_retain_hit_rate = 0.0;
 
     for r in 0..rounds {
-        let cache = MonotonicSessionCache::new(arena, shard_limit);
+        let mut cache = MonotonicSessionCache::new(arena, shard_limit);
         for i in 0..n {
             let vf = if i % 2 == 0 {
                 DeclId(100)
@@ -1191,7 +1191,7 @@ fn run_retain_below_bench(
 
         if r + 1 == rounds {
             // Verify post-retain soundness & measure post-retain lookup hit rate across threads.
-            let verify_cache = MonotonicSessionCache::new(arena, shard_limit);
+            let mut verify_cache = MonotonicSessionCache::new(arena, shard_limit);
             for i in 0..n {
                 let vf = if i % 2 == 0 { DeclId(100) } else { DeclId(700) };
                 let k = ids[i];

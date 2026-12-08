@@ -3095,17 +3095,30 @@ fn verify_identity_annotation<'a>(
     }
     let u = level_params[0];
 
+    // Run annotation verification with `session_cache: None` (in parallel/daemon mode) so
+    // base-declaration (`decl_id < base_cutoff`) reductions can NEVER write delta `ExprId`s
+    // into `MonotonicSessionCache` under `valid_from < base_cutoff` (which would survive
+    // `retain_below` + `arena.rollback` and poison subsequent requests).
+    let isolated_parallel = env
+        .parallel
+        .map(|p| KernelEnv::new_parallel(env.arena, p, None, env.policy));
+    let check_env = isolated_parallel.as_ref().unwrap_or(env);
+
     let mut ann_tc = TcState::new(env.arena);
     ann_tc.decl_cutoff = decl_id.0;
-    ann_tc.current_decl_id = decl_id;
-    ann_tc.reset_for_decl(env, level_params);
+    ann_tc.current_decl_id = if isolated_parallel.is_some() {
+        decl_id
+    } else {
+        DeclId(u32::MAX)
+    };
+    ann_tc.reset_for_decl(check_env, level_params);
     let base_mark = ann_tc.local_ctx.len();
 
     (|| -> Option<bool> {
         let u_lvl = ann_tc.pool.levels.mk_param(u);
         let sort_u = ann_tc.pool.mk_sort(u_lvl);
 
-        let ty_w = whnf::whnf(env, &mut ann_tc, *ty).ok()?;
+        let ty_w = whnf::whnf(check_env, &mut ann_tc, *ty).ok()?;
         let ty_s = ann_tc.pool.strip_mdata(ty_w);
         let node0 = ann_tc.pool.get_expr(ty_s)?;
         if node0.tag != ExprTag::ForallE {
@@ -3113,7 +3126,7 @@ fn verify_identity_annotation<'a>(
         }
         let dom0 = ExprId(node0.a);
         let body0 = ExprId(node0.b);
-        if !defeq::is_def_eq(env, &mut ann_tc, dom0, sort_u).ok()? {
+        if !defeq::is_def_eq(check_env, &mut ann_tc, dom0, sort_u).ok()? {
             return Some(false);
         }
 
@@ -3122,7 +3135,7 @@ fn verify_identity_annotation<'a>(
         let body0_inst = ann_tc.pool.instantiate_bvar0(body0, fv0_e);
 
         let expected_val = if extra_args == 0 {
-            if !defeq::is_def_eq(env, &mut ann_tc, body0_inst, sort_u).ok()? {
+            if !defeq::is_def_eq(check_env, &mut ann_tc, body0_inst, sort_u).ok()? {
                 return Some(false);
             }
             ann_tc.local_ctx.pop_to(base_mark);
@@ -3131,7 +3144,7 @@ fn verify_identity_annotation<'a>(
                 .pool
                 .mk_lam(NameId::ANONYMOUS, sort_u, b0, BinderInfo::Default)
         } else if extra_args == 1 {
-            let b0_w = whnf::whnf(env, &mut ann_tc, body0_inst).ok()?;
+            let b0_w = whnf::whnf(check_env, &mut ann_tc, body0_inst).ok()?;
             let b0_s = ann_tc.pool.strip_mdata(b0_w);
             let node1 = ann_tc.pool.get_expr(b0_s)?;
             if node1.tag != ExprTag::ForallE {
@@ -3142,7 +3155,7 @@ fn verify_identity_annotation<'a>(
             let fv1 = ann_tc.local_ctx.push_local(dom1_fvar, BinderInfo::Default);
             let fv1_e = ann_tc.pool.mk_fvar(fv1);
             let body1_inst = ann_tc.pool.instantiate_bvar0(body1, fv1_e);
-            if !defeq::is_def_eq(env, &mut ann_tc, body1_inst, sort_u).ok()? {
+            if !defeq::is_def_eq(check_env, &mut ann_tc, body1_inst, sort_u).ok()? {
                 return Some(false);
             }
             ann_tc.local_ctx.pop_to(base_mark);
@@ -3158,7 +3171,7 @@ fn verify_identity_annotation<'a>(
             return Some(false);
         };
 
-        defeq::is_def_eq(env, &mut ann_tc, *val, expected_val).ok()
+        defeq::is_def_eq(check_env, &mut ann_tc, *val, expected_val).ok()
     })()
     .unwrap_or(false)
 }
@@ -4321,6 +4334,15 @@ pub fn check_inductive_block<'a>(
                     "declaration {} contains loose BVar (range={})",
                     name_to_string(arena, decl),
                     hot.loose_bvar_range
+                ),
+            ));
+        }
+        if (hot.flags & crate::types::expr_flags::HAS_FVAR) != 0 {
+            return Err(KernelError::new(
+                "LOOSE_FVAR",
+                format!(
+                    "declaration {} contains free variable (FVar)",
+                    name_to_string(arena, decl),
                 ),
             ));
         }

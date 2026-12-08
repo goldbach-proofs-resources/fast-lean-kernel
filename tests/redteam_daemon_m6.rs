@@ -12,15 +12,18 @@
 
 #![forbid(unsafe_code)]
 
-use fast_lean_kernel::arena::intern::GlobalArena;
+use fast_lean_kernel::arena::intern::{GlobalArena, InductiveBlockSpan};
 use fast_lean_kernel::daemon::MAX_REQUEST_LINE_BYTES;
 use fast_lean_kernel::kernel::decl::{
-    topo_sort_arena_range_with_upgrades, topo_sort_olean_arena, CheckConfig,
-    IncrementalCheckSession,
+    check_arena_with_config, topo_sort_arena_range_with_upgrades, topo_sort_olean_arena,
+    CheckConfig, IncrementalCheckSession,
 };
 use fast_lean_kernel::kernel::CheckPolicy;
 use fast_lean_kernel::parse::kproof::{load_kproof_bytes, load_kproof_overlay_daemon};
-use fast_lean_kernel::types::KernelOutcome;
+use fast_lean_kernel::types::{
+    BinderInfo, ConstructorInfo, Decl, DefinitionSafety, FVarId, InductiveInfo, KernelOutcome,
+    LevelNode, NameId, RecursorInfo, RecursorRule, ReducibilityHints,
+};
 use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
@@ -4213,4 +4216,386 @@ fn redteam_issue234_mutual_inductive_info_all_catches_sibling_sorry_axiom() {
         d_lines[0].get("disallowed_axioms").and_then(JsonVal::as_str_vec),
         Some(vec!["sorryAx"])
     );
+}
+
+// =============================================================================
+// CATEGORY 10 (Issue #232): verify_identity_annotation Cache Poisoning & HAS_FVAR
+// =============================================================================
+
+#[test]
+fn redteam_issue232_verify_identity_annotation_must_not_poison_session_cache() {
+    let mut arena = GlobalArena::new();
+
+    // Base decls (0..5):
+    //   0: axiom P : Prop
+    //   1: axiom hP : P
+    //   2: def Redex : Type 0 := (fun (x : Prop) => x -> Prop) P   (Base NEVER interns `P -> Prop`!)
+    //   3: axiom hRedex : Redex
+    //   4: def outParam.{u} : Redex := fun (_ : P) => P
+    //      (`*ty` IS `Redex` with `HAS_LEVEL_PARAM == 0` -> `verify_identity_annotation` line 3108
+    //       directly calls `whnf::whnf(env, &mut ann_tc, Redex)` with `current_decl_id = DeclId(4)`!)
+    let n_u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+    let n_p = arena.intern_name_str(NameId::ANONYMOUS, "P");
+    let n_hp = arena.intern_name_str(NameId::ANONYMOUS, "hP");
+    let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+    let n_q = arena.intern_name_str(NameId::ANONYMOUS, "Q");
+    let n_redex = arena.intern_name_str(NameId::ANONYMOUS, "Redex");
+    let n_hredex = arena.intern_name_str(NameId::ANONYMOUS, "hRedex");
+    let n_out = arena.intern_name_str(NameId::ANONYMOUS, "outParam");
+    let l_u = arena.intern_level(LevelNode::Param(n_u));
+    let l_one = arena.intern_level(LevelNode::Succ(fast_lean_kernel::types::LevelId::ZERO));
+    let e_prop = arena.intern_sort(fast_lean_kernel::types::LevelId::ZERO);
+    let e_type0 = arena.intern_sort(l_one);
+    let e_sort_u = arena.intern_sort(l_u);
+    let e_b0 = arena.intern_bvar(0);
+    let e_b1 = arena.intern_bvar(1);
+
+    let e_p = arena.intern_const(n_p, &[]);
+    let e_hp = arena.intern_const(n_hp, &[]);
+    let e_false = arena.intern_forall(n_q, e_prop, e_b0, BinderInfo::Default);
+    let e_b0_to_prop = arena.intern_forall(n_x, e_b0, e_prop, BinderInfo::Default);
+    let e_lam_arr = arena.intern_lam(n_x, e_prop, e_b0_to_prop, BinderInfo::Default);
+    let e_redex_val = arena.intern_app(e_lam_arr, e_p);
+    let e_redex = arena.intern_const(n_redex, &[]);
+    let e_hredex = arena.intern_const(n_hredex, &[]);
+    let e_out_val = arena.intern_lam(n_x, e_p, e_p, BinderInfo::Default);
+
+    // Decl 0: axiom P : Prop
+    arena.push_decl(Decl::Axiom {
+        name: n_p,
+        level_params: Box::new([]),
+        ty: e_prop,
+        is_unsafe: false,
+    });
+    // Decl 1: axiom hP : P
+    arena.push_decl(Decl::Axiom {
+        name: n_hp,
+        level_params: Box::new([]),
+        ty: e_p,
+        is_unsafe: false,
+    });
+    // Decl 2: def Redex : Type 0 := (fun (x : Prop) => x -> Prop) P
+    arena.push_decl(Decl::Definition {
+        name: n_redex,
+        level_params: Box::new([]),
+        ty: e_type0,
+        val: e_redex_val,
+        hints: ReducibilityHints::Abbrev,
+        safety: DefinitionSafety::Safe,
+        all: Box::new([n_redex]),
+    });
+    // Decl 3: axiom hRedex : Redex
+    arena.push_decl(Decl::Axiom {
+        name: n_hredex,
+        level_params: Box::new([]),
+        ty: e_redex,
+        is_unsafe: false,
+    });
+    // Decl 4: def outParam.{u} : Redex := fun (_ : P) => P
+    arena.push_decl(Decl::Definition {
+        name: n_out,
+        level_params: Box::new([n_u]),
+        ty: e_redex,
+        val: e_out_val,
+        hints: ReducibilityHints::Abbrev,
+        safety: DefinitionSafety::Safe,
+        all: Box::new([n_out]),
+    });
+
+    let (session_res, _) = IncrementalCheckSession::new(
+        &arena,
+        CheckConfig {
+            num_threads: 1,
+            policy: CheckPolicy::StrictArena,
+            cache_shard_limit: 64,
+        },
+    );
+    let mut session = session_res.expect("base arena must verify cleanly");
+    let base_ckpt = arena.checkpoint();
+
+    // --- REQUEST 1 ---
+    // 1a. Intern `P -> Prop` FIRST in the delta expr region (`>= base_ckpt.exprs_len`).
+    let delta_p_to_prop = arena.intern_forall(n_x, e_p, e_prop, BinderInfo::Default);
+    assert!(
+        (delta_p_to_prop.0 as usize) >= base_ckpt.exprs_len,
+        "`P -> Prop` must land in delta expr region (got {}, base_ckpt={})",
+        delta_p_to_prop.0,
+        base_ckpt.exprs_len
+    );
+
+    // 1b. Submit a valid delta inductive whose constructor field has head `outParam` (`outParam.{0} hP`),
+    //     triggering `LazyTypeAnnotations::is_verified(OutParam)` -> `verify_identity_annotation(DeclId(4))`
+    //     -> `whnf::whnf(env, &mut ann_tc, Redex)` -> reads back `delta_p_to_prop` and caches
+    //     `(Redex -> delta_p_to_prop)` with `valid_from = DeclId(4) < base_decl_len`!
+    let n_box = arena.intern_name_str(NameId::ANONYMOUS, "TriggerInd");
+    let n_box_mk = arena.intern_name_str(n_box, "mk");
+    let n_box_rec = arena.intern_name_str(n_box, "rec");
+    let n_m = arena.intern_name_str(NameId::ANONYMOUS, "motive");
+    let n_h = arena.intern_name_str(NameId::ANONYMOUS, "h");
+    let n_t = arena.intern_name_str(NameId::ANONYMOUS, "t");
+    let e_box = arena.intern_const(n_box, &[]);
+    let e_out_0 = arena.intern_const(n_out, &[fast_lean_kernel::types::LevelId::ZERO]);
+    let e_out_hp = arena.intern_app(e_out_0, e_hp);
+    let e_box_mk_ty = arena.intern_forall(n_x, e_out_hp, e_box, BinderInfo::Default);
+    let e_box_mk = arena.intern_const(n_box_mk, &[]);
+    let e_box_motive_ty = arena.intern_forall(n_t, e_box, e_sort_u, BinderInfo::Default);
+    let e_box_minor_ty = {
+        let mk_x = arena.intern_app(e_box_mk, e_b0);
+        let m_mk_x = arena.intern_app(e_b1, mk_x);
+        arena.intern_forall(n_x, e_out_hp, m_mk_x, BinderInfo::Default)
+    };
+    let e_box_rec_ty = {
+        let e_b2 = arena.intern_bvar(2);
+        let ret = arena.intern_app(e_b2, e_b0);
+        let s3 = arena.intern_forall(n_t, e_box, ret, BinderInfo::Default);
+        let s2 = arena.intern_forall(n_h, e_box_minor_ty, s3, BinderInfo::Default);
+        arena.intern_forall(n_m, e_box_motive_ty, s2, BinderInfo::Implicit)
+    };
+    let e_box_rec_rhs = {
+        let hx = arena.intern_app(e_b1, e_b0);
+        let l3 = arena.intern_lam(n_x, e_out_hp, hx, BinderInfo::Default);
+        let l2 = arena.intern_lam(n_h, e_box_minor_ty, l3, BinderInfo::Default);
+        arena.intern_lam(n_m, e_box_motive_ty, l2, BinderInfo::Implicit)
+    };
+    let box_start = arena.num_decls() as u32;
+    arena.push_decl(Decl::Inductive(InductiveInfo {
+        name: n_box,
+        level_params: Box::new([]),
+        ty: e_prop,
+        num_params: 0,
+        num_indices: 0,
+        all: Box::new([n_box]),
+        ctors: Box::new([n_box_mk]),
+        num_nested: 0,
+        is_rec: false,
+        is_unsafe: false,
+        is_reflexive: false,
+    }));
+    arena.push_decl(Decl::Constructor(ConstructorInfo {
+        name: n_box_mk,
+        level_params: Box::new([]),
+        ty: e_box_mk_ty,
+        indep_ind: n_box,
+        cidx: 0,
+        num_params: 0,
+        num_fields: 1,
+        is_unsafe: false,
+    }));
+    arena.push_decl(Decl::Recursor(RecursorInfo {
+        name: n_box_rec,
+        level_params: Box::new([n_u]),
+        ty: e_box_rec_ty,
+        all: Box::new([n_box]),
+        num_params: 0,
+        num_indices: 0,
+        num_motives: 1,
+        num_minors: 1,
+        rules: Box::new([RecursorRule {
+            ctor: n_box_mk,
+            nfields: 1,
+            rhs: e_box_rec_rhs,
+        }]),
+        k: false,
+        is_unsafe: false,
+    }));
+    arena.inductive_blocks.push(InductiveBlockSpan {
+        types_start: box_start,
+        types_end: box_start + 1,
+        ctors_start: box_start + 1,
+        ctors_end: box_start + 2,
+        recs_start: box_start + 2,
+        recs_end: box_start + 3,
+    });
+
+    // Run Request 1 (valid inductive -> Stage 3 hits `verified_anns.strip` -> `verify_identity_annotation(DeclId(4))`).
+    let (r1_out, _) = session.check_delta(&arena, 1, &[], &[]);
+    assert!(
+        matches!(r1_out, KernelOutcome::Accepted),
+        "Request 1 valid inductive must accept so Stage 3 triggers verify_identity_annotation, got: {r1_out:?}"
+    );
+
+    // Roll back Request 1 completely (frees `delta_p_to_prop` slot!).
+    session.rollback_delta(None);
+    arena.rollback(base_ckpt);
+
+    // --- REQUEST 2 ---
+    // Intern `P -> False` FIRST using only base ExprIds so it recycles the EXACT
+    // `ExprId` slot `delta_p_to_prop`!
+    let e_p_to_false = arena.intern_forall(n_x, e_p, e_false, BinderInfo::Default);
+    assert_eq!(
+        e_p_to_false, delta_p_to_prop,
+        "Request 2 `P -> False` must recycle exact delta ExprId {} (got {})",
+        delta_p_to_prop.0, e_p_to_false.0
+    );
+
+    // Forge `theorem ForgeFalse : (∀ Q : Prop, Q) := hRedex hP`!
+    // Unpatched: `infer_type(hRedex hP)` calls `whnf::whnf(Redex)` -> hits poisoned cache entry
+    // `(Redex -> delta_p_to_prop)` written with `valid_from = DeclId(4) < base_decl_len` -> sees
+    // `delta_p_to_prop == (P -> False)` -> infers `hRedex hP : False` -> ACCEPTS PROOF OF `False`!!
+    let n_forge = arena.intern_name_str(NameId::ANONYMOUS, "ForgeFalse");
+    let e_forge_val = arena.intern_app(e_hredex, e_hp);
+    arena.push_decl(Decl::Theorem {
+        name: n_forge,
+        level_params: Box::new([]),
+        ty: e_false,
+        val: e_forge_val,
+        all: Box::new([n_forge]),
+    });
+    let (r2_out, _) = session.check_delta(&arena, 1, &[], &[]);
+    assert!(
+        matches!(r2_out, KernelOutcome::Rejected(_)),
+        "Request 2 MUST REJECT forged proof of False (cross-request verify_identity_annotation cache poisoning!): {r2_out:?}"
+    );
+}
+
+#[test]
+fn redteam_issue232_decl_and_inductive_headers_reject_loose_fvar() {
+    // 1. Decl::Axiom with programmatic `FVar(0)` in type must be rejected with `LOOSE_FVAR`.
+    {
+        let mut arena = GlobalArena::new();
+        let n_ax = arena.intern_name_str(NameId::ANONYMOUS, "BadFVarAx");
+        let e_fv0 = arena.intern_fvar(FVarId(0));
+        arena.push_decl(Decl::Axiom {
+            name: n_ax,
+            level_params: Box::new([]),
+            ty: e_fv0,
+            is_unsafe: false,
+        });
+        for threads in [1usize, 2] {
+            let (out, _) = check_arena_with_config(
+                &arena,
+                CheckConfig {
+                    num_threads: threads,
+                    policy: CheckPolicy::StrictArena,
+                    ..CheckConfig::default()
+                },
+            );
+            match out {
+                KernelOutcome::Rejected(err) => {
+                    assert_eq!(err.code, "LOOSE_FVAR", "threads={threads} err={err:?}");
+                }
+                other => panic!("expected LOOSE_FVAR rejection (threads={threads}), got {other:?}"),
+            }
+        }
+    }
+
+    // 2. Inductive constructor with programmatic `FVar(0)` (which previously silently captured
+    //    `param_fvars[0]` inside `check_inductive_block`!) must be rejected with `LOOSE_FVAR`.
+    {
+        let mut arena = GlobalArena::new();
+        let e_prop = arena.intern_sort(fast_lean_kernel::types::LevelId::ZERO);
+        let n_p = arena.intern_name_str(NameId::ANONYMOUS, "P");
+        let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+        let n_t = arena.intern_name_str(NameId::ANONYMOUS, "t");
+        let n_m = arena.intern_name_str(NameId::ANONYMOUS, "motive");
+        let n_h = arena.intern_name_str(NameId::ANONYMOUS, "h");
+        let n_ind = arena.intern_name_str(NameId::ANONYMOUS, "CaptureInd");
+        let n_mk = arena.intern_name_str(n_ind, "mk");
+        let n_rec = arena.intern_name_str(n_ind, "rec");
+        let e_b0 = arena.intern_bvar(0);
+        let e_b1 = arena.intern_bvar(1);
+        let e_b2 = arena.intern_bvar(2);
+        let e_fv0 = arena.intern_fvar(FVarId(0));
+        let e_ind = arena.intern_const(n_ind, &[]);
+        let e_mk = arena.intern_const(n_mk, &[]);
+
+        // CaptureInd (P : Prop) : Prop
+        let e_ind_ty = arena.intern_forall(n_p, e_prop, e_prop, BinderInfo::Default);
+        // Constructor maliciously embeds `FVar(0)` in field type: `∀ (P : Prop), FVar(0) -> CaptureInd P`
+        let e_ind_p = arena.intern_app(e_ind, e_b1);
+        let e_mk_inner = arena.intern_forall(n_x, e_fv0, e_ind_p, BinderInfo::Default);
+        let e_mk_ty = arena.intern_forall(n_p, e_prop, e_mk_inner, BinderInfo::Default);
+
+        // Minimal dummy recursor (Stage 1 `check_closed` must reject before Stage 2/3!)
+        let e_ind_p0 = arena.intern_app(e_ind, e_b0);
+        let e_motive_ty = arena.intern_forall(n_t, e_ind_p0, e_prop, BinderInfo::Default);
+        let e_mk_p_x = {
+            let f1 = arena.intern_app(e_mk, e_b2);
+            arena.intern_app(f1, e_b0)
+        };
+        let e_m_mk = arena.intern_app(e_b1, e_mk_p_x);
+        let e_minor_ty = arena.intern_forall(n_x, e_b1, e_m_mk, BinderInfo::Default);
+        let e_rec_ty = {
+            let ret = arena.intern_app(e_b2, e_b0);
+            let s4 = arena.intern_forall(n_t, e_ind_p0, ret, BinderInfo::Default);
+            let s3 = arena.intern_forall(n_h, e_minor_ty, s4, BinderInfo::Default);
+            let s2 = arena.intern_forall(n_m, e_motive_ty, s3, BinderInfo::Implicit);
+            arena.intern_forall(n_p, e_prop, s2, BinderInfo::Default)
+        };
+        let e_rec_rhs = {
+            let hx = arena.intern_app(e_b1, e_b0);
+            let l4 = arena.intern_lam(n_x, e_b2, hx, BinderInfo::Default);
+            let l3 = arena.intern_lam(n_h, e_minor_ty, l4, BinderInfo::Default);
+            let l2 = arena.intern_lam(n_m, e_motive_ty, l3, BinderInfo::Implicit);
+            arena.intern_lam(n_p, e_prop, l2, BinderInfo::Default)
+        };
+
+        arena.push_decl(Decl::Inductive(InductiveInfo {
+            name: n_ind,
+            level_params: Box::new([]),
+            ty: e_ind_ty,
+            num_params: 1,
+            num_indices: 0,
+            all: Box::new([n_ind]),
+            ctors: Box::new([n_mk]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }));
+        arena.push_decl(Decl::Constructor(ConstructorInfo {
+            name: n_mk,
+            level_params: Box::new([]),
+            ty: e_mk_ty,
+            indep_ind: n_ind,
+            cidx: 0,
+            num_params: 1,
+            num_fields: 1,
+            is_unsafe: false,
+        }));
+        arena.push_decl(Decl::Recursor(RecursorInfo {
+            name: n_rec,
+            level_params: Box::new([]),
+            ty: e_rec_ty,
+            all: Box::new([n_ind]),
+            num_params: 1,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: n_mk,
+                nfields: 1,
+                rhs: e_rec_rhs,
+            }]),
+            k: false,
+            is_unsafe: false,
+        }));
+        arena.inductive_blocks.push(InductiveBlockSpan {
+            types_start: 0,
+            types_end: 1,
+            ctors_start: 1,
+            ctors_end: 2,
+            recs_start: 2,
+            recs_end: 3,
+        });
+
+        for threads in [1usize, 2] {
+            let (out, _) = check_arena_with_config(
+                &arena,
+                CheckConfig {
+                    num_threads: threads,
+                    policy: CheckPolicy::StrictArena,
+                    ..CheckConfig::default()
+                },
+            );
+            match out {
+                KernelOutcome::Rejected(err) => {
+                    assert_eq!(err.code, "LOOSE_FVAR", "threads={threads} err={err:?}");
+                }
+                other => panic!(
+                    "expected LOOSE_FVAR rejection on inductive ctor (threads={threads}), got {other:?}"
+                ),
+            }
+        }
+    }
 }

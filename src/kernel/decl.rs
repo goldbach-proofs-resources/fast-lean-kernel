@@ -2017,7 +2017,7 @@ impl IncrementalCheckSession {
         min_upgraded_base_decl: Option<u32>,
     ) -> RetainStats {
         self.parallel_env.rollback(&self.base_env_ckpt);
-        if let Some(cache) = &self.session_cache {
+        if let Some(cache) = &mut self.session_cache {
             let base = self.base_decl_len as u32;
             let retain_cutoff = min_upgraded_base_decl.map_or(base, |idx| idx.min(base));
             cache.retain_below_with_stats(retain_cutoff)
@@ -2445,7 +2445,7 @@ impl StreamingOleanSession {
                 KernelOutcome::Accepted
             }
             Err(outcome) => {
-                if let Some(cache) = &self.session_cache {
+                if let Some(cache) = &mut self.session_cache {
                     cache.retain_below(wave_decl_start as u32);
                 }
                 self.accumulate_wave_stats(&wave_stats);
@@ -2699,7 +2699,7 @@ impl StreamingOleanSession {
         // Unconditionally purge all ephemeral theorem-phase cache entries (`valid_from >= durable_end`)
         // BEFORE Phase-D demotes theorems and rolls back `proof_ckpt`, while retaining 100% of
         // verified durable entries (`valid_from < durable_end`, `< proof_ckpt.exprs_len`).
-        if let Some(cache) = &self.session_cache {
+        if let Some(cache) = &mut self.session_cache {
             cache.retain_below(cutoff);
         }
         self.stats.check_time += check_start.elapsed();
@@ -2925,7 +2925,7 @@ impl StreamingOleanSession {
             // Evict all entries inserted during this single-phase wave (`valid_from >= wave_decl_start`)
             // because single-phase waves may contain ephemeral theorem proof `ExprId`s that get
             // rolled back by the caller after `verify_wave` returns.
-            if let Some(cache) = &self.session_cache {
+            if let Some(cache) = &mut self.session_cache {
                 cache.retain_below(wave_decl_start as u32);
             }
             res
@@ -4309,6 +4309,15 @@ fn check_header_without_dup(
                     "expression in {} contains loose BVar (range={})",
                     quot::name_to_string(arena, name),
                     hot.loose_bvar_range
+                ),
+            ));
+        }
+        if (hot.flags & expr_flags::HAS_FVAR) != 0 {
+            return Err(KernelError::new(
+                "LOOSE_FVAR",
+                format!(
+                    "expression in {} contains free variable (FVar)",
+                    quot::name_to_string(arena, name),
                 ),
             ));
         }

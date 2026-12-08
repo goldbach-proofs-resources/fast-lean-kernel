@@ -357,7 +357,7 @@ impl<K: MemoKey> Table<K> {
             shard.revision.0.store(revision, Release);
         }
     }
-    fn retain_below_with_stats(&self, base_decl_id: u32) -> RetainStats {
+    fn retain_below_with_stats(&mut self, base_decl_id: u32) -> RetainStats {
         let mut stats = RetainStats::default();
         if self.limit == 0 {
             return stats;
@@ -564,18 +564,20 @@ impl MonotonicSessionCache {
     /// Retain cached entries with `valid_from < DeclId(base_decl_id)` across all
     /// three tables, evicting entries with `valid_from >= DeclId(base_decl_id)` and
     /// bumping modified shard revisions to invalidate stale worker TLS memos.
-    pub fn retain_below(&self, base_decl_id: u32) {
+    ///
+    /// Takes `&mut self` to statically enforce exclusive access (no active worker threads).
+    pub fn retain_below(&mut self, base_decl_id: u32) {
         let _ = self.retain_below_with_stats(base_decl_id);
     }
     /// Like `retain_below`, returning cleanup scan/eviction counters.
-    pub fn retain_below_with_stats(&self, base_decl_id: u32) -> RetainStats {
+    pub fn retain_below_with_stats(&mut self, base_decl_id: u32) -> RetainStats {
         let mut total = self.whnf.retain_below_with_stats(base_decl_id);
         total.add_assign(self.infer_type.retain_below_with_stats(base_decl_id));
         total.add_assign(self.defeq_true.retain_below_with_stats(base_decl_id));
         total
     }
     /// Evict all cached entries across all three tables and invalidate TLS memos.
-    pub fn clear(&self) {
+    pub fn clear(&mut self) {
         self.retain_below(0);
     }
     /// Per-table, per-counter relaxed snapshots; exact once workers have joined.
@@ -616,7 +618,7 @@ mod tests {
         let raw_b = arena.intern_nat_u64(2);
         let a = ClosedExprId::try_from_arena(&arena, raw_a).unwrap();
         let b = ClosedExprId::try_from_arena(&arena, raw_b).unwrap();
-        let cache = MonotonicSessionCache::new(&arena, 8);
+        let mut cache = MonotonicSessionCache::new(&arena, 8);
 
         let whnf_shard = FxBuildHasher.hash_one(a.id) as usize % SHARDS;
         let defeq_key = (a.id.min(b.id), a.id.max(b.id));
@@ -815,16 +817,19 @@ mod tests {
         }
         assert_eq!(pairs.len(), 16);
 
-        let cache = MonotonicSessionCache::new(&arena, 8);
+        let cache = RwLock::new(MonotonicSessionCache::new(&arena, 8));
         let base = 50u32;
         let expected_kept = 7u64;
         let expected_evicted = 9u64;
-        for i in 0..16 {
-            let vf = DeclId((i as u32) * 5 + 15); // 0..7 => <50 (15..45), 7..16 => >=50 (50..90)
-            let val = ids[(i + 1) % ids.len()];
-            cache.insert_whnf(ids[i], val, vf);
-            cache.insert_infer_type(ids[i], val, vf);
-            cache.insert_defeq_true(pairs[i].0, pairs[i].1, vf);
+        {
+            let cache_r = cache.read().unwrap();
+            for i in 0..16 {
+                let vf = DeclId((i as u32) * 5 + 15); // 0..7 => <50 (15..45), 7..16 => >=50 (50..90)
+                let val = ids[(i + 1) % ids.len()];
+                cache_r.insert_whnf(ids[i], val, vf);
+                cache_r.insert_infer_type(ids[i], val, vf);
+                cache_r.insert_defeq_true(pairs[i].0, pairs[i].1, vf);
+            }
         }
 
         let workers = 4;
@@ -836,18 +841,22 @@ mod tests {
                     (&ids, &pairs, &cache, &b_warmed, &b_retained);
                 s.spawn(move || {
                     // Phase 1: two passes guarantee every worker holds all 16 entries in TLS.
-                    for _ in 0..2 {
-                        for i in 0..16 {
-                            let val = ids[(i + 1) % ids.len()];
-                            assert_eq!(cache.get_whnf(ids[i], DeclId(200)), Some(val));
-                            assert_eq!(cache.get_infer_type(ids[i], DeclId(200)), Some(val));
-                            assert!(cache.get_defeq_true(pairs[i].0, pairs[i].1, DeclId(200)));
+                    {
+                        let cache = cache.read().unwrap();
+                        for _ in 0..2 {
+                            for i in 0..16 {
+                                let val = ids[(i + 1) % ids.len()];
+                                assert_eq!(cache.get_whnf(ids[i], DeclId(200)), Some(val));
+                                assert_eq!(cache.get_infer_type(ids[i], DeclId(200)), Some(val));
+                                assert!(cache.get_defeq_true(pairs[i].0, pairs[i].1, DeclId(200)));
+                            }
                         }
                     }
                     b_warmed.wait();
                     b_retained.wait();
 
                     // Phase 2: entries < base survive; entries >= base are invalidated even in TLS.
+                    let cache = cache.read().unwrap();
                     for round in 0..2 {
                         for i in 0..16 {
                             let vf = (i as u32) * 5 + 15;
@@ -888,9 +897,11 @@ mod tests {
                 });
             }
             b_warmed.wait();
-            cache.retain_below(base);
+            cache.write().unwrap().retain_below(base);
             b_retained.wait();
         });
+
+        let mut cache = cache.into_inner().unwrap();
 
         let d = cache.detailed_stats();
         for t in [d.whnf, d.infer_type, d.defeq_true] {
@@ -937,7 +948,7 @@ mod tests {
         assert_eq!(same_shard.len(), 3);
         let [k0, k1, k2] = [same_shard[0], same_shard[1], same_shard[2]];
 
-        let cache = MonotonicSessionCache::new(&arena, 2);
+        let mut cache = MonotonicSessionCache::new(&arena, 2);
         cache.insert_whnf(k0, k0, DeclId(5));
         cache.insert_whnf(k1, k1, DeclId(20));
         // Evict k1 (>= 10), keep k0 (< 10).
@@ -965,7 +976,7 @@ mod tests {
         let base_b = arena.intern_nat_u64(200);
         let base_ckpt = arena.checkpoint();
 
-        let cache = MonotonicSessionCache::new_with_policy(&arena, 8, CheckPolicy::OleanLibrary);
+        let mut cache = MonotonicSessionCache::new_with_policy(&arena, 8, CheckPolicy::OleanLibrary);
         assert_eq!(cache.arena_id(), arena.arena_id());
         assert_eq!(cache.policy(), Some(CheckPolicy::OleanLibrary));
 
