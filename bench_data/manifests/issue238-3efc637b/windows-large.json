@@ -73,6 +73,30 @@
       "stderr_tail": [],
       "exit_code_after_termination": 1,
       "exit_code": null
+    },
+    {
+      "case": "con-leche",
+      "sha256": "799c9744ccb5d10bf5ffb0ea63bc11532aaaf95d7eecc678ec43175f18f66f1c",
+      "bytes": 701947717,
+      "timeout_s": 920,
+      "status": "working_set_guard",
+      "wall_s": 194.191,
+      "peak_working_set_mib": 6857.43,
+      "stderr_tail": [],
+      "exit_code_after_termination": 1,
+      "exit_code": null
+    },
+    {
+      "case": "cedar",
+      "sha256": "787b0e0790186f14f79f450896650fe120cd64efcdb4ca9220667612519f0a79",
+      "bytes": 904722064,
+      "timeout_s": 640,
+      "status": "working_set_guard",
+      "wall_s": 35.1666,
+      "peak_working_set_mib": 6525.938,
+      "stderr_tail": [],
+      "exit_code_after_termination": 1,
+      "exit_code": null
     }
   ]
 }
