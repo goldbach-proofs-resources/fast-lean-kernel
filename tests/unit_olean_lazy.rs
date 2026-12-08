@@ -65,20 +65,24 @@ impl Drop for TempDir {
 // Minimal Lean 4.36.0 `.olean` builder (zero unsafe, zero external deps).
 const BASE_ADDR: u64 = 0x50000;
 
-struct OleanBuilder(Vec<u8>);
+struct OleanBuilder(Vec<u8>, u64);
 
 impl OleanBuilder {
     fn new() -> Self {
+        Self::with_base(BASE_ADDR)
+    }
+
+    fn with_base(base_addr: u64) -> Self {
         let mut b = vec![0; 96];
         b[..6].copy_from_slice(b"olean\x02");
         b[7..13].copy_from_slice(b"4.36.0");
         b[40..80].fill(b'b');
-        b[80..88].copy_from_slice(&BASE_ADDR.to_le_bytes());
-        Self(b)
+        b[80..88].copy_from_slice(&base_addr.to_le_bytes());
+        Self(b, base_addr)
     }
 
     fn at(&self) -> u64 {
-        BASE_ADDR + self.0.len() as u64
+        self.1 + self.0.len() as u64
     }
 
     fn ctor(&mut self, tag: u8, fields: &[u64], scalars: &[u8]) -> u64 {
@@ -246,14 +250,18 @@ impl OleanBuilder {
     }
 }
 
-fn write_mod(root: &Path, mod_name: &str, bytes: &[u8]) {
+fn write_mod_ext(root: &Path, mod_name: &str, ext: &str, bytes: &[u8]) {
     let mut p = root.to_path_buf();
     for seg in mod_name.split('.') {
         p.push(seg);
     }
-    p.set_extension("olean");
+    p.set_extension(ext);
     fs::create_dir_all(p.parent().unwrap()).unwrap();
     fs::write(p, bytes).unwrap();
+}
+
+fn write_mod(root: &Path, mod_name: &str, bytes: &[u8]) {
+    write_mod_ext(root, mod_name, "olean", bytes);
 }
 
 #[test]
@@ -2174,6 +2182,163 @@ fn cross_wave_axiom_upgrade_and_extra_theorem_cycles_through_stripped_proofs_rej
             b.finish(&["W0"], &[thm_t0_cyc])
         };
         assert_cross_wave_cycle_rejected("extra-reexport", &w0, &w1);
+    }
+}
+
+#[test]
+fn lazy_decode_rejects_same_size_import_rewrite_after_discovery() {
+    let mod_a = {
+        let mut b = OleanBuilder::new();
+        let sort_prop = b.ctor(3, &[1], &[0; 8]);
+        let ax_p = b.axiom_entry(&["P"], sort_prop, false);
+        b.finish(&[], &[ax_p])
+    };
+    let before = OleanBuilder::new().finish(&["A"], &[]);
+    let after = OleanBuilder::new().finish(&["Z"], &[]);
+    assert_eq!(before.len(), after.len());
+
+    let opts = LazyLoadOptions {
+        base: LoadOptions::default(),
+        wave_budget_bytes: 1, // force A in wave 0, B in wave 1
+        include_private: true,
+    };
+
+    // Cover both inline single-worker (`threads = 1`) and parallel (`threads = 2`) decode paths.
+    for threads in [1usize, 2] {
+        let dir = TempDir::new(&format!("toctou-imports-hook-t{threads}"));
+        write_mod(dir.path(), "A", &mod_a);
+        write_mod(dir.path(), "B", &before);
+        let search = OleanSearchPath::new(vec![dir.path().to_path_buf()]);
+        let err = load_closure_lazy_with_hook(&search, &["B"], &opts, threads, |_, wave| {
+            if wave.wave_index == 0 {
+                write_mod(dir.path(), "B", &after);
+            }
+            Ok(())
+        })
+        .expect_err("same-size import rewrite after discovery must be rejected");
+        assert_eq!(err.code, "olean_changed_since_discovery", "{err:?}");
+    }
+
+    // Cover the two-phase streaming loader (`load_closure_lazy_with_two_phase_hooks`).
+    {
+        let dir = TempDir::new("toctou-imports-two-phase");
+        write_mod(dir.path(), "A", &mod_a);
+        write_mod(dir.path(), "B", &before);
+        let search = OleanSearchPath::new(vec![dir.path().to_path_buf()]);
+        let err = load_closure_lazy_with_two_phase_hooks(&search, &["B"], &opts, 1, |_, stage| {
+            if let LazyWaveStage::Durable(ctx) = stage {
+                if ctx.wave_index == 0 {
+                    write_mod(dir.path(), "B", &after);
+                }
+            }
+            Ok(())
+        })
+        .expect_err("two-phase streaming loader must reject same-size import rewrite");
+        assert_eq!(err.code, "olean_changed_since_discovery", "{err:?}");
+    }
+}
+
+#[test]
+fn lazy_decode_rejects_private_sidecar_drift_and_toolchain_rewrite_after_discovery() {
+    let mod_a = {
+        let mut b = OleanBuilder::new();
+        let sort_prop = b.ctor(3, &[1], &[0; 8]);
+        let ax_p = b.axiom_entry(&["P"], sort_prop, false);
+        let n_p = b.name(&["P"]);
+        let e_p = b.ctor(4, &[n_p, 1], &[0; 8]);
+        let ax_h = b.axiom_entry(&["H"], e_p, false);
+        b.finish(&[], &[ax_p, ax_h])
+    };
+    let mod_b_pub = {
+        let mut b = OleanBuilder::with_base(0x50000);
+        let n_p = b.name(&["P"]);
+        let e_p = b.ctor(4, &[n_p, 1], &[0; 8]);
+        let ax_t = b.axiom_entry(&["T"], e_p, false);
+        b.finish(&["A"], &[ax_t])
+    };
+    let mod_b_priv = {
+        let mut b = OleanBuilder::with_base(0x90000);
+        let n_p = b.name(&["P"]);
+        let e_p = b.ctor(4, &[n_p, 1], &[0; 8]);
+        let n_h = b.name(&["H"]);
+        let e_h = b.ctor(4, &[n_h, 1], &[0; 8]);
+        let thm_t = b.theorem_entry(&["T"], e_p, e_h);
+        b.finish(&["A"], &[thm_t])
+    };
+    let opts = LazyLoadOptions {
+        base: LoadOptions::default(),
+        wave_budget_bytes: 1, // force A in wave 0, B in wave 1
+        include_private: true,
+    };
+
+    // Untampered control: valid `.olean` + `.olean.private` loads cleanly and loads private part.
+    {
+        let dir = TempDir::new("toctou-private-control");
+        write_mod(dir.path(), "A", &mod_a);
+        write_mod(dir.path(), "B", &mod_b_pub);
+        write_mod_ext(dir.path(), "B", "olean.private", &mod_b_priv);
+        let search = OleanSearchPath::new(vec![dir.path().to_path_buf()]);
+        let (_arena, summary) =
+            load_closure_lazy_with_two_phase_hooks(&search, &["B"], &opts, 1, |_, _| Ok(()))
+                .expect("untampered public + private closure must succeed");
+        assert_eq!(summary.private_files_loaded, 1);
+    }
+
+    // Disappearing `.olean.private` between discovery and wave 1 decode must fail closed
+    // (never silently fall back to public-only decode!).
+    {
+        let dir = TempDir::new("toctou-private-removed");
+        write_mod(dir.path(), "A", &mod_a);
+        write_mod(dir.path(), "B", &mod_b_pub);
+        write_mod_ext(dir.path(), "B", "olean.private", &mod_b_priv);
+        let search = OleanSearchPath::new(vec![dir.path().to_path_buf()]);
+        let err = load_closure_lazy_with_two_phase_hooks(&search, &["B"], &opts, 1, |_, stage| {
+            if let LazyWaveStage::Durable(ctx) = stage {
+                if ctx.wave_index == 0 {
+                    fs::remove_file(dir.path().join("B.olean.private")).unwrap();
+                }
+            }
+            Ok(())
+        })
+        .expect_err("deleted .olean.private after discovery must not fall back silently");
+        assert_eq!(err.code, "olean_changed_since_discovery", "{err:?}");
+    }
+
+    // Newly appearing `.olean.private` between discovery and wave 1 decode must also fail closed.
+    {
+        let dir = TempDir::new("toctou-private-added");
+        write_mod(dir.path(), "A", &mod_a);
+        write_mod(dir.path(), "B", &mod_b_pub);
+        let search = OleanSearchPath::new(vec![dir.path().to_path_buf()]);
+        let err = load_closure_lazy_with_hook(&search, &["B"], &opts, 1, |_, wave| {
+            if wave.wave_index == 0 {
+                write_mod_ext(dir.path(), "B", "olean.private", &mod_b_priv);
+            }
+            Ok(())
+        })
+        .expect_err("newly appearing .olean.private after discovery must be rejected");
+        assert_eq!(err.code, "olean_changed_since_discovery", "{err:?}");
+    }
+
+    // Same-size toolchain header rewrite between discovery and decode must be rejected.
+    {
+        let dir = TempDir::new("toctou-toolchain-rewrite");
+        write_mod(dir.path(), "A", &mod_a);
+        write_mod(dir.path(), "B", &mod_b_pub);
+        let mut mutated = mod_b_pub.clone();
+        assert_eq!(mutated[12], b'0');
+        mutated[12] = b'1'; // "4.36.0" -> "4.36.1" (identical byte length & imports)
+        let search = OleanSearchPath::new(vec![dir.path().to_path_buf()]);
+        let err = load_closure_lazy_with_two_phase_hooks(&search, &["B"], &opts, 1, |_, stage| {
+            if let LazyWaveStage::Durable(ctx) = stage {
+                if ctx.wave_index == 0 {
+                    write_mod(dir.path(), "B", &mutated);
+                }
+            }
+            Ok(())
+        })
+        .expect_err("same-size toolchain rewrite after discovery must be rejected");
+        assert_eq!(err.code, "olean_changed_since_discovery", "{err:?}");
     }
 }
 

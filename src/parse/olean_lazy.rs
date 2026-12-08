@@ -27,7 +27,7 @@ use rustc_hash::FxHashSet;
 use std::{
     collections::{HashMap, VecDeque},
     fs::{self, File},
-    io::{self, BufReader, Read},
+    io::{self, BufReader, Cursor, Read},
     path::{Path, PathBuf},
     sync::Mutex,
     thread,
@@ -76,6 +76,9 @@ pub struct LazyModuleEntry {
     pub private_bytes: u64,
     pub server_bytes: u64,
     pub imports: Vec<String>,
+    toolchain: Toolchain,
+    is_module: bool,
+    import_flags: u8,
 }
 
 impl LazyModuleEntry {
@@ -238,10 +241,9 @@ fn inspect_module_metadata(
             format!("{} is not a regular file", path.display()),
         ));
     }
-    let public_bytes = pub_meta.len();
     // Read header/imports using streaming BufReader when private is absent, or public slice
     // briefly dropped right after metadata extraction so zero file bytes remain in RAM.
-    let (meta, has_private, private_bytes, server_bytes) = if include_private {
+    let (meta, public_bytes, has_private, private_bytes, server_bytes) = if include_private {
         let priv_sidecar = open_sibling_readonly(&path, "olean.private")?;
         let has_private = priv_sidecar.is_some();
         let private_bytes = priv_sidecar.as_ref().map_or(0, |&(_, len)| len);
@@ -252,6 +254,7 @@ fn inspect_module_metadata(
         };
         let server_bytes = srv_sidecar.as_ref().map_or(0, |&(_, len)| len);
         let pub_bytes_tmp = fs::read(&path).map_err(io_error)?;
+        let public_bytes = pub_bytes_tmp.len() as u64;
         let mut srv_slot = srv_sidecar.map(|(f, len)| (BufReader::new(f), len));
         let meta = metadata_with_private(
             &pub_bytes_tmp,
@@ -259,11 +262,12 @@ fn inspect_module_metadata(
             || Ok(srv_slot.take()),
         )?;
         // `pub_bytes_tmp` dropped immediately here — never retained across closure discovery!
-        (meta, has_private, private_bytes, server_bytes)
+        (meta, public_bytes, has_private, private_bytes, server_bytes)
     } else {
         let file = File::open(&path).map_err(io_error)?;
+        let public_bytes = file.metadata().map_err(io_error)?.len();
         let meta = super::olean_loader::metadata(BufReader::new(file), public_bytes)?;
-        (meta, false, 0, 0)
+        (meta, public_bytes, false, 0, 0)
     };
     let entry = LazyModuleEntry {
         name: module.to_owned(),
@@ -273,6 +277,9 @@ fn inspect_module_metadata(
         private_bytes,
         server_bytes,
         imports: meta.imports.clone(),
+        toolchain: meta.toolchain.clone(),
+        is_module: meta.is_module,
+        import_flags: meta.import_flags,
     };
     Ok(DiscoveredMeta { entry, meta })
 }
@@ -698,33 +705,70 @@ struct DecodedLazyModule {
 
 fn decode_lazy_module(entry: &LazyModuleEntry, include_private: bool) -> Result<DecodedLazyModule> {
     let pub_bytes = fs::read(&entry.public_path).map_err(io_error)?;
-    if include_private && entry.has_private {
-        if let Some(priv_bytes) = read_sibling_bytes(&entry.public_path, "olean.private")? {
-            let srv_bytes = read_sibling_bytes(&entry.public_path, "olean.server")?;
-            let (arena, _constants, _upgrades) =
-                match lower_private_parts(&pub_bytes, srv_bytes.as_deref(), &priv_bytes) {
-                    Ok(res) => res,
-                    Err(e)
-                        if e.code == "olean_format"
-                            && e.detail == "public and private import lists differ" =>
-                    {
-                        let mut pub_arena = GlobalArena::new();
-                        load_olean_into_arena(&pub_bytes, &mut pub_arena)?;
-                        let mut priv_arena = GlobalArena::new();
-                        load_olean_into_arena(&priv_bytes, &mut priv_arena)?;
-                        let upgrades = reconcile(&mut pub_arena, priv_arena)?;
-                        (pub_arena, 0, upgrades)
-                    }
-                    Err(e) => return Err(e),
-                };
-            return Ok(DecodedLazyModule {
-                arena,
-                has_private: true,
-                total_bytes: (pub_bytes.len() as u64)
-                    .saturating_add(priv_bytes.len() as u64)
-                    .saturating_add(srv_bytes.as_ref().map_or(0, |v| v.len() as u64)),
-            });
-        }
+    let private = if include_private {
+        read_sibling_bytes(&entry.public_path, "olean.private")?
+    } else {
+        None
+    };
+    let server = if private.is_some() {
+        read_sibling_bytes(&entry.public_path, "olean.server")?
+    } else {
+        None
+    };
+    // Discovery and decoding are separated in time. Reject any on-disk drift
+    // (missing/new private or server sidecars, size changes, or same-size
+    // header/import rewrites) instead of silently dropping a private part or
+    // checking an inconsistent import closure.
+    if private.is_some() != entry.has_private
+        || pub_bytes.len() as u64 != entry.public_bytes
+        || private.as_ref().map_or(0, |b| b.len() as u64) != entry.private_bytes
+        || server.as_ref().map_or(0, |b| b.len() as u64) != entry.server_bytes
+    {
+        return Err(KernelError::new(
+            "olean_changed_since_discovery",
+            "module size or sidecar set changed between discovery and decode",
+        ));
+    }
+    let current = metadata_with_private(
+        &pub_bytes,
+        private.as_deref().map(|b| (Cursor::new(b), b.len() as u64)),
+        || Ok(server.as_deref().map(|b| (Cursor::new(b), b.len() as u64))),
+    )?;
+    if current.toolchain != entry.toolchain
+        || current.imports != entry.imports
+        || current.is_module != entry.is_module
+        || current.import_flags != entry.import_flags
+    {
+        return Err(KernelError::new(
+            "olean_changed_since_discovery",
+            "module metadata changed between discovery and decode",
+        ));
+    }
+    if let Some(priv_bytes) = private {
+        let srv_bytes = server;
+        let (arena, _constants, _upgrades) =
+            match lower_private_parts(&pub_bytes, srv_bytes.as_deref(), &priv_bytes) {
+                Ok(res) => res,
+                Err(e)
+                    if e.code == "olean_format"
+                        && e.detail == "public and private import lists differ" =>
+                {
+                    let mut pub_arena = GlobalArena::new();
+                    load_olean_into_arena(&pub_bytes, &mut pub_arena)?;
+                    let mut priv_arena = GlobalArena::new();
+                    load_olean_into_arena(&priv_bytes, &mut priv_arena)?;
+                    let upgrades = reconcile(&mut pub_arena, priv_arena)?;
+                    (pub_arena, 0, upgrades)
+                }
+                Err(e) => return Err(e),
+            };
+        return Ok(DecodedLazyModule {
+            arena,
+            has_private: true,
+            total_bytes: (pub_bytes.len() as u64)
+                .saturating_add(priv_bytes.len() as u64)
+                .saturating_add(srv_bytes.as_ref().map_or(0, |v| v.len() as u64)),
+        });
     }
     let mut arena = GlobalArena::new();
     load_olean_into_arena(&pub_bytes, &mut arena)?;
@@ -733,6 +777,49 @@ fn decode_lazy_module(entry: &LazyModuleEntry, include_private: bool) -> Result<
         has_private: false,
         total_bytes: pub_bytes.len() as u64,
     })
+}
+
+fn decode_wave_modules(
+    wave_entries: &[LazyModuleEntry],
+    include_private: bool,
+    threads: usize,
+) -> Result<Vec<DecodedLazyModule>> {
+    let worker_count = threads.min(wave_entries.len()).max(1);
+    if worker_count == 1 {
+        let mut shards = Vec::with_capacity(wave_entries.len());
+        for entry in wave_entries {
+            shards.push(
+                decode_lazy_module(entry, include_private)
+                    .map_err(|err| context(&entry.name, err))?,
+            );
+        }
+        return Ok(shards);
+    }
+
+    let mut decoded_slots: Vec<Option<Result<DecodedLazyModule>>> =
+        (0..wave_entries.len()).map(|_| None).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let shared_slots = Mutex::new(&mut decoded_slots);
+
+    thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(entry) = wave_entries.get(i) else {
+                    break;
+                };
+                let res = decode_lazy_module(entry, include_private)
+                    .map_err(|err| context(&entry.name, err));
+                shared_slots.lock().expect("wave decode slot")[i] = Some(res);
+            });
+        }
+    });
+
+    let mut shards = Vec::with_capacity(wave_entries.len());
+    for slot in decoded_slots {
+        shards.push(slot.expect("decoded wave module")?);
+    }
+    Ok(shards)
 }
 
 struct PendingTheoremProof {
@@ -782,36 +869,15 @@ where
         let wave_entries = &plan.load_order[range];
         let wave_mod_names: Vec<String> = wave_entries.iter().map(|e| e.name.clone()).collect();
 
-        // 1. Decode only this wave's modules in parallel, releasing raw file bytes immediately.
-        let mut decoded_slots: Vec<Option<Result<DecodedLazyModule>>> =
-            (0..wave_entries.len()).map(|_| None).collect();
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let worker_count = threads.min(wave_entries.len()).max(1);
-        let shared_slots = Mutex::new(&mut decoded_slots);
-
-        thread::scope(|scope| {
-            for _ in 0..worker_count {
-                scope.spawn(|| loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(entry) = wave_entries.get(i) else {
-                        break;
-                    };
-                    let res = decode_lazy_module(entry, options.include_private)
-                        .map_err(|err| context(&entry.name, err));
-                    shared_slots.lock().expect("wave decode slot")[i] = Some(res);
-                });
-            }
-        });
-
-        let mut shards: Vec<DecodedLazyModule> = Vec::with_capacity(wave_entries.len());
+        // 1. Decode only this wave's modules (inline on 1 worker, parallel otherwise),
+        //    releasing raw file bytes immediately.
+        let shards = decode_wave_modules(wave_entries, options.include_private, threads)?;
         let mut wave_bytes = 0u64;
-        for slot in decoded_slots {
-            let m = slot.expect("decoded wave module")?;
+        for m in &shards {
             wave_bytes = wave_bytes.saturating_add(m.total_bytes);
             if m.has_private {
                 summary.private_files_loaded += 1;
             }
-            shards.push(m);
         }
         summary.total_bytes = summary.total_bytes.saturating_add(wave_bytes);
 
@@ -1283,36 +1349,15 @@ where
         let wave_entries = &plan.load_order[range];
         let wave_mod_names: Vec<String> = wave_entries.iter().map(|e| e.name.clone()).collect();
 
-        // 1. Decode only this wave's modules in parallel, releasing raw file bytes immediately.
-        let mut decoded_slots: Vec<Option<Result<DecodedLazyModule>>> =
-            (0..wave_entries.len()).map(|_| None).collect();
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let worker_count = threads.min(wave_entries.len()).max(1);
-        let shared_slots = Mutex::new(&mut decoded_slots);
-
-        thread::scope(|scope| {
-            for _ in 0..worker_count {
-                scope.spawn(|| loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(entry) = wave_entries.get(i) else {
-                        break;
-                    };
-                    let res = decode_lazy_module(entry, options.include_private)
-                        .map_err(|err| context(&entry.name, err));
-                    shared_slots.lock().expect("wave decode slot")[i] = Some(res);
-                });
-            }
-        });
-
-        let mut shards: Vec<DecodedLazyModule> = Vec::with_capacity(wave_entries.len());
+        // 1. Decode only this wave's modules (inline on 1 worker, parallel otherwise),
+        //    releasing raw file bytes immediately.
+        let shards = decode_wave_modules(wave_entries, options.include_private, threads)?;
         let mut wave_bytes = 0u64;
-        for slot in decoded_slots {
-            let m = slot.expect("decoded wave module")?;
+        for m in &shards {
             wave_bytes = wave_bytes.saturating_add(m.total_bytes);
             if m.has_private {
                 summary.private_files_loaded += 1;
             }
-            shards.push(m);
         }
         summary.total_bytes = summary.total_bytes.saturating_add(wave_bytes);
 
