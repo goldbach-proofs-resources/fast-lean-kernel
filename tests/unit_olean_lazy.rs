@@ -4,25 +4,33 @@
 //! materialization and immediate check-and-reclaim (`src/parse/olean_lazy.rs`).
 
 use fast_lean_kernel::{
+    arena::intern::GlobalArena,
     kernel::{
-        decl::{check_arena_with_config, topo_sort_olean_arena, CheckConfig},
+        decl::{check_arena_with_config, topo_sort_olean_arena, CheckConfig, StreamingOleanSession},
         CheckPolicy,
     },
     parse::{
         olean_lazy::{
-            load_closure_lazy_with_hook, load_closure_stripped, partition_into_waves,
-            plan_lazy_closure, LazyLoadOptions,
+            load_closure_lazy_with_hook, load_closure_lazy_with_two_phase_hooks,
+            load_closure_stripped, partition_into_waves, plan_lazy_closure, LazyLoadOptions,
+            LazyWaveStage,
         },
         olean_loader::{LoadOptions, OleanSearchPath},
         olean_private::load_module_closure_with_private,
     },
-    types::{Decl, KernelOutcome},
+    types::{
+        BinderInfo, Decl, DefinitionSafety, KernelError, KernelOutcome, LevelId, LevelNode, NameId,
+        ReducibilityHints,
+    },
 };
 use std::{
     env, fs,
     path::{Path, PathBuf},
+    process::Command,
     sync::atomic::{AtomicUsize, Ordering},
 };
+
+const BIN: &str = env!("CARGO_BIN_EXE_fast-lean-kernel");
 
 struct TempDir(PathBuf);
 
@@ -191,6 +199,50 @@ impl OleanBuilder {
         let root = b.ctor(0, &[imports_arr, names, constants, empty, empty], &[1]);
         b.0[88..96].copy_from_slice(&root.to_le_bytes());
         b.0
+    }
+
+    fn finish(mut self, imports: &[&str], entries: &[(u64, u64)]) -> Vec<u8> {
+        let mut imp_items = Vec::new();
+        for imp in imports {
+            let n = self.name(&imp.split('.').collect::<Vec<_>>());
+            imp_items.push(self.ctor(0, &[n], &[0, 1, 0]));
+        }
+        let imports_arr = self.array(&imp_items);
+        let names_vec: Vec<u64> = entries.iter().map(|&(n, _)| n).collect();
+        let consts_vec: Vec<u64> = entries.iter().map(|&(_, c)| c).collect();
+        let names = self.array(&names_vec);
+        let constants = self.array(&consts_vec);
+        let empty = self.array(&[]);
+        let root = self.ctor(0, &[imports_arr, names, constants, empty, empty], &[1]);
+        self.0[88..96].copy_from_slice(&root.to_le_bytes());
+        self.0
+    }
+
+    fn axiom_entry(&mut self, name_segs: &[&str], ty: u64, is_unsafe: bool) -> (u64, u64) {
+        let n = self.name(name_segs);
+        let common = self.ctor(0, &[n, 1, ty], &[]);
+        let ax_val = self.ctor(0, &[common], &[u8::from(is_unsafe)]);
+        let wrap = self.ctor(0, &[ax_val], &[]);
+        (n, wrap)
+    }
+
+    fn safe_abbrev_def_entry(&mut self, name_segs: &[&str], ty: u64, val: u64) -> (u64, u64) {
+        let n = self.name(name_segs);
+        let common = self.ctor(0, &[n, 1, ty], &[]);
+        let all_list = self.ctor(1, &[n, 1], &[]);
+        // hints = 3 (ReducibilityHints.abbrev), safety = 1 (DefinitionSafety.safe)
+        let def_val = self.ctor(0, &[common, val, 3, all_list], &[1]);
+        let wrap = self.ctor(1, &[def_val], &[]);
+        (n, wrap)
+    }
+
+    fn theorem_entry(&mut self, name_segs: &[&str], ty: u64, val: u64) -> (u64, u64) {
+        let n = self.name(name_segs);
+        let common = self.ctor(0, &[n, 1, ty], &[]);
+        let all_list = self.ctor(1, &[n, 1], &[]);
+        let thm_val = self.ctor(0, &[common, val, all_list], &[]);
+        let wrap = self.ctor(2, &[thm_val], &[]);
+        (n, wrap)
     }
 }
 
@@ -376,6 +428,1162 @@ fn lazy_hook_error_propagates_and_still_rolls_back_cleanly() {
     assert_eq!(err.code, "TEST_FAIL");
 }
 
+#[test]
+fn streaming_session_multi_wave_valid_proofs_and_out_of_order_decls_accepted() {
+    let dir = TempDir::new("stream-valid");
+    let lib = dir.path();
+
+    // Wave 0: base axiom + proof chain theorems.
+    write_mod(
+        lib,
+        "W0",
+        &OleanBuilder::build_chain_module(&[], Some("BaseP"), "BaseP", "W0", 4, 8),
+    );
+
+    // Wave 1: deliberately emit `W1.uses_helper` BEFORE `W1.helper` (simulating Lean 4 SMap
+    // hash-bucket order!) so per-wave topological sorting MUST order them before verification.
+    let w1_bytes = {
+        let mut b = OleanBuilder::new();
+        let bvar0 = b.ctor(0, &[1], &[0; 8]);
+        let n_p = b.name(&["BaseP"]);
+        let e_p = b.ctor(4, &[n_p, 1], &[0; 8]);
+        let n_x = b.name(&["x"]);
+        let e_imp = b.ctor(7, &[n_x, e_p, e_p], &[0; 9]);
+
+        let n_helper = b.name(&["W1", "helper"]);
+        let e_helper = b.ctor(4, &[n_helper, 1], &[0; 8]);
+        let app_helper_x = b.ctor(5, &[e_helper, bvar0], &[0; 8]);
+        let proof_uses = b.ctor(6, &[n_x, e_p, app_helper_x], &[0; 9]);
+        let proof_helper = b.ctor(6, &[n_x, e_p, bvar0], &[0; 9]);
+
+        let e_uses = b.theorem_entry(&["W1", "uses_helper"], e_imp, proof_uses);
+        let e_hlp = b.theorem_entry(&["W1", "helper"], e_imp, proof_helper);
+        b.finish(&["W0"], &[e_uses, e_hlp])
+    };
+    write_mod(lib, "W1", &w1_bytes);
+
+    // Wave 2: depends on W1.
+    write_mod(
+        lib,
+        "W2",
+        &OleanBuilder::build_chain_module(&["W1"], None, "BaseP", "W2", 4, 14),
+    );
+
+    let search = OleanSearchPath::new(vec![lib.to_path_buf()]);
+    let opts = LazyLoadOptions {
+        base: LoadOptions::default(),
+        wave_budget_bytes: 1, // force 3 separate waves
+        include_private: true,
+    };
+
+    let mut session = StreamingOleanSession::new(CheckConfig {
+        num_threads: 2,
+        policy: CheckPolicy::OleanLibrary,
+        ..CheckConfig::default()
+    });
+    let (arena, summary) = load_closure_lazy_with_hook(&search, &["W2"], &opts, 2, |a, ctx| {
+        let outcome = session.verify_wave(a, ctx.wave_decl_start, ctx.materialized_theorem_slots);
+        assert!(
+            matches!(outcome, KernelOutcome::Accepted),
+            "wave {} rejected: {outcome:?}",
+            ctx.wave_index
+        );
+        Ok(())
+    })
+    .expect("multi-wave streaming verification must succeed");
+
+    assert_eq!(summary.waves, 3);
+    assert_eq!(session.waves_verified(), 3);
+    assert_eq!(session.verified_decl_len(), arena.num_decls());
+    assert_eq!(session.stats().total_decls, arena.num_decls());
+    assert_eq!(session.stats().safe_checked, arena.num_decls());
+    assert_eq!(summary.theorems_verified_and_stripped, 10);
+    assert!(summary.total_exprs_reclaimed > 0);
+    assert!(arena.decls.iter().all(|d| !matches!(d, Decl::Theorem { .. })));
+}
+
+#[test]
+fn streaming_session_rejects_ill_typed_theorem_proof_in_wave_k() {
+    let dir = TempDir::new("stream-bad-proof");
+    let lib = dir.path();
+
+    // Wave 0: valid base axiom + valid theorems.
+    write_mod(
+        lib,
+        "Good0",
+        &OleanBuilder::build_chain_module(&[], Some("BaseP"), "BaseP", "Good0", 2, 5),
+    );
+
+    // Wave 1: theorem has a WELL-TYPED Prop signature `(x : BaseP) -> BaseP`,
+    // but an ILL-TYPED proof body `fun (x : BaseP) => Sort 0` (Sort 0 : Type 0 != BaseP)!
+    let bad1_bytes = {
+        let mut b = OleanBuilder::new();
+        let sort_prop = b.ctor(3, &[1], &[0; 8]);
+        let n_p = b.name(&["BaseP"]);
+        let e_p = b.ctor(4, &[n_p, 1], &[0; 8]);
+        let n_x = b.name(&["x"]);
+        let e_imp = b.ctor(7, &[n_x, e_p, e_p], &[0; 9]);
+        let bad_proof = b.ctor(6, &[n_x, e_p, sort_prop], &[0; 9]);
+        let e_bad = b.theorem_entry(&["Bad1", "ill_typed_thm"], e_imp, bad_proof);
+        b.finish(&["Good0"], &[e_bad])
+    };
+    write_mod(lib, "Bad1", &bad1_bytes);
+
+    // Wave 2: valid downstream module (MUST NOT be reached after Wave 1 aborts!).
+    write_mod(
+        lib,
+        "After2",
+        &OleanBuilder::build_chain_module(&["Bad1"], None, "BaseP", "After2", 2, 5),
+    );
+
+    let search = OleanSearchPath::new(vec![lib.to_path_buf()]);
+    let opts = LazyLoadOptions {
+        base: LoadOptions::default(),
+        wave_budget_bytes: 1, // 3 distinct waves
+        include_private: true,
+    };
+
+    // Baseline check: stripping without verifying WOULD accept the well-typed stub alone,
+    // proving only Phase-C streaming verification catches the bogus proof body!
+    let (stripped_only, _) =
+        load_closure_stripped(&search, &["After2"], &opts, 2).expect("stripped load");
+    let (stripped_outcome, _) = check_arena_with_config(
+        &stripped_only,
+        CheckConfig {
+            num_threads: 2,
+            policy: CheckPolicy::OleanLibrary,
+            ..CheckConfig::default()
+        },
+    );
+    assert!(matches!(stripped_outcome, KernelOutcome::Accepted));
+
+    // Streaming verification MUST reject Wave 1 and short-circuit BEFORE Wave 2 runs!
+    let mut session = StreamingOleanSession::new(CheckConfig {
+        num_threads: 2,
+        policy: CheckPolicy::OleanLibrary,
+        ..CheckConfig::default()
+    });
+    let mut waves_seen = Vec::new();
+    let mut captured_outcome = None;
+    let res = load_closure_lazy_with_hook(&search, &["After2"], &opts, 2, |a, ctx| {
+        waves_seen.push(ctx.wave_index);
+        let outcome = session.verify_wave(a, ctx.wave_decl_start, ctx.materialized_theorem_slots);
+        if !matches!(outcome, KernelOutcome::Accepted) {
+            captured_outcome = Some(outcome);
+            return Err(KernelError::new("WAVE_REJECTED", "ill-typed proof"));
+        }
+        Ok(())
+    });
+    assert!(res.is_err(), "ill-typed wave theorem must abort lazy load");
+    assert_eq!(waves_seen, vec![0, 1], "must short-circuit before wave 2");
+    assert!(
+        matches!(captured_outcome, Some(KernelOutcome::Rejected(_))),
+        "expected Rejected outcome, got {captured_outcome:?}"
+    );
+    assert_eq!(session.waves_verified(), 1);
+
+    // End-to-end CLI `--lazy-proofs` MUST also exit with code 1 (REJECTED)!
+    let output = Command::new(BIN)
+        .args([
+            "--olean",
+            "After2",
+            "--lean-path",
+            lib.to_str().unwrap(),
+            "--lazy-proofs",
+            "--wave-budget-mib",
+            "1",
+            "--threads",
+            "2",
+            "--json",
+        ])
+        .output()
+        .expect("run fast-lean-kernel");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "CLI must exit 1 on ill-typed proof; stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("REJECTED"), "stderr={stderr}");
+    assert!(stdout.contains("\"ok\": false"), "stdout={stdout}");
+    assert!(stdout.contains("\"outcome\": \"rejected\""), "stdout={stdout}");
+}
+
+#[test]
+fn streaming_session_rollback_expr_id_reuse_isolates_session_cache() {
+    // Helper that builds Wave 0 with an ephemeral closed expression `e_ephem = idP P` strictly
+    // above `proof_ckpt`, verifies Wave 0 (populating `MonotonicSessionCache`), demotes the
+    // theorem and rolls back `proof_ckpt`, then reuses the EXACT SAME `ExprId` slot for `idP Q`!
+    let setup_wave0_and_rollback = || {
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let b0 = arena.intern_bvar(0);
+        let n_p = arena.intern_name_str(NameId::ANONYMOUS, "P");
+        let n_q = arena.intern_name_str(NameId::ANONYMOUS, "Q");
+        let n_id = arena.intern_name_str(NameId::ANONYMOUS, "idP");
+        let n_t0 = arena.intern_name_str(NameId::ANONYMOUS, "t0");
+        let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+        let n_y = arena.intern_name_str(NameId::ANONYMOUS, "y");
+
+        let e_p = arena.intern_const(n_p, &[]);
+        let e_q = arena.intern_const(n_q, &[]);
+        let e_id = arena.intern_const(n_id, &[]);
+        let e_prop_to_prop = arena.intern_forall(n_x, prop, prop, BinderInfo::Default);
+        let e_id_val = arena.intern_lam(n_x, prop, b0, BinderInfo::Default);
+        let e_p_to_p = arena.intern_forall(n_x, e_p, e_p, BinderInfo::Default);
+
+        arena.push_decl(Decl::Axiom {
+            name: n_p,
+            level_params: Box::default(),
+            ty: prop,
+            is_unsafe: false,
+        });
+        arena.push_decl(Decl::Axiom {
+            name: n_q,
+            level_params: Box::default(),
+            ty: prop,
+            is_unsafe: false,
+        });
+        arena.push_decl(Decl::Definition {
+            name: n_id,
+            level_params: Box::default(),
+            ty: e_prop_to_prop,
+            val: e_id_val,
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: vec![n_id].into(),
+        });
+        let stub_t0 = Decl::Axiom {
+            name: n_t0,
+            level_params: Box::default(),
+            ty: e_p_to_p,
+            is_unsafe: false,
+        };
+        let t0_slot = arena.push_decl(stub_t0.clone()).0 as usize;
+        let t0_stub_meta = arena.decl_meta[t0_slot];
+
+        // Checkpoint BEFORE materializing Wave 0 theorem proof expressions!
+        let proof_ckpt = arena.checkpoint();
+
+        // Ephemeral closed expression `idP P` allocated strictly at `ExprId(proof_ckpt.exprs_len)`.
+        let e_ephem_id_p = arena.intern_app(e_id, e_p);
+        assert_eq!(e_ephem_id_p.0 as usize, proof_ckpt.exprs_len);
+        // Proof: `fun (x : P) => (fun (y : idP P) => y) x`.
+        // Checking this triggers `whnf(e_ephem_id_p) = P` and `defeq(P, e_ephem_id_p) = true`,
+        // inserting `e_ephem_id_p` into `MonotonicSessionCache`!
+        let inner_lam = arena.intern_lam(n_y, e_ephem_id_p, b0, BinderInfo::Default);
+        let inner_app = arena.intern_app(inner_lam, b0);
+        let proof_t0 = arena.intern_lam(n_x, e_p, inner_app, BinderInfo::Default);
+        arena.decls[t0_slot] = Decl::Theorem {
+            name: n_t0,
+            level_params: Box::default(),
+            ty: e_p_to_p,
+            val: proof_t0,
+            all: vec![n_t0].into(),
+        };
+
+        let mut session = StreamingOleanSession::new(CheckConfig {
+            num_threads: 2,
+            policy: CheckPolicy::OleanLibrary,
+            cache_shard_limit: 4096,
+        });
+        let w0_out = session.verify_wave(&arena, 0, &[t0_slot]);
+        assert!(
+            matches!(w0_out, KernelOutcome::Accepted),
+            "wave 0 must be accepted: {w0_out:?}"
+        );
+        assert!(
+            session.stats().cache_stats.inserts > 0,
+            "wave 0 must exercise MonotonicSessionCache"
+        );
+
+        // Phase D: Demote `t0` back to stub and roll back `proof_ckpt`.
+        arena.decls[t0_slot] = stub_t0;
+        arena.decl_meta[t0_slot] = t0_stub_meta;
+        arena.rollback(proof_ckpt);
+
+        // Wave 1: Intern `idP Q` — MUST reuse the EXACT SAME `ExprId` slot `e_ephem_id_p`!
+        let e_reused_id_q = arena.intern_app(e_id, e_q);
+        assert_eq!(
+            e_reused_id_q, e_ephem_id_p,
+            "wave 1 expression must reuse the rolled-back ExprId slot"
+        );
+
+        (arena, session, e_p, e_q, e_reused_id_q, b0, n_x)
+    };
+
+    // Sub-test A (Soundness): Bogus theorem claims `(x : P) -> idP Q := fun x => x`.
+    // If Wave 0's stale cache entry `whnf(ExprId(K)) = P` or `defeq(P, ExprId(K)) = true`
+    // leaked across rollback, this unsound theorem would be FALSELY ACCEPTED!
+    {
+        let (mut arena, mut session, e_p, _e_q, e_reused_id_q, b0, n_x) =
+            setup_wave0_and_rollback();
+        let wave1_start = arena.num_decls();
+        let n_bogus = arena.intern_name_str(NameId::ANONYMOUS, "bogus_p_to_id_q");
+        let ty_bogus = arena.intern_forall(n_x, e_p, e_reused_id_q, BinderInfo::Default);
+        let val_bogus = arena.intern_lam(n_x, e_p, b0, BinderInfo::Default);
+        let slot = arena
+            .push_decl(Decl::Theorem {
+                name: n_bogus,
+                level_params: Box::default(),
+                ty: ty_bogus,
+                val: val_bogus,
+                all: vec![n_bogus].into(),
+            })
+            .0 as usize;
+        let out = session.verify_wave(&arena, wave1_start, &[slot]);
+        assert!(
+            matches!(out, KernelOutcome::Rejected(_)),
+            "stale cache entry must NEVER cause bogus theorem to be accepted: {out:?}"
+        );
+    }
+
+    // Sub-test B (Completeness): Valid theorem proves `(x : Q) -> idP Q := fun x => x`.
+    // If Wave 0's stale cache entry `whnf(ExprId(K)) = P` leaked, this valid theorem would fail!
+    {
+        let (mut arena, mut session, _e_p, e_q, e_reused_id_q, b0, n_x) =
+            setup_wave0_and_rollback();
+        let wave1_start = arena.num_decls();
+        let n_good = arena.intern_name_str(NameId::ANONYMOUS, "good_q_to_id_q");
+        let ty_good = arena.intern_forall(n_x, e_q, e_reused_id_q, BinderInfo::Default);
+        let val_good = arena.intern_lam(n_x, e_q, b0, BinderInfo::Default);
+        let slot = arena
+            .push_decl(Decl::Theorem {
+                name: n_good,
+                level_params: Box::default(),
+                ty: ty_good,
+                val: val_good,
+                all: vec![n_good].into(),
+            })
+            .0 as usize;
+        let out = session.verify_wave(&arena, wave1_start, &[slot]);
+        assert!(
+            matches!(out, KernelOutcome::Accepted),
+            "valid wave 1 theorem using reused ExprId must be accepted: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn streaming_session_cross_wave_def_unfolding_in_later_wave_theorem() {
+    let dir = TempDir::new("cross-wave-def");
+    let lib = dir.path();
+
+    // Wave 0 (`DefMod`): `axiom BaseP : Prop`, `axiom hBaseP : BaseP`, `axiom OtherP : Prop`,
+    // `def aliasP : Prop := BaseP`, and a wave-0 theorem `t0 : aliasP := hBaseP` (stripped after wave 0).
+    let def_mod = {
+        let mut b = OleanBuilder::new();
+        let sort_prop = b.ctor(3, &[1], &[0; 8]);
+        let n_p = b.name(&["BaseP"]);
+        let e_p = b.ctor(4, &[n_p, 1], &[0; 8]);
+        let n_hp = b.name(&["hBaseP"]);
+        let e_hp = b.ctor(4, &[n_hp, 1], &[0; 8]);
+        let n_alias = b.name(&["DefMod", "aliasP"]);
+        let e_alias = b.ctor(4, &[n_alias, 1], &[0; 8]);
+
+        let a_p = b.axiom_entry(&["BaseP"], sort_prop, false);
+        let a_other = b.axiom_entry(&["OtherP"], sort_prop, false);
+        let a_hp = b.axiom_entry(&["hBaseP"], e_p, false);
+        let d_alias = b.safe_abbrev_def_entry(&["DefMod", "aliasP"], sort_prop, e_p);
+        let t0 = b.theorem_entry(&["DefMod", "t0"], e_alias, e_hp);
+        b.finish(&[], &[a_p, a_other, a_hp, d_alias, t0])
+    };
+    write_mod(lib, "DefMod", &def_mod);
+
+    // Wave 1 (`UseMod`): unfolds `DefMod.aliasP` (from Wave 0!) to check `use_alias : DefMod.aliasP := hBaseP`.
+    let use_mod = {
+        let mut b = OleanBuilder::new();
+        let n_hp = b.name(&["hBaseP"]);
+        let e_hp = b.ctor(4, &[n_hp, 1], &[0; 8]);
+        let n_alias = b.name(&["DefMod", "aliasP"]);
+        let e_alias = b.ctor(4, &[n_alias, 1], &[0; 8]);
+        let t1 = b.theorem_entry(&["UseMod", "use_alias"], e_alias, e_hp);
+        b.finish(&["DefMod"], &[t1])
+    };
+    write_mod(lib, "UseMod", &use_mod);
+
+    let search = OleanSearchPath::new(vec![lib.to_path_buf()]);
+    let opts = LazyLoadOptions {
+        base: LoadOptions::default(),
+        wave_budget_bytes: 1, // force DefMod in Wave 0 and UseMod in Wave 1
+        include_private: true,
+    };
+
+    let mut session = StreamingOleanSession::new(CheckConfig {
+        num_threads: 2,
+        policy: CheckPolicy::OleanLibrary,
+        ..CheckConfig::default()
+    });
+    let (_arena, summary) =
+        load_closure_lazy_with_hook(&search, &["UseMod"], &opts, 2, |a, ctx| {
+            let outcome =
+                session.verify_wave(a, ctx.wave_decl_start, ctx.materialized_theorem_slots);
+            assert!(
+                matches!(outcome, KernelOutcome::Accepted),
+                "cross-wave def unfolding wave {} failed: {outcome:?}",
+                ctx.wave_index
+            );
+            Ok(())
+        })
+        .expect("cross-wave def unfolding must succeed");
+
+    assert_eq!(summary.waves, 2);
+    assert_eq!(session.waves_verified(), 2);
+    assert_eq!(summary.theorems_verified_and_stripped, 2);
+}
+
+#[test]
+fn cli_lazy_proofs_e2e_stats_json_axioms_and_flag_validation() {
+    let dir = TempDir::new("cli-e2e-lazy");
+    let lib = dir.path();
+
+    // Multi-wave valid modules for stats & JSON check.
+    write_mod(
+        lib,
+        "L0",
+        &OleanBuilder::build_chain_module(&[], Some("BaseP"), "BaseP", "L0", 4, 8),
+    );
+    write_mod(
+        lib,
+        "L1",
+        &OleanBuilder::build_chain_module(&["L0"], None, "BaseP", "L1", 4, 14),
+    );
+
+    let ok_out = Command::new(BIN)
+        .args([
+            "--olean",
+            "L1",
+            "--lean-path",
+            lib.to_str().unwrap(),
+            "--lazy-proofs",
+            "--wave-budget-mib",
+            "1",
+            "--threads",
+            "2",
+            "--stats",
+            "--json",
+        ])
+        .output()
+        .expect("run fast-lean-kernel --lazy-proofs");
+    assert_eq!(
+        ok_out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&ok_out.stdout),
+        String::from_utf8_lossy(&ok_out.stderr),
+    );
+    let stdout = String::from_utf8_lossy(&ok_out.stdout);
+    let stderr = String::from_utf8_lossy(&ok_out.stderr);
+    for needle in [
+        "waves=",
+        "reclaimed_exprs=",
+        "retained_exprs=",
+        "peak_exprs=",
+        "peak_rss_mib=",
+    ] {
+        assert!(stderr.contains(needle), "stderr missing {needle}: {stderr}");
+    }
+    for needle in [
+        "\"ok\": true",
+        "\"lazy_proofs\": true",
+        "\"wave_budget_mib\": 1",
+        "\"waves\":",
+        "\"reclaimed_exprs\":",
+        "\"retained_exprs\":",
+        "\"peak_exprs\":",
+        "\"peak_rss_mib\":",
+    ] {
+        assert!(stdout.contains(needle), "stdout missing {needle}: {stdout}");
+    }
+
+    // Axiom audit soundness under `--lazy-proofs`:
+    // Demoted verified theorems MUST NOT be flagged as axioms, AND axioms used ONLY inside
+    // stripped theorem proof bodies (like `sorryAx`) MUST still be detected!
+    let ax_mod = {
+        let mut b = OleanBuilder::new();
+        let sort_prop = b.ctor(3, &[1], &[0; 8]);
+        let bvar0 = b.ctor(0, &[1], &[0; 8]);
+        let n_p = b.name(&["AxP"]);
+        let e_p = b.ctor(4, &[n_p, 1], &[0; 8]);
+        let n_x = b.name(&["x"]);
+        let e_imp = b.ctor(7, &[n_x, e_p, e_p], &[0; 9]);
+        let e_sorry_ty = b.ctor(7, &[n_x, sort_prop, bvar0], &[0; 9]); // (p : Prop) -> p
+        let n_sorry = b.name(&["sorryAx"]);
+        let e_sorry = b.ctor(4, &[n_sorry, 1], &[0; 8]);
+
+        let a_p = b.axiom_entry(&["AxP"], sort_prop, false);
+        let a_sorry = b.axiom_entry(&["sorryAx"], e_sorry_ty, false);
+        let clean_proof = b.ctor(6, &[n_x, e_p, bvar0], &[0; 9]);
+        let t_clean = b.theorem_entry(&["AxMod", "clean_thm"], e_imp, clean_proof);
+        let sorry_proof = b.ctor(5, &[e_sorry, e_p], &[0; 8]); // sorryAx AxP
+        let t_sorry = b.theorem_entry(&["AxMod", "sorry_thm"], e_p, sorry_proof);
+        b.finish(&[], &[a_p, a_sorry, t_clean, t_sorry])
+    };
+    write_mod(lib, "AxMod", &ax_mod);
+
+    // 1. `--check-axioms-of AxMod.clean_thm --allowed-axioms AxP`: MUST ACCEPT (exit 0)
+    //    and report ONLY `["AxP"]` (NOT `AxMod.clean_thm`!).
+    let clean_ax = Command::new(BIN)
+        .args([
+            "--olean",
+            "AxMod",
+            "--lean-path",
+            lib.to_str().unwrap(),
+            "--lazy-proofs",
+            "--check-axioms-of",
+            "AxMod.clean_thm",
+            "--allowed-axioms",
+            "AxP",
+            "--json",
+        ])
+        .output()
+        .expect("run clean axiom audit");
+    assert_eq!(
+        clean_ax.status.code(),
+        Some(0),
+        "clean_thm must pass axiom audit; stdout={} stderr={}",
+        String::from_utf8_lossy(&clean_ax.stdout),
+        String::from_utf8_lossy(&clean_ax.stderr),
+    );
+    let clean_stdout = String::from_utf8_lossy(&clean_ax.stdout);
+    assert!(
+        clean_stdout.contains("\"used_axioms\": [\"AxP\"]"),
+        "clean_stdout={clean_stdout}"
+    );
+
+    // 2. `--check-axioms-of AxMod.sorry_thm --allowed-axioms AxP`: MUST REJECT (exit 1)
+    //    because `sorryAx` was used inside `sorry_thm`'s proof body before stripping!
+    let sorry_ax = Command::new(BIN)
+        .args([
+            "--olean",
+            "AxMod",
+            "--lean-path",
+            lib.to_str().unwrap(),
+            "--lazy-proofs",
+            "--check-axioms-of",
+            "AxMod.sorry_thm",
+            "--allowed-axioms",
+            "AxP",
+            "--json",
+        ])
+        .output()
+        .expect("run sorry axiom audit");
+    assert_eq!(
+        sorry_ax.status.code(),
+        Some(1),
+        "sorry_thm must fail axiom audit even after proof stripping; stdout={} stderr={}",
+        String::from_utf8_lossy(&sorry_ax.stdout),
+        String::from_utf8_lossy(&sorry_ax.stderr),
+    );
+    let sorry_stdout = String::from_utf8_lossy(&sorry_ax.stdout);
+    assert!(
+        sorry_stdout.contains("\"disallowed_axioms\": [\"sorryAx\"]"),
+        "sorry_stdout={sorry_stdout}"
+    );
+
+    // 3. Whole-closure `--allowed-axioms AxP`: MUST REJECT `sorryAx` and NOT list verified theorems.
+    let whole_ax = Command::new(BIN)
+        .args([
+            "--olean",
+            "AxMod",
+            "--lean-path",
+            lib.to_str().unwrap(),
+            "--lazy-proofs",
+            "--allowed-axioms",
+            "AxP",
+            "--json",
+        ])
+        .output()
+        .expect("run whole-closure axiom audit");
+    assert_eq!(whole_ax.status.code(), Some(1));
+    let whole_stdout = String::from_utf8_lossy(&whole_ax.stdout);
+    assert!(
+        whole_stdout.contains("\"disallowed_axioms\": [\"sorryAx\"]"),
+        "whole_stdout={whole_stdout}"
+    );
+    assert!(
+        !whole_stdout.contains("clean_thm") && !whole_stdout.contains("sorry_thm"),
+        "demoted theorems must never be reported as axioms: {whole_stdout}"
+    );
+
+    // 4. Incompatible CLI flags return exit code 2.
+    for bad_args in [
+        vec!["--olean", "L0", "--lazy-proofs", "--public-only"],
+        vec!["--olean", "L0", "--wave-budget-mib", "16"],
+        vec!["--olean", "L0", "--lazy-proofs", "--wave-budget-mib", "0"],
+    ] {
+        let out = Command::new(BIN)
+            .args(&bad_args)
+            .output()
+            .expect("run invalid cli args");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {bad_args:?}, got {:?}",
+            out.status.code()
+        );
+    }
+}
+
+#[test]
+fn two_phase_streaming_preserves_durable_session_cache_across_waves() {
+    let mut arena = GlobalArena::new();
+    let prop = arena.intern_sort(LevelId::ZERO);
+    let b0 = arena.intern_bvar(0);
+    let n_p = arena.intern_name_str(NameId::ANONYMOUS, "P");
+    let n_id = arena.intern_name_str(NameId::ANONYMOUS, "idP");
+    let n_d0 = arena.intern_name_str(NameId::ANONYMOUS, "d0");
+    let n_t0 = arena.intern_name_str(NameId::ANONYMOUS, "t0");
+    let n_d1 = arena.intern_name_str(NameId::ANONYMOUS, "d1");
+    let n_t1 = arena.intern_name_str(NameId::ANONYMOUS, "t1");
+    let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+    let n_y = arena.intern_name_str(NameId::ANONYMOUS, "y");
+
+    let e_p = arena.intern_const(n_p, &[]);
+    let e_id = arena.intern_const(n_id, &[]);
+    let e_prop_to_prop = arena.intern_forall(n_x, prop, prop, BinderInfo::Default);
+    let e_id_val = arena.intern_lam(n_x, prop, b0, BinderInfo::Default);
+    // Durable closed reducible term `idP P` (lives strictly below `proof_ckpt`).
+    let e_durable_id_p = arena.intern_app(e_id, e_p);
+    let e_id_p_to_p = arena.intern_forall(n_x, e_durable_id_p, e_p, BinderInfo::Default);
+    let e_id_fn = arena.intern_lam(n_x, e_durable_id_p, b0, BinderInfo::Default);
+    let e_p_to_p = arena.intern_forall(n_x, e_p, e_p, BinderInfo::Default);
+
+    // Wave 0 durable decls: `P`, `idP`, `d0 : idP P -> P := fun x => x`, and stub `t0 : P -> P`.
+    arena.push_decl(Decl::Axiom {
+        name: n_p,
+        level_params: Box::default(),
+        ty: prop,
+        is_unsafe: false,
+    });
+    arena.push_decl(Decl::Definition {
+        name: n_id,
+        level_params: Box::default(),
+        ty: e_prop_to_prop,
+        val: e_id_val,
+        hints: ReducibilityHints::Abbrev,
+        safety: DefinitionSafety::Safe,
+        all: vec![n_id].into(),
+    });
+    arena.push_decl(Decl::Definition {
+        name: n_d0,
+        level_params: Box::default(),
+        ty: e_id_p_to_p,
+        val: e_id_fn,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: vec![n_d0].into(),
+    });
+    let stub_t0 = Decl::Axiom {
+        name: n_t0,
+        level_params: Box::default(),
+        ty: e_p_to_p,
+        is_unsafe: false,
+    };
+    let t0_slot = arena.push_decl(stub_t0.clone()).0 as usize;
+    let t0_stub_meta = arena.decl_meta[t0_slot];
+
+    let proof_ckpt = arena.checkpoint();
+    let mut session = StreamingOleanSession::new(CheckConfig {
+        num_threads: 2,
+        policy: CheckPolicy::StrictArena,
+        cache_shard_limit: 4096,
+    });
+
+    // Phase A2 (Wave 0 durable): populates MonotonicSessionCache with durable `idP P` and calls
+    // `mark_base_cutoff(durable_end)`.
+    assert!(matches!(
+        session.verify_wave_durable(&arena, 0),
+        KernelOutcome::Accepted
+    ));
+    assert!(
+        session.stats().cache_stats.inserts > 0,
+        "durable wave 0 must populate MonotonicSessionCache"
+    );
+
+    // Phase B & C (Wave 0 leaf theorem): allocates ephemeral proof exprs above `proof_ckpt`,
+    // verifies `t0`, then calls `retain_below(durable_end)` and rolls back `proof_ckpt`.
+    let e_ephem_nested = arena.intern_app(e_id, e_durable_id_p);
+    assert!(e_ephem_nested.0 as usize >= proof_ckpt.exprs_len);
+    let inner_lam = arena.intern_lam(n_y, e_ephem_nested, b0, BinderInfo::Default);
+    let inner_app = arena.intern_app(inner_lam, b0);
+    let proof_t0 = arena.intern_lam(n_x, e_p, inner_app, BinderInfo::Default);
+    arena.decls[t0_slot] = Decl::Theorem {
+        name: n_t0,
+        level_params: Box::default(),
+        ty: e_p_to_p,
+        val: proof_t0,
+        all: vec![n_t0].into(),
+    };
+    assert!(matches!(
+        session.verify_wave_theorems(&arena, 0, &[t0_slot]),
+        KernelOutcome::Accepted
+    ));
+    // Phase D: demote `t0` and reclaim all ephemeral theorem proof expressions.
+    arena.decls[t0_slot] = stub_t0;
+    arena.decl_meta[t0_slot] = t0_stub_meta;
+    arena.rollback(proof_ckpt);
+
+    let hits_after_wave0 = session.stats().cache_stats.hits;
+
+    // Wave 1: durable def `d1` and theorem `t1` reuse Wave 0's durable term `idP P` AFTER Wave 0's
+    // leaf theorem proofs were reclaimed — must hit preserved durable entries in MonotonicSessionCache!
+    let wave1_start = arena.num_decls();
+    arena.push_decl(Decl::Definition {
+        name: n_d1,
+        level_params: Box::default(),
+        ty: e_id_p_to_p,
+        val: e_id_fn,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: vec![n_d1].into(),
+    });
+    let stub_t1 = Decl::Axiom {
+        name: n_t1,
+        level_params: Box::default(),
+        ty: e_id_p_to_p,
+        is_unsafe: false,
+    };
+    let t1_slot = arena.push_decl(stub_t1.clone()).0 as usize;
+    let t1_stub_meta = arena.decl_meta[t1_slot];
+
+    let proof_ckpt_w1 = arena.checkpoint();
+    assert!(matches!(
+        session.verify_wave_durable(&arena, wave1_start),
+        KernelOutcome::Accepted
+    ));
+    let hits_after_wave1_durable = session.stats().cache_stats.hits;
+    assert!(
+        hits_after_wave1_durable > hits_after_wave0,
+        "durable Wave 0 definitions must still hit MonotonicSessionCache in Wave 1 after Wave 0 theorem reclamation (wave0_hits={hits_after_wave0}, wave1_durable_hits={hits_after_wave1_durable})"
+    );
+
+    // Materialize Wave 1 theorem proof reusing durable `idP P`, verify, and reclaim.
+    let e_w1_ephem = arena.intern_lam(n_y, e_durable_id_p, b0, BinderInfo::Default);
+    let e_w1_app = arena.intern_app(e_w1_ephem, b0);
+    let proof_t1 = arena.intern_lam(n_x, e_durable_id_p, e_w1_app, BinderInfo::Default);
+    arena.decls[t1_slot] = Decl::Theorem {
+        name: n_t1,
+        level_params: Box::default(),
+        ty: e_id_p_to_p,
+        val: proof_t1,
+        all: vec![n_t1].into(),
+    };
+    assert!(matches!(
+        session.verify_wave_theorems(&arena, wave1_start, &[t1_slot]),
+        KernelOutcome::Accepted
+    ));
+    let hits_after_wave1_thms = session.stats().cache_stats.hits;
+    assert!(
+        hits_after_wave1_thms > hits_after_wave1_durable,
+        "Wave 1 theorem proofs must also hit preserved Wave 0 durable cache entries (durable={hits_after_wave1_durable}, after_thms={hits_after_wave1_thms})"
+    );
+    arena.decls[t1_slot] = stub_t1;
+    arena.decl_meta[t1_slot] = t1_stub_meta;
+    arena.rollback(proof_ckpt_w1);
+    assert_eq!(session.waves_verified(), 2);
+}
+
+#[test]
+fn two_phase_streaming_rollback_expr_id_reuse_isolates_session_cache() {
+    // Two-phase counterpart to `streaming_session_rollback_expr_id_reuse_isolates_session_cache`:
+    // proves that `verify_wave_durable` + `verify_wave_theorems` preserves durable entries while
+    // purging 100% of ephemeral theorem-proof entries (`valid_from >= durable_end`), leaving ZERO
+    // stale entries when Wave 1 reuses the exact same `ExprId` slot for a distinct expression.
+    let setup_wave0_two_phase_and_rollback = || {
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let b0 = arena.intern_bvar(0);
+        let n_p = arena.intern_name_str(NameId::ANONYMOUS, "P");
+        let n_q = arena.intern_name_str(NameId::ANONYMOUS, "Q");
+        let n_id = arena.intern_name_str(NameId::ANONYMOUS, "idP");
+        let n_d0 = arena.intern_name_str(NameId::ANONYMOUS, "d0");
+        let n_t0 = arena.intern_name_str(NameId::ANONYMOUS, "t0");
+        let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+        let n_y = arena.intern_name_str(NameId::ANONYMOUS, "y");
+
+        let e_p = arena.intern_const(n_p, &[]);
+        let e_q = arena.intern_const(n_q, &[]);
+        let e_id = arena.intern_const(n_id, &[]);
+        let e_prop_to_prop = arena.intern_forall(n_x, prop, prop, BinderInfo::Default);
+        let e_id_val = arena.intern_lam(n_x, prop, b0, BinderInfo::Default);
+        let e_p_to_p = arena.intern_forall(n_x, e_p, e_p, BinderInfo::Default);
+        let e_p_id_fn = arena.intern_lam(n_x, e_p, b0, BinderInfo::Default);
+
+        arena.push_decl(Decl::Axiom {
+            name: n_p,
+            level_params: Box::default(),
+            ty: prop,
+            is_unsafe: false,
+        });
+        arena.push_decl(Decl::Axiom {
+            name: n_q,
+            level_params: Box::default(),
+            ty: prop,
+            is_unsafe: false,
+        });
+        arena.push_decl(Decl::Definition {
+            name: n_id,
+            level_params: Box::default(),
+            ty: e_prop_to_prop,
+            val: e_id_val,
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: vec![n_id].into(),
+        });
+        arena.push_decl(Decl::Definition {
+            name: n_d0,
+            level_params: Box::default(),
+            ty: e_p_to_p,
+            val: e_p_id_fn,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: vec![n_d0].into(),
+        });
+        let stub_t0 = Decl::Axiom {
+            name: n_t0,
+            level_params: Box::default(),
+            ty: e_p_to_p,
+            is_unsafe: false,
+        };
+        let t0_slot = arena.push_decl(stub_t0.clone()).0 as usize;
+        let t0_stub_meta = arena.decl_meta[t0_slot];
+
+        let proof_ckpt = arena.checkpoint();
+        let mut session = StreamingOleanSession::new(CheckConfig {
+            num_threads: 2,
+            policy: CheckPolicy::StrictArena,
+            cache_shard_limit: 4096,
+        });
+
+        assert!(matches!(
+            session.verify_wave_durable(&arena, 0),
+            KernelOutcome::Accepted
+        ));
+
+        // Ephemeral closed term `idP P` allocated strictly at `ExprId(proof_ckpt.exprs_len)`.
+        let e_ephem_id_p = arena.intern_app(e_id, e_p);
+        assert_eq!(e_ephem_id_p.0 as usize, proof_ckpt.exprs_len);
+        let inner_lam = arena.intern_lam(n_y, e_ephem_id_p, b0, BinderInfo::Default);
+        let inner_app = arena.intern_app(inner_lam, b0);
+        let proof_t0 = arena.intern_lam(n_x, e_p, inner_app, BinderInfo::Default);
+        arena.decls[t0_slot] = Decl::Theorem {
+            name: n_t0,
+            level_params: Box::default(),
+            ty: e_p_to_p,
+            val: proof_t0,
+            all: vec![n_t0].into(),
+        };
+
+        assert!(matches!(
+            session.verify_wave_theorems(&arena, 0, &[t0_slot]),
+            KernelOutcome::Accepted
+        ));
+        assert!(
+            session.stats().cache_stats.evictions > 0,
+            "verify_wave_theorems must evict ephemeral proof entries via retain_below"
+        );
+
+        // Phase D: demote `t0` and roll back `proof_ckpt`.
+        arena.decls[t0_slot] = stub_t0;
+        arena.decl_meta[t0_slot] = t0_stub_meta;
+        arena.rollback(proof_ckpt);
+        assert_eq!(arena.num_exprs(), proof_ckpt.exprs_len);
+
+        (arena, session, e_ephem_id_p, e_p, e_q, e_id, b0, n_x)
+    };
+
+    // Subcase A (valid Wave 1 reusing exact same `ExprId` for `idP Q` -> `Q`): MUST ACCEPT.
+    {
+        let (mut arena, mut session, old_ephem_id, _e_p, e_q, e_id, b0, n_x) =
+            setup_wave0_two_phase_and_rollback();
+        let wave1_start = arena.num_decls();
+        let reused_id_q = arena.intern_app(e_id, e_q);
+        assert_eq!(
+            reused_id_q, old_ephem_id,
+            "Wave 1 must reuse exact rolled-back ExprId slot"
+        );
+        let ty_q = arena.intern_forall(n_x, reused_id_q, e_q, BinderInfo::Default);
+        let n_t1_ok = arena.intern_name_str(NameId::ANONYMOUS, "t1_ok");
+        let stub_t1 = Decl::Axiom {
+            name: n_t1_ok,
+            level_params: Box::default(),
+            ty: ty_q,
+            is_unsafe: false,
+        };
+        let t1_slot = arena.push_decl(stub_t1).0 as usize;
+        assert!(matches!(
+            session.verify_wave_durable(&arena, wave1_start),
+            KernelOutcome::Accepted
+        ));
+        let val_q = arena.intern_lam(n_x, reused_id_q, b0, BinderInfo::Default);
+        arena.decls[t1_slot] = Decl::Theorem {
+            name: n_t1_ok,
+            level_params: Box::default(),
+            ty: ty_q,
+            val: val_q,
+            all: vec![n_t1_ok].into(),
+        };
+        assert!(matches!(
+            session.verify_wave_theorems(&arena, wave1_start, &[t1_slot]),
+            KernelOutcome::Accepted
+        ));
+    }
+
+    // Subcase B (unsound Wave 1 reusing exact same `ExprId` for `idP Q` claiming `P`): MUST REJECT.
+    {
+        let (mut arena, mut session, old_ephem_id, e_p, e_q, e_id, b0, n_x) =
+            setup_wave0_two_phase_and_rollback();
+        let wave1_start = arena.num_decls();
+        let reused_id_q = arena.intern_app(e_id, e_q);
+        assert_eq!(reused_id_q, old_ephem_id);
+        let ty_bogus = arena.intern_forall(n_x, reused_id_q, e_p, BinderInfo::Default);
+        let n_t1_bad = arena.intern_name_str(NameId::ANONYMOUS, "t1_bad");
+        let stub_t1 = Decl::Axiom {
+            name: n_t1_bad,
+            level_params: Box::default(),
+            ty: ty_bogus,
+            is_unsafe: false,
+        };
+        let t1_slot = arena.push_decl(stub_t1).0 as usize;
+        assert!(matches!(
+            session.verify_wave_durable(&arena, wave1_start),
+            KernelOutcome::Accepted
+        ));
+        let val_bogus = arena.intern_lam(n_x, reused_id_q, b0, BinderInfo::Default);
+        arena.decls[t1_slot] = Decl::Theorem {
+            name: n_t1_bad,
+            level_params: Box::default(),
+            ty: ty_bogus,
+            val: val_bogus,
+            all: vec![n_t1_bad].into(),
+        };
+        let out = session.verify_wave_theorems(&arena, wave1_start, &[t1_slot]);
+        assert!(
+            matches!(out, KernelOutcome::Rejected(ref e) if e.code == "TYPE_MISMATCH"),
+            "two-phase rollback MUST NOT allow stale `idP P = P` cache hit on reused ExprId `idP Q`; got {out:?}"
+        );
+    }
+}
+
+#[test]
+fn two_phase_streaming_rejects_cyclic_theorems_and_non_prop_theorem() {
+    // 1. Self-referential theorem `thm_self : P := thm_self` must be rejected with CYCLIC_DECL.
+    {
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let n_p = arena.intern_name_str(NameId::ANONYMOUS, "P");
+        let n_self = arena.intern_name_str(NameId::ANONYMOUS, "thm_self");
+        let e_p = arena.intern_const(n_p, &[]);
+        arena.push_decl(Decl::Axiom {
+            name: n_p,
+            level_params: Box::default(),
+            ty: prop,
+            is_unsafe: false,
+        });
+        let slot = arena
+            .push_decl(Decl::Axiom {
+                name: n_self,
+                level_params: Box::default(),
+                ty: e_p,
+                is_unsafe: false,
+            })
+            .0 as usize;
+        let mut session = StreamingOleanSession::new(CheckConfig {
+            num_threads: 2,
+            policy: CheckPolicy::StrictArena,
+            cache_shard_limit: 4096,
+        });
+        assert!(matches!(
+            session.verify_wave_durable(&arena, 0),
+            KernelOutcome::Accepted
+        ));
+        let e_self = arena.intern_const(n_self, &[]);
+        arena.decls[slot] = Decl::Theorem {
+            name: n_self,
+            level_params: Box::default(),
+            ty: e_p,
+            val: e_self,
+            all: vec![n_self].into(),
+        };
+        let out = session.verify_wave_theorems(&arena, 0, &[slot]);
+        assert!(
+            matches!(out, KernelOutcome::Rejected(ref e) if e.code == "CYCLIC_DECL"),
+            "self-referential theorem must be rejected with CYCLIC_DECL, got {out:?}"
+        );
+    }
+
+    // 2. Mutual cycle `thm_a := thm_b; thm_b := thm_a` must be rejected with CYCLIC_DECL.
+    {
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let n_p = arena.intern_name_str(NameId::ANONYMOUS, "P");
+        let n_a = arena.intern_name_str(NameId::ANONYMOUS, "thm_a");
+        let n_b = arena.intern_name_str(NameId::ANONYMOUS, "thm_b");
+        let e_p = arena.intern_const(n_p, &[]);
+        arena.push_decl(Decl::Axiom {
+            name: n_p,
+            level_params: Box::default(),
+            ty: prop,
+            is_unsafe: false,
+        });
+        let slot_a = arena
+            .push_decl(Decl::Axiom {
+                name: n_a,
+                level_params: Box::default(),
+                ty: e_p,
+                is_unsafe: false,
+            })
+            .0 as usize;
+        let slot_b = arena
+            .push_decl(Decl::Axiom {
+                name: n_b,
+                level_params: Box::default(),
+                ty: e_p,
+                is_unsafe: false,
+            })
+            .0 as usize;
+        let mut session = StreamingOleanSession::new(CheckConfig {
+            num_threads: 2,
+            policy: CheckPolicy::StrictArena,
+            cache_shard_limit: 4096,
+        });
+        assert!(matches!(
+            session.verify_wave_durable(&arena, 0),
+            KernelOutcome::Accepted
+        ));
+        let e_a = arena.intern_const(n_a, &[]);
+        let e_b = arena.intern_const(n_b, &[]);
+        arena.decls[slot_a] = Decl::Theorem {
+            name: n_a,
+            level_params: Box::default(),
+            ty: e_p,
+            val: e_b,
+            all: vec![n_a].into(),
+        };
+        arena.decls[slot_b] = Decl::Theorem {
+            name: n_b,
+            level_params: Box::default(),
+            ty: e_p,
+            val: e_a,
+            all: vec![n_b].into(),
+        };
+        let out = session.verify_wave_theorems(&arena, 0, &[slot_a, slot_b]);
+        assert!(
+            matches!(out, KernelOutcome::Rejected(ref e) if e.code == "CYCLIC_DECL"),
+            "mutually cyclic theorems must be rejected with CYCLIC_DECL, got {out:?}"
+        );
+    }
+
+    // 3. Non-Prop theorem `bad_type_thm : Type 0 := T` (valid as Axiom stub in Phase A2, invalid
+    //    theorem in Phase C because `Type 0` is `Sort 1`, not `Prop`) MUST be rejected!
+    {
+        let mut arena = GlobalArena::new();
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = arena.intern_sort(l1);
+        let n_t = arena.intern_name_str(NameId::ANONYMOUS, "T");
+        let n_bad = arena.intern_name_str(NameId::ANONYMOUS, "bad_type_thm");
+        let e_t = arena.intern_const(n_t, &[]);
+        arena.push_decl(Decl::Axiom {
+            name: n_t,
+            level_params: Box::default(),
+            ty: type0,
+            is_unsafe: false,
+        });
+        let slot = arena
+            .push_decl(Decl::Axiom {
+                name: n_bad,
+                level_params: Box::default(),
+                ty: type0,
+                is_unsafe: false,
+            })
+            .0 as usize;
+        let mut session = StreamingOleanSession::new(CheckConfig {
+            num_threads: 2,
+            policy: CheckPolicy::StrictArena,
+            cache_shard_limit: 4096,
+        });
+        assert!(matches!(
+            session.verify_wave_durable(&arena, 0),
+            KernelOutcome::Accepted
+        ));
+        arena.decls[slot] = Decl::Theorem {
+            name: n_bad,
+            level_params: Box::default(),
+            ty: type0,
+            val: e_t,
+            all: vec![n_bad].into(),
+        };
+        let out = session.verify_wave_theorems(&arena, 0, &[slot]);
+        assert!(
+            matches!(out, KernelOutcome::Rejected(_)),
+            "non-Prop theorem must be rejected in verify_wave_theorems, got {out:?}"
+        );
+    }
+
+    // 4. End-to-end multi-wave `load_closure_lazy_with_two_phase_hooks` verifies all waves cleanly.
+    let dir = TempDir::new("two-phase-e2e");
+    let lib = dir.path();
+    write_mod(
+        lib,
+        "TP0",
+        &OleanBuilder::build_chain_module(&[], Some("BaseP"), "BaseP", "TP0", 3, 6),
+    );
+    write_mod(
+        lib,
+        "TP1",
+        &OleanBuilder::build_chain_module(&["TP0"], None, "BaseP", "TP1", 3, 6),
+    );
+    let search = OleanSearchPath::new(vec![lib.to_path_buf()]);
+    let opts = LazyLoadOptions {
+        base: LoadOptions::default(),
+        wave_budget_bytes: 1,
+        include_private: true,
+    };
+    let mut session = StreamingOleanSession::new(CheckConfig {
+        num_threads: 2,
+        policy: CheckPolicy::OleanLibrary,
+        ..CheckConfig::default()
+    });
+    let mut durable_waves = 0usize;
+    let mut theorem_waves = 0usize;
+    let (arena, summary) = load_closure_lazy_with_two_phase_hooks(
+        &search,
+        &["TP1"],
+        &opts,
+        2,
+        |a, stage| match stage {
+            LazyWaveStage::Durable(dctx) => {
+                durable_waves += 1;
+                let out = session.verify_wave_durable(a, dctx.wave_decl_start);
+                assert!(matches!(out, KernelOutcome::Accepted), "{out:?}");
+                Ok(())
+            }
+            LazyWaveStage::Theorems(tctx) => {
+                theorem_waves += 1;
+                let out = session.verify_wave_theorems(
+                    a,
+                    tctx.wave_decl_start,
+                    tctx.materialized_theorem_slots,
+                );
+                assert!(matches!(out, KernelOutcome::Accepted), "{out:?}");
+                Ok(())
+            }
+        },
+    )
+    .expect("two-phase lazy load must succeed");
+    assert_eq!(summary.waves, 2);
+    assert_eq!(durable_waves, 2);
+    assert_eq!(theorem_waves, 2);
+    assert_eq!(session.waves_verified(), 2);
+    assert_eq!(summary.theorems_verified_and_stripped, 6);
+    assert!(summary.total_exprs_reclaimed > 0);
+    assert!(arena.decls.iter().all(|d| !matches!(d, Decl::Theorem { .. })));
+}
+
 fn read_rss_mib() -> (f64, f64) {
     let mut rss = 0.0;
     let mut hwm = 0.0;
@@ -439,6 +1647,72 @@ fn bench_real_corpus_lazy_reclaim_and_stripped_soundness() {
             check_s,
             rss_load,
             hwm_load,
+            rss_end,
+            hwm_end,
+        );
+    } else if mode == "stream" {
+        let threads: usize = env::var("FLK_LAZY_THREADS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(4);
+        let opts = LazyLoadOptions {
+            base: LoadOptions::default(),
+            wave_budget_bytes: wave_mb * 1024 * 1024,
+            include_private: true,
+        };
+        let mut session = StreamingOleanSession::new(CheckConfig {
+            num_threads: threads,
+            policy: CheckPolicy::OleanLibrary,
+            ..CheckConfig::default()
+        });
+        let (_arena, sum) = load_closure_lazy_with_two_phase_hooks(
+            &search,
+            &[module.as_str()],
+            &opts,
+            threads,
+            |a, stage| match stage {
+                LazyWaveStage::Durable(dctx) => {
+                    let out = session.verify_wave_durable(a, dctx.wave_decl_start);
+                    assert!(
+                        matches!(out, KernelOutcome::Accepted),
+                        "stream durable wave {} failed: {out:?}",
+                        dctx.wave_index
+                    );
+                    Ok(())
+                }
+                LazyWaveStage::Theorems(tctx) => {
+                    let out = session.verify_wave_theorems(
+                        a,
+                        tctx.wave_decl_start,
+                        tctx.materialized_theorem_slots,
+                    );
+                    assert!(
+                        matches!(out, KernelOutcome::Accepted),
+                        "stream theorem wave {} failed: {out:?}",
+                        tctx.wave_index
+                    );
+                    Ok(())
+                }
+            },
+        )
+        .expect("stream lazy verify");
+        let (rss_end, hwm_end) = read_rss_mib();
+        let st = session.stats();
+        println!(
+            "MODE=stream MOD={} threads={} waves={} wave_mb={} modules={} decls={} thms_stripped={} retained_exprs={} peak_exprs={} reclaimed_exprs={} load_s={:.3} check_s={:.3} cache_hits={} rss_end_mib={:.1} hwm_end_mib={:.1}",
+            module,
+            threads,
+            sum.waves,
+            wave_mb,
+            sum.modules,
+            sum.total_decls,
+            sum.theorems_verified_and_stripped,
+            sum.retained_expr_nodes,
+            sum.peak_expr_nodes,
+            sum.total_exprs_reclaimed,
+            sum.loading_time.as_secs_f64(),
+            st.check_time.as_secs_f64(),
+            st.cache_stats.hits,
             rss_end,
             hwm_end,
         );

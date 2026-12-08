@@ -21,7 +21,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fs::File;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -1999,6 +1999,764 @@ impl IncrementalCheckSession {
             RetainStats::default()
         }
     }
+}
+
+/// Incremental wave-by-wave verification session for streaming `--lazy-proofs` `.olean` loading.
+///
+/// Preserves verified persistent `ParallelEnv` state (declarations, inductive metadata,
+/// self-contained persistent universe levels, quotient registrations, type annotations,
+/// compiler partials), durable `MonotonicSessionCache` entries (`valid_from < durable_end`,
+/// strictly `< proof_ckpt.exprs_len`), and accumulated `CheckStats` across waves.
+///
+/// Two-phase per-wave flow (`verify_wave_durable` -> `verify_wave_theorems`):
+/// 1. `verify_wave_durable` verifies durable declarations and theorem signatures BEFORE any
+///    ephemeral theorem proof expressions are materialized, then calls
+///    `session_cache.mark_base_cutoff(durable_end)` so verified durable cache entries stay warm
+///    across all future waves.
+/// 2. `verify_wave_theorems` validates acyclicity and checks materialized wave theorem proofs
+///    in parallel with `valid_from = DeclId(durable_end)`, then unconditionally calls
+///    `session_cache.retain_below(durable_end)` before Phase-D proof demotion and
+///    `GlobalArena::rollback(proof_ckpt)` so zero rolled-back `ExprId`s can ever leak across waves.
+pub struct StreamingOleanSession {
+    arena_id: Option<u64>,
+    config: CheckConfig,
+    verified_decl_len: usize,
+    base_compiler_partials: Vec<(NameId, DeclId)>,
+    parallel_env: ParallelEnv,
+    session_cache: Option<MonotonicSessionCache>,
+    stats: CheckStats,
+    weighted_speedup_num: f64,
+    waves_verified: usize,
+    failed: bool,
+}
+
+impl StreamingOleanSession {
+    /// Create a fresh streaming verification session ready for Wave 0.
+    ///
+    /// Seeds `ParallelEnv` from an empty `GlobalArena` (`base_levels_len == 1`) so every
+    /// persisted non-zero inductive `result_level` is deep-copied into `ParallelEnv`'s own
+    /// persistent level table and completely decoupled from ephemeral `arena.levels` rollbacks.
+    pub fn new(config: CheckConfig) -> Self {
+        let empty = GlobalArena::new();
+        Self {
+            arena_id: None,
+            config,
+            verified_decl_len: 0,
+            base_compiler_partials: Vec::new(),
+            parallel_env: ParallelEnv::new(&empty),
+            session_cache: None,
+            stats: CheckStats::default(),
+            weighted_speedup_num: 0.0,
+            waves_verified: 0,
+            failed: false,
+        }
+    }
+
+    #[inline]
+    pub fn config(&self) -> CheckConfig {
+        self.config
+    }
+
+    #[inline]
+    pub fn policy(&self) -> CheckPolicy {
+        self.config.policy
+    }
+
+    #[inline]
+    pub fn verified_decl_len(&self) -> usize {
+        self.verified_decl_len
+    }
+
+    #[inline]
+    pub fn waves_verified(&self) -> usize {
+        self.waves_verified
+    }
+
+    #[inline]
+    pub fn stats(&self) -> CheckStats {
+        self.stats
+    }
+
+    fn ensure_session_cache(&mut self, arena: &GlobalArena) {
+        if self.session_cache.is_none() && self.config.cache_shard_limit > 0 {
+            self.session_cache = Some(MonotonicSessionCache::new_with_policy_and_base_cutoff(
+                arena,
+                self.config.cache_shard_limit,
+                self.config.policy,
+                self.verified_decl_len as u32,
+            ));
+        }
+    }
+
+    fn refresh_cache_stats(&mut self) {
+        if let Some(cache) = &self.session_cache {
+            self.stats.cache_stats = cache.stats();
+        }
+    }
+
+    fn accumulate_wave_stats(&mut self, wave_stats: &CheckStats) {
+        self.stats.total_decls += wave_stats.total_decls;
+        self.stats.safe_checked += wave_stats.safe_checked;
+        self.stats.inductive_blocks += wave_stats.inductive_blocks;
+        self.stats.unsafe_skipped += wave_stats.unsafe_skipped;
+        self.stats.trust_axioms += wave_stats.trust_axioms;
+        self.stats.dag_nodes += wave_stats.dag_nodes;
+        self.stats.dag_edges += wave_stats.dag_edges;
+        self.stats.dag_time += wave_stats.dag_time;
+        self.stats.check_time += wave_stats.check_time;
+        if wave_stats.dag_nodes > 0
+            && wave_stats.ideal_weighted_speedup.is_finite()
+            && wave_stats.ideal_weighted_speedup >= 0.0
+        {
+            self.weighted_speedup_num +=
+                wave_stats.ideal_weighted_speedup * (wave_stats.dag_nodes as f64);
+        }
+        self.stats.ideal_weighted_speedup = if self.stats.dag_nodes > 0 {
+            self.weighted_speedup_num / (self.stats.dag_nodes as f64)
+        } else {
+            0.0
+        };
+        self.refresh_cache_stats();
+    }
+
+    fn check_arena_identity(&mut self, arena: &GlobalArena) -> Result<(), KernelOutcome> {
+        match self.arena_id {
+            Some(expected) if expected != arena.arena_id() => {
+                self.failed = true;
+                Err(KernelOutcome::Rejected(KernelError::new(
+                    "ARENA_MISMATCH",
+                    format!(
+                        "arena identity {} does not match streaming session arena {expected}",
+                        arena.arena_id()
+                    ),
+                )))
+            }
+            None => {
+                self.arena_id = Some(arena.arena_id());
+                Ok(())
+            }
+            Some(_) => Ok(()),
+        }
+    }
+
+    /// Phase-A2 durable wave verification: verify all persistent declarations and proof-stripped
+    /// theorem signatures in `wave_decl_start..arena.decls.len()` BEFORE any ephemeral theorem
+    /// proof expressions are materialized above `proof_ckpt`.
+    ///
+    /// On success, advances `MonotonicSessionCache::mark_base_cutoff(durable_end)` so every
+    /// verified durable cache entry (`< proof_ckpt.exprs_len`) stays warm across subsequent waves.
+    pub fn verify_wave_durable(
+        &mut self,
+        arena: &GlobalArena,
+        wave_decl_start: usize,
+    ) -> KernelOutcome {
+        if self.failed {
+            return KernelOutcome::Rejected(KernelError::new(
+                "SESSION_FAILED",
+                "streaming verification session already aborted after a prior error",
+            ));
+        }
+        if let Err(outcome) = self.check_arena_identity(arena) {
+            return outcome;
+        }
+        if wave_decl_start != self.verified_decl_len || wave_decl_start > arena.decls.len() {
+            self.failed = true;
+            return KernelOutcome::Rejected(KernelError::new(
+                "INVALID_WAVE_RANGE",
+                format!(
+                    "wave_decl_start {wave_decl_start} does not match verified_decl_len {} (arena has {} decls)",
+                    self.verified_decl_len,
+                    arena.decls.len()
+                ),
+            ));
+        }
+
+        let dag_start = Instant::now();
+        let wave_decls = arena.decls.len() - wave_decl_start;
+        let mut wave_stats = CheckStats {
+            total_decls: wave_decls,
+            ..CheckStats::default()
+        };
+
+        if let Err(e) = validate_inductive_block_spans_range(arena, wave_decl_start) {
+            wave_stats.dag_time = dag_start.elapsed();
+            self.accumulate_wave_stats(&wave_stats);
+            self.failed = true;
+            return KernelOutcome::Rejected(e);
+        }
+
+        let dag = match DeclDag::from_arena_range(arena, wave_decl_start) {
+            Ok(dag) => dag,
+            Err(e) => {
+                wave_stats.dag_time = dag_start.elapsed();
+                self.accumulate_wave_stats(&wave_stats);
+                self.failed = true;
+                return KernelOutcome::Rejected(e);
+            }
+        };
+        wave_stats.dag_nodes = dag.stats().nodes;
+        wave_stats.dag_edges = dag.stats().edges;
+
+        if let Some(dup_outcome) = check_dag_duplicates(arena, &dag, self.config.policy) {
+            wave_stats.dag_time = dag_start.elapsed();
+            self.accumulate_wave_stats(&wave_stats);
+            self.failed = true;
+            return dup_outcome;
+        }
+
+        self.ensure_session_cache(arena);
+        self.parallel_env.extend_for_delta(arena, wave_decl_start);
+        wave_stats.dag_time = dag_start.elapsed();
+
+        let effective_threads = if self.config.num_threads == 0 {
+            std::thread::available_parallelism().map_or(1, |n| n.get())
+        } else {
+            self.config.num_threads
+        };
+
+        let (exec_res, _) = execute_dag_parallel_into(
+            arena,
+            &dag,
+            &mut self.parallel_env,
+            self.session_cache.as_ref(),
+            self.config,
+            effective_threads,
+            0,
+            wave_decl_start,
+            &self.base_compiler_partials,
+            &mut wave_stats,
+        );
+
+        let durable_end = arena.decls.len();
+        match exec_res {
+            Ok(()) => {
+                if let Some(cache) = &mut self.session_cache {
+                    cache.mark_base_cutoff(durable_end as u32);
+                }
+                if self.config.policy == CheckPolicy::OleanLibrary {
+                    for (off, decl) in arena.decls[wave_decl_start..durable_end].iter().enumerate() {
+                        if is_compiler_partial(arena, decl) {
+                            self.base_compiler_partials
+                                .push((decl.name(), DeclId((wave_decl_start + off) as u32)));
+                        }
+                    }
+                }
+                self.verified_decl_len = durable_end;
+                self.accumulate_wave_stats(&wave_stats);
+                KernelOutcome::Accepted
+            }
+            Err(outcome) => {
+                if let Some(cache) = &self.session_cache {
+                    cache.retain_below(wave_decl_start as u32);
+                }
+                self.accumulate_wave_stats(&wave_stats);
+                self.failed = true;
+                outcome
+            }
+        }
+    }
+
+    /// Phase-C theorem verification: validate acyclicity and check all materialized wave
+    /// `Decl::Theorem` proof bodies in parallel against the warm durable `MonotonicSessionCache`
+    /// (`valid_from = DeclId(durable_end)`), then unconditionally call
+    /// `session_cache.retain_below(durable_end)` before Phase-D demotion & arena rollback.
+    pub fn verify_wave_theorems(
+        &mut self,
+        arena: &GlobalArena,
+        wave_decl_start: usize,
+        materialized_theorem_slots: &[usize],
+    ) -> KernelOutcome {
+        if self.failed {
+            return KernelOutcome::Rejected(KernelError::new(
+                "SESSION_FAILED",
+                "streaming verification session already aborted after a prior error",
+            ));
+        }
+        if let Err(outcome) = self.check_arena_identity(arena) {
+            return outcome;
+        }
+        let durable_end = self.verified_decl_len;
+        if durable_end != arena.decls.len() || wave_decl_start > durable_end {
+            self.failed = true;
+            return KernelOutcome::Rejected(KernelError::new(
+                "INVALID_WAVE_RANGE",
+                format!(
+                    "verify_wave_theorems requires verified_decl_len ({durable_end}) == arena.decls.len() ({}) and wave_decl_start ({wave_decl_start}) <= durable_end",
+                    arena.decls.len()
+                ),
+            ));
+        }
+
+        if materialized_theorem_slots.is_empty() {
+            self.waves_verified += 1;
+            return KernelOutcome::Accepted;
+        }
+
+        let dag_start = Instant::now();
+        let mut has_upgraded_base = false;
+        for &slot in materialized_theorem_slots {
+            if slot >= durable_end {
+                self.stats.dag_time += dag_start.elapsed();
+                self.failed = true;
+                return KernelOutcome::Rejected(KernelError::new(
+                    "INVALID_WAVE_RANGE",
+                    format!(
+                        "materialized theorem slot {slot} exceeds durable_end {durable_end}"
+                    ),
+                ));
+            }
+            if slot < wave_decl_start {
+                has_upgraded_base = true;
+            }
+            match &arena.decls[slot] {
+                Decl::Theorem {
+                    name,
+                    level_params,
+                    ty,
+                    val,
+                    ..
+                } => {
+                    if let Err(err_outcome) = map_kernel_outcome(
+                        arena,
+                        *name,
+                        check_header_without_dup(arena, *name, level_params, &[*ty, *val]),
+                    ) {
+                        self.stats.dag_time += dag_start.elapsed();
+                        self.failed = true;
+                        return err_outcome;
+                    }
+                }
+                other => {
+                    let name = quot::name_to_string(arena, other.name());
+                    let mut err = KernelError::new(
+                        "INVALID_MATERIALIZED_THEOREM",
+                        format!("materialized slot {slot} ({name}) must be a Theorem"),
+                    );
+                    prefix_decl_name(&mut err, &name);
+                    self.stats.dag_time += dag_start.elapsed();
+                    self.failed = true;
+                    return KernelOutcome::Rejected(err);
+                }
+            }
+        }
+
+        if let Err(err_outcome) =
+            check_wave_theorem_cycles(arena, wave_decl_start, materialized_theorem_slots)
+        {
+            self.stats.dag_time += dag_start.elapsed();
+            self.failed = true;
+            return err_outcome;
+        }
+        self.stats.dag_time += dag_start.elapsed();
+
+        let check_start = Instant::now();
+        let effective_threads = if self.config.num_threads == 0 {
+            std::thread::available_parallelism().map_or(1, |n| n.get())
+        } else {
+            self.config.num_threads
+        };
+        let worker_count = effective_threads.max(1).min(materialized_theorem_slots.len());
+        let cache_ref = if has_upgraded_base {
+            None
+        } else {
+            self.session_cache.as_ref()
+        };
+        let cutoff = durable_end as u32;
+        let cache_decl_id = DeclId(cutoff);
+        let first_err: Option<KernelOutcome> = {
+            let env =
+                KernelEnv::new_parallel(arena, &self.parallel_env, cache_ref, self.config.policy);
+            let next_idx = AtomicUsize::new(0);
+            let cancelled = AtomicBool::new(false);
+            let err_slot: Mutex<Option<KernelOutcome>> = Mutex::new(None);
+
+            if worker_count <= 1 {
+                let mut tc = TcState::new(arena);
+                for &slot in materialized_theorem_slots {
+                    if let Err(outcome) =
+                        check_materialized_theorem(arena, &env, &mut tc, slot, cutoff, cache_decl_id)
+                    {
+                        *err_slot.lock().expect("theorem err lock") = Some(outcome);
+                        break;
+                    }
+                }
+            } else {
+                std::thread::scope(|scope| {
+                    for _ in 0..worker_count {
+                        scope.spawn(|| {
+                            let mut tc = TcState::new(arena);
+                            while !cancelled.load(Ordering::Acquire) {
+                                let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                                let Some(&slot) = materialized_theorem_slots.get(i) else {
+                                    break;
+                                };
+                                if let Err(outcome) = check_materialized_theorem(
+                                    arena,
+                                    &env,
+                                    &mut tc,
+                                    slot,
+                                    cutoff,
+                                    cache_decl_id,
+                                ) {
+                                    cancelled.store(true, Ordering::Release);
+                                    let mut guard = err_slot.lock().expect("theorem err lock");
+                                    if guard.is_none() {
+                                        *guard = Some(outcome);
+                                    }
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+            err_slot.into_inner().expect("theorem err lock")
+        };
+
+        // Unconditionally purge all ephemeral theorem-phase cache entries (`valid_from >= durable_end`)
+        // BEFORE Phase-D demotes theorems and rolls back `proof_ckpt`, while retaining 100% of
+        // verified durable entries (`valid_from < durable_end`, `< proof_ckpt.exprs_len`).
+        if let Some(cache) = &self.session_cache {
+            cache.retain_below(cutoff);
+        }
+        self.stats.check_time += check_start.elapsed();
+        self.refresh_cache_stats();
+
+        if let Some(outcome) = first_err {
+            self.failed = true;
+            outcome
+        } else {
+            self.waves_verified += 1;
+            KernelOutcome::Accepted
+        }
+    }
+
+    /// Incrementally verify the newly appended wave declarations `wave_decl_start..arena.decls.len()`
+    /// in a single pass (plus any earlier-wave axiom slots temporarily materialized as `Decl::Theorem`
+    /// in `materialized_theorem_slots`), evicting all wave entries `>= wave_decl_start` from
+    /// `MonotonicSessionCache` before returning so Phase-D rollback cannot leave stale `ExprId`s.
+    pub fn verify_wave(
+        &mut self,
+        arena: &GlobalArena,
+        wave_decl_start: usize,
+        materialized_theorem_slots: &[usize],
+    ) -> KernelOutcome {
+        self.verify_wave_with_extras(arena, wave_decl_start, materialized_theorem_slots, &[])
+    }
+
+    /// Like `verify_wave`, additionally verifying any re-exported theorem overlays with distinct
+    /// proof bodies in `extra_theorems`.
+    pub fn verify_wave_with_extras(
+        &mut self,
+        arena: &GlobalArena,
+        wave_decl_start: usize,
+        materialized_theorem_slots: &[usize],
+        extra_theorems: &[Decl],
+    ) -> KernelOutcome {
+        if self.failed {
+            return KernelOutcome::Rejected(KernelError::new(
+                "SESSION_FAILED",
+                "streaming verification session already aborted after a prior error",
+            ));
+        }
+        if let Err(outcome) = self.check_arena_identity(arena) {
+            return outcome;
+        }
+
+        if wave_decl_start != self.verified_decl_len || wave_decl_start > arena.decls.len() {
+            self.failed = true;
+            return KernelOutcome::Rejected(KernelError::new(
+                "INVALID_WAVE_RANGE",
+                format!(
+                    "wave_decl_start {wave_decl_start} does not match verified_decl_len {} (arena has {} decls)",
+                    self.verified_decl_len,
+                    arena.decls.len()
+                ),
+            ));
+        }
+
+        let mut upgraded_base_indices = Vec::new();
+        let mut seen_upgraded = FxHashSet::default();
+        for &slot in materialized_theorem_slots {
+            if slot >= arena.decls.len() {
+                self.failed = true;
+                return KernelOutcome::Rejected(KernelError::new(
+                    "INVALID_WAVE_RANGE",
+                    format!(
+                        "materialized theorem slot {slot} exceeds arena decl count {}",
+                        arena.decls.len()
+                    ),
+                ));
+            }
+            if !matches!(arena.decls[slot], Decl::Theorem { .. }) {
+                let name = quot::name_to_string(arena, arena.decls[slot].name());
+                let mut err = KernelError::new(
+                    "INVALID_MATERIALIZED_THEOREM",
+                    format!("materialized slot {slot} ({name}) must be a Theorem"),
+                );
+                prefix_decl_name(&mut err, &name);
+                self.failed = true;
+                return KernelOutcome::Rejected(err);
+            }
+            if slot < wave_decl_start && seen_upgraded.insert(slot) {
+                upgraded_base_indices.push(slot);
+            }
+        }
+
+        let dag_start = Instant::now();
+        let wave_decls = arena.decls.len() - wave_decl_start;
+        let mut wave_stats = CheckStats {
+            total_decls: wave_decls,
+            ..CheckStats::default()
+        };
+
+        if let Err(e) = validate_inductive_block_spans_range(arena, wave_decl_start) {
+            wave_stats.dag_time = dag_start.elapsed();
+            self.accumulate_wave_stats(&wave_stats);
+            self.failed = true;
+            return KernelOutcome::Rejected(e);
+        }
+
+        let dag = match DeclDag::from_arena_range(arena, wave_decl_start) {
+            Ok(dag) => dag,
+            Err(e) => {
+                wave_stats.dag_time = dag_start.elapsed();
+                self.accumulate_wave_stats(&wave_stats);
+                self.failed = true;
+                return KernelOutcome::Rejected(e);
+            }
+        };
+        wave_stats.dag_nodes = dag.stats().nodes;
+        wave_stats.dag_edges = dag.stats().edges;
+
+        if let Some(dup_outcome) = check_dag_duplicates(arena, &dag, self.config.policy) {
+            wave_stats.dag_time = dag_start.elapsed();
+            self.accumulate_wave_stats(&wave_stats);
+            self.failed = true;
+            return dup_outcome;
+        }
+
+        if !upgraded_base_indices.is_empty() || !extra_theorems.is_empty() {
+            for &base_idx in &upgraded_base_indices {
+                match &arena.decls[base_idx] {
+                    Decl::Theorem {
+                        name,
+                        level_params,
+                        ty,
+                        val,
+                        ..
+                    } => {
+                        if let Err(err_outcome) = map_kernel_outcome(
+                            arena,
+                            *name,
+                            check_header_without_dup(arena, *name, level_params, &[*ty, *val]),
+                        ) {
+                            wave_stats.dag_time = dag_start.elapsed();
+                            self.accumulate_wave_stats(&wave_stats);
+                            self.failed = true;
+                            return err_outcome;
+                        }
+                    }
+                    other => {
+                        let name = quot::name_to_string(arena, other.name());
+                        let mut err = KernelError::new(
+                            "INVALID_UPGRADED_BASE",
+                            format!("upgraded base declaration {name} must be a Theorem"),
+                        );
+                        prefix_decl_name(&mut err, &name);
+                        wave_stats.dag_time = dag_start.elapsed();
+                        self.accumulate_wave_stats(&wave_stats);
+                        self.failed = true;
+                        return KernelOutcome::Rejected(err);
+                    }
+                }
+            }
+            if let Err(err_outcome) =
+                check_reexport_and_upgrade_cycles(arena, &upgraded_base_indices, extra_theorems)
+            {
+                wave_stats.dag_time = dag_start.elapsed();
+                self.accumulate_wave_stats(&wave_stats);
+                self.failed = true;
+                return err_outcome;
+            }
+        }
+
+        self.ensure_session_cache(arena);
+        self.parallel_env.extend_for_delta(arena, wave_decl_start);
+        wave_stats.dag_time = dag_start.elapsed();
+
+        let effective_threads = if self.config.num_threads == 0 {
+            std::thread::available_parallelism().map_or(1, |n| n.get())
+        } else {
+            self.config.num_threads
+        };
+
+        let mut exec_res = if upgraded_base_indices.is_empty() {
+            let (res, _) = execute_dag_parallel_into(
+                arena,
+                &dag,
+                &mut self.parallel_env,
+                self.session_cache.as_ref(),
+                self.config,
+                effective_threads,
+                0,
+                wave_decl_start,
+                &self.base_compiler_partials,
+                &mut wave_stats,
+            );
+            // Evict all entries inserted during this single-phase wave (`valid_from >= wave_decl_start`)
+            // because single-phase waves may contain ephemeral theorem proof `ExprId`s that get
+            // rolled back by the caller after `verify_wave` returns.
+            if let Some(cache) = &self.session_cache {
+                cache.retain_below(wave_decl_start as u32);
+            }
+            res
+        } else {
+            execute_dag_with_upgrades(
+                arena,
+                &dag,
+                &mut self.parallel_env,
+                self.config,
+                wave_decl_start,
+                &self.base_compiler_partials,
+                &upgraded_base_indices,
+                &mut wave_stats,
+            )
+        };
+
+        if exec_res.is_ok() && !extra_theorems.is_empty() {
+            let env = KernelEnv::new_parallel(arena, &self.parallel_env, None, self.config.policy);
+            let mut tc = TcState::new(arena);
+            let mut extra_checked = 0usize;
+            let cutoff = arena.decls.len() as u32;
+            tc.set_decl_context(cutoff, DeclId(cutoff));
+
+            for decl in extra_theorems {
+                if let Err(outcome) = check_reexported_theorem(arena, &env, &mut tc, decl) {
+                    exec_res = Err(outcome);
+                    break;
+                }
+                extra_checked += 1;
+            }
+            wave_stats.safe_checked += extra_checked;
+        }
+
+        self.accumulate_wave_stats(&wave_stats);
+
+        match exec_res {
+            Ok(()) => {
+                if self.config.policy == CheckPolicy::OleanLibrary {
+                    for (off, decl) in arena.decls[wave_decl_start..].iter().enumerate() {
+                        if is_compiler_partial(arena, decl) {
+                            self.base_compiler_partials
+                                .push((decl.name(), DeclId((wave_decl_start + off) as u32)));
+                        }
+                    }
+                }
+                self.verified_decl_len = arena.decls.len();
+                self.waves_verified += 1;
+                KernelOutcome::Accepted
+            }
+            Err(outcome) => {
+                self.failed = true;
+                outcome
+            }
+        }
+    }
+}
+
+fn check_materialized_theorem<'a>(
+    arena: &'a GlobalArena,
+    env: &KernelEnv<'a>,
+    tc: &mut TcState<'a>,
+    slot: usize,
+    cutoff: u32,
+    cache_decl_id: DeclId,
+) -> Result<(), KernelOutcome> {
+    let Decl::Theorem {
+        name,
+        level_params,
+        ty,
+        val,
+        ..
+    } = &arena.decls[slot]
+    else {
+        unreachable!("validated materialized theorem slot");
+    };
+    tc.set_decl_context(cutoff, cache_decl_id);
+    tc.reset_for_decl(env, level_params);
+    map_kernel_outcome(
+        arena,
+        *name,
+        check_typed_value(env, tc, *name, *ty, *val, true),
+    )
+}
+
+fn check_wave_theorem_cycles(
+    arena: &GlobalArena,
+    wave_decl_start: usize,
+    materialized_theorem_slots: &[usize],
+) -> Result<(), KernelOutcome> {
+    if materialized_theorem_slots.is_empty() {
+        return Ok(());
+    }
+    let mut start_units: Vec<usize> = Vec::with_capacity(materialized_theorem_slots.len());
+    let mut start_seen: FxHashSet<usize> = FxHashSet::default();
+    let mut min_unit_start = wave_decl_start;
+    for &idx in materialized_theorem_slots {
+        let (unit_start, _, _) = decl_unit_span(arena, idx);
+        min_unit_start = min_unit_start.min(unit_start);
+        if start_seen.insert(unit_start) {
+            start_units.push(unit_start);
+        }
+    }
+
+    // Explicit iterative 3-color DFS over all unit dependencies with `unit_start >= min_unit_start`
+    // (1 = Gray active path, 2 = Black proven acyclic).
+    let mut color: FxHashMap<usize, u8> = FxHashMap::default();
+    let mut dfs_stack: Vec<(usize, Vec<usize>, usize)> = Vec::new();
+    for &start_unit in &start_units {
+        if color.get(&start_unit).copied().unwrap_or(0) == 2 {
+            continue;
+        }
+        color.insert(start_unit, 1);
+        dfs_stack.push((
+            start_unit,
+            collect_unit_direct_deps(arena, start_unit, min_unit_start),
+            0,
+        ));
+        while let Some((node, deps, next_pos)) = dfs_stack.last_mut() {
+            if *next_pos < deps.len() {
+                let dep = deps[*next_pos];
+                *next_pos += 1;
+                match color.get(&dep).copied().unwrap_or(0) {
+                    1 => {
+                        let name = quot::name_to_string(arena, arena.decls[start_unit].name());
+                        let mut err = KernelError::new(
+                            "CYCLIC_DECL",
+                            format!("cyclic dependency involving {name}"),
+                        );
+                        prefix_decl_name(&mut err, &name);
+                        return Err(KernelOutcome::Rejected(err));
+                    }
+                    2 => continue,
+                    _ => {
+                        color.insert(dep, 1);
+                        dfs_stack.push((
+                            dep,
+                            collect_unit_direct_deps(arena, dep, min_unit_start),
+                            0,
+                        ));
+                    }
+                }
+            } else {
+                let finished = *node;
+                color.insert(finished, 2);
+                dfs_stack.pop();
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Map a declaration index to its atomic unit `(unit_start, unit_end, is_inductive_block)`.

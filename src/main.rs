@@ -5,18 +5,21 @@ use fast_lean_kernel::daemon::{
 use fast_lean_kernel::kernel::decl::{
     check_arena_with_config, check_file_with_config, check_ndjson_bytes_with_config,
     topo_sort_arena_range_with_upgrades, topo_sort_olean_arena, CheckConfig, CheckStats,
-    IncrementalCheckSession,
+    IncrementalCheckSession, StreamingOleanSession,
 };
 use fast_lean_kernel::kernel::CheckPolicy;
 use fast_lean_kernel::parse::kproof::{load_kproof_overlay, load_kproof_overlay_daemon};
 use fast_lean_kernel::parse::ndjson::parse_ndjson;
 use fast_lean_kernel::parse::olean_fast::load_module_closure_parallel;
+use fast_lean_kernel::parse::olean_lazy::{
+    load_closure_lazy_with_two_phase_hooks, LazyLoadOptions, LazyWaveContext, LazyWaveStage,
+};
 use fast_lean_kernel::parse::olean_loader::{
     LoadOptions, ModuleClosureSummary, OleanSearchPath, ReexportMergeDelta,
 };
 use fast_lean_kernel::parse::olean_private::load_module_closure_with_private;
 use fast_lean_kernel::types::{Decl, ExprId, ExprTag, KernelError, KernelOutcome, NameId, NameNode};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::HashSet;
 use std::env;
 use std::fs::File;
@@ -24,6 +27,8 @@ use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::time::{Duration, Instant};
+
+const DEFAULT_LAZY_WAVE_BUDGET_MIB: u64 = 32;
 
 struct CliArgs {
     input_file: Option<String>,
@@ -36,6 +41,8 @@ struct CliArgs {
     policy: Option<CheckPolicy>,
     serve_kproof: bool,
     public_only: bool,
+    lazy_proofs: bool,
+    wave_budget_mib: Option<u64>,
     stats: bool,
     json: bool,
     help: bool,
@@ -74,6 +81,8 @@ fn print_usage() {
          \x20 -j, --threads <N>        Worker threads (0 = all cores; default 1 for NDJSON, 0 for --olean/--kproof)\n\
          \x20 --lean-path <Dir>        Search path for .olean lookup (repeatable, ':'/';'-separated; fallback: LEAN_PATH, LEAN_INIT_LIB)\n\
          \x20 --public-only            Load public .olean only (skip .olean.private proof bodies)\n\
+         \x20 --lazy-proofs            Stream .olean waves, verify theorem proofs, and immediately reclaim proof terms\n\
+         \x20 --wave-budget-mib <N>    Target byte budget per --lazy-proofs wave in MiB (default: 32, >= 1)\n\
          \x20 --strict-arena           Enforce strict Arena policy (reject unsafe/partial, decline trustCompiler)\n\
          \x20 --allow-unsafe           Use OleanLibrary policy (skip unsafe, typecheck partial & trust axioms)\n\
          \x20 --allowed-axioms <List>  Comma-separated axiom whitelist (repeatable; empty string forbids all axioms)\n\
@@ -87,6 +96,19 @@ fn print_usage() {
 fn parse_threads_value(val: &str) -> Result<usize, String> {
     val.parse::<usize>()
         .map_err(|_| format!("invalid thread count: {val:?}"))
+}
+
+fn parse_wave_budget_mib(val: &str) -> Result<u64, String> {
+    let mib = val
+        .parse::<u64>()
+        .map_err(|_| format!("invalid --wave-budget-mib value: {val:?}"))?;
+    if mib == 0 {
+        return Err("--wave-budget-mib must be >= 1".to_string());
+    }
+    if mib.checked_mul(1024 * 1024).is_none() {
+        return Err(format!("--wave-budget-mib overflows byte budget: {val:?}"));
+    }
+    Ok(mib)
 }
 
 fn push_allowed_axioms(slot: &mut Option<Vec<String>>, raw: &str) {
@@ -122,6 +144,8 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
         policy: None,
         serve_kproof: false,
         public_only: false,
+        lazy_proofs: false,
+        wave_budget_mib: None,
         stats: false,
         json: false,
         help: false,
@@ -155,6 +179,15 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
             }
             "--public-only" => {
                 cli.public_only = true;
+            }
+            "--lazy-proofs" => {
+                cli.lazy_proofs = true;
+            }
+            "--wave-budget-mib" => {
+                let val = it.next().ok_or_else(|| {
+                    "--wave-budget-mib requires a positive integer (MiB)".to_string()
+                })?;
+                cli.wave_budget_mib = Some(parse_wave_budget_mib(&val)?);
             }
             "--stats" => {
                 cli.stats = true;
@@ -221,6 +254,10 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
             s if s.starts_with("--check-axioms-of=") => {
                 push_check_axioms_of(&mut cli.check_axioms_of, &s["--check-axioms-of=".len()..]);
             }
+            s if s.starts_with("--wave-budget-mib=") => {
+                let val = &s["--wave-budget-mib=".len()..];
+                cli.wave_budget_mib = Some(parse_wave_budget_mib(val)?);
+            }
             s if s.starts_with('-') && s.len() > 1 => {
                 return Err(format!("unknown option: {s}"));
             }
@@ -247,6 +284,21 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
             "cannot combine --serve-kproof with --kproof; pass kproof paths via stdin JSONL"
                 .to_string(),
         );
+    }
+    if cli.wave_budget_mib.is_some() && !cli.lazy_proofs {
+        return Err("--wave-budget-mib requires --lazy-proofs".to_string());
+    }
+    if cli.lazy_proofs && cli.public_only {
+        return Err("cannot combine --lazy-proofs with --public-only".to_string());
+    }
+    if cli.lazy_proofs && cli.serve_kproof {
+        return Err("cannot combine --lazy-proofs with --serve-kproof".to_string());
+    }
+    if cli.lazy_proofs && cli.input_file.is_some() {
+        return Err("cannot combine --lazy-proofs with a positional NDJSON file".to_string());
+    }
+    if !cli.help && cli.lazy_proofs && cli.olean_modules.is_empty() {
+        return Err("--lazy-proofs requires at least one --olean module".to_string());
     }
 
     Ok(cli)
@@ -364,6 +416,19 @@ fn append_json_str_array_field(out: &mut String, key: &str, items: &[String]) {
     out.push_str(&json_str_array(items));
 }
 
+struct LazyRunStats {
+    modules: usize,
+    waves: usize,
+    wave_budget_mib: u64,
+    total_bytes: u64,
+    theorems_verified_and_stripped: usize,
+    reclaimed_exprs: usize,
+    retained_exprs: usize,
+    peak_exprs: usize,
+    discovery_time: Duration,
+    loading_time: Duration,
+}
+
 struct RunReport<'a> {
     mode: RunMode,
     label: &'a str,
@@ -374,6 +439,7 @@ struct RunReport<'a> {
     threads: usize,
     policy: CheckPolicy,
     load_summary: Option<&'a ModuleClosureSummary>,
+    lazy_stats: Option<&'a LazyRunStats>,
     stats: &'a CheckStats,
     total_wall: Duration,
     rss_mib: f64,
@@ -425,6 +491,29 @@ fn print_stats_stderr(r: &RunReport<'_>) {
             load.elapsed.as_secs_f64(),
             load.discovery_time.as_secs_f64(),
             load.loading_time.as_secs_f64(),
+        );
+    }
+    if let Some(lazy) = r.lazy_stats {
+        let total_exprs = lazy.retained_exprs + lazy.reclaimed_exprs;
+        let reclaim_pct = if total_exprs == 0 {
+            0.0
+        } else {
+            (lazy.reclaimed_exprs as f64 / total_exprs as f64) * 100.0
+        };
+        eprintln!(
+            "  lazy: waves={} wave_budget_mib={} modules={} bytes={} thms_stripped={} peak_exprs={} retained_exprs={} reclaimed_exprs={} ({:.1}%) load_elapsed={:.3}s (discover={:.3}s) peak_rss_mib={:.1}",
+            lazy.waves,
+            lazy.wave_budget_mib,
+            lazy.modules,
+            lazy.total_bytes,
+            lazy.theorems_verified_and_stripped,
+            lazy.peak_exprs,
+            lazy.retained_exprs,
+            lazy.reclaimed_exprs,
+            reclaim_pct,
+            lazy.loading_time.as_secs_f64(),
+            lazy.discovery_time.as_secs_f64(),
+            r.rss_mib,
         );
     }
     if !r.kproof_files.is_empty() {
@@ -482,20 +571,37 @@ fn format_json_report(r: &RunReport<'_>) -> String {
     let rss_mib = json_non_neg_f64(r.rss_mib);
     let kproof_parse_ms = json_non_neg_f64(r.kproof_parse_ms);
     let load_s = json_non_neg_f64(
-        r.load_summary.map_or(0.0, |l| l.elapsed.as_secs_f64()) + kproof_parse_ms / 1000.0,
+        r.load_summary.map_or(0.0, |l| l.elapsed.as_secs_f64())
+            + r.lazy_stats.map_or(0.0, |l| l.loading_time.as_secs_f64())
+            + kproof_parse_ms / 1000.0,
     );
     let dag_s = json_non_neg_f64(r.stats.dag_time.as_secs_f64());
     let check_s = json_non_neg_f64(r.stats.check_time.as_secs_f64());
     let ideal_speedup = json_non_neg_f64(r.stats.ideal_weighted_speedup);
+    let base_modules = r
+        .load_summary
+        .map(|l| l.modules)
+        .or_else(|| r.lazy_stats.map(|l| l.modules));
     let modules_loaded = if r.kproof_files.is_empty() {
-        r.load_summary.map_or(1, |l| l.modules)
+        base_modules.unwrap_or(1)
     } else {
-        r.load_summary.map_or(0, |l| l.modules) + r.kproof_modules.len()
+        base_modules.unwrap_or(0) + r.kproof_modules.len()
     };
     let policy_str = policy_name(r.policy);
     let mut extra_fields = String::new();
     if !r.modules.is_empty() {
         append_json_str_array_field(&mut extra_fields, "modules", r.modules);
+    }
+    if let Some(lazy) = r.lazy_stats {
+        extra_fields.push_str(&format!(
+            ", \"lazy_proofs\": true, \"wave_budget_mib\": {}, \"waves\": {}, \"theorems_stripped\": {}, \"peak_exprs\": {}, \"retained_exprs\": {}, \"reclaimed_exprs\": {}",
+            lazy.wave_budget_mib,
+            lazy.waves,
+            lazy.theorems_verified_and_stripped,
+            lazy.peak_exprs,
+            lazy.retained_exprs,
+            lazy.reclaimed_exprs,
+        ));
     }
     if !r.kproof_files.is_empty() {
         append_json_str_array_field(&mut extra_fields, "kproof_files", r.kproof_files);
@@ -668,11 +774,127 @@ fn push_expr_if_unvisited(eid: ExprId, visited_expr: &mut [bool], expr_stack: &m
     }
 }
 
-fn collect_transitive_axioms(
+struct LazyAxiomTracker {
+    track_theorem_val_deps: bool,
+    demoted_theorem_slots: FxHashSet<usize>,
+    stripped_val_deps: FxHashMap<usize, Vec<usize>>,
+}
+
+impl LazyAxiomTracker {
+    fn new(track_theorem_val_deps: bool) -> Self {
+        Self {
+            track_theorem_val_deps,
+            demoted_theorem_slots: FxHashSet::default(),
+            stripped_val_deps: FxHashMap::default(),
+        }
+    }
+
+    /// Capture verified theorem slots and (when subgraph auditing is active) the exact set of
+    /// declaration indices referenced by each materialized theorem proof body before Phase-D
+    /// demotion & rollback strips those proof terms.
+    fn record_wave(&mut self, arena: &GlobalArena, ctx: &LazyWaveContext<'_>) {
+        if !self.track_theorem_val_deps {
+            for &slot in ctx.materialized_theorem_slots {
+                self.demoted_theorem_slots.insert(slot);
+            }
+            return;
+        }
+        let mut expr_stack: Vec<ExprId> = Vec::new();
+        let mut visited_expr: FxHashSet<ExprId> = FxHashSet::default();
+        for &slot in ctx.materialized_theorem_slots {
+            self.demoted_theorem_slots.insert(slot);
+            let Decl::Theorem { val, .. } = &arena.decls[slot] else {
+                continue;
+            };
+            expr_stack.clear();
+            visited_expr.clear();
+            let mut deps: Vec<usize> = Vec::new();
+            if visited_expr.insert(*val) {
+                expr_stack.push(*val);
+            }
+            while let Some(eid) = expr_stack.pop() {
+                if (eid.0 as usize) >= arena.expr_hot.len() {
+                    continue;
+                }
+                let hot = arena.get_expr(eid);
+                match hot.tag {
+                    ExprTag::Const => {
+                        if let Some(did) = arena.get_decl_id(NameId(hot.a)) {
+                            deps.push(did.0 as usize);
+                        }
+                    }
+                    ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                        let a = ExprId(hot.a);
+                        let b = ExprId(hot.b);
+                        if visited_expr.insert(a) {
+                            expr_stack.push(a);
+                        }
+                        if visited_expr.insert(b) {
+                            expr_stack.push(b);
+                        }
+                    }
+                    ExprTag::LetE => {
+                        let a = ExprId(hot.a);
+                        let b = ExprId(hot.b);
+                        let c = ExprId(hot.c);
+                        if visited_expr.insert(a) {
+                            expr_stack.push(a);
+                        }
+                        if visited_expr.insert(b) {
+                            expr_stack.push(b);
+                        }
+                        if visited_expr.insert(c) {
+                            expr_stack.push(c);
+                        }
+                    }
+                    ExprTag::Proj => {
+                        if let Some(did) = arena.get_decl_id(NameId(hot.a)) {
+                            deps.push(did.0 as usize);
+                        }
+                        let c = ExprId(hot.c);
+                        if visited_expr.insert(c) {
+                            expr_stack.push(c);
+                        }
+                    }
+                    ExprTag::MData => {
+                        let a = ExprId(hot.a);
+                        if visited_expr.insert(a) {
+                            expr_stack.push(a);
+                        }
+                    }
+                    ExprTag::BVar
+                    | ExprTag::Sort
+                    | ExprTag::LitNat
+                    | ExprTag::LitStr
+                    | ExprTag::FVar => {}
+                }
+            }
+            if !deps.is_empty() {
+                deps.sort_unstable();
+                deps.dedup();
+                self.stripped_val_deps.insert(slot, deps);
+            }
+        }
+    }
+}
+
+fn collect_transitive_axioms_with_lazy(
     arena: &GlobalArena,
     name_to_decls: &FxHashMap<NameId, Vec<usize>>,
     roots: &[usize],
+    lazy_axioms: Option<&LazyAxiomTracker>,
+    extra_theorems: &[Decl],
 ) -> Vec<String> {
+    let mut extra_theorems_by_name: FxHashMap<NameId, Vec<(ExprId, ExprId)>> = FxHashMap::default();
+    for extra in extra_theorems {
+        if let Decl::Theorem { name, ty, val, .. } = extra {
+            extra_theorems_by_name
+                .entry(*name)
+                .or_default()
+                .push((*ty, *val));
+        }
+    }
+
     let mut visited_decl = vec![false; arena.decls.len()];
     let mut visited_expr = vec![false; arena.expr_hot.len()];
     let mut decl_stack: Vec<usize> = Vec::with_capacity(roots.len());
@@ -687,15 +909,42 @@ fn collect_transitive_axioms(
     while let Some(decl_idx) = decl_stack.pop() {
         match &arena.decls[decl_idx] {
             Decl::Axiom { name, ty, .. } => {
-                let formatted = arena.format_name(*name);
-                if seen_axiom_names.insert(formatted.clone()) {
-                    used_axioms.push(formatted);
+                let is_demoted_theorem = lazy_axioms
+                    .is_some_and(|la| la.demoted_theorem_slots.contains(&decl_idx));
+                if is_demoted_theorem {
+                    push_expr_if_unvisited(*ty, &mut visited_expr, &mut expr_stack);
+                    if let Some(deps) =
+                        lazy_axioms.and_then(|la| la.stripped_val_deps.get(&decl_idx))
+                    {
+                        for &dep_idx in deps {
+                            push_decl_if_unvisited(dep_idx, &mut visited_decl, &mut decl_stack);
+                        }
+                    }
+                    if let Some(extras) = extra_theorems_by_name.get(name) {
+                        for &(extra_ty, extra_val) in extras {
+                            push_expr_if_unvisited(extra_ty, &mut visited_expr, &mut expr_stack);
+                            push_expr_if_unvisited(extra_val, &mut visited_expr, &mut expr_stack);
+                        }
+                    }
+                } else {
+                    let formatted = arena.format_name(*name);
+                    if seen_axiom_names.insert(formatted.clone()) {
+                        used_axioms.push(formatted);
+                    }
+                    push_expr_if_unvisited(*ty, &mut visited_expr, &mut expr_stack);
                 }
-                push_expr_if_unvisited(*ty, &mut visited_expr, &mut expr_stack);
             }
-            Decl::Definition { ty, val, .. }
-            | Decl::Theorem { ty, val, .. }
-            | Decl::Opaque { ty, val, .. } => {
+            Decl::Theorem { name, ty, val, .. } => {
+                push_expr_if_unvisited(*ty, &mut visited_expr, &mut expr_stack);
+                push_expr_if_unvisited(*val, &mut visited_expr, &mut expr_stack);
+                if let Some(extras) = extra_theorems_by_name.get(name) {
+                    for &(extra_ty, extra_val) in extras {
+                        push_expr_if_unvisited(extra_ty, &mut visited_expr, &mut expr_stack);
+                        push_expr_if_unvisited(extra_val, &mut visited_expr, &mut expr_stack);
+                    }
+                }
+            }
+            Decl::Definition { ty, val, .. } | Decl::Opaque { ty, val, .. } => {
                 push_expr_if_unvisited(*ty, &mut visited_expr, &mut expr_stack);
                 push_expr_if_unvisited(*val, &mut visited_expr, &mut expr_stack);
             }
@@ -794,6 +1043,29 @@ fn audit_axioms(
     check_axioms_of: &[String],
     outcome: &mut KernelOutcome,
 ) -> Option<AxiomAuditReport> {
+    audit_axioms_with_lazy(
+        arena,
+        mode,
+        kproof_root_names,
+        allowed,
+        check_axioms_of,
+        None,
+        &[],
+        outcome,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn audit_axioms_with_lazy(
+    arena: &GlobalArena,
+    mode: RunMode,
+    kproof_root_names: &[NameId],
+    allowed: Option<&[String]>,
+    check_axioms_of: &[String],
+    lazy_axioms: Option<&LazyAxiomTracker>,
+    extra_theorems: &[Decl],
+    outcome: &mut KernelOutcome,
+) -> Option<AxiomAuditReport> {
     if allowed.is_none() && check_axioms_of.is_empty() {
         return None;
     }
@@ -816,7 +1088,13 @@ fn audit_axioms(
     roots.dedup();
     let checked_axiom_roots = roots.len();
 
-    let used_axioms = collect_transitive_axioms(arena, &name_to_decls, &roots);
+    let used_axioms = collect_transitive_axioms_with_lazy(
+        arena,
+        &name_to_decls,
+        &roots,
+        lazy_axioms,
+        extra_theorems,
+    );
     let disallowed_axioms = allowed.map(|allowed_list| {
         let allowed_set: HashSet<&str> = allowed_list.iter().map(String::as_str).collect();
         used_axioms
@@ -927,10 +1205,186 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
 
     let mut arena = GlobalArena::new();
     let mut load_summary: Option<ModuleClosureSummary> = None;
+    let mut lazy_stats: Option<LazyRunStats> = None;
     let mut kproof_modules = Vec::with_capacity(cli.kproof_files.len());
     let mut kproof_parse_ms = 0.0f64;
 
     let (outcome, stats, audit) = (|| {
+        if cli.lazy_proofs {
+            let search = build_search_path(&cli.lean_paths);
+            let wave_budget_mib = cli.wave_budget_mib.unwrap_or(DEFAULT_LAZY_WAVE_BUDGET_MIB);
+            let lazy_opts = LazyLoadOptions {
+                base: LoadOptions::default(),
+                wave_budget_bytes: wave_budget_mib * 1024 * 1024,
+                include_private: true,
+            };
+            let config = CheckConfig {
+                num_threads: req_threads,
+                policy,
+                ..CheckConfig::default()
+            };
+            let mut session = StreamingOleanSession::new(config);
+            let audit_needed = cli.allowed_axioms.is_some() || !cli.check_axioms_of.is_empty();
+            let track_theorem_val_deps =
+                !cli.check_axioms_of.is_empty() || !cli.kproof_files.is_empty();
+            let mut axiom_tracker =
+                audit_needed.then(|| LazyAxiomTracker::new(track_theorem_val_deps));
+            let mut hook_outcome: Option<KernelOutcome> = None;
+            let mut partial_waves = 0usize;
+            let mut partial_modules = 0usize;
+            let mut partial_thms_stripped = 0usize;
+            let mut partial_peak_exprs = 0usize;
+            let mut partial_retained_exprs = 0usize;
+            let mut partial_reclaimed_exprs = 0usize;
+
+            let lazy_res = load_closure_lazy_with_two_phase_hooks(
+                &search,
+                &cli.olean_modules,
+                &lazy_opts,
+                req_threads,
+                |wave_arena, stage| match stage {
+                    LazyWaveStage::Durable(dctx) => {
+                        partial_waves = dctx.wave_index + 1;
+                        partial_modules += dctx.module_names.len();
+                        partial_retained_exprs = wave_arena.num_exprs();
+                        partial_peak_exprs = partial_peak_exprs.max(partial_retained_exprs);
+
+                        let durable_outcome =
+                            session.verify_wave_durable(wave_arena, dctx.wave_decl_start);
+                        if !matches!(durable_outcome, KernelOutcome::Accepted) {
+                            hook_outcome = Some(durable_outcome);
+                            return Err(KernelError::new(
+                                "WAVE_VERIFICATION_FAILED",
+                                "streaming durable wave verification failed",
+                            ));
+                        }
+                        Ok(())
+                    }
+                    LazyWaveStage::Theorems(ctx) => {
+                        let wave_peak = wave_arena.num_exprs();
+                        partial_peak_exprs = partial_peak_exprs.max(wave_peak);
+                        partial_retained_exprs = ctx.proof_ckpt_exprs;
+                        partial_reclaimed_exprs += wave_peak.saturating_sub(ctx.proof_ckpt_exprs);
+
+                        let wave_outcome = session.verify_wave_theorems(
+                            wave_arena,
+                            ctx.wave_decl_start,
+                            ctx.materialized_theorem_slots,
+                        );
+                        if !matches!(wave_outcome, KernelOutcome::Accepted) {
+                            hook_outcome = Some(wave_outcome);
+                            return Err(KernelError::new(
+                                "WAVE_VERIFICATION_FAILED",
+                                "streaming theorem wave verification failed",
+                            ));
+                        }
+                        partial_thms_stripped += ctx.materialized_theorem_slots.len();
+                        if let Some(tracker) = axiom_tracker.as_mut() {
+                            tracker.record_wave(wave_arena, &ctx);
+                        }
+                        Ok(())
+                    }
+                },
+            );
+
+            match lazy_res {
+                Ok((loaded, sum)) => {
+                    arena = loaded;
+                    lazy_stats = Some(LazyRunStats {
+                        modules: sum.modules,
+                        waves: sum.waves,
+                        wave_budget_mib,
+                        total_bytes: sum.total_bytes,
+                        theorems_verified_and_stripped: sum.theorems_verified_and_stripped,
+                        reclaimed_exprs: sum.total_exprs_reclaimed,
+                        retained_exprs: sum.retained_expr_nodes,
+                        peak_exprs: sum.peak_expr_nodes,
+                        discovery_time: sum.discovery_time,
+                        loading_time: sum.loading_time,
+                    });
+                }
+                Err(err) => {
+                    let stats = session.stats();
+                    lazy_stats = Some(LazyRunStats {
+                        modules: partial_modules,
+                        waves: partial_waves,
+                        wave_budget_mib,
+                        total_bytes: 0,
+                        theorems_verified_and_stripped: partial_thms_stripped,
+                        reclaimed_exprs: partial_reclaimed_exprs,
+                        retained_exprs: partial_retained_exprs,
+                        peak_exprs: partial_peak_exprs,
+                        discovery_time: Duration::ZERO,
+                        loading_time: wall_start
+                            .elapsed()
+                            .saturating_sub(stats.dag_time + stats.check_time),
+                    });
+                    let outcome = hook_outcome.unwrap_or(KernelOutcome::Rejected(err));
+                    return (
+                        outcome,
+                        stats,
+                        empty_audit_report(cli.allowed_axioms.as_deref(), &cli.check_axioms_of),
+                    );
+                }
+            }
+
+            let mut kproof_root_names = Vec::new();
+            let mut extra_theorems = Vec::new();
+            let mut outcome = KernelOutcome::Accepted;
+            for path in &cli.kproof_files {
+                let kproof_start = arena.num_decls();
+                let (kp_stats, merge_delta) = match load_kproof_overlay_daemon(
+                    Path::new(path),
+                    &mut arena,
+                    &mut kproof_root_names,
+                ) {
+                    Ok(loaded) => loaded,
+                    Err(err) => {
+                        outcome = KernelOutcome::Rejected(err);
+                        break;
+                    }
+                };
+                kproof_modules.push(kp_stats.header.module_name);
+                kproof_parse_ms += kp_stats.parse_ms;
+                let upgraded_indices: Vec<usize> = merge_delta
+                    .upgraded_base_undo
+                    .iter()
+                    .map(|(idx, _, _)| *idx)
+                    .collect();
+                if let Err(err) = topo_sort_arena_range_with_upgrades(
+                    &mut arena,
+                    kproof_start,
+                    &upgraded_indices,
+                ) {
+                    outcome = KernelOutcome::Rejected(err);
+                    break;
+                }
+                let kp_outcome = session.verify_wave_with_extras(
+                    &arena,
+                    kproof_start,
+                    &upgraded_indices,
+                    &merge_delta.extra_theorems,
+                );
+                extra_theorems.extend(merge_delta.extra_theorems);
+                if !matches!(kp_outcome, KernelOutcome::Accepted) {
+                    outcome = kp_outcome;
+                    break;
+                }
+            }
+
+            let audit = audit_axioms_with_lazy(
+                &arena,
+                mode,
+                &kproof_root_names,
+                cli.allowed_axioms.as_deref(),
+                &cli.check_axioms_of,
+                axiom_tracker.as_ref(),
+                &extra_theorems,
+                &mut outcome,
+            );
+            return (outcome, session.stats(), audit);
+        }
+
         if !cli.olean_modules.is_empty() {
             let search = build_search_path(&cli.lean_paths);
             let load_res: Result<(GlobalArena, ModuleClosureSummary), KernelError> =
@@ -1024,6 +1478,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
         threads: eff_threads,
         policy,
         load_summary: load_summary.as_ref(),
+        lazy_stats: lazy_stats.as_ref(),
         stats: &stats,
         total_wall: wall_start.elapsed(),
         rss_mib: peak_rss_mib(),
@@ -1810,6 +2265,7 @@ fn main() {
         threads: eff_threads,
         policy,
         load_summary: None,
+        lazy_stats: None,
         stats: &stats,
         total_wall: wall_start.elapsed(),
         rss_mib: peak_rss_mib(),
@@ -1959,6 +2415,70 @@ mod tests {
         assert_eq!(clamp_daemon_request_threads(Some(100_000), 4), 4);
         assert_eq!(clamp_daemon_request_threads(Some(0), 4), 1);
         assert_eq!(clamp_daemon_request_threads(Some(100_000), 0), 1);
+
+        let lazy_default = parse_args_from(
+            ["--olean", "Init", "--lazy-proofs"]
+                .into_iter()
+                .map(String::from),
+        )
+        .expect("valid --lazy-proofs args");
+        assert!(lazy_default.lazy_proofs);
+        assert_eq!(lazy_default.wave_budget_mib, None);
+        assert_eq!(lazy_default.olean_modules, vec!["Init"]);
+
+        let lazy_custom = parse_args_from(
+            [
+                "--olean",
+                "Std",
+                "--lazy-proofs",
+                "--wave-budget-mib",
+                "24",
+                "--threads",
+                "4",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .expect("valid --lazy-proofs with --wave-budget-mib");
+        assert!(lazy_custom.lazy_proofs);
+        assert_eq!(lazy_custom.wave_budget_mib, Some(24));
+
+        let lazy_eq = parse_args_from(
+            ["--olean=Init", "--lazy-proofs", "--wave-budget-mib=16"]
+                .into_iter()
+                .map(String::from),
+        )
+        .expect("valid --wave-budget-mib=");
+        assert_eq!(lazy_eq.wave_budget_mib, Some(16));
+
+        // Incompatible combinations and invalid budgets must be rejected.
+        for bad in [
+            vec!["--olean", "Init", "--lazy-proofs", "--public-only"],
+            vec!["--olean", "Init", "--lazy-proofs", "--serve-kproof"],
+            vec!["--lazy-proofs", "file.ndjson"],
+            vec!["--lazy-proofs"],
+            vec!["--olean", "Init", "--wave-budget-mib", "16"],
+            vec!["--olean", "Init", "--lazy-proofs", "--wave-budget-mib", "0"],
+            vec![
+                "--olean",
+                "Init",
+                "--lazy-proofs",
+                "--wave-budget-mib",
+                "abc",
+            ],
+            vec![
+                "--olean",
+                "Init",
+                "--lazy-proofs",
+                "--wave-budget-mib",
+                "18446744073709551615",
+            ],
+        ] {
+            assert!(
+                parse_args_from(bad.iter().map(|s| s.to_string())).is_err(),
+                "expected invalid CLI combination to fail: {bad:?}"
+            );
+        }
     }
 
     #[test]
@@ -1980,6 +2500,7 @@ mod tests {
             threads: 4,
             policy: CheckPolicy::OleanLibrary,
             load_summary: None,
+            lazy_stats: None,
             stats: &stats,
             total_wall: Duration::from_millis(25),
             rss_mib: f64::NEG_INFINITY,
@@ -2019,6 +2540,7 @@ mod tests {
             threads: 1,
             policy: CheckPolicy::StrictArena,
             load_summary: None,
+            lazy_stats: None,
             stats: &stats,
             total_wall: Duration::ZERO,
             rss_mib: -1.0,
@@ -2042,6 +2564,49 @@ mod tests {
         assert!(err_json.contains("\"exit_code\": 1"));
         assert!(err_json.contains("\"ok\": false"));
         assert!(err_json.contains("\"peak_rss_mib\": 0.000"));
+
+        let lazy_meta = LazyRunStats {
+            modules: 5,
+            waves: 3,
+            wave_budget_mib: 24,
+            total_bytes: 123_456,
+            theorems_verified_and_stripped: 42,
+            reclaimed_exprs: 9_000,
+            retained_exprs: 1_000,
+            peak_exprs: 4_500,
+            discovery_time: Duration::from_millis(5),
+            loading_time: Duration::from_millis(20),
+        };
+        let lazy_report = RunReport {
+            mode: RunMode::Olean,
+            label: "Init",
+            modules: &["Init".to_string()],
+            kproof_files: &[],
+            kproof_modules: &[],
+            kproof_parse_ms: 0.0,
+            threads: 4,
+            policy: CheckPolicy::OleanLibrary,
+            load_summary: None,
+            lazy_stats: Some(&lazy_meta),
+            stats: &stats,
+            total_wall: Duration::from_millis(50),
+            rss_mib: 128.5,
+            outcome: &outcome,
+            allowed_axioms: None,
+            used_axioms: None,
+            disallowed_axioms: None,
+            checked_axiom_roots: None,
+        };
+        let lazy_json = format_json_report(&lazy_report);
+        assert!(lazy_json.contains("\"lazy_proofs\": true"));
+        assert!(lazy_json.contains("\"wave_budget_mib\": 24"));
+        assert!(lazy_json.contains("\"waves\": 3"));
+        assert!(lazy_json.contains("\"theorems_stripped\": 42"));
+        assert!(lazy_json.contains("\"peak_exprs\": 4500"));
+        assert!(lazy_json.contains("\"retained_exprs\": 1000"));
+        assert!(lazy_json.contains("\"reclaimed_exprs\": 9000"));
+        assert!(lazy_json.contains("\"peak_rss_mib\": 128.500"));
+        assert!(lazy_json.contains("\"modules_loaded\": 5"));
     }
 
     #[test]
