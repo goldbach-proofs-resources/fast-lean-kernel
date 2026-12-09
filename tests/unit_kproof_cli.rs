@@ -3118,23 +3118,32 @@ fn cli_check_axioms_of_resolves_colliding_normal_and_numeric_root_names() {
 #[test]
 fn stdin_io_error_exits_two_cleanly_without_abort() {
     let dir = TempDir::new("stdin-io-err");
-    let wo_path = dir.path().join("write_only_stdin.bin");
 
-    // Passing a write-only file handle as child stdin triggers a real OS read error
-    // (`ERROR_ACCESS_DENIED` on Windows, `EBADF` on Unix) on `io::stdin().read_to_end()`.
+    // Trigger a genuine OS `io::Error` from `io::stdin().read_to_end()`:
+    // - On Unix, Rust's `std::io::Stdin` intentionally converts `EBADF` (e.g. from an `O_WRONLY`
+    //   descriptor) into `Ok(0)` (EOF), so pass a directory fd (`File::open(dir)`), which makes
+    //   `read(0, ...)` fail with `EISDIR` and propagate as an `io::Error`.
+    // - On Windows, pass a write-only regular file handle, which makes `ReadFile` fail with
+    //   `ERROR_ACCESS_DENIED`.
     for extra_args in [&[][..], &["--json"][..]] {
-        let wo_file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&wo_path)
-            .expect("open write-only file");
+        #[cfg(unix)]
+        let bad_stdin = fs::File::open(dir.path()).expect("open temp dir as failing Unix stdin");
+        #[cfg(not(unix))]
+        let bad_stdin = {
+            let wo_path = dir.path().join("write_only_stdin.bin");
+            fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&wo_path)
+                .expect("open write-only file")
+        };
         let mut cmd = Command::new(BIN);
         cmd.args(extra_args)
             .env_remove("IN")
             .env_remove("LEAN_PATH")
             .env_remove("LEAN_INIT_LIB")
-            .stdin(Stdio::from(wo_file))
+            .stdin(Stdio::from(bad_stdin))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let out = cmd.output().expect("run fast-lean-kernel");
