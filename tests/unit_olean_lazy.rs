@@ -6,7 +6,10 @@
 use fast_lean_kernel::{
     arena::intern::GlobalArena,
     kernel::{
-        decl::{check_arena_with_config, topo_sort_olean_arena, CheckConfig, StreamingOleanSession},
+        decl::{
+            check_arena_with_config, topo_sort_olean_arena, CheckConfig, IncrementalCheckSession,
+            StreamingOleanSession,
+        },
         CheckPolicy,
     },
     parse::{
@@ -18,8 +21,8 @@ use fast_lean_kernel::{
         olean_private::load_module_closure_with_private,
     },
     types::{
-        BinderInfo, Decl, DefinitionSafety, KernelError, KernelOutcome, LevelId, LevelNode, NameId,
-        ReducibilityHints,
+        BinderInfo, ConstructorInfo, Decl, DefinitionSafety, ExprId, InductiveInfo, KernelError,
+        KernelOutcome, LevelId, LevelNode, NameId, RecursorInfo, RecursorRule, ReducibilityHints,
     },
 };
 use std::{
@@ -2524,4 +2527,1012 @@ fn bench_real_corpus_lazy_reclaim_and_stripped_soundness() {
             hwm_end,
         );
     }
+}
+
+/// Build a valid base arena containing:
+/// - `P : Prop`, `Q : Prop`
+/// - safe inductive block `MyProp : Prop | MyProp.mk : MyProp` + `MyProp.rec`
+/// - safe definition `MyDef : P -> P := fun x => x`
+/// - valid theorem `GoodThm : P -> P := fun x => x`
+/// - optionally (when `include_unsafe` is true): `unsafe axiom UAx : P` and
+///   `unsafe inductive BadU : Prop | BadU.mk : BadU`.
+struct Issue267BaseFixture {
+    arena: GlobalArena,
+    u_name: NameId,
+    e_p: ExprId,
+    e_q: ExprId,
+    e_p_to_p: ExprId,
+    e_q_to_q: ExprId,
+    e_id_p: ExprId,
+    e_id_q: ExprId,
+    ind_ctor_name: NameId,
+    e_ind_type: ExprId,
+    e_ind_ctor: ExprId,
+    def_name: NameId,
+    thm_name: NameId,
+    e_thm: ExprId,
+    unsafe_ax_name: Option<NameId>,
+    unsafe_ind_ctor_name: Option<NameId>,
+}
+
+fn build_issue267_base_fixture(include_unsafe: bool) -> Issue267BaseFixture {
+    let mut arena = GlobalArena::new();
+    let prop = arena.intern_sort(LevelId::ZERO);
+    let u_name = arena.intern_name_str(NameId::ANONYMOUS, "u");
+    let lu = arena.intern_level(LevelNode::Param(u_name));
+    let sort_u = arena.intern_sort(lu);
+    let b0 = arena.intern_bvar(0);
+    let b2 = arena.intern_bvar(2);
+    let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+
+    let n_p = arena.intern_name_str(NameId::ANONYMOUS, "P");
+    let n_q = arena.intern_name_str(NameId::ANONYMOUS, "Q");
+    let e_p = arena.intern_const(n_p, &[]);
+    let e_q = arena.intern_const(n_q, &[]);
+    let e_p_to_p = arena.intern_forall(n_x, e_p, e_p, BinderInfo::Default);
+    let e_q_to_q = arena.intern_forall(n_x, e_q, e_q, BinderInfo::Default);
+    let e_id_p = arena.intern_lam(n_x, e_p, b0, BinderInfo::Default);
+    let e_id_q = arena.intern_lam(n_x, e_q, b0, BinderInfo::Default);
+
+    arena.push_decl(Decl::Axiom {
+        name: n_p,
+        level_params: Box::new([]),
+        ty: prop,
+        is_unsafe: false,
+    });
+    arena.push_decl(Decl::Axiom {
+        name: n_q,
+        level_params: Box::new([]),
+        ty: prop,
+        is_unsafe: false,
+    });
+
+    // Safe inductive block: `inductive MyProp : Prop | mk : MyProp` + valid `MyProp.rec`.
+    let ind_n = arena.intern_name_str(NameId::ANONYMOUS, "MyProp");
+    let ctor_n = arena.intern_name_str(ind_n, "mk");
+    let rec_n = arena.intern_name_str(ind_n, "rec");
+    let e_ind = arena.intern_const(ind_n, &[]);
+    let e_ctor = arena.intern_const(ctor_n, &[]);
+    let rec_ty = {
+        let mot_dom = arena.intern_forall(NameId::ANONYMOUS, e_ind, sort_u, BinderInfo::Default);
+        let minor = arena.intern_app(b0, e_ctor);
+        let ret = arena.intern_app(b2, b0);
+        let t_pi = arena.intern_forall(NameId::ANONYMOUS, e_ind, ret, BinderInfo::Default);
+        let s_pi = arena.intern_forall(NameId::ANONYMOUS, minor, t_pi, BinderInfo::Default);
+        arena.intern_forall(NameId::ANONYMOUS, mot_dom, s_pi, BinderInfo::Default)
+    };
+    let rec_rhs = {
+        let mot_dom = arena.intern_forall(NameId::ANONYMOUS, e_ind, sort_u, BinderInfo::Default);
+        let minor = arena.intern_app(b0, e_ctor);
+        let l_minor = arena.intern_lam(NameId::ANONYMOUS, minor, b0, BinderInfo::Default);
+        arena.intern_lam(NameId::ANONYMOUS, mot_dom, l_minor, BinderInfo::Default)
+    };
+    arena.push_inductive_block(
+        vec![InductiveInfo {
+            name: ind_n,
+            level_params: Box::new([]),
+            ty: prop,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([ind_n]),
+            ctors: Box::new([ctor_n]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: ctor_n,
+            level_params: Box::new([]),
+            ty: e_ind,
+            indep_ind: ind_n,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 0,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: rec_n,
+            level_params: Box::new([u_name]),
+            ty: rec_ty,
+            all: Box::new([ind_n]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: ctor_n,
+                nfields: 0,
+                rhs: rec_rhs,
+            }]),
+            k: true,
+            is_unsafe: false,
+        }],
+    );
+
+    let def_name = arena.intern_name_str(NameId::ANONYMOUS, "MyDef");
+    arena.push_decl(Decl::Definition {
+        name: def_name,
+        level_params: Box::new([]),
+        ty: e_p_to_p,
+        val: e_id_p,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([def_name]),
+    });
+
+    let thm_name = arena.intern_name_str(NameId::ANONYMOUS, "GoodThm");
+    let e_thm = arena.intern_const(thm_name, &[]);
+    arena.push_decl(Decl::Theorem {
+        name: thm_name,
+        level_params: Box::new([]),
+        ty: e_p_to_p,
+        val: e_id_p,
+        all: Box::new([thm_name]),
+    });
+
+    let (unsafe_ax_name, unsafe_ind_ctor_name) = if include_unsafe {
+        let uax = arena.intern_name_str(NameId::ANONYMOUS, "UAx");
+        arena.push_decl(Decl::Axiom {
+            name: uax,
+            level_params: Box::new([]),
+            ty: e_p_to_p,
+            is_unsafe: true,
+        });
+        let uind = arena.intern_name_str(NameId::ANONYMOUS, "BadU");
+        let uctor = arena.intern_name_str(uind, "mk");
+        let e_uind = arena.intern_const(uind, &[]);
+        arena.push_inductive_block(
+            vec![InductiveInfo {
+                name: uind,
+                level_params: Box::new([]),
+                ty: prop,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([uind]),
+                ctors: Box::new([uctor]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: true,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: uctor,
+                level_params: Box::new([]),
+                ty: e_uind,
+                indep_ind: uind,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: true,
+            }],
+            vec![],
+        );
+        (Some(uax), Some(uctor))
+    } else {
+        (None, None)
+    };
+
+    Issue267BaseFixture {
+        arena,
+        u_name,
+        e_p,
+        e_q,
+        e_p_to_p,
+        e_q_to_q,
+        e_id_p,
+        e_id_q,
+        ind_ctor_name: ctor_n,
+        e_ind_type: e_ind,
+        e_ind_ctor: e_ctor,
+        def_name,
+        thm_name,
+        e_thm,
+        unsafe_ax_name,
+        unsafe_ind_ctor_name,
+    }
+}
+
+#[test]
+fn issue267_extra_theorems_validation_and_cycle_defense_across_all_entrypoints() {
+    let assert_rejected_all_4_entrypoints =
+        |label: &str, policy: CheckPolicy, make_case: &dyn Fn() -> (GlobalArena, Decl)| {
+            // 1. `verify_arena_extra_theorems` (both sequential and parallel/DAG paths via `check_arena_with_config`,
+            //    plus `IncrementalCheckSession::new`).
+            {
+                let (mut a, extra) = make_case();
+                a.extra_theorems.push(extra);
+                for threads in [1usize, 2] {
+                    let (out, _) = check_arena_with_config(
+                        &a,
+                        CheckConfig {
+                            num_threads: threads,
+                            policy,
+                            cache_shard_limit: 4096,
+                        },
+                    );
+                    assert!(
+                        matches!(out, KernelOutcome::Rejected(_)),
+                        "{label}: check_arena_with_config(t={threads}, {policy:?}) must reject, got {out:?}"
+                    );
+                }
+                let (sess_res, _) = IncrementalCheckSession::new(
+                    &a,
+                    CheckConfig {
+                        num_threads: 2,
+                        policy,
+                        cache_shard_limit: 4096,
+                    },
+                );
+                assert!(
+                    matches!(sess_res, Err(KernelOutcome::Rejected(_))),
+                    "{label}: IncrementalCheckSession::new({policy:?}) must reject, got {:?}",
+                    sess_res.err()
+                );
+            }
+
+            // 2. `IncrementalCheckSession::check_delta_with_policy`.
+            {
+                let (base, extra) = make_case();
+                let cfg = CheckConfig {
+                    num_threads: 2,
+                    policy,
+                    cache_shard_limit: 4096,
+                };
+                let (sess_res, _) = IncrementalCheckSession::new(&base, cfg);
+                let mut sess = sess_res.expect("valid base fixture must verify");
+                let (out, _) = sess.check_delta_with_policy(&base, 2, &[extra], &[], policy);
+                assert!(
+                    matches!(out, KernelOutcome::Rejected(_)),
+                    "{label}: check_delta_with_policy({policy:?}) must reject, got {out:?}"
+                );
+            }
+
+            // 3. `StreamingOleanSession::verify_wave_theorems_with_extras` (two-phase streaming).
+            {
+                let (base, extra) = make_case();
+                let mut sess = StreamingOleanSession::new(CheckConfig {
+                    num_threads: 2,
+                    policy,
+                    cache_shard_limit: 4096,
+                });
+                let durable_out = sess.verify_wave_durable(&base, 0);
+                assert!(
+                    matches!(durable_out, KernelOutcome::Accepted),
+                    "{label}: durable wave setup must accept, got {durable_out:?}"
+                );
+                let thm_out = sess.verify_wave_theorems_with_extras(&base, 0, &[], &[extra]);
+                assert!(
+                    matches!(thm_out, KernelOutcome::Rejected(_)),
+                    "{label}: verify_wave_theorems_with_extras({policy:?}) must reject, got {thm_out:?}"
+                );
+            }
+
+            // 4. `StreamingOleanSession::verify_wave_with_extras_and_policy` (single-phase streaming).
+            {
+                let (base, extra) = make_case();
+                let mut sess = StreamingOleanSession::new(CheckConfig {
+                    num_threads: 2,
+                    policy,
+                    cache_shard_limit: 4096,
+                });
+                let out = sess.verify_wave_with_extras_and_policy(&base, 0, &[], &[extra], policy);
+                assert!(
+                    matches!(out, KernelOutcome::Rejected(_)),
+                    "{label}: verify_wave_with_extras_and_policy({policy:?}) must reject, got {out:?}"
+                );
+            }
+        };
+
+    // Case 1: `extra` targeting an inductive-block constructor WITH a self-cycle (`MyProp.mk := MyProp.mk`).
+    // Previously bypassed cycle DFS (`!(is_inductive_block && dep_unit == unit_start)`) and accepted!
+    let make_ind_self_cycle = || {
+        let fx = build_issue267_base_fixture(false);
+        let forged = Decl::Theorem {
+            name: fx.ind_ctor_name,
+            level_params: Box::new([]),
+            ty: fx.e_ind_type,
+            val: fx.e_ind_ctor,
+            all: Box::new([fx.ind_ctor_name]),
+        };
+        (fx.arena, forged)
+    };
+    assert_rejected_all_4_entrypoints(
+        "inductive-block-self-cycle",
+        CheckPolicy::StrictArena,
+        &make_ind_self_cycle,
+    );
+    assert_rejected_all_4_entrypoints(
+        "inductive-block-self-cycle-olean",
+        CheckPolicy::OleanLibrary,
+        &make_ind_self_cycle,
+    );
+
+    // Case 2: `extra` targeting an `unsafe` inductive block / `unsafe` axiom under `OleanLibrary`.
+    let make_unsafe_ax = || {
+        let fx = build_issue267_base_fixture(true);
+        let uax = fx.unsafe_ax_name.unwrap();
+        let forged = Decl::Theorem {
+            name: uax,
+            level_params: Box::new([]),
+            ty: fx.e_p_to_p,
+            val: fx.e_id_p,
+            all: Box::new([uax]),
+        };
+        (fx.arena, forged)
+    };
+    assert_rejected_all_4_entrypoints(
+        "unsafe-axiom-target",
+        CheckPolicy::OleanLibrary,
+        &make_unsafe_ax,
+    );
+
+    let make_unsafe_ind = || {
+        let fx = build_issue267_base_fixture(true);
+        let uctor = fx.unsafe_ind_ctor_name.unwrap();
+        let forged = Decl::Theorem {
+            name: uctor,
+            level_params: Box::new([]),
+            ty: fx.e_p_to_p,
+            val: fx.e_id_p,
+            all: Box::new([uctor]),
+        };
+        (fx.arena, forged)
+    };
+    assert_rejected_all_4_entrypoints(
+        "unsafe-inductive-block-target",
+        CheckPolicy::OleanLibrary,
+        &make_unsafe_ind,
+    );
+
+    // Case 3: `extra` targeting a safe `Definition` slot.
+    let make_def_target = || {
+        let fx = build_issue267_base_fixture(false);
+        let forged = Decl::Theorem {
+            name: fx.def_name,
+            level_params: Box::new([]),
+            ty: fx.e_p_to_p,
+            val: fx.e_id_p,
+            all: Box::new([fx.def_name]),
+        };
+        (fx.arena, forged)
+    };
+    assert_rejected_all_4_entrypoints(
+        "definition-target",
+        CheckPolicy::StrictArena,
+        &make_def_target,
+    );
+
+    // Case 4: `extra` targeting valid `Theorem` with mismatched `level_params` OR mismatched `ty`.
+    let make_lp_mismatch = || {
+        let fx = build_issue267_base_fixture(false);
+        let forged = Decl::Theorem {
+            name: fx.thm_name,
+            level_params: Box::new([fx.u_name]),
+            ty: fx.e_p_to_p,
+            val: fx.e_id_p,
+            all: Box::new([fx.thm_name]),
+        };
+        (fx.arena, forged)
+    };
+    assert_rejected_all_4_entrypoints(
+        "level-params-mismatch",
+        CheckPolicy::StrictArena,
+        &make_lp_mismatch,
+    );
+
+    let make_ty_mismatch = || {
+        let fx = build_issue267_base_fixture(false);
+        let forged = Decl::Theorem {
+            name: fx.thm_name,
+            level_params: Box::new([]),
+            ty: fx.e_q_to_q,
+            val: fx.e_id_q,
+            all: Box::new([fx.thm_name]),
+        };
+        (fx.arena, forged)
+    };
+    assert_rejected_all_4_entrypoints(
+        "type-mismatch-vs-primary",
+        CheckPolicy::StrictArena,
+        &make_ty_mismatch,
+    );
+
+    // Case 5: `extra` with an unregistered name (valid proof term) MUST be rejected everywhere.
+    let make_unregistered = || {
+        let mut fx = build_issue267_base_fixture(false);
+        let ghost = fx.arena.intern_name_str(NameId::ANONYMOUS, "GhostExtraThm");
+        let forged = Decl::Theorem {
+            name: ghost,
+            level_params: Box::new([]),
+            ty: fx.e_p_to_p,
+            val: fx.e_id_p,
+            all: Box::new([ghost]),
+        };
+        (fx.arena, forged)
+    };
+    assert_rejected_all_4_entrypoints(
+        "unregistered-name",
+        CheckPolicy::StrictArena,
+        &make_unregistered,
+    );
+
+    // Case 6: `extra` targeting valid `Theorem` with matching signature AND self-cycle (`GoodThm := GoodThm`).
+    let make_thm_self_cycle = || {
+        let fx = build_issue267_base_fixture(false);
+        let self_cycle = Decl::Theorem {
+            name: fx.thm_name,
+            level_params: Box::new([]),
+            ty: fx.e_p_to_p,
+            val: fx.e_thm,
+            all: Box::new([fx.thm_name]),
+        };
+        (fx.arena, self_cycle)
+    };
+    assert_rejected_all_4_entrypoints(
+        "theorem-self-cycle",
+        CheckPolicy::StrictArena,
+        &make_thm_self_cycle,
+    );
+
+    let fx_unused = build_issue267_base_fixture(false);
+    let _ = (fx_unused.e_p, fx_unused.e_q);
+}
+
+#[test]
+fn issue267_two_phase_same_wave_omega_theorem_rejects_fast_without_deadlock() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    // Construct a two-phase wave containing:
+    //   - `T1.val = (fun (x : P) => x x) (fun (x : P) => x x)` (omega: closed, acyclic, ill-typed)
+    //   - `T2` referencing `T1` (either directly or transitively through durable `def D := T1`),
+    //     whose typechecking forces `whnf(T1)` if `T2` is dispatched before `T1` is verified!
+    // MUST return `KernelOutcome::Rejected(_)` in milliseconds with ZERO hang/deadlock under
+    // both slot orderings (`[T1, T2]` and `[T2, T1]`) and both thread counts (`1` and `4`).
+    for transitive_via_def in [false, true] {
+        for reverse_slots in [false, true] {
+            for threads in [1usize, 4] {
+                let (tx, rx) = mpsc::channel();
+                let handle = std::thread::spawn(move || {
+                    let started = Instant::now();
+                    let mut arena = GlobalArena::new();
+                    let prop = arena.intern_sort(LevelId::ZERO);
+                    let b0 = arena.intern_bvar(0);
+                    let n_p = arena.intern_name_str(NameId::ANONYMOUS, "P");
+                    let n_hp = arena.intern_name_str(NameId::ANONYMOUS, "hP");
+                    let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+                    let n_f = arena.intern_name_str(NameId::ANONYMOUS, "f");
+                    let n_t1 = arena.intern_name_str(NameId::ANONYMOUS, "T1_omega");
+                    let n_d = arena.intern_name_str(NameId::ANONYMOUS, "D_alias");
+                    let n_t2 = arena.intern_name_str(NameId::ANONYMOUS, "T2_uses_omega");
+
+                    let e_p = arena.intern_const(n_p, &[]);
+                    let e_hp = arena.intern_const(n_hp, &[]);
+                    let e_t1 = arena.intern_const(n_t1, &[]);
+
+                    arena.push_decl(Decl::Axiom {
+                        name: n_p,
+                        level_params: Box::new([]),
+                        ty: prop,
+                        is_unsafe: false,
+                    });
+                    arena.push_decl(Decl::Axiom {
+                        name: n_hp,
+                        level_params: Box::new([]),
+                        ty: e_p,
+                        is_unsafe: false,
+                    });
+
+                    // Phase-A2 stub for `T1 : Prop` (valid as an Axiom stub in durable phase!).
+                    let slot_t1 = arena
+                        .push_decl(Decl::Axiom {
+                            name: n_t1,
+                            level_params: Box::new([]),
+                            ty: prop,
+                            is_unsafe: false,
+                        })
+                        .0 as usize;
+
+                    let target_ty_const = if transitive_via_def {
+                        arena.push_decl(Decl::Definition {
+                            name: n_d,
+                            level_params: Box::new([]),
+                            ty: prop,
+                            val: e_t1,
+                            hints: ReducibilityHints::Abbrev,
+                            safety: DefinitionSafety::Safe,
+                            all: Box::new([n_d]),
+                        });
+                        arena.intern_const(n_d, &[])
+                    } else {
+                        e_t1
+                    };
+
+                    // `T2 : target_ty_const -> P` (valid Prop signature in Phase A2!).
+                    let t2_ty = arena.intern_forall(n_f, target_ty_const, e_p, BinderInfo::Default);
+                    let slot_t2 = arena
+                        .push_decl(Decl::Axiom {
+                            name: n_t2,
+                            level_params: Box::new([]),
+                            ty: t2_ty,
+                            is_unsafe: false,
+                        })
+                        .0 as usize;
+
+                    let mut session = StreamingOleanSession::new(CheckConfig {
+                        num_threads: threads,
+                        policy: CheckPolicy::OleanLibrary,
+                        cache_shard_limit: 4096,
+                    });
+                    assert!(matches!(
+                        session.verify_wave_durable(&arena, 0),
+                        KernelOutcome::Accepted
+                    ));
+
+                    // Phase B: materialize `T1.val = (fun (x : P) => x x) (fun (x : P) => x x)`,
+                    // `T2.val = fun (f : target_ty_const) => f hP`, and an independent valid `T3`.
+                    let x_app_x = arena.intern_app(b0, b0);
+                    let half_omega = arena.intern_lam(n_x, e_p, x_app_x, BinderInfo::Default);
+                    let omega = arena.intern_app(half_omega, half_omega);
+                    let f_app_hp = arena.intern_app(b0, e_hp);
+                    let t2_val =
+                        arena.intern_lam(n_f, target_ty_const, f_app_hp, BinderInfo::Default);
+
+                    arena.decls[slot_t1] = Decl::Theorem {
+                        name: n_t1,
+                        level_params: Box::new([]),
+                        ty: prop,
+                        val: omega,
+                        all: Box::new([n_t1]),
+                    };
+                    arena.decls[slot_t2] = Decl::Theorem {
+                        name: n_t2,
+                        level_params: Box::new([]),
+                        ty: t2_ty,
+                        val: t2_val,
+                        all: Box::new([n_t2]),
+                    };
+
+                    let slots = if reverse_slots {
+                        [slot_t2, slot_t1]
+                    } else {
+                        [slot_t1, slot_t2]
+                    };
+                    let out = session.verify_wave_theorems_with_extras(&arena, 0, &slots, &[]);
+                    let _ = tx.send((out, started.elapsed()));
+                });
+
+                let (out, elapsed) = rx
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap_or_else(|_| {
+                        panic!(
+                            "DEADLOCK/HANG in verify_wave_theorems_with_extras (transitive={transitive_via_def}, reverse={reverse_slots}, threads={threads})"
+                        )
+                    });
+                handle.join().expect("worker thread must exit cleanly");
+                assert!(
+                    matches!(out, KernelOutcome::Rejected(_)),
+                    "same-wave omega theorem must be Rejected (transitive={transitive_via_def}, reverse={reverse_slots}, threads={threads}), got {out:?}"
+                );
+                assert!(
+                    elapsed < Duration::from_secs(2),
+                    "expected millisecond-level rejection, took {elapsed:?}"
+                );
+            }
+        }
+    }
+
+    // Completeness control: a valid reversed-order intra-wave theorem chain (`T3 -> D -> T2 -> T1`)
+    // plus an independent sibling theorem `T4` MUST still be Accepted under both 1 and 4 threads!
+    for threads in [1usize, 4] {
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let n_p = arena.intern_name_str(NameId::ANONYMOUS, "P");
+        let n_hp = arena.intern_name_str(NameId::ANONYMOUS, "hP");
+        let n_t1 = arena.intern_name_str(NameId::ANONYMOUS, "T1_ok");
+        let n_t2 = arena.intern_name_str(NameId::ANONYMOUS, "T2_ok");
+        let n_d = arena.intern_name_str(NameId::ANONYMOUS, "D_mid");
+        let n_t3 = arena.intern_name_str(NameId::ANONYMOUS, "T3_ok");
+        let n_t4 = arena.intern_name_str(NameId::ANONYMOUS, "T4_indep");
+
+        let e_p = arena.intern_const(n_p, &[]);
+        let e_hp = arena.intern_const(n_hp, &[]);
+        let e_t1 = arena.intern_const(n_t1, &[]);
+        let e_t2 = arena.intern_const(n_t2, &[]);
+        let e_d = arena.intern_const(n_d, &[]);
+
+        arena.push_decl(Decl::Axiom {
+            name: n_p,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        arena.push_decl(Decl::Axiom {
+            name: n_hp,
+            level_params: Box::new([]),
+            ty: e_p,
+            is_unsafe: false,
+        });
+        // Intentionally place T3 at a smaller slot than T2 and T1 to verify topological dispatch
+        // handles out-of-order theorem slots cleanly!
+        let s3 = arena
+            .push_decl(Decl::Axiom {
+                name: n_t3,
+                level_params: Box::new([]),
+                ty: e_p,
+                is_unsafe: false,
+            })
+            .0 as usize;
+        let s2 = arena
+            .push_decl(Decl::Axiom {
+                name: n_t2,
+                level_params: Box::new([]),
+                ty: e_p,
+                is_unsafe: false,
+            })
+            .0 as usize;
+        arena.push_decl(Decl::Definition {
+            name: n_d,
+            level_params: Box::new([]),
+            ty: e_p,
+            val: e_t2,
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_d]),
+        });
+        let s1 = arena
+            .push_decl(Decl::Axiom {
+                name: n_t1,
+                level_params: Box::new([]),
+                ty: e_p,
+                is_unsafe: false,
+            })
+            .0 as usize;
+        let s4 = arena
+            .push_decl(Decl::Axiom {
+                name: n_t4,
+                level_params: Box::new([]),
+                ty: e_p,
+                is_unsafe: false,
+            })
+            .0 as usize;
+
+        let mut session = StreamingOleanSession::new(CheckConfig {
+            num_threads: threads,
+            policy: CheckPolicy::OleanLibrary,
+            cache_shard_limit: 4096,
+        });
+        assert!(matches!(
+            session.verify_wave_durable(&arena, 0),
+            KernelOutcome::Accepted
+        ));
+        arena.decls[s1] = Decl::Theorem {
+            name: n_t1,
+            level_params: Box::new([]),
+            ty: e_p,
+            val: e_hp,
+            all: Box::new([n_t1]),
+        };
+        arena.decls[s2] = Decl::Theorem {
+            name: n_t2,
+            level_params: Box::new([]),
+            ty: e_p,
+            val: e_t1,
+            all: Box::new([n_t2]),
+        };
+        arena.decls[s3] = Decl::Theorem {
+            name: n_t3,
+            level_params: Box::new([]),
+            ty: e_p,
+            val: e_d,
+            all: Box::new([n_t3]),
+        };
+        arena.decls[s4] = Decl::Theorem {
+            name: n_t4,
+            level_params: Box::new([]),
+            ty: e_p,
+            val: e_hp,
+            all: Box::new([n_t4]),
+        };
+        let out = session.verify_wave_theorems_with_extras(&arena, 0, &[s3, s2, s1, s4], &[]);
+        assert!(
+            matches!(out, KernelOutcome::Accepted),
+            "valid reversed-order intra-wave theorem chain must be accepted (threads={threads}), got {out:?}"
+        );
+    }
+}
+
+#[test]
+fn issue267_two_phase_safe_checked_matches_eager_with_extra_theorems() {
+    let dir = TempDir::new("safe-checked-extra");
+    let lib = dir.path();
+
+    let base_bytes = {
+        let mut b = OleanBuilder::new();
+        let sort_prop = b.ctor(3, &[1], &[0; 8]);
+        let ax_p = b.axiom_entry(&["BaseP"], sort_prop, false);
+        b.finish(&[], &[ax_p])
+    };
+    // Module A proves `DupThm : BaseP -> BaseP := fun x => x`.
+    let mod_a_bytes = {
+        let mut b = OleanBuilder::new();
+        let bvar0 = b.ctor(0, &[1], &[0; 8]);
+        let n_p = b.name(&["BaseP"]);
+        let e_p = b.ctor(4, &[n_p, 1], &[0; 8]);
+        let n_x = b.name(&["x"]);
+        let e_imp = b.ctor(7, &[n_x, e_p, e_p], &[0; 9]);
+        let val_a = b.ctor(6, &[n_x, e_p, bvar0], &[0; 9]);
+        let thm = b.theorem_entry(&["DupThm"], e_imp, val_a);
+        b.finish(&["Base"], &[thm])
+    };
+    // Module B re-exports `DupThm : BaseP -> BaseP` with a DISTINCT valid proof body
+    // `fun x => (fun y => y) x`, forcing an `extra_theorem` entry in both eager and lazy loaders!
+    let mod_b_bytes = {
+        let mut b = OleanBuilder::new();
+        let bvar0 = b.ctor(0, &[1], &[0; 8]);
+        let n_p = b.name(&["BaseP"]);
+        let e_p = b.ctor(4, &[n_p, 1], &[0; 8]);
+        let n_x = b.name(&["x"]);
+        let n_y = b.name(&["y"]);
+        let e_imp = b.ctor(7, &[n_x, e_p, e_p], &[0; 9]);
+        let inner_lam = b.ctor(6, &[n_y, e_p, bvar0], &[0; 9]);
+        let inner_app = b.ctor(5, &[inner_lam, bvar0], &[0; 8]);
+        let val_b = b.ctor(6, &[n_x, e_p, inner_app], &[0; 9]);
+        let thm = b.theorem_entry(&["DupThm"], e_imp, val_b);
+        b.finish(&["ModA"], &[thm])
+    };
+    write_mod(lib, "Base", &base_bytes);
+    write_mod(lib, "ModA", &mod_a_bytes);
+    write_mod(lib, "ModB", &mod_b_bytes);
+
+    let search = OleanSearchPath::new(vec![lib.to_path_buf()]);
+    let cfg = CheckConfig {
+        num_threads: 2,
+        policy: CheckPolicy::OleanLibrary,
+        cache_shard_limit: 4096,
+    };
+
+    // 1. Eager reference.
+    let (mut eager_arena, _) =
+        load_module_closure_with_private(&search, &["ModB"], LoadOptions::default(), 2)
+            .expect("eager load");
+    assert_eq!(
+        eager_arena.extra_theorems.len(),
+        1,
+        "fixture must produce 1 extra_theorem"
+    );
+    topo_sort_olean_arena(&mut eager_arena).expect("eager topo");
+    let (eager_out, eager_stats) = check_arena_with_config(&eager_arena, cfg);
+    assert!(
+        matches!(eager_out, KernelOutcome::Accepted),
+        "{eager_out:?}"
+    );
+
+    // 2. Two-phase lazy streaming (both same-wave and cross-wave budgets).
+    for budget in [64 * 1024 * 1024u64, 1u64] {
+        let opts = LazyLoadOptions {
+            base: LoadOptions::default(),
+            wave_budget_bytes: budget,
+            include_private: true,
+        };
+        let mut session = StreamingOleanSession::new(cfg);
+        let mut extras_seen = 0usize;
+        let (_arena, _sum) = load_closure_lazy_with_two_phase_hooks(
+            &search,
+            &["ModB"],
+            &opts,
+            2,
+            |a, stage| match stage {
+                LazyWaveStage::Durable(dctx) => {
+                    let out = session.verify_wave_durable(a, dctx.wave_decl_start);
+                    assert!(matches!(out, KernelOutcome::Accepted), "{out:?}");
+                    Ok(())
+                }
+                LazyWaveStage::Theorems(tctx) => {
+                    extras_seen += tctx.extra_theorems.len();
+                    let out = session.verify_wave_theorems_with_extras(
+                        a,
+                        tctx.wave_decl_start,
+                        tctx.materialized_theorem_slots,
+                        tctx.extra_theorems,
+                    );
+                    assert!(matches!(out, KernelOutcome::Accepted), "{out:?}");
+                    Ok(())
+                }
+            },
+        )
+        .expect("two-phase lazy verification");
+        assert_eq!(extras_seen, 1, "two-phase (budget={budget}) must see 1 extra_theorem");
+        assert_eq!(
+            session.stats().safe_checked,
+            eager_stats.safe_checked,
+            "safe_checked_lazy must equal safe_checked_eager (budget={budget})"
+        );
+    }
+
+    // 3. Single-phase streaming must also match `safe_checked_eager`.
+    {
+        let opts = LazyLoadOptions {
+            base: LoadOptions::default(),
+            wave_budget_bytes: 1,
+            include_private: true,
+        };
+        let mut session = StreamingOleanSession::new(cfg);
+        let mut extras_seen = 0usize;
+        load_closure_lazy_with_hook(&search, &["ModB"], &opts, 2, |a, ctx| {
+            extras_seen += ctx.extra_theorems.len();
+            let out = session.verify_wave_with_extras(
+                a,
+                ctx.wave_decl_start,
+                ctx.materialized_theorem_slots,
+                ctx.extra_theorems,
+            );
+            assert!(matches!(out, KernelOutcome::Accepted), "{out:?}");
+            Ok(())
+        })
+        .expect("single-phase lazy verification");
+        assert_eq!(extras_seen, 1);
+        assert_eq!(session.stats().safe_checked, eager_stats.safe_checked);
+    }
+}
+
+#[test]
+fn issue267_verify_wave_with_extras_upgrade_evicts_stale_session_cache() {
+    let mut arena = GlobalArena::new();
+    let prop = arena.intern_sort(LevelId::ZERO);
+    let b0 = arena.intern_bvar(0);
+    let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+    let n_p = arena.intern_name_str(NameId::ANONYMOUS, "P");
+    let n_hp = arena.intern_name_str(NameId::ANONYMOUS, "hP");
+    let n_base_ax = arena.intern_name_str(NameId::ANONYMOUS, "BaseAx");
+    let n_q = arena.intern_name_str(NameId::ANONYMOUS, "Q");
+    let n_idq = arena.intern_name_str(NameId::ANONYMOUS, "idQ");
+    let n_d_above = arena.intern_name_str(NameId::ANONYMOUS, "d_above");
+    let n_d_w1 = arena.intern_name_str(NameId::ANONYMOUS, "d_w1");
+    let n_d_w2 = arena.intern_name_str(NameId::ANONYMOUS, "d_w2");
+
+    let e_p = arena.intern_const(n_p, &[]);
+    let e_hp = arena.intern_const(n_hp, &[]);
+    let e_q = arena.intern_const(n_q, &[]);
+    let e_idq = arena.intern_const(n_idq, &[]);
+    let e_prop_to_prop = arena.intern_forall(n_x, prop, prop, BinderInfo::Default);
+    let e_id_prop = arena.intern_lam(n_x, prop, b0, BinderInfo::Default);
+    let e_idq_q = arena.intern_app(e_idq, e_q);
+    let e_idq_q_to_q = arena.intern_forall(n_x, e_idq_q, e_q, BinderInfo::Default);
+    let e_idq_q_fn = arena.intern_lam(n_x, e_idq_q, b0, BinderInfo::Default);
+    let e_p_to_p = arena.intern_forall(n_x, e_p, e_p, BinderInfo::Default);
+    let e_p_fn = arena.intern_lam(n_x, e_p, b0, BinderInfo::Default);
+
+    // Wave 0 durable decls:
+    //   0: P : Prop
+    //   1: hP : P
+    //   2: BaseAx : P   <-- will be upgraded to Theorem in Wave 1 (`min_upgraded = 2`)
+    //   3: Q : Prop
+    //   4: idQ : Prop -> Prop := fun x => x
+    //   5: d_above : idQ Q -> Q := fun x => x  (populates session_cache at `valid_from = 5 >= 2`)
+    arena.push_decl(Decl::Axiom {
+        name: n_p,
+        level_params: Box::new([]),
+        ty: prop,
+        is_unsafe: false,
+    });
+    arena.push_decl(Decl::Axiom {
+        name: n_hp,
+        level_params: Box::new([]),
+        ty: e_p,
+        is_unsafe: false,
+    });
+    let base_ax_slot = arena
+        .push_decl(Decl::Axiom {
+            name: n_base_ax,
+            level_params: Box::new([]),
+            ty: e_p,
+            is_unsafe: false,
+        })
+        .0 as usize;
+    arena.push_decl(Decl::Axiom {
+        name: n_q,
+        level_params: Box::new([]),
+        ty: prop,
+        is_unsafe: false,
+    });
+    arena.push_decl(Decl::Definition {
+        name: n_idq,
+        level_params: Box::new([]),
+        ty: e_prop_to_prop,
+        val: e_id_prop,
+        hints: ReducibilityHints::Abbrev,
+        safety: DefinitionSafety::Safe,
+        all: Box::new([n_idq]),
+    });
+    arena.push_decl(Decl::Definition {
+        name: n_d_above,
+        level_params: Box::new([]),
+        ty: e_idq_q_to_q,
+        val: e_idq_q_fn,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([n_d_above]),
+    });
+
+    let mut session = StreamingOleanSession::new(CheckConfig {
+        num_threads: 2,
+        policy: CheckPolicy::OleanLibrary,
+        cache_shard_limit: 4096,
+    });
+    assert!(matches!(
+        session.verify_wave_durable(&arena, 0),
+        KernelOutcome::Accepted
+    ));
+    assert!(matches!(
+        session.verify_wave_theorems(&arena, 0, &[]),
+        KernelOutcome::Accepted
+    ));
+    let stats_w0 = session.stats().cache_stats;
+    assert!(
+        stats_w0.inserts > 0,
+        "Wave 0 must populate MonotonicSessionCache, got {stats_w0:?}"
+    );
+    assert_eq!(stats_w0.evictions, 0);
+
+    // Wave 1: upgrade `BaseAx` (slot 2) to `Theorem` via `verify_wave_with_extras_and_policy`.
+    // Must evict stale entries with `valid_from >= 2` from `self.session_cache`!
+    let wave1_start = arena.num_decls();
+    arena.decls[base_ax_slot] = Decl::Theorem {
+        name: n_base_ax,
+        level_params: Box::new([]),
+        ty: e_p,
+        val: e_hp,
+        all: Box::new([n_base_ax]),
+    };
+    arena.push_decl(Decl::Definition {
+        name: n_d_w1,
+        level_params: Box::new([]),
+        ty: e_p_to_p,
+        val: e_p_fn,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([n_d_w1]),
+    });
+    let w1_out = session.verify_wave_with_extras_and_policy(
+        &arena,
+        wave1_start,
+        &[base_ax_slot],
+        &[],
+        CheckPolicy::StrictArena,
+    );
+    assert!(matches!(w1_out, KernelOutcome::Accepted), "{w1_out:?}");
+    let stats_w1 = session.stats().cache_stats;
+    assert!(
+        stats_w1.evictions > stats_w0.evictions,
+        "base axiom upgrade in verify_wave_with_extras_and_policy MUST evict stale session_cache entries >= min_upgraded (before={stats_w0:?}, after={stats_w1:?})"
+    );
+
+    // Wave 2: reuse `idQ Q` (which had been cached at `valid_from = 5 >= 2` in Wave 0) under the
+    // session's own policy (`OleanLibrary`). Because Wave 1 evicted `valid_from >= 2`, Wave 2
+    // MUST NOT hit those stale pre-upgrade cache entries!
+    let wave2_start = arena.num_decls();
+    arena.push_decl(Decl::Definition {
+        name: n_d_w2,
+        level_params: Box::new([]),
+        ty: e_idq_q_to_q,
+        val: e_idq_q_fn,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([n_d_w2]),
+    });
+    let w2_out = session.verify_wave_with_extras_and_policy(
+        &arena,
+        wave2_start,
+        &[],
+        &[],
+        CheckPolicy::OleanLibrary,
+    );
+    assert!(matches!(w2_out, KernelOutcome::Accepted), "{w2_out:?}");
+    let stats_w2 = session.stats().cache_stats;
+    assert_eq!(
+        stats_w2.hits, stats_w1.hits,
+        "Wave 2 must NOT hit stale pre-upgrade cache entries >= min_upgraded (w1={stats_w1:?}, w2={stats_w2:?})"
+    );
 }
