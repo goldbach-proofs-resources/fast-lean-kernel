@@ -43,6 +43,7 @@ pub enum CheckPolicy {
     ///   are counted in `CheckStats::trust_axioms`.
     /// - `Partial` definitions have their types and bodies verified and remain opaque.
     ///   Lean's compiler-only recursive implementations are invisible to logical declarations.
+    ///   Their signatures and bodies are checked in a temporary implementation-only environment.
     /// - `Unsafe` declarations (`is_unsafe` / `DefinitionSafety::Unsafe`) are skipped during
     ///   body verification (counted in `CheckStats::unsafe_skipped`) and remain invisible to
     ///   safe declarations.

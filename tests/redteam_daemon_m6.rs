@@ -4820,3 +4820,74 @@ fn redteam_issue235_delta_internal_duplicate_theorem_cannot_drop_bad_or_sorry_pr
         );
     }
 }
+
+#[test]
+fn redteam_issue241_global_arena_rollback_shrinks_peak_capacity() {
+    use fast_lean_kernel::arena::intern::GlobalArena;
+    use fast_lean_kernel::types::{Decl, LevelId, NameId};
+
+    let mut arena = GlobalArena::new();
+    let base_mod = arena.intern_name_str(NameId::ANONYMOUS, "Base");
+    let prop = arena.intern_sort(LevelId::ZERO);
+    let base_ax = arena.intern_name_str(base_mod, "P");
+    arena.push_decl(Decl::Axiom {
+        name: base_ax,
+        level_params: Box::new([]),
+        ty: prop,
+        is_unsafe: false,
+    });
+    let ckpt = arena.checkpoint();
+
+    // Simulate a large single-request spike in daemon mode: 150k exprs, 40k names, 12k decls.
+    let spike_mod = arena.intern_name_str(NameId::ANONYMOUS, "Spike");
+    let mut cur = prop;
+    for i in 0..150_000u32 {
+        let bv = arena.intern_bvar(i);
+        cur = arena.intern_app(cur, bv);
+    }
+    for i in 0..40_000u64 {
+        let nm = arena.intern_name_num(spike_mod, i);
+        if i < 12_000 {
+            arena.push_decl(Decl::Axiom {
+                name: nm,
+                level_params: Box::new([]),
+                ty: prop,
+                is_unsafe: false,
+            });
+        }
+    }
+
+    let peak_expr_cap = arena.expr_hot.capacity();
+    let peak_name_cap = arena.names.capacity();
+    let peak_decl_cap = arena.decls.capacity();
+    let peak_map_cap = arena.decl_by_name.capacity();
+    assert!(peak_expr_cap >= 150_000);
+    assert!(peak_name_cap >= 40_000);
+    assert!(peak_decl_cap >= 12_000);
+
+    arena.rollback(ckpt);
+
+    assert_eq!(arena.num_decls(), ckpt.decls_len);
+    assert_eq!(arena.num_exprs(), ckpt.exprs_len);
+    assert_eq!(arena.num_names(), ckpt.names_len);
+    assert!(
+        arena.expr_hot.capacity() < peak_expr_cap,
+        "GlobalArena::rollback leaked expr_hot capacity: {} (peak {peak_expr_cap})",
+        arena.expr_hot.capacity()
+    );
+    assert!(
+        arena.names.capacity() < peak_name_cap,
+        "GlobalArena::rollback leaked names capacity: {} (peak {peak_name_cap})",
+        arena.names.capacity()
+    );
+    assert!(
+        arena.decls.capacity() < peak_decl_cap,
+        "GlobalArena::rollback leaked decls capacity: {} (peak {peak_decl_cap})",
+        arena.decls.capacity()
+    );
+    assert!(
+        arena.decl_by_name.capacity() < peak_map_cap,
+        "GlobalArena::rollback leaked decl_by_name capacity: {} (peak {peak_map_cap})",
+        arena.decl_by_name.capacity()
+    );
+}

@@ -3379,100 +3379,154 @@ fn collect_delta_deps_through_base(
     base_decl_len: usize,
     min_upgraded_unit: usize,
     unit_of_name: &FxHashMap<NameId, usize>,
-    base_unit: usize,
+    root_base_unit: usize,
     memo: &mut FxHashMap<usize, Vec<usize>>,
     visiting: &mut FxHashSet<usize>,
 ) -> Vec<usize> {
-    if let Some(cached) = memo.get(&base_unit) {
+    if let Some(cached) = memo.get(&root_base_unit) {
         return cached.clone();
     }
-    if base_unit < min_upgraded_unit || !visiting.insert(base_unit) {
+    if root_base_unit < min_upgraded_unit || !visiting.insert(root_base_unit) {
         return Vec::new();
     }
-    let mut acc: FxHashSet<usize> = FxHashSet::default();
-    for dep_unit in collect_unit_direct_deps(arena, base_unit, min_upgraded_unit) {
-        if dep_unit >= base_decl_len {
-            let name = arena.decls[dep_unit].name();
-            if let Some(&delta_u) = unit_of_name.get(&name) {
-                acc.insert(delta_u);
+
+    struct Frame {
+        unit: usize,
+        deps: Vec<usize>,
+        next_idx: usize,
+        acc: FxHashSet<usize>,
+    }
+
+    let mut stack: Vec<Frame> = vec![Frame {
+        unit: root_base_unit,
+        deps: collect_unit_direct_deps(arena, root_base_unit, min_upgraded_unit),
+        next_idx: 0,
+        acc: FxHashSet::default(),
+    }];
+
+    while let Some(frame) = stack.last_mut() {
+        if frame.next_idx < frame.deps.len() {
+            let dep_unit = frame.deps[frame.next_idx];
+            frame.next_idx += 1;
+            if dep_unit >= base_decl_len {
+                let name = arena.decls[dep_unit].name();
+                if let Some(&delta_u) = unit_of_name.get(&name) {
+                    frame.acc.insert(delta_u);
+                }
+            } else if dep_unit >= min_upgraded_unit {
+                if let Some(cached) = memo.get(&dep_unit) {
+                    frame.acc.extend(cached.iter().copied());
+                } else if visiting.insert(dep_unit) {
+                    let child_deps = collect_unit_direct_deps(arena, dep_unit, min_upgraded_unit);
+                    stack.push(Frame {
+                        unit: dep_unit,
+                        deps: child_deps,
+                        next_idx: 0,
+                        acc: FxHashSet::default(),
+                    });
+                }
             }
-        } else if dep_unit >= min_upgraded_unit {
-            for req in collect_delta_deps_through_base(
-                arena,
-                base_decl_len,
-                min_upgraded_unit,
-                unit_of_name,
-                dep_unit,
-                memo,
-                visiting,
-            ) {
-                acc.insert(req);
+        } else {
+            let finished = stack.pop().expect("non-empty frame stack");
+            visiting.remove(&finished.unit);
+            let mut out: Vec<usize> = finished.acc.into_iter().collect();
+            out.sort_unstable();
+            memo.insert(finished.unit, out.clone());
+            if let Some(parent) = stack.last_mut() {
+                parent.acc.extend(out);
+            } else {
+                return out;
             }
         }
     }
-    visiting.remove(&base_unit);
-    let mut out: Vec<usize> = acc.into_iter().collect();
-    out.sort_unstable();
-    memo.insert(base_unit, out.clone());
-    out
+
+    Vec::new()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_schedule_targets_from_base(
     arena: &GlobalArena,
     dag: &DeclDag,
     base_decl_len: usize,
     min_upgraded_unit: usize,
     upgrade_node_of_unit: &FxHashMap<usize, usize>,
-    base_unit: usize,
+    root_base_unit: usize,
     expand_self_if_upgrade: bool,
     memo: &mut FxHashMap<usize, Vec<usize>>,
     visiting: &mut FxHashSet<usize>,
 ) -> Vec<usize> {
     if !expand_self_if_upgrade {
-        if let Some(&up_node) = upgrade_node_of_unit.get(&base_unit) {
+        if let Some(&up_node) = upgrade_node_of_unit.get(&root_base_unit) {
             return vec![up_node];
         }
-        if let Some(cached) = memo.get(&base_unit) {
+        if let Some(cached) = memo.get(&root_base_unit) {
             return cached.clone();
         }
     }
-    if base_unit < min_upgraded_unit || !visiting.insert(base_unit) {
+    if root_base_unit < min_upgraded_unit || !visiting.insert(root_base_unit) {
         return Vec::new();
     }
-    let mut acc: FxHashSet<usize> = FxHashSet::default();
-    for dep_unit in collect_unit_direct_deps(arena, base_unit, min_upgraded_unit) {
-        if dep_unit >= base_decl_len {
-            if let Ok(delta_node) = dag
-                .nodes()
-                .binary_search_by_key(&(dep_unit as u32), |n| n.declarations.start)
-            {
-                acc.insert(delta_node);
+
+    struct Frame {
+        unit: usize,
+        cache_result: bool,
+        deps: Vec<usize>,
+        next_idx: usize,
+        acc: FxHashSet<usize>,
+    }
+
+    let mut stack: Vec<Frame> = vec![Frame {
+        unit: root_base_unit,
+        cache_result: !expand_self_if_upgrade,
+        deps: collect_unit_direct_deps(arena, root_base_unit, min_upgraded_unit),
+        next_idx: 0,
+        acc: FxHashSet::default(),
+    }];
+
+    while let Some(frame) = stack.last_mut() {
+        if frame.next_idx < frame.deps.len() {
+            let dep_unit = frame.deps[frame.next_idx];
+            frame.next_idx += 1;
+            if dep_unit >= base_decl_len {
+                if let Ok(delta_node) = dag
+                    .nodes()
+                    .binary_search_by_key(&(dep_unit as u32), |n| n.declarations.start)
+                {
+                    frame.acc.insert(delta_node);
+                }
+            } else if let Some(&up_node) = upgrade_node_of_unit.get(&dep_unit) {
+                frame.acc.insert(up_node);
+            } else if dep_unit >= min_upgraded_unit {
+                if let Some(cached) = memo.get(&dep_unit) {
+                    frame.acc.extend(cached.iter().copied());
+                } else if visiting.insert(dep_unit) {
+                    let child_deps = collect_unit_direct_deps(arena, dep_unit, min_upgraded_unit);
+                    stack.push(Frame {
+                        unit: dep_unit,
+                        cache_result: true,
+                        deps: child_deps,
+                        next_idx: 0,
+                        acc: FxHashSet::default(),
+                    });
+                }
             }
-        } else if let Some(&up_node) = upgrade_node_of_unit.get(&dep_unit) {
-            acc.insert(up_node);
-        } else if dep_unit >= min_upgraded_unit {
-            for target in collect_schedule_targets_from_base(
-                arena,
-                dag,
-                base_decl_len,
-                min_upgraded_unit,
-                upgrade_node_of_unit,
-                dep_unit,
-                false,
-                memo,
-                visiting,
-            ) {
-                acc.insert(target);
+        } else {
+            let finished = stack.pop().expect("non-empty frame stack");
+            visiting.remove(&finished.unit);
+            let mut out: Vec<usize> = finished.acc.into_iter().collect();
+            out.sort_unstable();
+            if finished.cache_result {
+                memo.insert(finished.unit, out.clone());
+            }
+            if let Some(parent) = stack.last_mut() {
+                parent.acc.extend(out);
+            } else {
+                return out;
             }
         }
     }
-    visiting.remove(&base_unit);
-    let mut out: Vec<usize> = acc.into_iter().collect();
-    out.sort_unstable();
-    if !expand_self_if_upgrade {
-        memo.insert(base_unit, out.clone());
-    }
-    out
+
+    Vec::new()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3904,25 +3958,22 @@ fn check_compiler_partials_from(
         prefix_decl_name(&mut err, &quot::name_to_string(arena, name));
         KernelOutcome::Rejected(err)
     };
-    let mut tc = TcState::new(arena);
-    let env = KernelEnv::new_parallel(arena, parallel_env, None, CheckPolicy::OleanLibrary);
-    for &(_, decl) in &partials {
-        let Decl::Definition {
-            name, level_params, ty, val, ..
-        } = decl else {
-            unreachable!();
-        };
-        check_common_header(arena, &env, u32::MAX, *name, level_params, &[*ty, *val])
-            .map_err(|err| map_error(*name, err))?;
-        tc.reset_for_decl(&env, level_params);
-        infer_and_ensure_sort(&env, &mut tc, *ty).map_err(|err| map_error(*name, err))?;
+    // Duplicate-name and structural header checks must precede temporary insertion.
+    {
+        let env = KernelEnv::new_parallel(arena, parallel_env, None, CheckPolicy::OleanLibrary);
+        for &(_, decl) in &partials {
+            let Decl::Definition { name, level_params, ty, val, .. } = decl else {
+                unreachable!();
+            };
+            check_common_header(arena, &env, u32::MAX, *name, level_params, &[*ty, *val])
+                .map_err(|err| map_error(*name, err))?;
+        }
     }
-
     // Recursive implementation signatures are available only after logical checking is complete.
     // Expose both verified base compiler partials and current delta compiler partials during
-    // body verification, then restore `first_decl_by_name` afterwards so logical declarations
-    // never observe `_unsafe_rec` implementations.
-    drop(tc);
+    // signature AND body verification: compiler-generated csimp equality signatures can
+    // mention other recursive implementations (Mathlib.Util.CompileInductive).
+    // Restore visibility on every Result exit so logical declarations never observe them.
     let mut saved_prev = Vec::with_capacity(base_compiler_partials.len() + partials.len());
     for &(name, did) in base_compiler_partials {
         let prev = parallel_env.insert_compiler_partial(name, did);
@@ -3932,10 +3983,18 @@ fn check_compiler_partials_from(
         let prev = parallel_env.insert_compiler_partial(decl.name(), DeclId(idx as u32));
         saved_prev.push((decl.name(), prev));
     }
-    let check_res = {
+    let check_res: Result<(), KernelOutcome> = (|| {
         let env = KernelEnv::new_parallel(arena, parallel_env, None, CheckPolicy::OleanLibrary);
         let mut tc = TcState::new(arena);
-        let mut res = Ok(());
+        for &(_, decl) in &partials {
+            let Decl::Definition {
+                name, level_params, ty, ..
+            } = decl else {
+                unreachable!();
+            };
+            tc.reset_for_decl(&env, level_params);
+            infer_and_ensure_sort(&env, &mut tc, *ty).map_err(|err| map_error(*name, err))?;
+        }
         for &(_, decl) in &partials {
             let Decl::Definition {
                 name, level_params, ty, val, ..
@@ -3943,13 +4002,11 @@ fn check_compiler_partials_from(
                 unreachable!();
             };
             tc.reset_for_decl(&env, level_params);
-            if let Err(err) = check_typed_value(&env, &mut tc, *name, *ty, *val, false) {
-                res = Err(map_error(*name, err));
-                break;
-            }
+            check_typed_value(&env, &mut tc, *name, *ty, *val, false)
+                .map_err(|err| map_error(*name, err))?;
         }
-        res
-    };
+        Ok(())
+    })();
     for (name, prev) in saved_prev.into_iter().rev() {
         parallel_env.restore_compiler_partial(name, prev);
     }
@@ -4595,6 +4652,53 @@ mod tests {
             matches!(outcome, KernelOutcome::Rejected(ref err) if err.code == "TYPE_MISMATCH"),
             "{outcome:?}"
         );
+    }
+
+    #[test]
+    fn compiler_partial_signatures_can_reference_other_implementations_without_leaking() {
+        let mut arena = GlobalArena::new();
+        let one = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = arena.intern_sort(one);
+        let a = arena.intern_name_str(NameId::ANONYMOUS, "compilerType");
+        let b_parent = arena.intern_name_str(NameId::ANONYMOUS, "compilerValue");
+        let b = arena.intern_name_str(b_parent, "_unsafe_rec");
+        let a_ref = arena.intern_const(a, &[]);
+        let b_ref = arena.intern_const(b, &[]);
+        for (name, ty, val) in [(a, type0, a_ref), (b, a_ref, b_ref)] {
+            arena.push_decl(Decl::Definition {
+                name, level_params: Box::new([]), ty, val,
+                hints: ReducibilityHints::Opaque, safety: DefinitionSafety::Partial,
+                all: Box::new([name]),
+            });
+        }
+        let mut parallel = ParallelEnv::new(&arena);
+        // Both same-wave and verified-base references need temporary visibility.
+        assert_eq!(check_compiler_partials_from(&arena, &mut parallel, 0, &[]).unwrap(), 2);
+        assert_eq!(check_compiler_partials_from(&arena, &mut parallel, 1, &[(a, DeclId(0))]).unwrap(), 1);
+        for name in [a, b] { assert!(parallel.get_first_decl(u32::MAX, name).is_none()); }
+        let config = CheckConfig { policy: CheckPolicy::OleanLibrary, num_threads: 2, ..CheckConfig::default() };
+        assert!(matches!(check_arena_with_config(&arena, config).0, KernelOutcome::Accepted));
+
+        // A malformed compiler signature must still reject and restore visibility.
+        if let Decl::Definition { ty, .. } = &mut arena.decls[1] { *ty = b_ref; }
+        let mut parallel = ParallelEnv::new(&arena);
+        assert!(check_compiler_partials_from(&arena, &mut parallel, 0, &[]).is_err());
+        for name in [a, b] { assert!(parallel.get_first_decl(u32::MAX, name).is_none()); }
+        if let Decl::Definition { ty, val, .. } = &mut arena.decls[1] { *ty = a_ref; *val = type0; }
+        let mut parallel = ParallelEnv::new(&arena);
+        assert!(check_compiler_partials_from(&arena, &mut parallel, 0, &[]).is_err());
+        for name in [a, b] { assert!(parallel.get_first_decl(u32::MAX, name).is_none()); }
+
+        // Logical declarations cannot use a compiler-only type or proof term.
+        if let Decl::Definition { val, .. } = &mut arena.decls[1] { *val = b_ref; }
+        let use_name = arena.intern_name_str(NameId::ANONYMOUS, "useCompilerType");
+        arena.push_decl(Decl::Definition {
+            name: use_name, level_params: Box::new([]), ty: type0, val: a_ref,
+            hints: ReducibilityHints::Opaque, safety: DefinitionSafety::Safe,
+            all: Box::new([use_name]),
+        });
+        assert!(matches!(check_arena_with_config(&arena, config).0,
+            KernelOutcome::Rejected(err) if err.code == "UNKNOWN_CONST"));
     }
 
     #[test]
@@ -5965,5 +6069,83 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn issue241_deep_base_dep_chains_use_heap_stack_not_os_stack() {
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = arena.intern_sort(l1);
+        let n_mod = arena.intern_name_str(NameId::ANONYMOUS, "DeepBase");
+        let n_delta = arena.intern_name_str(n_mod, "DeltaLeaf");
+
+        // Build a 1500-deep base definition chain: d_0 -> DeltaLeaf, d_k -> d_{k-1}.
+        let depth = 1500usize;
+        let mut prev_expr = arena.intern_const(n_delta, &[]);
+        for i in 0..depth {
+            let nm = arena.intern_name_num(n_mod, i as u64);
+            arena.push_decl(Decl::Definition {
+                name: nm,
+                level_params: Box::new([]),
+                ty: type0,
+                val: prev_expr,
+                hints: ReducibilityHints::Regular(0),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([nm]),
+            });
+            prev_expr = arena.intern_const(nm, &[]);
+        }
+        let base_decl_len = arena.num_decls();
+        // Append delta decl at `base_decl_len` (index = depth).
+        arena.push_decl(Decl::Axiom {
+            name: n_delta,
+            level_params: Box::new([]),
+            ty: type0,
+            is_unsafe: false,
+        });
+        let _ = prop;
+
+        let handle = std::thread::Builder::new()
+            .name("issue241-deep-base-deps".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let mut unit_of_name = FxHashMap::default();
+                unit_of_name.insert(n_delta, base_decl_len);
+                let mut memo = FxHashMap::default();
+                let mut visiting = FxHashSet::default();
+                let deps = collect_delta_deps_through_base(
+                    &arena,
+                    base_decl_len,
+                    0,
+                    &unit_of_name,
+                    depth - 1,
+                    &mut memo,
+                    &mut visiting,
+                );
+                assert_eq!(deps, vec![base_decl_len]);
+
+                let dag = DeclDag::from_arena_range(&arena, base_decl_len).expect("delta dag");
+                let upgrade_node_of_unit = FxHashMap::default();
+                let mut memo2 = FxHashMap::default();
+                let mut visiting2 = FxHashSet::default();
+                let targets = collect_schedule_targets_from_base(
+                    &arena,
+                    &dag,
+                    base_decl_len,
+                    0,
+                    &upgrade_node_of_unit,
+                    depth - 1,
+                    false,
+                    &mut memo2,
+                    &mut visiting2,
+                );
+                assert_eq!(targets, vec![0]);
+            })
+            .expect("spawn constrained-stack thread");
+
+        handle
+            .join()
+            .expect("1500-deep base dep traversal must not overflow 256 KiB OS stack");
     }
 }

@@ -1,0 +1,155 @@
+{
+  "kind": "single-host candidate pilot on official positive inputs",
+  "checker_commit": "76c9c486fb464c15e6b702262d4d0aeed38c7360",
+  "checker_binary_sha256": "7bc18ebbf6fb4e9781848236a3f78e13c653c705385310f5edd40df14305c2f2",
+  "checker_args": [
+    "--strict-arena",
+    "-j",
+    "4",
+    "INPUT.ndjson"
+  ],
+  "build": {
+    "profile": "cargo release",
+    "target": "x86_64-pc-windows-gnullvm",
+    "rustflags": [],
+    "rustc": "1.99.1 (58cf8f9c3 2026-10-13)",
+    "llvm": "23.1.1"
+  },
+  "host": {
+    "os": "Windows 11 build 26300",
+    "cpu": "Intel Core i5-12400",
+    "physical_memory_bytes": 34088599552
+  },
+  "method": {
+    "repetitions_per_case": 1,
+    "checker_concurrency": 1,
+    "input_check": "SHA-256 and size verified before timing; warm filesystem cache possible",
+    "wall_s": "perf_counter from before process launch through wait including forced termination on timeout",
+    "peak_working_set_mib": "GetProcessMemoryInfo.PeakWorkingSetSize on retained process handle after exit / 2^20",
+    "timeout_s": "upstream per-case limit monitored at approximately 100 ms intervals",
+    "local_memory_guard": "terminate checker if its RSS exceeds 6500 MiB or available host memory falls below 2048 MiB",
+    "host_load": "Other processes were allowed, including concurrent preparation of Lean inputs during early rows. Durations are observations on a shared desktop."
+  },
+  "cases": [
+    {
+      "case": "init",
+      "sha256": "93b61a432ed4241b1d2184de65354e0b98333bf4403a8d63922da18e10b430ba",
+      "bytes": 347772063,
+      "timeout_s": 370,
+      "status": "accept",
+      "exit_code": 0,
+      "wall_s": 14.6216,
+      "peak_working_set_mib": 614.27,
+      "stderr_tail": [],
+      "recorded_utc": "2026-12-08T21:23:08+00:00"
+    },
+    {
+      "case": "std",
+      "sha256": "15b659c12c14eb5c104b169ff288dcbd35baaff51412f43c9a078f79e9cf2f7d",
+      "bytes": 584315500,
+      "timeout_s": 600,
+      "status": "accept",
+      "exit_code": 0,
+      "wall_s": 21.8477,
+      "peak_working_set_mib": 962.652,
+      "stderr_tail": [],
+      "recorded_utc": "2026-12-08T21:23:31+00:00"
+    },
+    {
+      "case": "perf/magma-string-n4",
+      "sha256": "b63ebfd31193fbbfc7d8aa4314971d4231c86fb2c261c31e1aea8e4feeb3d612",
+      "bytes": 17461675,
+      "timeout_s": 70,
+      "status": "accept",
+      "exit_code": 0,
+      "wall_s": 14.8399,
+      "peak_working_set_mib": 388.348,
+      "stderr_tail": [],
+      "recorded_utc": "2026-12-08T21:20:53+00:00"
+    },
+    {
+      "case": "perf/magma-string-pair-n9",
+      "sha256": "ed9a15a45140b12a52c196cc97e8bca39d0fa98896859f564d98348e0af6b350",
+      "bytes": 17463066,
+      "timeout_s": 120,
+      "status": "timeout",
+      "wall_s": 120.2109,
+      "peak_working_set_mib": 2269.5,
+      "stderr_tail": [],
+      "exit_code_after_termination": 1,
+      "exit_code": null,
+      "recorded_utc": "2026-12-08T21:22:53+00:00"
+    },
+    {
+      "case": "con-leche",
+      "sha256": "799c9744ccb5d10bf5ffb0ea63bc11532aaaf95d7eecc678ec43175f18f66f1c",
+      "bytes": 701947717,
+      "timeout_s": 920,
+      "status": "working_set_guard",
+      "wall_s": 194.191,
+      "peak_working_set_mib": 6857.43,
+      "stderr_tail": [],
+      "exit_code_after_termination": 1,
+      "exit_code": null,
+      "recorded_utc": "2026-12-08T21:34:31+00:00"
+    },
+    {
+      "case": "cedar",
+      "sha256": "787b0e0790186f14f79f450896650fe120cd64efcdb4ca9220667612519f0a79",
+      "bytes": 904722064,
+      "timeout_s": 640,
+      "status": "working_set_guard",
+      "wall_s": 35.1666,
+      "peak_working_set_mib": 6525.938,
+      "stderr_tail": [],
+      "exit_code_after_termination": 1,
+      "exit_code": null,
+      "recorded_utc": "2026-12-08T21:35:43+00:00"
+    }
+  ],
+  "followup": {
+    "reason": "repeat all inconclusive cases after the source builds and exports had finished",
+    "method": "same binary, inputs, arguments, timeout and measurement method as the first run; one checker at a time, same shared Windows host",
+    "local_memory_guard": "terminate checker if RSS exceeds 9216 MiB or available host memory falls below 3072 MiB",
+    "cases": [
+      {
+        "case": "perf/magma-string-pair-n9",
+        "sha256": "ed9a15a45140b12a52c196cc97e8bca39d0fa98896859f564d98348e0af6b350",
+        "bytes": 17463066,
+        "timeout_s": 120,
+        "status": "timeout",
+        "wall_s": 120.1693,
+        "peak_working_set_mib": 4503.469,
+        "stderr_tail": [],
+        "recorded_utc": "2026-12-08T21:37:45+00:00",
+        "exit_code_after_termination": 1,
+        "exit_code": null
+      },
+      {
+        "case": "con-leche",
+        "sha256": "799c9744ccb5d10bf5ffb0ea63bc11532aaaf95d7eecc678ec43175f18f66f1c",
+        "bytes": 701947717,
+        "timeout_s": 920,
+        "status": "accept",
+        "exit_code": 0,
+        "wall_s": 238.6101,
+        "peak_working_set_mib": 7588.102,
+        "stderr_tail": [],
+        "recorded_utc": "2026-12-08T21:41:44+00:00"
+      },
+      {
+        "case": "cedar",
+        "sha256": "787b0e0790186f14f79f450896650fe120cd64efcdb4ca9220667612519f0a79",
+        "bytes": 904722064,
+        "timeout_s": 640,
+        "status": "working_set_guard",
+        "wall_s": 42.8431,
+        "peak_working_set_mib": 9239.977,
+        "stderr_tail": [],
+        "recorded_utc": "2026-12-08T21:42:29+00:00",
+        "exit_code_after_termination": 1,
+        "exit_code": null
+      }
+    ]
+  }
+}

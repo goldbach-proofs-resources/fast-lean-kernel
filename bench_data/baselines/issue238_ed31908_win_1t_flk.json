@@ -1,0 +1,309 @@
+{
+  "kernel": "fast-lean-kernel",
+  "wall_source": "external process wall",
+  "started_utc": "2026-12-08T19:38:20+00:00",
+  "cpu_model": "12th Gen Intel(R) Core(TM) i5-12400",
+  "platform": "Windows-11-10.0.26300-SP0",
+  "binary_sha256": "4dfe192367c395d3b4abe965e90e58b2527e928280ec0d2269873f1edf9144b9",
+  "binary_version": "bcea35e27c195d33d83bd2619299b35920e9053f (kernel tree ed31908); cargo build --release --offline --locked; rustc 1.99.1 x86_64-pc-windows-gnullvm",
+  "arguments": "--olean MODULE --lean-path LIB --threads 1 --json",
+  "constants_source": "checker JSON runs[0].constants",
+  "library": "Lean 4.36.0 Windows x86-64; LEAN_PATH unset; LEAN_SYSROOT selects the toolchain; FLK --lean-path points to its lib/lean",
+  "target_module_file_sha256": {
+    "Init/Core.olean": "3443384b9163d62486aebc4933c07926b951a8f428fc4a9ce925945b0d5eb113",
+    "Init/Core.olean.private": "2475af966d50087a245904b513d81d89120293a64d1991523c87086b20966f24",
+    "Init/Core.olean.server": "829e72c17e2b8fd4a57eeb72b384b4f8ea6d03d6b0dcea1e2f127b997f99904d",
+    "Init/Data/List/Basic.olean": "942c5eaa5e59fe326dc3d6530f49dc7c6780f3e4a9e7c6b96d567b07a2641608",
+    "Init/Data/List/Basic.olean.private": "51cf9d56f6691fef69e29862788613fd130c172c53d35f0113c9341ebcf8c74a",
+    "Init/Data/List/Basic.olean.server": "1029d0e5b845ed3bcc4d96c8fae99799f6b085ccd0ccce76d6ae009972c8c88e",
+    "Init/Data/Nat/Basic.olean": "8232099aa5abe38414e5b78f757f79c42b9fde7534680c170ad337a0dbec1806",
+    "Init/Data/Nat/Basic.olean.private": "9ea5200d32382ae25b371c8607eaa52b757e65f1dfe9c7d4500aca6be981d8ca",
+    "Init/Data/Nat/Basic.olean.server": "3ac1ee88387d200b1f87247de88203fe08447ba1033f72c608b5c6bd367225d5",
+    "Init/Prelude.olean": "55b2c984cd2ec4e3b4a9f45afb0f05e110abc9c036444db4a780878d507f1ddf",
+    "Init/Prelude.olean.private": "d3ed78462585be34b995ee9442ca4a041c6330c08c9a5b92df9752542a2da4ee",
+    "Init/Prelude.olean.server": "ef109da310c5febfa2096317b7128982c047d463e686f7fa7cc25736ac7cdd65"
+  },
+  "method": "LEAN_NUM_THREADS=1 and inherited affinity to one logical CPU, queried on each child. Each invocation is a fresh process. Per module: round 0 warm-up excluded; rounds 1..4 alternate first checker, no OS cache flushing. wall_s = median external perf_counter_ns from before Popen to wait completion. peak_rss_mib = max Windows GetProcessMemoryInfo.PeakWorkingSetSize on retained process handle / 2^20.",
+  "runs": [
+    {
+      "module": "Init.Prelude",
+      "threads": 1,
+      "constants": 2352,
+      "ok": true,
+      "wall_s": 0.12084635,
+      "peak_rss_mib": 15.1328125,
+      "observations": [
+        {
+          "round": 0,
+          "position_in_pair": 1,
+          "exit_code": 0,
+          "wall_ns": 118259700,
+          "peak_working_set_bytes": 15880192,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 2352,
+          "checker_wall_s": 0.100251
+        },
+        {
+          "round": 1,
+          "position_in_pair": 2,
+          "exit_code": 0,
+          "wall_ns": 120506500,
+          "peak_working_set_bytes": 15867904,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 2352,
+          "checker_wall_s": 0.106779
+        },
+        {
+          "round": 2,
+          "position_in_pair": 1,
+          "exit_code": 0,
+          "wall_ns": 121186200,
+          "peak_working_set_bytes": 15806464,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 2352,
+          "checker_wall_s": 0.106135
+        },
+        {
+          "round": 3,
+          "position_in_pair": 2,
+          "exit_code": 0,
+          "wall_ns": 103735000,
+          "peak_working_set_bytes": 15855616,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 2352,
+          "checker_wall_s": 0.091464
+        },
+        {
+          "round": 4,
+          "position_in_pair": 1,
+          "exit_code": 0,
+          "wall_ns": 126603100,
+          "peak_working_set_bytes": 15851520,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 2352,
+          "checker_wall_s": 0.108257
+        }
+      ]
+    },
+    {
+      "module": "Init.Core",
+      "threads": 1,
+      "constants": 4487,
+      "ok": true,
+      "wall_s": 0.2489044,
+      "peak_rss_mib": 19.17578125,
+      "observations": [
+        {
+          "round": 0,
+          "position_in_pair": 2,
+          "exit_code": 0,
+          "wall_ns": 248209300,
+          "peak_working_set_bytes": 20074496,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 4487,
+          "checker_wall_s": 0.23325
+        },
+        {
+          "round": 1,
+          "position_in_pair": 1,
+          "exit_code": 0,
+          "wall_ns": 250267100,
+          "peak_working_set_bytes": 20062208,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 4487,
+          "checker_wall_s": 0.228227
+        },
+        {
+          "round": 2,
+          "position_in_pair": 2,
+          "exit_code": 0,
+          "wall_ns": 232852000,
+          "peak_working_set_bytes": 20107264,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 4487,
+          "checker_wall_s": 0.219979
+        },
+        {
+          "round": 3,
+          "position_in_pair": 1,
+          "exit_code": 0,
+          "wall_ns": 247541700,
+          "peak_working_set_bytes": 20070400,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 4487,
+          "checker_wall_s": 0.237105
+        },
+        {
+          "round": 4,
+          "position_in_pair": 2,
+          "exit_code": 0,
+          "wall_ns": 264610400,
+          "peak_working_set_bytes": 20058112,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 4487,
+          "checker_wall_s": 0.248416
+        }
+      ]
+    },
+    {
+      "module": "Init.Data.Nat.Basic",
+      "threads": 1,
+      "constants": 5349,
+      "ok": true,
+      "wall_s": 0.38965115,
+      "peak_rss_mib": 19.984375,
+      "observations": [
+        {
+          "round": 0,
+          "position_in_pair": 1,
+          "exit_code": 0,
+          "wall_ns": 400395500,
+          "peak_working_set_bytes": 20807680,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 5349,
+          "checker_wall_s": 0.387242
+        },
+        {
+          "round": 1,
+          "position_in_pair": 2,
+          "exit_code": 0,
+          "wall_ns": 304087100,
+          "peak_working_set_bytes": 20824064,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 5349,
+          "checker_wall_s": 0.291269
+        },
+        {
+          "round": 2,
+          "position_in_pair": 1,
+          "exit_code": 0,
+          "wall_ns": 329678800,
+          "peak_working_set_bytes": 20418560,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 5349,
+          "checker_wall_s": 0.317534
+        },
+        {
+          "round": 3,
+          "position_in_pair": 2,
+          "exit_code": 0,
+          "wall_ns": 489455300,
+          "peak_working_set_bytes": 20955136,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 5349,
+          "checker_wall_s": 0.463414
+        },
+        {
+          "round": 4,
+          "position_in_pair": 1,
+          "exit_code": 0,
+          "wall_ns": 449623500,
+          "peak_working_set_bytes": 20828160,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 5349,
+          "checker_wall_s": 0.436116
+        }
+      ]
+    },
+    {
+      "module": "Init.Data.List.Basic",
+      "threads": 1,
+      "constants": 6102,
+      "ok": true,
+      "wall_s": 0.53389395,
+      "peak_rss_mib": 21.671875,
+      "observations": [
+        {
+          "round": 0,
+          "position_in_pair": 2,
+          "exit_code": 0,
+          "wall_ns": 490420100,
+          "peak_working_set_bytes": 22450176,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 6102,
+          "checker_wall_s": 0.474764
+        },
+        {
+          "round": 1,
+          "position_in_pair": 1,
+          "exit_code": 0,
+          "wall_ns": 524863900,
+          "peak_working_set_bytes": 22495232,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 6102,
+          "checker_wall_s": 0.493067
+        },
+        {
+          "round": 2,
+          "position_in_pair": 2,
+          "exit_code": 0,
+          "wall_ns": 487677700,
+          "peak_working_set_bytes": 22724608,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 6102,
+          "checker_wall_s": 0.474874
+        },
+        {
+          "round": 3,
+          "position_in_pair": 1,
+          "exit_code": 0,
+          "wall_ns": 543413200,
+          "peak_working_set_bytes": 22454272,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 6102,
+          "checker_wall_s": 0.516126
+        },
+        {
+          "round": 4,
+          "position_in_pair": 2,
+          "exit_code": 0,
+          "wall_ns": 542924000,
+          "peak_working_set_bytes": 22466560,
+          "cpu_affinity": [
+            0
+          ],
+          "constants": 6102,
+          "checker_wall_s": 0.530575
+        }
+      ]
+    }
+  ]
+}

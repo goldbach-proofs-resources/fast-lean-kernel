@@ -7,6 +7,8 @@ Usage: python3 scripts/compare_arena_leaderboard.py --ours PROFILE.json --ref RE
 (ascending). A case we did not pass is shown as 🔴 <status> and never counts as a win. Per passed case: rank among
 the checkers with a reading (1 = fastest), speedup = ref_s / ours_s. Exit: 0 done, 1 --strict and a common case is
 not PASS, 2 invalid arguments / input or no common case.
+Reference timing_metric may be arena_virtual_seconds, wall_seconds or unknown (default).
+Heavy and Tiny use local per-case wall times, including exactly 50 ms in Heavy and excluding 10 ms from Tiny.
 """
 import argparse, contextlib, io, json, math, sys, tempfile
 from pathlib import Path
@@ -50,12 +52,29 @@ def load_ref(data, ours_name):
         cases[path] = {c: None if v is None else number(v, f"--ref: {path} / {c}", True) for c, v in readings.items()}
     return checkers, cases
 
-def compare(ours, ours_name, checkers, ref, title):
+def summarize(rows, checkers):
+    """Aggregate only passed rows with a reference reading for that checker."""
+    summary = []
+    for checker in checkers:
+        paired = [r for r in rows if r["passed"] and r["ref_s"][checker] is not None]
+        wins = sum(r["ours_s"] < r["ref_s"][checker] for r in paired)
+        logs = [math.log(r["speedup"][checker]) for r in paired if r["speedup"][checker]]
+        summary.append({
+            "checker": checker, "cases": len(paired), "wins": wins,
+            "win_rate": wins / len(paired) if paired else None,
+            "geomean_speedup": math.exp(sum(logs) / len(logs)) if logs else None,
+            "total_speedup": ratio(sum(r["ref_s"][checker] for r in paired), sum(r["ours_s"] for r in paired)),
+        })
+    return sorted(summary, key=lambda s: (s["geomean_speedup"] is None, -(s["geomean_speedup"] or 0.0), s["checker"]))
+
+
+def compare(ours, ours_name, checkers, ref, title, ref_metric="unknown"):
     """Align on the common paths; return the report (per-case rows, per-checker summary, pass/fail)."""
     paths = sorted(set(ours) & set(ref))
     if not paths:
         raise ValueError("no case in common between --ours and --ref")
-    stats = {c: {"checker": c, "cases": 0, "wins": 0, "logs": [], "ref_s": 0.0, "ours_s": 0.0} for c in checkers}
+    if ref_metric not in ("arena_virtual_seconds", "wall_seconds", "unknown"):
+        raise ValueError("--ref: timing_metric must be arena_virtual_seconds, wall_seconds or unknown")
 
     def analyse(path):
         ours_s, status = ours[path]
@@ -66,22 +85,20 @@ def compare(ours, ours_name, checkers, ref, title):
             for checker, ref_s in ref[path].items():
                 if ref_s is None:
                     continue
-                stat, speedup = stats[checker], ratio(ref_s, ours_s)
-                stat.update(cases=stat["cases"] + 1, wins=stat["wins"] + (ours_s < ref_s), ref_s=stat["ref_s"] + ref_s, ours_s=stat["ours_s"] + ours_s)
-                row["speedup"][checker] = speedup
-                if speedup:
-                    stat["logs"].append(math.log(speedup))
+                row["speedup"][checker] = ratio(ref_s, ours_s)
         return row
 
     rows = [analyse(path) for path in paths]
-    summary = sorted(({"checker": stat["checker"], "cases": stat["cases"], "wins": stat["wins"],
-                       "win_rate": stat["wins"] / stat["cases"] if stat["cases"] else None,
-                       "geomean_speedup": math.exp(sum(stat["logs"]) / len(stat["logs"])) if stat["logs"] else None,
-                       "total_speedup": ratio(stat["ref_s"], stat["ours_s"])} for stat in stats.values()),
-                     key=lambda s: (s["geomean_speedup"] is None, -(s["geomean_speedup"] or 0.0), s["checker"]))
+    heavy = [r for r in rows if r["ours_s"] >= 0.050]
+    tiny = [r for r in rows if r["ours_s"] < 0.010]
+    cohorts = {name: {"common": len(group), "summary": summarize(group, checkers)}
+               for name, group in (("heavy", heavy), ("tiny", tiny))}
     return {"title": title, "ours": ours_name, "checkers": checkers, "common": len(paths),
+            "ours_count": len(ours), "reference_count": len(ref), "reference_only": sorted(ref.keys() - ours.keys()),
+            "ours_metric": "wall_seconds", "reference_metric": ref_metric, "cohort_metric": "ours_s",
+            "cohorts": cohorts,
             "ok": all(row["passed"] for row in rows), "failed": [row["path"] for row in rows if not row["passed"]],
-            "summary": summary, "cases": rows}
+            "summary": summarize(rows, checkers), "cases": rows}
 
 def ref_cell(row, checker):
     """One reference cell: the time, plus the speedup when we passed (inf when ours_s is 0 or it overflows)."""
@@ -94,18 +111,39 @@ def ref_cell(row, checker):
     return f"{ref_s:.3f} ({speedup:.2f}x)" if speedup is not None else f"{ref_s:.3f} (inf)"
 
 def markdown(report):
-    """GitHub Markdown: headline, per-checker summary (strongest opponent first) and the per-case PK table."""
+    """Render the time basis, coverage, cohort comparisons and individual cases."""
     md = lambda text: str(text).replace("|", "\\|")
     speed = lambda value: "n/a" if value is None else f"{value:.2f}x"
     pct = lambda value: "n/a" if value is None else f"{100 * value:.1f}%"
     state = lambda row: f"{row['rank'] or 'n/a'} | {'PASS' if row['passed'] else '🔴 ' + md(row['status'])}"
     verdict = "✅ all passed" if report["ok"] else f"🔴 {len(report['failed'])} not passed"
-    lines = [f"## 🏆 {report['title']}", "",
-             f"**{md(report['ours'])}** vs {len(report['checkers'])} Arena checker(s) on {report['common']} common case(s): {verdict}",
-             "", "| Checker | Cases | Wins | Win rate | Geomean speedup | Total speedup |", "| --- | ---: | ---: | ---: | ---: | ---: |"]
-    lines += [f"| {md(s['checker'])} | {s['cases']} | {s['wins']} | {pct(s['win_rate'])} | {speed(s['geomean_speedup'])} | {speed(s['total_speedup'])} |"
-              for s in report["summary"]]
-    lines += ["", "| Case | Ours (s) | " + " | ".join(f"{md(c)} (s)" for c in report["checkers"]) + " | Rank | Status |",
+    timing = {
+        "arena_virtual_seconds": "Mixed metrics: local wall time vs Arena virtual time",
+        "wall_seconds": "Local vs reference wall time",
+        "unknown": "Local wall time vs unverified reference metric",
+    }[report["reference_metric"]]
+    lines = [f"## 🏆 {report['title']} — {timing}", "",
+             f"**{md(report['ours'])}** vs {len(report['checkers'])} Arena checker(s): {verdict}. "
+             f"Matched {report['common']} of {report['reference_count']} reference paths against {report['ours_count']} local paths.",
+             "Ratios divide the reference value by local wall time. Wins count smaller local values among passed cases with a reference reading."]
+    if report["reference_metric"] == "arena_virtual_seconds":
+        lines.append("Arena uses instructions / 6e9 when counters are available, otherwise measured CPU time. "
+                     "The reference table supplies seconds without per-reading counter provenance.")
+    if report["reference_only"]:
+        lines.append("Unmatched reference paths: " + ", ".join(md(path) for path in report["reference_only"]))
+    groups = [("All", report["common"], report["summary"])]
+    for key, label in (("heavy", "Heavy (local wall ≥50 ms)"), ("tiny", "Tiny (local wall <10 ms)")):
+        cohort = report["cohorts"][key]
+        groups.append((label, cohort["common"], cohort["summary"]))
+    middle = report["common"] - report["cohorts"]["heavy"]["common"] - report["cohorts"]["tiny"]["common"]
+    lines.append(f"All includes {middle} matched case(s) with local wall time ≥10 ms and <50 ms.")
+    for label, count, summary in groups:
+        lines += ["", f"### {label} — {count} common cases", "",
+                  "| Checker | Paired cases | Wins | Win rate | Geomean ratio | Total ratio |", "| --- | ---: | ---: | ---: | ---: | ---: |"]
+        lines += [f"| {md(s['checker'])} | {s['cases']} | {s['wins']} | {pct(s['win_rate'])} | {speed(s['geomean_speedup'])} | {speed(s['total_speedup'])} |"
+                  for s in summary]
+    lines += ["", "### All matched cases", "",
+              "| Case | Ours (s) | " + " | ".join(f"{md(c)} (s)" for c in report["checkers"]) + " | Rank | Status |",
               "| --- | ---: | " + " | ".join("---:" for _ in report["checkers"]) + " | ---: | --- |"]
     lines += [f"| `{md(row['path'])}` | {row['ours_s']:.3f} | " + " | ".join(ref_cell(row, c) for c in report["checkers"])
               + f" | {state(row)} |" for row in report["cases"]]
@@ -140,6 +178,22 @@ def self_test():
     card = markdown(report)
     assert [s["checker"] for s in report["summary"]] == ["official", "alien", "nano-lean"] and report["failed"] == ["bad/c.ndjson"]
     assert not report["ok"] and all(mark in card for mark in ("🔴 UNSOUND_FALSE_ACCEPT", "n/a", "(inf)", "🏆 T", "| 2 |"))
+    assert "unverified reference metric" in card.splitlines()[0]
+    # Thresholds refer to local wall seconds. Keep failures in cohort sizes and
+    # omit them from paired comparisons, even when the reference has a value.
+    local = {"fast": (0.009, "PASS"), "middle": (0.010, "PASS"),
+             "heavy": (0.050, "PASS"), "failed": (0.051, "TIMEOUT"), "local-only": (1.0, "PASS")}
+    reference = {p: {"official": 0.001} for p in ("fast", "middle", "heavy", "failed", "ref-only")}
+    reference["fast"]["official"] = None
+    grouped = compare(local, "ours", ["official"], reference, "T", "arena_virtual_seconds")
+    heavy, tiny = grouped["cohorts"]["heavy"], grouped["cohorts"]["tiny"]
+    assert (grouped["common"], grouped["reference_only"], grouped["summary"][0]["cases"]) == (4, ["ref-only"], 2)
+    assert (heavy["common"], heavy["summary"][0]["cases"], heavy["summary"][0]["total_speedup"]) == (2, 1, 0.02)
+    assert tiny["common"] == 1 and tiny["summary"][0]["win_rate"] is None
+    assert "Mixed metrics" in markdown(grouped).splitlines()[0] and markdown(grouped).count("| official |") == 3
+    ungrouped = compare({"middle": local["middle"]}, "ours", ["official"], reference, "T", "wall_seconds")
+    assert all(g["common"] == 0 and g["summary"][0]["cases"] == 0 for g in ungrouped["cohorts"].values())
+    assert "reference wall time" in markdown(ungrouped).splitlines()[0]
 
     with tempfile.TemporaryDirectory() as temp:
         ours_path, ref_path, bad_path = Path(temp, "ours.json"), Path(temp, "ref.json"), Path(temp, "bad.json")
@@ -158,6 +212,7 @@ def self_test():
                    dump(dict(ref0, checkers=["fast-lean-kernel"])), dump(dict(ref0, checkers=[1])), dump(dict(ref0, cases=[])),
                    dump(dict(ref0, cases={"good/a.ndjson": 0.4})), dump(dict(ref0, cases={"good/a.ndjson": {"alien": 0.4}})),
                    dump(dict(ref0, cases={"good/x.ndjson": {"official": 0.4}}))]
+        bad_ref += [dump(dict(ref0, timing_metric="milliseconds"))]
         bad_ref += [dump(dict(ref0, cases={"good/a.ndjson": {"official": v}})) for v in (0, -1, float("nan"), float("inf"), True, "0.4")]
         for payload in bad_ours + bad_ref:          # every payload is invalid as --ours and as --ref
             bad_path.write_text(payload, encoding="utf-8")
@@ -186,8 +241,9 @@ def main(argv=None):
         parser.error("provide --ours and --ref; --ours-name and --title must not be empty")
     try:
         ours = load_ours(json.loads(args.ours.resolve().read_text(encoding="utf-8-sig")))
-        checkers, ref = load_ref(json.loads(args.ref.resolve().read_text(encoding="utf-8-sig")), args.ours_name)
-        report = compare(ours, args.ours_name, checkers, ref, args.title)
+        reference = json.loads(args.ref.resolve().read_text(encoding="utf-8-sig"))
+        checkers, ref = load_ref(reference, args.ours_name)
+        report = compare(ours, args.ours_name, checkers, ref, args.title, reference.get("timing_metric", "unknown"))
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     print(json.dumps(report, indent=2) if args.json else markdown(report))

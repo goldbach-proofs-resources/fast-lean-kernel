@@ -1,0 +1,156 @@
+{
+  "upstream_repo": "leanprover/lean-kernel-arena",
+  "upstream_commit": "3efc637ba8ee6b143e948343617db959bf524a9c",
+  "upstream_run": 48067797223,
+  "published_utc": "2026-12-08 14:07:05 UTC",
+  "input_artifact": {
+    "name": "test-tarball",
+    "file": "lean-arena-tests.tar.gz",
+    "sha256": "68907a45378ce60a8b9312d5854554309bb8d1e64599b8288d2231c5b9a8de7a"
+  },
+  "results_artifact": {
+    "name": "site-results",
+    "file": "results.json",
+    "sha256": "fc26e58cbf90bc1618b062123f5473fdd8ff0023474a12cf8898cf250a7df57d"
+  },
+  "paths": {
+    "bad": 98,
+    "good": 140,
+    "static": 28,
+    "unique_sha256": 242
+  },
+  "static_outcomes": {
+    "bugs/closure-level-subst.ndjson": "reject",
+    "bugs/constlevels.ndjson": "reject",
+    "bugs/inductive-forged-all.ndjson": "reject",
+    "bugs/inductive-split-all.ndjson": "reject",
+    "bugs/large-elim-param.ndjson": "reject",
+    "bugs/level-imax-leq.ndjson": "reject",
+    "bugs/level-imax-normalization.ndjson": "reject",
+    "bugs/loose-bvar-value.ndjson": "reject",
+    "bugs/nat-log2-not-native-bad.ndjson": "reject",
+    "bugs/nat-log2-not-native.ndjson": "accept",
+    "bugs/nat-rec-k-lie.ndjson": "reject",
+    "bugs/nat-rec-rules.ndjson": "reject",
+    "bugs/nested-name-capture.ndjson": "reject",
+    "bugs/orphan-rec.ndjson": "reject",
+    "bugs/pi-closure-context.ndjson": "reject",
+    "bugs/quot-bad-type.ndjson": "reject",
+    "bugs/rec-missing-ih.ndjson": "reject",
+    "bugs/unit-rec-rule.ndjson": "reject",
+    "corner-cases/large-elim-maybe-prop.ndjson": "either",
+    "corner-cases/let-value-type-mismatch.ndjson": "either",
+    "corner-cases/positivity-whnf.ndjson": "either",
+    "corner-cases/proof-param-ok.ndjson": "accept",
+    "corner-cases/proof-param-swap.ndjson": "either",
+    "other/extra-rec.ndjson": "reject",
+    "other/inductive-undeclared-universe.ndjson": "reject",
+    "other/level-index-out-of-order.ndjson": "accept",
+    "other/orphan-ctor.ndjson": "reject",
+    "other/sparse-name-index.ndjson": "accept"
+  },
+  "large_inputs": {
+    "init": {
+      "sha256": "93b61a432ed4241b1d2184de65354e0b98333bf4403a8d63922da18e10b430ba",
+      "size": 347772063,
+      "outcome": "accept",
+      "timeout": 370,
+      "lean_version": "4.36.0",
+      "lean_githash": "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9",
+      "lean4export_version": "3.1.0",
+      "yaml_file": "tests/init.yaml"
+    },
+    "std": {
+      "sha256": "15b659c12c14eb5c104b169ff288dcbd35baaff51412f43c9a078f79e9cf2f7d",
+      "size": 584315500,
+      "outcome": "accept",
+      "timeout": 600,
+      "lean_version": "4.36.0",
+      "lean_githash": "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9",
+      "lean4export_version": "3.1.0",
+      "yaml_file": "tests/std.yaml"
+    },
+    "cedar": {
+      "sha256": "787b0e0790186f14f79f450896650fe120cd64efcdb4ca9220667612519f0a79",
+      "size": 904722064,
+      "outcome": "accept",
+      "timeout": 640,
+      "lean_version": "4.36.0",
+      "lean_githash": "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9",
+      "lean4export_version": "3.1.0",
+      "yaml_file": "tests/cedar.yaml"
+    },
+    "con-leche": {
+      "sha256": "799c9744ccb5d10bf5ffb0ea63bc11532aaaf95d7eecc678ec43175f18f66f1c",
+      "size": 701947717,
+      "outcome": "accept",
+      "timeout": 920,
+      "lean_version": "4.36.0",
+      "lean_githash": "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9",
+      "lean4export_version": "3.1.0",
+      "yaml_file": "tests/con-leche.yaml"
+    },
+    "perf/magma-string-n4": {
+      "sha256": "b63ebfd31193fbbfc7d8aa4314971d4231c86fb2c261c31e1aea8e4feeb3d612",
+      "size": 17461675,
+      "outcome": "accept",
+      "timeout": 70,
+      "lean_version": "4.36.0",
+      "lean_githash": "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9",
+      "lean4export_version": "3.1.0",
+      "yaml_file": "tests/perf/magma-string-n4.yaml"
+    },
+    "perf/magma-string-pair-n9": {
+      "sha256": "ed9a15a45140b12a52c196cc97e8bca39d0fa98896859f564d98348e0af6b350",
+      "size": 17463066,
+      "outcome": "accept",
+      "timeout": 120,
+      "lean_version": "4.36.0",
+      "lean_githash": "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9",
+      "lean4export_version": "3.1.0",
+      "yaml_file": "tests/perf/magma-string-pair-n9.yaml"
+    }
+  },
+  "additional_large_inputs": {
+    "cslib": {
+      "sha256": "09d1225013197983fe16b7078f6475707ce13da8f7e92d7c41ab1bc354522567",
+      "size": 2500956112,
+      "outcome": "accept",
+      "timeout": 1600,
+      "lean_version": "4.36.0",
+      "lean_githash": "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9",
+      "lean4export_version": "3.1.0",
+      "yaml_file": "tests/cslib.yaml"
+    },
+    "mathlib": {
+      "sha256": "f749dfd084fc0727d107c7aaded7d492cebfc0b517cfaa7337d8a7578a6c0dec",
+      "size": 6326141213,
+      "outcome": "accept",
+      "timeout": 4120,
+      "lean_version": "4.36.0",
+      "lean_githash": "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9",
+      "lean4export_version": "3.1.0",
+      "yaml_file": "tests/mathlib.yaml"
+    },
+    "navier-stokes-euler": {
+      "sha256": "632943fca6795d48bc13e703aabfaef39931f9445f1275d2150a44f4de7b55e6",
+      "size": 1559685706,
+      "outcome": "accept",
+      "timeout": 1840,
+      "lean_version": "4.34.0-rc2",
+      "lean_githash": "6a10ac8c22beadecabdbb0919c2b50214762f91d",
+      "lean4export_version": "3.1.0",
+      "yaml_file": "tests/navier-stokes-euler.yaml"
+    },
+    "reachability": {
+      "sha256": "31d06d90f2cd6037bb03f98c771304b0530132be514ea1c63b31f3c975fda065",
+      "size": 19031110,
+      "outcome": "accept",
+      "timeout": 220,
+      "lean_version": "4.34.1",
+      "lean_githash": "5045d0056413266e57c625dcd7c365b10e377c52",
+      "lean4export_version": "3.1.0",
+      "yaml_file": "tests/reachability.yaml"
+    }
+  }
+}
