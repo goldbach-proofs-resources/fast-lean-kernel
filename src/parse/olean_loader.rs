@@ -193,7 +193,139 @@ pub(super) fn unix_open_flags(nofollow: bool) -> i32 {
     }
 }
 
+/// Default maximum byte length allowed when reading a single `.olean` file (1 GiB).
+pub const DEFAULT_MAX_OLEAN_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+/// Default maximum byte length allowed when reading a single `.ndjson` file (2 GiB).
+pub const DEFAULT_MAX_NDJSON_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Open a regular file without following leaf symlinks (`O_NOFOLLOW`) or blocking on FIFOs
+/// (`O_NONBLOCK`, or Linux `O_PATH | O_NOFOLLOW` + `fstat` + `/proc/self/fd`), verifying
+/// `fstat` `is_file()`.
+pub fn open_regular_file_nofollow(
+    path: &Path,
+    io_err_code: &'static str,
+) -> Result<(File, fs::Metadata)> {
+    let io_err = |e: io::Error| KernelError::new(io_err_code, format!("{}: {e}", path.display()));
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+        const O_PATH: i32 = 0o10000000;
+        let nofollow = unix_open_flags(true) & !unix_open_flags(false);
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_PATH | nofollow)
+            .open(path)
+            .map_err(io_err)?;
+        let meta = handle.metadata().map_err(io_err)?;
+        if meta.file_type().is_symlink() {
+            return Err(KernelError::new(
+                io_err_code,
+                format!("{}: symbolic link rejected", path.display()),
+            ));
+        }
+        if !meta.is_file() {
+            return Err(KernelError::new(
+                io_err_code,
+                format!("{}: not a regular file", path.display()),
+            ));
+        }
+        let fd_path = format!("/proc/self/fd/{}", handle.as_raw_fd());
+        match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(unix_open_flags(false))
+            .open(fd_path)
+        {
+            Ok(file) => return Ok((file, meta)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_err(e)),
+        }
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(unix_open_flags(true))
+            .open(path)
+            .map_err(io_err)?
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let sym = fs::symlink_metadata(path).map_err(io_err)?;
+        if sym.file_type().is_symlink() {
+            return Err(KernelError::new(
+                io_err_code,
+                format!("{}: symbolic link rejected", path.display()),
+            ));
+        }
+        if !sym.is_file() {
+            return Err(KernelError::new(
+                io_err_code,
+                format!("{}: not a regular file", path.display()),
+            ));
+        }
+        File::open(path).map_err(io_err)?
+    };
+    let meta = file.metadata().map_err(io_err)?;
+    if !meta.is_file() {
+        return Err(KernelError::new(
+            io_err_code,
+            format!("{}: not a regular file", path.display()),
+        ));
+    }
+    Ok((file, meta))
+}
+
+/// Read a regular file safely into memory without following leaf symlinks (`O_NOFOLLOW`),
+/// without blocking on FIFOs (`O_NONBLOCK` / Linux `O_PATH | O_NOFOLLOW`), without `Mmap`
+/// concurrent-truncation `SIGBUS`, and strictly enforcing `max_bytes` both before and during read.
+pub fn read_regular_file_bounded(
+    path: &Path,
+    max_bytes: u64,
+    io_err_code: &'static str,
+    limit_err_code: &'static str,
+) -> Result<Vec<u8>> {
+    let (file, meta) = open_regular_file_nofollow(path, io_err_code)?;
+    if meta.len() > max_bytes {
+        return Err(KernelError::new(
+            limit_err_code,
+            format!(
+                "{}: file size {} exceeds limit {} bytes",
+                path.display(),
+                meta.len(),
+                max_bytes
+            ),
+        ));
+    }
+    let pre = usize::try_from(meta.len().min(max_bytes))
+        .unwrap_or(0)
+        .min(16 * 1024 * 1024);
+    let mut bytes = Vec::with_capacity(pre);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| KernelError::new(io_err_code, format!("{}: {e}", path.display())))?;
+    if (bytes.len() as u64) > max_bytes {
+        return Err(KernelError::new(
+            limit_err_code,
+            format!(
+                "{}: file grew past limit {} bytes while reading",
+                path.display(),
+                max_bytes
+            ),
+        ));
+    }
+    Ok(bytes)
+}
+
 pub(super) fn read_exact_file(mut file: File, file_len: u64, what: &str) -> Result<Vec<u8>> {
+    if file_len > DEFAULT_MAX_OLEAN_FILE_BYTES {
+        return Err(format_error(&format!(
+            "{what} size {file_len} exceeds limit {DEFAULT_MAX_OLEAN_FILE_BYTES} bytes"
+        )));
+    }
     let len = usize::try_from(file_len).map_err(|_| format_error(&format!("{what} length overflow")))?;
     let mut bytes = Vec::new();
     bytes
@@ -755,6 +887,11 @@ fn read_region_header<R: Read + Seek>(
                     git_hash: header_text(&stream.fixed::<40>(len, 40)?)?,
                 },
             )
+        }
+        3 => {
+            return Err(format_error(
+                "unsupported olean v3 format (closure relocation headers are rejected)",
+            ));
         }
         _ => return Err(format_error("unsupported header version")),
     };

@@ -2,6 +2,7 @@ use fast_lean_kernel::arena::intern::{ArenaCheckpoint, GlobalArena, WellKnownNam
 use fast_lean_kernel::daemon::{
     serve_stdio, CheckOutcome, CheckRequest, CheckResponse, DaemonBackend,
 };
+use fast_lean_kernel::kernel::builtins_pin::verify_builtins;
 use fast_lean_kernel::kernel::decl::{
     check_arena_with_config, check_file_with_config, check_ndjson_bytes_with_config,
     topo_sort_arena_range_with_upgrades, topo_sort_olean_arena, CheckConfig, CheckStats,
@@ -9,13 +10,14 @@ use fast_lean_kernel::kernel::decl::{
 };
 use fast_lean_kernel::kernel::CheckPolicy;
 use fast_lean_kernel::parse::kproof::{load_kproof_overlay, load_kproof_overlay_daemon};
-use fast_lean_kernel::parse::ndjson::parse_ndjson;
+use fast_lean_kernel::parse::ndjson::{parse_ndjson, read_ndjson_file_bounded};
 use fast_lean_kernel::parse::olean_fast::load_module_closure_parallel;
 use fast_lean_kernel::parse::olean_lazy::{
     load_closure_lazy_with_two_phase_hooks, LazyLoadOptions, LazyWaveContext, LazyWaveStage,
 };
 use fast_lean_kernel::parse::olean_loader::{
     LoadOptions, ModuleClosureSummary, OleanSearchPath, ReexportMergeDelta,
+    DEFAULT_MAX_NDJSON_FILE_BYTES,
 };
 use fast_lean_kernel::parse::olean_private::load_module_closure_with_private;
 use fast_lean_kernel::receipt::{
@@ -31,7 +33,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read};
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process;
 use std::time::{Duration, Instant};
@@ -56,6 +58,7 @@ struct CliArgs {
     timing_sidecar_out: Option<String>,
     diff_receipt: Option<(String, String)>,
     no_regressions: bool,
+    verify_builtins: bool,
     stats: bool,
     json: bool,
     help: bool,
@@ -105,6 +108,7 @@ fn print_usage() {
          \x20 --receipt-out <Path>     Write deterministic Receipt v1 JSON (no timing noise; pre-cleaned & atomic)\n\
          \x20 --timing-sidecar-out <P> Write timing/RSS telemetry JSON sidecar separately from receipt\n\
          \x20 --no-regressions         With --diff-receipt, exit 1 on any TierA trust regression\n\
+         \x20 --verify-builtins        Verify canonical signatures & semantics of kernel-accelerated built-in primitives\n\
          \x20 --stats                  Print verification statistics to stderr\n\
          \x20 --json                   Print benchmark + Receipt v1 JSON summary to stdout\n\
          \x20 -h, --help               Show this help message"
@@ -169,6 +173,7 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
         timing_sidecar_out: None,
         diff_receipt: None,
         no_regressions: false,
+        verify_builtins: false,
         stats: false,
         json: false,
         help: false,
@@ -247,6 +252,9 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
                     "--wave-budget-mib requires a positive integer (MiB)".to_string()
                 })?;
                 cli.wave_budget_mib = Some(parse_wave_budget_mib(&val)?);
+            }
+            "--verify-builtins" => {
+                cli.verify_builtins = true;
             }
             "--stats" => {
                 cli.stats = true;
@@ -371,6 +379,7 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
             || cli.public_only
             || cli.lazy_proofs
             || cli.policy.is_some()
+            || cli.verify_builtins
             || cli.allowed_axioms.is_some()
             || !cli.check_axioms_of.is_empty()
             || cli.receipt_out.is_some()
@@ -608,6 +617,9 @@ fn build_verifier_flags(cli: &CliArgs, mode: RunMode) -> Vec<String> {
     if cli.lazy_proofs {
         flags.push("--lazy-proofs".to_string());
     }
+    if cli.verify_builtins {
+        flags.push("--verify-builtins".to_string());
+    }
     if let Some(allowed) = cli.allowed_axioms.as_deref() {
         let mut sorted = allowed.to_vec();
         sorted.sort();
@@ -634,6 +646,7 @@ fn classify_outcome_for_receipt(
         KernelOutcome::Declined(reason) => {
             let is_io = reason.starts_with("[kproof_io]")
                 || reason.starts_with("[olean_io]")
+                || reason.starts_with("[NDJSON_IO]")
                 || reason.starts_with("cannot open ")
                 || reason.starts_with("metadata error ")
                 || reason.starts_with("read error ")
@@ -2054,6 +2067,14 @@ fn enforce_kproof_compiler_axiom_gate(
     }
 }
 
+fn enforce_builtins_pin(arena: &GlobalArena, verify: bool, outcome: &mut KernelOutcome) {
+    if verify && matches!(outcome, KernelOutcome::Accepted) {
+        if let Err(err) = verify_builtins(arena) {
+            *outcome = KernelOutcome::Rejected(err);
+        }
+    }
+}
+
 fn disallowed_axioms_error(disallowed: &[String]) -> KernelOutcome {
     KernelOutcome::Rejected(KernelError::new(
         "DISALLOWED_AXIOM",
@@ -2478,6 +2499,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 }
             }
 
+            enforce_builtins_pin(&arena, cli.verify_builtins, &mut outcome);
             let need_name_map = !kproof_root_names.is_empty()
                 || delta_decl_start < arena.num_decls()
                 || !all_upgraded_indices.is_empty()
@@ -2712,6 +2734,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 check_time: base_stats.check_time + delta_stats.check_time,
                 cache_stats: session.cache_stats(),
             };
+            enforce_builtins_pin(&arena, cli.verify_builtins, &mut outcome);
             let name_to_decls = build_name_to_decls(&arena);
             enforce_kproof_compiler_axiom_gate(
                 &arena,
@@ -2807,6 +2830,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             ..CheckConfig::default()
         };
         let (mut outcome, stats) = check_arena_with_config(&arena, config);
+        enforce_builtins_pin(&arena, cli.verify_builtins, &mut outcome);
         let audit = audit_axioms(
             &arena,
             mode,
@@ -2883,6 +2907,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
 fn check_ndjson_bytes_for_audit(
     bytes: &[u8],
     config: CheckConfig,
+    verify_builtins_flag: bool,
     allowed: Option<&[String]>,
     check_axioms_of: &[String],
     receipt_summary_needed: bool,
@@ -2910,6 +2935,7 @@ fn check_ndjson_bytes_for_audit(
     match parse_ndjson(bytes) {
         Ok(arena) => {
             let (mut outcome, stats) = check_arena_with_config(&arena, config);
+            enforce_builtins_pin(&arena, verify_builtins_flag, &mut outcome);
             let audit = audit_axioms(
                 &arena,
                 RunMode::Ndjson,
@@ -2958,6 +2984,7 @@ fn check_ndjson_bytes_for_audit(
 fn check_ndjson_file_for_audit(
     path: &str,
     config: CheckConfig,
+    verify_builtins_flag: bool,
     allowed: Option<&[String]>,
     check_axioms_of: &[String],
     receipt_summary_needed: bool,
@@ -2972,11 +2999,21 @@ fn check_ndjson_file_for_audit(
     ReceiptData,
     Duration,
 ) {
-    let file = match File::open(path) {
-        Ok(f) => f,
+    let bytes = match read_ndjson_file_bounded(Path::new(path), DEFAULT_MAX_NDJSON_FILE_BYTES) {
+        Ok(b) => b,
+        Err(e) if e.code == "NDJSON_LIMIT" => {
+            return (
+                KernelOutcome::Rejected(e),
+                CheckStats::default(),
+                empty_audit_report(allowed, check_axioms_of),
+                Vec::new(),
+                ReceiptData::default(),
+                wall_start.elapsed(),
+            );
+        }
         Err(e) => {
             return (
-                KernelOutcome::Declined(format!("cannot open {path}: {e}")),
+                KernelOutcome::Declined(format!("[{}] {}", e.code, e.detail)),
                 CheckStats::default(),
                 empty_audit_report(allowed, check_axioms_of),
                 Vec::new(),
@@ -2985,20 +3022,7 @@ fn check_ndjson_file_for_audit(
             );
         }
     };
-    let meta = match file.metadata() {
-        Ok(m) => m,
-        Err(e) => {
-            return (
-                KernelOutcome::Declined(format!("metadata error {path}: {e}")),
-                CheckStats::default(),
-                empty_audit_report(allowed, check_axioms_of),
-                Vec::new(),
-                ReceiptData::default(),
-                wall_start.elapsed(),
-            );
-        }
-    };
-    if meta.len() == 0 {
+    if bytes.is_empty() {
         let total_wall = wall_start.elapsed();
         let inputs = if include_inputs {
             vec![ReceiptInput {
@@ -3019,20 +3043,10 @@ fn check_ndjson_file_for_audit(
             total_wall,
         );
     }
-    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    if let Err(e) = BufReader::new(file).read_to_end(&mut bytes) {
-        return (
-            KernelOutcome::Declined(format!("read error {path}: {e}")),
-            CheckStats::default(),
-            empty_audit_report(allowed, check_axioms_of),
-            Vec::new(),
-            ReceiptData::default(),
-            wall_start.elapsed(),
-        );
-    }
     let (outcome, stats, audit, receipt_data, total_wall) = check_ndjson_bytes_for_audit(
         &bytes,
         config,
+        verify_builtins_flag,
         allowed,
         check_axioms_of,
         receipt_summary_needed,
@@ -3216,6 +3230,7 @@ struct KProofDaemonBackend {
     default_threads: usize,
     default_allowed_axioms: Option<Vec<String>>,
     default_check_axioms_of: Vec<String>,
+    verify_builtins: bool,
     kproof_roots: Vec<PathBuf>,
     base_name_to_decls: FxHashMap<NameId, Vec<usize>>,
     base_special_formatted_names: FxHashMap<String, Vec<usize>>,
@@ -3233,6 +3248,7 @@ impl KProofDaemonBackend {
         default_threads: usize,
         default_allowed_axioms: Option<Vec<String>>,
         default_check_axioms_of: Vec<String>,
+        verify_builtins: bool,
         kproof_roots: Vec<PathBuf>,
     ) -> Self {
         let base_ckpt = arena.checkpoint();
@@ -3266,6 +3282,7 @@ impl KProofDaemonBackend {
             default_threads,
             default_allowed_axioms,
             default_check_axioms_of,
+            verify_builtins,
             kproof_roots,
             base_name_to_decls,
             base_special_formatted_names,
@@ -3673,6 +3690,7 @@ impl DaemonBackend for KProofDaemonBackend {
             &upgraded_indices,
             CheckPolicy::StrictArena,
         );
+        enforce_builtins_pin(&self.arena, self.verify_builtins, &mut kernel_outcome);
 
         let (used_axioms, disallowed_axioms) = self.audit_daemon_axioms(
             &kproof_root_names,
@@ -3792,6 +3810,11 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
         Ok(s) => s,
         Err(outcome) => exit_for_outcome(&outcome),
     };
+    if cli.verify_builtins {
+        if let Err(err) = verify_builtins(&arena) {
+            exit_for_outcome(&KernelOutcome::Rejected(err));
+        }
+    }
 
     if cli.stats {
         eprintln!(
@@ -3820,6 +3843,7 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
         eff_threads,
         cli.allowed_axioms.clone(),
         cli.check_axioms_of.clone(),
+        cli.verify_builtins,
         kproof_roots,
     );
 
@@ -3865,6 +3889,7 @@ fn read_ndjson_from_reader<R: Read>(
     reader: &mut R,
     config: CheckConfig,
     audit_needed: bool,
+    verify_builtins_flag: bool,
     allowed: Option<&[String]>,
     check_axioms_of: &[String],
 ) -> (KernelOutcome, CheckStats, Option<AxiomAuditReport>) {
@@ -3876,10 +3901,11 @@ fn read_ndjson_from_reader<R: Read>(
             empty_audit_report(allowed, check_axioms_of),
         );
     }
-    if audit_needed {
+    if audit_needed || verify_builtins_flag {
         let (outcome, stats, audit, _, _) = check_ndjson_bytes_for_audit(
             &buf,
             config,
+            verify_builtins_flag,
             allowed,
             check_axioms_of,
             false,
@@ -3898,6 +3924,7 @@ fn read_ndjson_from_reader_for_receipt<R: Read>(
     reader: &mut R,
     config: CheckConfig,
     audit_needed: bool,
+    verify_builtins_flag: bool,
     allowed: Option<&[String]>,
     check_axioms_of: &[String],
     receipt_summary_needed: bool,
@@ -3906,8 +3933,14 @@ fn read_ndjson_from_reader_for_receipt<R: Read>(
     wall_start: Instant,
 ) -> NdjsonReadOutcome {
     if !receipt_summary_needed && !include_inputs {
-        let (outcome, stats, audit) =
-            read_ndjson_from_reader(reader, config, audit_needed, allowed, check_axioms_of);
+        let (outcome, stats, audit) = read_ndjson_from_reader(
+            reader,
+            config,
+            audit_needed,
+            verify_builtins_flag,
+            allowed,
+            check_axioms_of,
+        );
         return NdjsonReadOutcome {
             outcome,
             stats,
@@ -3929,10 +3962,11 @@ fn read_ndjson_from_reader_for_receipt<R: Read>(
         };
     }
     let (outcome, stats, audit, receipt_data, total_wall) =
-        if audit_needed || receipt_summary_needed {
+        if audit_needed || receipt_summary_needed || verify_builtins_flag {
             check_ndjson_bytes_for_audit(
                 &buf,
                 config,
+                verify_builtins_flag,
                 allowed,
                 check_axioms_of,
                 receipt_summary_needed,
@@ -4030,11 +4064,12 @@ fn main() {
     let wall_start = Instant::now();
     let (label, outcome, stats, audit, receipt_inputs, receipt_data, total_wall) =
         if let Some(path) = cli.input_file.as_deref() {
-            if audit_needed || receipt_summary_needed {
+            if audit_needed || receipt_summary_needed || cli.verify_builtins {
                 let (outcome, stats, audit, receipt_inputs, receipt_data, total_wall) =
                     check_ndjson_file_for_audit(
                         path,
                         config,
+                        cli.verify_builtins,
                         cli.allowed_axioms.as_deref(),
                         &cli.check_axioms_of,
                         receipt_summary_needed,
@@ -4064,11 +4099,12 @@ fn main() {
                 )
             }
         } else if let Ok(in_path) = env::var("IN") {
-            if audit_needed || receipt_summary_needed {
+            if audit_needed || receipt_summary_needed || cli.verify_builtins {
                 let (outcome, stats, audit, receipt_inputs, receipt_data, total_wall) =
                     check_ndjson_file_for_audit(
                         &in_path,
                         config,
+                        cli.verify_builtins,
                         cli.allowed_axioms.as_deref(),
                         &cli.check_axioms_of,
                         receipt_summary_needed,
@@ -4103,6 +4139,7 @@ fn main() {
                 &mut stdin,
                 config,
                 audit_needed,
+                cli.verify_builtins,
                 cli.allowed_axioms.as_deref(),
                 &cli.check_axioms_of,
                 receipt_summary_needed,
@@ -4208,11 +4245,13 @@ mod tests {
             "--check-axioms-of=Nat.mul_comm",
             "--check-axioms-of",
             "Nat.add_comm",
+            "--verify-builtins",
             "--json",
         ]
         .into_iter()
         .map(String::from);
         let parsed = parse_args_from(args).expect("valid args");
+        assert!(parsed.verify_builtins);
         assert_eq!(parsed.olean_modules, vec!["Init.Core"]);
         assert_eq!(parsed.kproof_files, vec!["a.kproof", "b.kproof"]);
         assert_eq!(
@@ -4986,6 +5025,7 @@ mod tests {
             &mut reader,
             CheckConfig::default(),
             true,
+            false,
             Some(&["propext".to_string()]),
             &[],
         );
@@ -4998,6 +5038,7 @@ mod tests {
             &mut reader2,
             CheckConfig::default(),
             true,
+            false,
             Some(&["propext".to_string()]),
             &[],
             true,
@@ -5066,7 +5107,8 @@ mod tests {
             },
         );
         let session = session_res.expect("base session");
-        let mut backend = KProofDaemonBackend::new(arena, session, 1, None, Vec::new(), Vec::new());
+        let mut backend =
+            KProofDaemonBackend::new(arena, session, 1, None, Vec::new(), false, Vec::new());
 
         // Append a 1-decl delta referencing `Lean.trustCompiler`.
         let n_delta = backend

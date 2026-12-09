@@ -1056,3 +1056,113 @@ fn malformed_invalid_utf8_and_string_layouts() {
         assert_eq!(arena.get_lit_str(*ty), sample);
     }
 }
+
+#[test]
+fn issue249_olean_v3_closure_header_explicitly_rejected_in_parser_and_loader() {
+    use fast_lean_kernel::parse::olean_loader::{load_module_closure, LoadOptions, OleanSearchPath};
+
+    // Craft a full-sized v2 fixture and flip format_version byte to `3` (`b"olean\x03"`).
+    let (mut v3_bytes, _) = fixture(2);
+    v3_bytes[5] = 3;
+
+    // 1. Direct compact-region parser (`parse_olean_bytes` / `load_olean_into_arena`) must
+    //    explicitly reject `b"olean\x03"` with `olean_format` mentioning v3 / closure relocation.
+    let err_parse = parse_olean_bytes(&v3_bytes).expect_err("olean v3 must be rejected");
+    assert_eq!(err_parse.code, "olean_format", "err={err_parse:?}");
+    assert!(
+        err_parse.detail.contains("v3") || err_parse.detail.contains("closure"),
+        "expected explicit olean v3 diagnostic, got: {}",
+        err_parse.detail
+    );
+
+    let mut arena = GlobalArena::new();
+    let err_load = load_olean_into_arena(&v3_bytes, &mut arena)
+        .expect_err("load_olean_into_arena must reject olean v3");
+    assert_eq!(err_load.code, "olean_format", "err={err_load:?}");
+    assert!(
+        err_load.detail.contains("v3") || err_load.detail.contains("closure"),
+        "expected explicit olean v3 diagnostic, got: {}",
+        err_load.detail
+    );
+
+    // 2. Module discovery loader (`load_module_closure`) must ALSO explicitly reject `b"olean\x03"`
+    //    at header discovery time with `olean_format`.
+    let tmp = std::env::temp_dir().join(format!(
+        "flk_issue249_olean_v3_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("create temp dir");
+    std::fs::write(tmp.join("V3Mod.olean"), &v3_bytes).expect("write V3Mod.olean");
+    let search = OleanSearchPath::new([&tmp]);
+    let err_loader = load_module_closure(&search, &["V3Mod"], LoadOptions::default())
+        .expect_err("load_module_closure must reject olean v3");
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert_eq!(err_loader.code, "olean_format", "err={err_loader:?}");
+    assert!(
+        err_loader.detail.contains("v3") || err_loader.detail.contains("closure"),
+        "expected explicit olean v3 diagnostic from loader, got: {}",
+        err_loader.detail
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn issue249_kproof_rejects_leaf_symlink_via_o_nofollow() {
+    use fast_lean_kernel::parse::kproof::load_kproof_file;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "flk_issue249_kproof_symlink_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("create temp dir");
+    let target = tmp.join("real.kproof");
+    let link = tmp.join("alias.kproof");
+    std::fs::write(&target, b"KPRF\x01").expect("write target");
+    std::os::unix::fs::symlink(&target, &link).expect("create symlink");
+
+    let mut arena = GlobalArena::new();
+    let err = load_kproof_file(&link, &mut arena)
+        .expect_err("load_kproof_file must reject leaf symlinks via O_NOFOLLOW");
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert_eq!(err.code, "kproof_io", "expected kproof_io, got {err:?}");
+}
+
+#[test]
+fn issue249_bounded_ndjson_file_reader_enforces_size_limit_and_regular_file() {
+    use fast_lean_kernel::parse::ndjson::read_ndjson_file_bounded;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "flk_issue249_ndjson_bounded_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+    // 1. Directory must be rejected as NDJSON_IO (not a regular file).
+    let err_dir = read_ndjson_file_bounded(&tmp, 1024).expect_err("dir must be rejected");
+    assert_eq!(err_dir.code, "NDJSON_IO", "got {err_dir:?}");
+
+    // 2. Oversized file must be rejected as NDJSON_LIMIT.
+    let file = tmp.join("big.ndjson");
+    std::fs::write(&file, vec![b' '; 128]).expect("write big.ndjson");
+    let err_lim = read_ndjson_file_bounded(&file, 64).expect_err("oversized file must be rejected");
+    assert_eq!(err_lim.code, "NDJSON_LIMIT", "got {err_lim:?}");
+
+    // 3. Regular file within bound succeeds.
+    let ok = read_ndjson_file_bounded(&file, 128).expect("regular file within limit should read");
+    assert_eq!(ok.len(), 128);
+
+    // 4. On Unix, leaf symlinks must be rejected via O_NOFOLLOW.
+    #[cfg(unix)]
+    {
+        let link = tmp.join("alias.ndjson");
+        std::os::unix::fs::symlink(&file, &link).expect("create symlink");
+        let err_sym = read_ndjson_file_bounded(&link, 1024)
+            .expect_err("symlink ndjson must be rejected via O_NOFOLLOW");
+        assert_eq!(err_sym.code, "NDJSON_IO", "got {err_sym:?}");
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

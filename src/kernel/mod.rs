@@ -1,3 +1,4 @@
+pub mod builtins_pin;
 pub mod expr_pool;
 pub mod level;
 pub mod nat_fast;
