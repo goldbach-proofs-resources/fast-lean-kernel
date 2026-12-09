@@ -884,18 +884,67 @@ impl Builder {
             is_unsafe: false,
         });
 
-        // String + String.ofList
+        // String (canonical inductive with `String.mk : List.{0} Char -> String`) + `String.ofList`
         let str_n = self.name(&["String"]);
+        let str_mk = self.name(&["String", "mk"]);
+        let str_rec = self.name(&["String", "rec"]);
         let str_of_list = self.name(&["String", "ofList"]);
-        self.arena.push_decl(Decl::Axiom {
-            name: str_n,
-            level_params: Box::new([]),
-            ty: type0,
-            is_unsafe: false,
-        });
         let str_c = self.cnst(str_n, &[]);
+        let str_mk_c = self.cnst(str_mk, &[]);
         let list0 = self.cnst(list_n, &[LevelId::ZERO]);
         let list_char = self.app(list0, &[char_c]);
+        let str_mk_ty = self.pi(&[list_char], str_c);
+        let sort_u = self.sort(lu);
+        let str_mot = self.pi(&[str_c], sort_u);
+        let str_mk_b0 = self.app(str_mk_c, &[b0]);
+        let str_minor_ret = self.app(b1, &[str_mk_b0]);
+        let str_minor = self.pi(&[list_char], str_minor_ret);
+        let str_rec_ret = self.app(b2, &[b0]);
+        let str_rec_ty = self.pi(&[str_mot, str_minor, str_c], str_rec_ret);
+        let str_rhs_body = self.app(b1, &[b0]);
+        let str_rhs = self.lam(&[str_mot, str_minor, list_char], str_rhs_body);
+        self.arena.push_inductive_block(
+            vec![InductiveInfo {
+                name: str_n,
+                level_params: Box::new([]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([str_n]),
+                ctors: Box::new([str_mk]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: str_mk,
+                level_params: Box::new([]),
+                ty: str_mk_ty,
+                indep_ind: str_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: str_rec,
+                level_params: Box::new([u]),
+                ty: str_rec_ty,
+                all: Box::new([str_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: str_mk,
+                    nfields: 1,
+                    rhs: str_rhs,
+                }]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
         let str_of_list_ty = self.pi(&[list_char], str_c);
         self.arena.push_decl(Decl::Axiom {
             name: str_of_list,
@@ -1163,7 +1212,7 @@ fn valid_rich_arena_equivalent_across_1_4_8_threads() {
         assert_eq!(stats.safe_checked, arena.decls.len());
         assert_eq!(stats.unsafe_skipped, 0);
         assert_eq!(stats.trust_axioms, 0);
-        assert_eq!(stats.inductive_blocks, 8);
+        assert_eq!(stats.inductive_blocks, 9);
         if threads > 1 {
             assert!(stats.dag_nodes > 0);
             assert!(stats.dag_edges > 0);
