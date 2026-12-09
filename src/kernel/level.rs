@@ -19,6 +19,119 @@ use crate::types::{LevelId, LevelNode, NameId};
 
 static ZERO_SLICE: [LevelNode; 1] = [LevelNode::Zero];
 
+// Cache only composite substitutions; the common Param/Succ fast paths
+// still return before consulting it. Exact keys own their small argument
+// lists, never references to a caller's transient slices.
+const INST_CACHE_SIZE: usize = 64;
+const INST_CACHE_ARITY: usize = 4;
+
+#[derive(Copy, Clone, Debug)]
+struct InstCacheEntry {
+    generation: u32,
+    root: LevelId,
+    params: [NameId; INST_CACHE_ARITY],
+    args: [LevelId; INST_CACHE_ARITY],
+    len: u32,
+    result: LevelId,
+}
+
+const EMPTY_INST_CACHE_ENTRY: InstCacheEntry = InstCacheEntry {
+    generation: 0,
+    root: LevelId::ZERO,
+    params: [NameId::ANONYMOUS; INST_CACHE_ARITY],
+    args: [LevelId::ZERO; INST_CACHE_ARITY],
+    len: 0,
+    result: LevelId::ZERO,
+};
+
+#[derive(Debug)]
+struct InstCache {
+    generation: u32,
+    entries: Option<Box<[InstCacheEntry; INST_CACHE_SIZE]>>,
+    #[cfg(test)]
+    hits: usize,
+}
+
+impl InstCache {
+    fn new() -> Self {
+        Self {
+            generation: 1,
+            entries: None,
+            #[cfg(test)]
+            hits: 0,
+        }
+    }
+
+    #[inline]
+    fn index(root: LevelId, params: &[NameId], args: &[LevelId]) -> usize {
+        let mut h = root.0;
+        for (&p, &a) in params.iter().zip(args) {
+            h = h.wrapping_mul(0x9e3779b1) ^ p.0 ^ a.0.rotate_left(17);
+        }
+        (h ^ (h >> 16)) as usize & (INST_CACHE_SIZE - 1)
+    }
+
+    #[inline]
+    fn get(
+        &mut self,
+        index: usize,
+        root: LevelId,
+        params: &[NameId],
+        args: &[LevelId],
+    ) -> Option<LevelId> {
+        let entry = &self.entries.as_ref()?[index];
+        if entry.generation == self.generation
+            && entry.root == root
+            && entry.len as usize == params.len()
+            && entry.params[..params.len()] == *params
+            && entry.args[..args.len()] == *args
+        {
+            #[cfg(test)]
+            {
+                self.hits += 1;
+            }
+            Some(entry.result)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn insert(
+        &mut self,
+        index: usize,
+        root: LevelId,
+        params: &[NameId],
+        args: &[LevelId],
+        result: LevelId,
+    ) {
+        let entries = self
+            .entries
+            .get_or_insert_with(|| Box::new([EMPTY_INST_CACHE_ENTRY; INST_CACHE_SIZE]));
+        let entry = &mut entries[index];
+        entry.generation = self.generation;
+        entry.root = root;
+        entry.params[..params.len()].copy_from_slice(params);
+        entry.args[..args.len()].copy_from_slice(args);
+        entry.len = params.len() as u32;
+        entry.result = result;
+    }
+
+    fn clear_o1(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            if let Some(entries) = &mut self.entries {
+                entries.fill(EMPTY_INST_CACHE_ENTRY);
+            }
+            self.generation = 1;
+        }
+        #[cfg(test)]
+        {
+            self.hits = 0;
+        }
+    }
+}
+
 /// Fast, hash-consed, two-tier Universe Level pool.
 ///
 /// Tier 1 (`base`): immutable slice borrowed from `GlobalArena::levels` (or static `[Zero]`).
@@ -32,6 +145,7 @@ pub struct LevelPool<'a> {
     inst_stack: Vec<(LevelId, bool)>,
     inst_memo: FxHashMap<LevelId, LevelId>,
     inst_param_map: FxHashMap<NameId, LevelId>,
+    inst_cache: InstCache,
 }
 
 impl Default for LevelPool<'static> {
@@ -51,6 +165,7 @@ impl LevelPool<'static> {
             inst_stack: Vec::new(),
             inst_memo: FxHashMap::default(),
             inst_param_map: FxHashMap::default(),
+            inst_cache: InstCache::new(),
         }
     }
 }
@@ -71,6 +186,7 @@ impl<'a> LevelPool<'a> {
             inst_stack: Vec::new(),
             inst_memo: FxHashMap::default(),
             inst_param_map: FxHashMap::default(),
+            inst_cache: InstCache::new(),
         }
     }
 
@@ -106,6 +222,7 @@ impl<'a> LevelPool<'a> {
         self.inst_stack.clear();
         self.inst_memo.clear();
         self.inst_param_map.clear();
+        self.inst_cache.clear_o1();
     }
 
     /// Returns `true` if any scratch vector or cache map exceeds its steady-state capacity bound.
@@ -995,45 +1112,61 @@ impl<'a> LevelPool<'a> {
             Err(parts) => parts,
         };
 
+        // Universe levels are immutable until clear_scratch. Reuse the
+        // complete composite result across repeated calls with the same
+        // substitution, including callers with different outer Succ chains.
+        let index = (n <= INST_CACHE_ARITY).then(|| InstCache::index(base, params, args));
+        let result = if let Some(cached) =
+            index.and_then(|i| self.inst_cache.get(i, base, params, args))
+        {
+            cached
+        } else {
+            let result = self.instantiate_composite(base, base_node, params, args);
+            if let Some(i) = index {
+                self.inst_cache.insert(i, base, params, args, result);
+            }
+            result
+        };
+        if result == base {
+            root
+        } else {
+            self.add_offset(result, k)
+        }
+    }
+
+    fn instantiate_composite(
+        &mut self,
+        root: LevelId,
+        base_node: LevelNode,
+        params: &[NameId],
+        args: &[LevelId],
+    ) -> LevelId {
+        let n = params.len();
         // Fast path 2: depth-1 `Max` / `IMax` whose children are `Zero`, `Param`, or `Succ^m(...)`.
         match base_node {
             LevelNode::Max(x, y) => {
                 if let Ok(rx) = self.try_inst_chain_or_base(x, params, args) {
                     if x == y {
-                        return if rx == x {
-                            root
-                        } else {
-                            self.add_offset(rx, k)
-                        };
+                        return if rx == x { root } else { rx };
                     }
                     if let Ok(ry) = self.try_inst_chain_or_base(y, params, args) {
                         if rx == x && ry == y {
                             return root;
                         }
-                        let res = self.mk_max(rx, ry);
-                        return if res == base {
-                            root
-                        } else {
-                            self.add_offset(res, k)
-                        };
+                        return self.mk_max(rx, ry);
                     }
                 }
             }
             LevelNode::IMax(x, y) => {
                 if let Ok(ry) = self.try_inst_chain_or_base(y, params, args) {
                     if ry == LevelId::ZERO && ry != y {
-                        return self.add_offset(LevelId::ZERO, k);
+                        return LevelId::ZERO;
                     }
                     if let Ok(rx) = self.try_inst_chain_or_base(x, params, args) {
                         if rx == x && ry == y {
                             return root;
                         }
-                        let res = self.mk_imax(rx, ry);
-                        return if res == base {
-                            root
-                        } else {
-                            self.add_offset(res, k)
-                        };
+                        return self.mk_imax(rx, ry);
                     }
                 }
             }
@@ -1041,7 +1174,7 @@ impl<'a> LevelPool<'a> {
         }
 
         // Fast path 3: pure constant `Max` / `IMax` subtrees without universe params (zero alloc).
-        if self.has_param_bounded(base) == Some(false) {
+        if self.has_param_bounded(root) == Some(false) {
             return root;
         }
 
@@ -1049,7 +1182,7 @@ impl<'a> LevelPool<'a> {
         if !self.inst_stack.is_empty() {
             self.inst_stack.clear();
         }
-        self.inst_stack.push((base, false));
+        self.inst_stack.push((root, false));
 
         let use_param_map = n > 16;
         if use_param_map {
@@ -1129,7 +1262,7 @@ impl<'a> LevelPool<'a> {
         }
 
         let res = memo
-            .get(&self.inst_memo, base)
+            .get(&self.inst_memo, root)
             .expect("root base must be memoized");
         self.inst_stack.clear();
         if memo.use_map && !self.inst_memo.is_empty() {
@@ -1138,11 +1271,7 @@ impl<'a> LevelPool<'a> {
         if use_param_map && !self.inst_param_map.is_empty() {
             self.inst_param_map.clear();
         }
-        if res == base {
-            root
-        } else {
-            self.add_offset(res, k)
-        }
+        res
     }
 
     /// Substitute a single universe parameter `param -> replacement` in `l`.
@@ -2476,6 +2605,102 @@ mod tests {
         let expected_leaf_many = p.mk_max_raw(c4, v2);
         let expected_many = p.add_offset(expected_leaf_many, 20);
         assert!(p.is_equiv(res_many, expected_many));
+    }
+
+    #[test]
+    fn test_34_composite_instantiation_reuses_results_and_checks_full_keys() {
+        let (mut p, u, v, _, _) = pool_with_uvwz();
+        let c1 = p.mk_const(1);
+        let c2 = p.mk_const(2);
+        let raw = p.mk_imax_raw(u, v);
+        let args = [c2, c1];
+        let result = p.instantiate_level_params(raw, &[U, V], &args);
+        assert_eq!(result, c2);
+        assert_eq!(p.inst_cache.hits, 0);
+        let slots = p.scratch_len();
+        let wrapped = p.mk_succ(raw);
+        let repeated = p.instantiate_level_params(wrapped, &[U, V], &args);
+        assert_eq!(p.inst_cache.hits, 1);
+        assert_eq!(p.normalize(repeated), p.mk_const(3));
+        assert!(p.scratch_len() <= slots + 2);
+
+        // Equal slices at different addresses hit; changing a slice in place
+        // must not reuse a result keyed by its former contents.
+        let mut changed = args.to_vec();
+        assert_eq!(p.instantiate_level_params(raw, &[U, V], &changed), c2);
+        assert_eq!(p.inst_cache.hits, 2);
+        changed[1] = LevelId::ZERO;
+        assert_eq!(
+            p.instantiate_level_params(raw, &[U, V], &changed),
+            LevelId::ZERO
+        );
+        assert_eq!(p.inst_cache.hits, 2);
+
+        // Force a bucket collision. Root, length, parameter order, and every
+        // replacement still have to match, independently of the hash.
+        let index = InstCache::index(raw, &[U, V], &args);
+        p.inst_cache.insert(index, raw, &[U, V], &args, c2);
+        assert_eq!(p.inst_cache.get(index, raw, &[U, V], &args), Some(c2));
+        assert_eq!(p.inst_cache.get(index, raw, &[V, U], &args), None);
+        assert_eq!(p.inst_cache.get(index, wrapped, &[U, V], &args), None);
+        assert_eq!(p.inst_cache.get(index, raw, &[U], &[c2]), None);
+        assert_eq!(p.inst_cache.get(index, raw, &[U, V], &[c1, c2]), None);
+    }
+
+    #[test]
+    fn test_35_composite_instantiation_cache_cannot_escape_scratch_reset_or_epoch_wrap() {
+        let (mut p, u, v, _, _) = pool_with_uvwz();
+        let raw = p.mk_imax_raw(u, v);
+        let c1 = p.mk_const(1);
+        let args = [u, c1];
+        let old_result = p.instantiate_level_params(raw, &[U, V], &args);
+        assert_ne!(old_result, u);
+        let old_index = InstCache::index(raw, &[U, V], &args);
+        assert_eq!(
+            p.inst_cache.get(old_index, raw, &[U, V], &args),
+            Some(old_result)
+        );
+        p.clear_scratch();
+        assert_eq!(p.inst_cache.get(old_index, raw, &[U, V], &args), None);
+
+        // Reuse exactly the same input IDs for a different level graph.
+        let (_, u2, v2, _, _) = pool_with_uvwz();
+        let u = p.mk_param(U);
+        let v = p.mk_param(V);
+        let _w = p.mk_param(W);
+        let _z = p.mk_param(Z);
+        assert_eq!((u, v), (u2, v2));
+        let new_raw = p.mk_max_raw(u, v);
+        let new_c1 = p.mk_const(1);
+        assert_eq!((new_raw, new_c1), (raw, c1));
+        let expected = p.mk_max(u, new_c1);
+        let result = p.instantiate_level_params(new_raw, &[U, V], &[u, new_c1]);
+        assert_eq!(result, expected);
+        assert_eq!(p.inst_cache.hits, 0);
+
+        // Bloat scratch and invoke `shrink_if_bloated()` directly: must invalidate
+        // `inst_cache` via `clear_scratch()` so no stale `LevelId` survives shrink.
+        let mut cur = u;
+        for _ in 0..17_000 {
+            cur = p.mk_succ(cur);
+        }
+        assert!(p.scratch.capacity() > 16_384);
+        p.shrink_if_bloated();
+        let post_shrink_index = InstCache::index(new_raw, &[U, V], &[u, new_c1]);
+        assert_eq!(
+            p.inst_cache
+                .get(post_shrink_index, new_raw, &[U, V], &[u, new_c1]),
+            None
+        );
+
+        // A real generation-1 entry must not become valid again on wrap.
+        p.inst_cache.generation = 1;
+        p.inst_cache
+            .insert(old_index, raw, &[U, V], &args, old_result);
+        p.inst_cache.generation = u32::MAX;
+        p.inst_cache.clear_o1();
+        assert_eq!(p.inst_cache.generation, 1);
+        assert_eq!(p.inst_cache.get(old_index, raw, &[U, V], &args), None);
     }
 
     #[test]

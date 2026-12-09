@@ -1,0 +1,171 @@
+{
+  "schema": "fast-lean-kernel-level-inst-cache-ab-v1",
+  "generated_utc": "2026-12-08T23:41:35.4154907Z",
+  "host": {
+    "system": "Linux",
+    "kernel": "6.18.58.1-microsoft-standard-WSL2",
+    "cpus": 14,
+    "machine": "x86_64",
+    "model": "Intel(R) Core(TM) Ultra 5 225H"
+  },
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "rustflags": "",
+  "source": {
+    "upstream_base": "319d50321ee7673a85966afca40479432fd10569",
+    "integration_baseline": "6401f1cda9023696bcc3a7f6b6f16eb272fd6528",
+    "integration_candidate": "12d46acaa8d9490d5f615817072a2804c350267a",
+    "candidate_diff_sha256": "f80187036e4ea3f4eea95b8c8cbbcf77e0c915c0f1fdb55803d591f4859f2eea",
+    "changed_source": "src/kernel/level.rs",
+    "scope": "Incremental A/B on the existing optimization integration; NOT a standalone main-versus-PR timing."
+  },
+  "method": {
+    "pairs": 1,
+    "workers": 1,
+    "limit_gib": 4,
+    "arena_timeout_s": 60,
+    "goldbach_timeout_s": 180,
+    "timing": "External /usr/bin/time wall/user/sys seconds and process max RSS KiB; Goldbach check_time separately excludes eager loading and preparation.",
+    "order": "Arena alternates baseline/candidate by case; Goldbach baseline then candidate.",
+    "instructions": null,
+    "note": "Hardware instructions unavailable in this WSL environment. CPU-clock sampling is not an instruction count. One pair, no significance or universal speed/RSS claim."
+  },
+  "arena": {
+    "flags": [
+      "--strict-arena",
+      "-j",
+      "1"
+    ],
+    "binary_sha256": {
+      "baseline": "682f8c0f6513471464bdba41038887fe771464993f931333d55240090b4e7faa",
+      "candidate": "956f8a6f15710e6a35e2f7cc3c90f1e85c63aa2424c6df6f970fcc33e22c1056"
+    },
+    "rows": [
+      {
+        "case": "magma-list-deep-n36",
+        "variant": "baseline",
+        "exit": 0,
+        "time": {
+          "wall": 4.83,
+          "user": 4.69,
+          "sys": 0.12,
+          "rss_kib": 318888
+        }
+      },
+      {
+        "case": "magma-list-deep-n36",
+        "variant": "candidate",
+        "exit": 0,
+        "time": {
+          "wall": 4.34,
+          "user": 4.13,
+          "sys": 0.15,
+          "rss_kib": 319076
+        }
+      },
+      {
+        "case": "gf3-matrix-product",
+        "variant": "candidate",
+        "exit": 0,
+        "time": {
+          "wall": 0.42,
+          "user": 0.38,
+          "sys": 0.01,
+          "rss_kib": 19924
+        }
+      },
+      {
+        "case": "gf3-matrix-product",
+        "variant": "baseline",
+        "exit": 0,
+        "time": {
+          "wall": 0.4,
+          "user": 0.36,
+          "sys": 0.02,
+          "rss_kib": 20084
+        }
+      },
+      {
+        "case": "grind-field-kernel-cancel",
+        "variant": "baseline",
+        "exit": 0,
+        "time": {
+          "wall": 2.6,
+          "user": 2.48,
+          "sys": 0.06,
+          "rss_kib": 17436
+        }
+      },
+      {
+        "case": "grind-field-kernel-cancel",
+        "variant": "candidate",
+        "exit": 0,
+        "time": {
+          "wall": 2.62,
+          "user": 2.48,
+          "sys": 0.08,
+          "rss_kib": 17528
+        }
+      }
+    ],
+    "coverage": "238 local samples: 98 bad rejected, 140 good accepted; not the complete official 266 corpus."
+  },
+  "goldbach": {
+    "module": "Conjectures.Goldbach.FinitePostBoundaryPrimeBlock",
+    "target": "_private.Conjectures.Goldbach.FinitePostBoundaryPrimeBlock.0.PostBoundaryCertificates.prime_4000000000000000037",
+    "lean_commit": "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9",
+    "mathlib_commit": "fc4f59e5",
+    "slice_source_sha256": "0e83cf0d5c21ff18b3bb78e99340939185bbe28cc3752e8f239803f351edcb33",
+    "scope": "Diagnostic primary proof and dependencies only: 7648 safe declarations, no unsafe skipping/trust. Eight unrelated alternate proof copies excluded from this diagnostic; full imported AST retained in memory. Not a full module verification or production lazy-loader RSS measurement.",
+    "rows": [
+      {
+        "variant": "baseline",
+        "exit": 0,
+        "binary_sha256": "7201ed40af9053a8da85a87f08474492c40067d3be304fd3e5e7260389e25d1e",
+        "time": {
+          "wall": 19.23,
+          "user": 11.79,
+          "sys": 2.82,
+          "rss_kib": 1201936
+        },
+        "stdout": "LOADED exprs=22405524 expr_capacity=40244483 names=2547092 levels=4322\nSLICE targets=[\"_private.Conjectures.Goldbach.FinitePostBoundaryPrimeBlock.0.PostBoundaryCertificates.prime_4000000000000000037\"] loaded_decls=316823 retained_decls=7648 excluded_extra_proofs=8 load_s=17.172 prep_s=1.177\nOUTCOME Accepted STATS CheckStats { total_decls: 7648, safe_checked: 7648, inductive_blocks: 326, unsafe_skipped: 0, trust_axioms: 0, dag_nodes: 6942, dag_edges: 86246, ideal_weighted_speedup: 27.230737391747326, cache_stats: CacheStats { hits: 10907, misses: 255869, inserts: 5113, evictions: 0 }, dag_time: 82.618313ms, check_time: 757.862341ms }\nSLOW Nat.minFac_eq_two_iff 15.197ms\nSLOW _private.Init.Grind.Ring.Basic.0.Lean.Grind.Ring.intCast_nat_sub._proof_1_2 9.276ms\nSLOW _private.Init.Data.Nat.Lemmas.0.Nat.sub_lt_sub_iff_right._proof_1_1 8.749ms\nSLOW Nat.Internal.Linear.Poly.of_denote_eq_cancelAux 7.485ms\nSLOW Nat.Internal.Linear.Poly.denote_le_cancelAux 7.409ms\nSLOW Nat.Internal.Linear.Poly.of_denote_le_cancelAux 6.486ms\nSLOW _private.Init.Data.Nat.PowMod.0.Nat.powMod_def._proof_1_4 5.621ms\nSLOW _private.Init.Data.Nat.Mod.0.Nat.mul_lt_mul_left._proof_1_1 5.587ms\nSLOW Nat.Internal.Linear.Poly.denote_eq_cancelAux 5.531ms\nSLOW _private.Init.Data.Nat.Lemmas.0.Nat.lt_sub_iff_add_lt'._proof_1_1 5.426ms\nSLOW _private.Mathlib.Data.List.Perm.Lattice.0.List.Perm.bagInter_right._proof_1_3 5.066ms\nSLOW Nat.powMod._unary._proof_1 5.046ms\n",
+        "stderr": ""
+      },
+      {
+        "variant": "candidate",
+        "exit": 0,
+        "binary_sha256": "3cc5718f2714d6da814676e03b574fb68e85ed8cfcfa59104cc5741cffa56f89",
+        "time": {
+          "wall": 12.4,
+          "user": 11.15,
+          "sys": 1.24,
+          "rss_kib": 1200820
+        },
+        "stdout": "LOADED exprs=22405524 expr_capacity=40244483 names=2547092 levels=4322\nSLICE targets=[\"_private.Conjectures.Goldbach.FinitePostBoundaryPrimeBlock.0.PostBoundaryCertificates.prime_4000000000000000037\"] loaded_decls=316823 retained_decls=7648 excluded_extra_proofs=8 load_s=10.325 prep_s=1.179\nOUTCOME Accepted STATS CheckStats { total_decls: 7648, safe_checked: 7648, inductive_blocks: 326, unsafe_skipped: 0, trust_axioms: 0, dag_nodes: 6942, dag_edges: 86246, ideal_weighted_speedup: 27.230737391747326, cache_stats: CacheStats { hits: 10907, misses: 255869, inserts: 5113, evictions: 0 }, dag_time: 88.404183ms, check_time: 768.892785ms }\nSLOW _private.Init.Grind.Ring.Basic.0.Lean.Grind.Ring.intCast_nat_sub._proof_1_2 8.736ms\nSLOW _private.Init.Data.Nat.Lemmas.0.Nat.sub_lt_sub_iff_right._proof_1_1 8.677ms\nSLOW Nat.Internal.Linear.Poly.denote_le_cancelAux 6.020ms\nSLOW _private.Init.Data.Nat.Lemmas.0.Nat.lt_sub_iff_add_lt'._proof_1_1 5.736ms\nSLOW Nat.powMod._unary._proof_1 5.555ms\nSLOW _private.Init.Data.Nat.PowMod.0.Nat.powMod_def._proof_1_4 5.491ms\nSLOW _private.Init.Data.Nat.Mod.0.Nat.mul_lt_mul_left._proof_1_1 5.405ms\nSLOW _private.Mathlib.Data.List.Perm.Lattice.0.List.Perm.bagInter_right._proof_1_3 5.294ms\nSLOW _private.Init.Data.Nat.Sqrt.Lemmas.0.Nat.sqrt.iter_sq_le._proof_1_2 5.020ms\nSLOW _private.Init.Grind.Ring.Basic.0.Lean.Grind.Ring.intCast_nat_sub._proof_1_3 4.908ms\nSLOW Nat.Internal.Linear.Poly.of_denote_le_cancelAux 4.892ms\nSLOW _private.Init.Grind.Ordered.Int.0.Lean.Grind.instOrderedAddInt._proof_1 4.819ms\n",
+        "stderr": ""
+      }
+    ]
+  },
+  "summary": {
+    "magma_wall_s": [
+      4.83,
+      4.34
+    ],
+    "magma_user_s": [
+      4.69,
+      4.13
+    ],
+    "gf3_wall_s": [
+      0.4,
+      0.42
+    ],
+    "grind_wall_s": [
+      2.6,
+      2.62
+    ],
+    "goldbach_check_ms": [
+      757.862341,
+      768.892785
+    ],
+    "conclusion": "Magma about 10% lower wall time in this pair. Other short tasks and Goldbach primary show no established improvement. No RSS gain established. Cache adds at most 64*48=3072 payload bytes per LevelPool, allocated lazily."
+  }
+}

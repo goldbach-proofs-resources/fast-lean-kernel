@@ -134,3 +134,97 @@ jobs:
           name: arena-mt
           path: ${{ runner.temp }}/arena-mt/
           if-no-files-found: error
+
+  guard-mutation-filter:
+    name: Guard-Mutation Diff Filter
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+        if: ${{ github.event_name == 'pull_request' }}
+        with:
+          fetch-depth: 0
+
+      - name: Determine whether Guard-Mutation matrix should run
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request" ] || [ -z "$BASE_REF" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! changed="$(git diff --name-only "origin/${BASE_REF}...HEAD")"; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if grep -Eq '^(src/|tests/|Cargo\.|\.cargo/|scripts/check_guard_mutation\.py$|\.github/workflows/ci\.yml$)' <<< "$changed"; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  guard-mutation:
+    name: Guard-Mutation CI (shard ${{ matrix.shard }}/4)
+    needs: guard-mutation-filter
+    if: ${{ needs.guard-mutation-filter.outputs.run == 'true' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts for guard-mutation
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-guard-mutation-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+            ${{ runner.os }}-cargo-
+
+      - name: Run Guard-Mutation gate
+        id: guard_mut
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          out_json="$RUNNER_TEMP/guard-mutation-shard-${{ matrix.shard }}.json"
+          args=(
+            scripts/check_guard_mutation.py
+            --shard "${{ matrix.shard }}"
+            --num-shards 4
+            --jobs 2
+            --strict
+            --out "$out_json"
+          )
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_REF" ]; then
+            args+=(--diff-base "origin/${BASE_REF}")
+          fi
+          python3 "${args[@]}"
+
+      - name: Upload Guard-Mutation report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: guard-mutation-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/guard-mutation-shard-${{ matrix.shard }}.json
+          if-no-files-found: ignore
