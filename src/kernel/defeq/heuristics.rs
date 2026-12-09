@@ -1261,7 +1261,7 @@ struct WrapperAbsCtx<'a> {
     cutoff: u32,
 }
 
-fn wrapper_abs_eval_val(
+pub(super) fn wrapper_abs_eval_val(
     env: &KernelEnv<'_>,
     tc: &TcState<'_>,
     cutoff: u32,
@@ -1300,7 +1300,6 @@ fn wrapper_abs_eval_val(
                 len += 1;
                 cur = node.prev;
             }
-            args[..len].reverse();
             if let Some(rec) = env.get_rec(cutoff, name) {
                 let minors = (rec.num_params as usize) + (rec.num_motives as usize);
                 let end = minors + rec.num_minors as usize;

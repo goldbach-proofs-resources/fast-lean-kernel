@@ -369,6 +369,7 @@ impl Collector {
         let recycled_any = !tc.nbe.reuse_slots().vals.is_empty()
             || !tc.nbe.reuse_slots().envs.is_empty()
             || !tc.nbe.reuse_slots().spines.is_empty();
+        let mut defeq_gc_epoch = 0u32;
         if recycled_any {
             // Prevent ABA aliasing: any cache keyed by untraced ValId/EnvId/SpineId must be
             // invalidated before recycled handles are handed out to new nodes.
@@ -379,6 +380,7 @@ impl Collector {
             }
             if let Some(dgc) = defeq_gc {
                 dgc.ds.invalidate_after_gc();
+                defeq_gc_epoch = dgc.ds.gc_epoch;
             }
         }
         tc.scratch.big_nat_free.clear();
@@ -403,7 +405,15 @@ impl Collector {
         }));
         // Avoid GC thrashing on legitimately live-growing proof trees or cached recursive tables
         // while keeping small low-survival loops (and unit-test collection budgets) tightly bounded.
-        let min_budget: u64 = if live >= 4_096 { 262_144 } else { 65_536 };
+        let min_budget: u64 = if defeq_gc_epoch >= 4 {
+            2_097_152
+        } else if defeq_gc_epoch >= 2 {
+            1_048_576
+        } else if live >= 4_096 {
+            262_144
+        } else {
+            65_536
+        };
         let growth_mul: u64 = if live >= 32_768 && live.saturating_mul(2) > suffix_slots {
             4
         } else {

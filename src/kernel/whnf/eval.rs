@@ -119,6 +119,13 @@ pub(crate) fn eval_val_to_whnf<'a>(
     };
     swap_session_memos(&mut ws, &mut eff_defeq_gc);
     tc.scratch.nbe_intern.enabled = prev_intern;
+    let res = res.map(|v| {
+        if mode != DeltaMode::Off && prev_intern {
+            reintern_val_dag(tc, v)
+        } else {
+            v
+        }
+    });
     tc.scratch.return_whnf_eval_scratch(ws);
     if let Some((prev_reuse, prev_big_free, _)) = local_scope {
         tc.nbe.end_reuse_scope(prev_reuse);
@@ -2159,9 +2166,15 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                         prev_delta,
                     } => {
                         delta = prev_delta;
-                        if INTERN {
-                            tc.scratch.nbe_intern.enabled = delta == DeltaMode::Off;
-                        }
+                        let ret_val = if INTERN && delta == DeltaMode::Off {
+                            tc.scratch.nbe_intern.enabled = true;
+                            reintern_val_dag(tc, ret_val)
+                        } else {
+                            if INTERN {
+                                tc.scratch.nbe_intern.enabled = false;
+                            }
+                            ret_val
+                        };
                         match *tc.nbe.get_val(ret_val) {
                             NbeVal::ConstLazy {
                                 name: c_name,
@@ -2290,9 +2303,15 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                         prev_delta,
                     } => {
                         delta = prev_delta;
-                        if INTERN {
-                            tc.scratch.nbe_intern.enabled = delta == DeltaMode::Off;
-                        }
+                        let ret_val = if INTERN && delta == DeltaMode::Off {
+                            tc.scratch.nbe_intern.enabled = true;
+                            reintern_val_dag(tc, ret_val)
+                        } else {
+                            if INTERN {
+                                tc.scratch.nbe_intern.enabled = false;
+                            }
+                            ret_val
+                        };
                         if let Some(n) = val_as_nat_arg(tc, env, ret_val) {
                             let res = eval_nat_succ_arg::<INTERN>(tc, n);
                             if trailing.len == 0 {
@@ -2356,9 +2375,15 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                         prev_delta,
                     } => {
                         delta = prev_delta;
-                        if INTERN {
-                            tc.scratch.nbe_intern.enabled = delta == DeltaMode::Off;
-                        }
+                        let ret_val = if INTERN && delta == DeltaMode::Off {
+                            tc.scratch.nbe_intern.enabled = true;
+                            reintern_val_dag(tc, ret_val)
+                        } else {
+                            if INTERN {
+                                tc.scratch.nbe_intern.enabled = false;
+                            }
+                            ret_val
+                        };
                         if let Some(first_nat) = val_as_nat_arg(tc, env, ret_val) {
                             stack.push(WhnfFrame::NatBinOp2 {
                                 op,
@@ -2437,9 +2462,15 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                         prev_delta,
                     } => {
                         delta = prev_delta;
-                        if INTERN {
-                            tc.scratch.nbe_intern.enabled = delta == DeltaMode::Off;
-                        }
+                        let ret_val = if INTERN && delta == DeltaMode::Off {
+                            tc.scratch.nbe_intern.enabled = true;
+                            reintern_val_dag(tc, ret_val)
+                        } else {
+                            if INTERN {
+                                tc.scratch.nbe_intern.enabled = false;
+                            }
+                            ret_val
+                        };
                         let second_n_opt = val_as_nat_arg(tc, env, ret_val);
                         let (v0, v1) = if arg1_first {
                             (ret_val, first_val)
@@ -2542,9 +2573,15 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                         prev_delta,
                     } => {
                         delta = prev_delta;
-                        if INTERN {
-                            tc.scratch.nbe_intern.enabled = delta == DeltaMode::Off;
-                        }
+                        let ret_val = if INTERN && delta == DeltaMode::Off {
+                            tc.scratch.nbe_intern.enabled = true;
+                            reintern_val_dag(tc, ret_val)
+                        } else {
+                            if INTERN {
+                                tc.scratch.nbe_intern.enabled = false;
+                            }
+                            ret_val
+                        };
                         let major_idx = match kind {
                             QuotRedKind::Lift => 5,
                             QuotRedKind::Ind => 4,
@@ -2619,9 +2656,15 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                         prev_delta,
                     } => {
                         delta = prev_delta;
-                        if INTERN {
-                            tc.scratch.nbe_intern.enabled = delta == DeltaMode::Off;
-                        }
+                        let ret_val = if INTERN && delta == DeltaMode::Off {
+                            tc.scratch.nbe_intern.enabled = true;
+                            reintern_val_dag(tc, ret_val)
+                        } else {
+                            if INTERN {
+                                tc.scratch.nbe_intern.enabled = false;
+                            }
+                            ret_val
+                        };
                         tc.scratch.val_buf[args.start as usize + major_idx] = ret_val;
                         let rec = env
                             .get_rec(tc.decl_cutoff, name)

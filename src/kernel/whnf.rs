@@ -654,6 +654,10 @@ pub(crate) struct NbeInternTables {
     fvar_intern: GenMap<(FVarId, SpineId), ValId>,
     bvar_intern: GenMap<(u32, SpineId), ValId>,
     proj_intern: GenMap<(NameId, u32, ValId, SpineId), ValId>,
+    val_interned_gen: Vec<u32>,
+    env_interned_gen: Vec<u32>,
+    spine_interned_gen: Vec<u32>,
+    intern_gen: u32,
 }
 
 impl NbeInternTables {
@@ -671,7 +675,69 @@ impl NbeInternTables {
             fvar_intern: GenMap::with_growable_pow2(64, 1 << 15),
             bvar_intern: GenMap::with_growable_pow2(32, 1 << 12),
             proj_intern: GenMap::with_growable_pow2(32, 1 << 14),
+            val_interned_gen: Vec::new(),
+            env_interned_gen: Vec::new(),
+            spine_interned_gen: Vec::new(),
+            intern_gen: 1,
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_val_interned(&self, id: ValId) -> bool {
+        self.val_interned_gen
+            .get(id.0 as usize)
+            .is_some_and(|&g| g == self.intern_gen)
+    }
+
+    #[inline(always)]
+    pub(crate) fn mark_val_interned(&mut self, id: ValId) {
+        let idx = id.0 as usize;
+        if idx >= self.val_interned_gen.len() {
+            self.val_interned_gen.resize(idx + 1, 0);
+        }
+        self.val_interned_gen[idx] = self.intern_gen;
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_env_interned(&self, id: EnvId) -> bool {
+        id == EMPTY_ENV
+            || self
+                .env_interned_gen
+                .get(id.0 as usize)
+                .is_some_and(|&g| g == self.intern_gen)
+    }
+
+    #[inline(always)]
+    pub(crate) fn mark_env_interned(&mut self, id: EnvId) {
+        if id == EMPTY_ENV {
+            return;
+        }
+        let idx = id.0 as usize;
+        if idx >= self.env_interned_gen.len() {
+            self.env_interned_gen.resize(idx + 1, 0);
+        }
+        self.env_interned_gen[idx] = self.intern_gen;
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_spine_interned(&self, id: SpineId) -> bool {
+        id == EMPTY_SPINE
+            || self
+                .spine_interned_gen
+                .get(id.0 as usize)
+                .is_some_and(|&g| g == self.intern_gen)
+    }
+
+    #[inline(always)]
+    pub(crate) fn mark_spine_interned(&mut self, id: SpineId) {
+        if id == EMPTY_SPINE {
+            return;
+        }
+        let idx = id.0 as usize;
+        if idx >= self.spine_interned_gen.len() {
+            self.spine_interned_gen.resize(idx + 1, 0);
+        }
+        self.spine_interned_gen[idx] = self.intern_gen;
     }
 
     #[inline]
@@ -687,6 +753,13 @@ impl NbeInternTables {
         self.fvar_intern.clear_o1();
         self.bvar_intern.clear_o1();
         self.proj_intern.clear_o1();
+        self.intern_gen = self.intern_gen.wrapping_add(1);
+        if self.intern_gen == 0 {
+            self.val_interned_gen.fill(0);
+            self.env_interned_gen.fill(0);
+            self.spine_interned_gen.fill(0);
+            self.intern_gen = 1;
+        }
     }
 
     pub(crate) fn shrink_if_bloated(&mut self) {
@@ -701,6 +774,15 @@ impl NbeInternTables {
         self.fvar_intern.shrink_to_if_gt(1 << 12, 64);
         self.bvar_intern.shrink_to_if_gt(1 << 10, 32);
         self.proj_intern.shrink_to_if_gt(1 << 11, 32);
+        if self.val_interned_gen.capacity() > (1 << 14) {
+            self.val_interned_gen = Vec::new();
+        }
+        if self.env_interned_gen.capacity() > (1 << 14) {
+            self.env_interned_gen = Vec::new();
+        }
+        if self.spine_interned_gen.capacity() > (1 << 14) {
+            self.spine_interned_gen = Vec::new();
+        }
     }
 }
 
@@ -1578,6 +1660,7 @@ pub(crate) use fast_decl::level_slices_equiv;
 pub(crate) use fast_decl::def_body_reaches_recursive_rec;
 pub(crate) use fast_decl::rec_val_is_non_recursive;
 pub(crate) use fast_decl::rec_expr_is_non_recursive;
+pub(crate) use fast_decl::get_expr_used_bvars;
 use fast_decl::*;
 pub(crate) use eval::eval_val_to_whnf;
 pub(crate) use eval::unfold_val_one_step_whnf_core;
@@ -1601,7 +1684,7 @@ fn alloc_val_mode<const INTERN: bool>(tc: &mut TcState<'_>, v: NbeVal) -> ValId 
 
 #[inline]
 pub(crate) fn intern_val(tc: &mut TcState<'_>, v: NbeVal) -> ValId {
-    match v {
+    let id = match v {
         NbeVal::Sort(lvl) => {
             if let Some(&id) = tc.scratch.nbe_intern.sort_intern.get(&lvl) {
                 return id;
@@ -1700,8 +1783,12 @@ pub(crate) fn intern_val(tc: &mut TcState<'_>, v: NbeVal) -> ValId {
             tc.scratch.nbe_intern.proj_intern.insert(key, id);
             id
         }
-        NbeVal::MemoConst { .. } | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) => tc.nbe.alloc_val(v),
-    }
+        NbeVal::MemoConst { .. } | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) => {
+            return tc.nbe.alloc_val(v);
+        }
+    };
+    tc.scratch.nbe_intern.mark_val_interned(id);
+    id
 }
 
 #[inline(always)]
@@ -1720,6 +1807,7 @@ pub(crate) fn intern_env(tc: &mut TcState<'_>, val: ValId, prev: EnvId, len: u32
     }
     let id = tc.nbe.alloc_env(NbeEnvFrame { val, prev, len });
     tc.scratch.nbe_intern.env_intern.insert(key, id);
+    tc.scratch.nbe_intern.mark_env_interned(id);
     id
 }
 
@@ -1739,7 +1827,308 @@ pub(crate) fn intern_spine(tc: &mut TcState<'_>, arg: ValId, prev: SpineId) -> S
     }
     let id = tc.nbe.alloc_spine(NbeSpine { arg, prev });
     tc.scratch.nbe_intern.spine_intern.insert(key, id);
+    tc.scratch.nbe_intern.mark_spine_interned(id);
     id
+}
+
+/// Re-interns a stuck `NbeVal` DAG produced during a `DeltaMode::Full` sub-reduction
+/// (where `nbe_intern.enabled` was `false`) into `tc.scratch.nbe_intern` upon returning
+/// to `DeltaMode::Off` inside `is_def_eq_val_loop`.
+///
+/// Restores DAG sharing across repeated reductions of identical symbolic terms (e.g.,
+/// `BitVec.msb` / `Nat.shiftRight _ 63` in `Init.Data.SInt.Bitwise`), turning exponential
+/// tree comparisons into O(1) `ValId` equality hits. Uses generation-stamped interned
+/// marks so already-interned sub-DAGs are skipped in O(1).
+pub(super) fn reintern_val_dag(tc: &mut TcState<'_>, root: ValId) -> ValId {
+    if !tc.scratch.nbe_intern.enabled || tc.scratch.nbe_intern.is_val_interned(root) {
+        return root;
+    }
+    match *tc.nbe.get_val(root) {
+        NbeVal::Sort(_)
+        | NbeVal::LitNatSmall(_)
+        | NbeVal::ConstLazy {
+            spine: EMPTY_SPINE, ..
+        }
+        | NbeVal::NeutralFVar {
+            spine: EMPTY_SPINE, ..
+        }
+        | NbeVal::NeutralBVar {
+            spine: EMPTY_SPINE, ..
+        } => return intern_val(tc, *tc.nbe.get_val(root)),
+        NbeVal::LitNatBig(_) | NbeVal::LitStr(_) => {
+            tc.scratch.nbe_intern.mark_val_interned(root);
+            return root;
+        }
+        _ => {}
+    }
+
+    #[derive(Clone, Copy)]
+    enum Task {
+        VisitVal(ValId),
+        FinishVal(ValId),
+        VisitEnv(EnvId),
+        FinishEnv(EnvId),
+        VisitSpine(SpineId),
+        FinishSpine(SpineId),
+    }
+
+    const MAX_REINTERN_NODES: usize = 262_144;
+    let mut val_map: FxHashMap<ValId, ValId> = FxHashMap::default();
+    let mut env_map: FxHashMap<EnvId, EnvId> = FxHashMap::default();
+    let mut spine_map: FxHashMap<SpineId, SpineId> = FxHashMap::default();
+    let mut stack: Vec<Task> = Vec::with_capacity(64);
+    stack.push(Task::VisitVal(root));
+    let mut visited = 0usize;
+
+    while let Some(task) = stack.pop() {
+        match task {
+            Task::VisitVal(vid) => {
+                if val_map.contains_key(&vid) {
+                    continue;
+                }
+                if tc.scratch.nbe_intern.is_val_interned(vid) {
+                    val_map.insert(vid, vid);
+                    continue;
+                }
+                visited += 1;
+                if visited > MAX_REINTERN_NODES {
+                    return root;
+                }
+                match *tc.nbe.get_val(vid) {
+                    NbeVal::Sort(_) | NbeVal::LitNatSmall(_) => {
+                        let interned = intern_val(tc, *tc.nbe.get_val(vid));
+                        val_map.insert(vid, interned);
+                    }
+                    NbeVal::LitNatBig(_) | NbeVal::LitStr(_) => {
+                        tc.scratch.nbe_intern.mark_val_interned(vid);
+                        val_map.insert(vid, vid);
+                    }
+                    NbeVal::ConstLazy { spine, .. }
+                    | NbeVal::MemoConst { spine, .. }
+                    | NbeVal::NeutralFVar { spine, .. }
+                    | NbeVal::NeutralBVar { spine, .. } => {
+                        stack.push(Task::FinishVal(vid));
+                        if spine != EMPTY_SPINE {
+                            stack.push(Task::VisitSpine(spine));
+                        }
+                    }
+                    NbeVal::Lam { env, .. }
+                    | NbeVal::Pi { env, .. }
+                    | NbeVal::Thunk { env, .. } => {
+                        stack.push(Task::FinishVal(vid));
+                        if env != EMPTY_ENV {
+                            stack.push(Task::VisitEnv(env));
+                        }
+                    }
+                    NbeVal::NeutralProj {
+                        struct_val, spine, ..
+                    } => {
+                        stack.push(Task::FinishVal(vid));
+                        stack.push(Task::VisitVal(struct_val));
+                        if spine != EMPTY_SPINE {
+                            stack.push(Task::VisitSpine(spine));
+                        }
+                    }
+                }
+            }
+            Task::FinishVal(vid) => {
+                if val_map.contains_key(&vid) {
+                    continue;
+                }
+                let mapped = match *tc.nbe.get_val(vid) {
+                    NbeVal::Sort(l) => intern_val(tc, NbeVal::Sort(l)),
+                    NbeVal::LitNatSmall(n) => intern_val(tc, NbeVal::LitNatSmall(n)),
+                    NbeVal::LitNatBig(_) | NbeVal::LitStr(_) => vid,
+                    NbeVal::ConstLazy {
+                        name,
+                        levels,
+                        spine,
+                    }
+                    | NbeVal::MemoConst {
+                        name,
+                        levels,
+                        spine,
+                        ..
+                    } => {
+                        let sp = if spine == EMPTY_SPINE {
+                            EMPTY_SPINE
+                        } else {
+                            spine_map[&spine]
+                        };
+                        intern_val(
+                            tc,
+                            NbeVal::ConstLazy {
+                                name,
+                                levels,
+                                spine: sp,
+                            },
+                        )
+                    }
+                    NbeVal::Lam {
+                        expr,
+                        body,
+                        env,
+                        lsubst,
+                    } => {
+                        let e = if env == EMPTY_ENV {
+                            EMPTY_ENV
+                        } else {
+                            env_map[&env]
+                        };
+                        intern_val(
+                            tc,
+                            NbeVal::Lam {
+                                expr,
+                                body,
+                                env: e,
+                                lsubst,
+                            },
+                        )
+                    }
+                    NbeVal::Pi { expr, env, lsubst } => {
+                        let e = if env == EMPTY_ENV {
+                            EMPTY_ENV
+                        } else {
+                            env_map[&env]
+                        };
+                        intern_val(
+                            tc,
+                            NbeVal::Pi {
+                                expr,
+                                env: e,
+                                lsubst,
+                            },
+                        )
+                    }
+                    NbeVal::Thunk {
+                        expr, env, lsubst, ..
+                    } => {
+                        let e = if env == EMPTY_ENV {
+                            EMPTY_ENV
+                        } else {
+                            env_map[&env]
+                        };
+                        intern_val(
+                            tc,
+                            NbeVal::Thunk {
+                                expr,
+                                env: e,
+                                lsubst,
+                                alloc_delta: DeltaMode::Off,
+                            },
+                        )
+                    }
+                    NbeVal::NeutralFVar { fvar, spine } => {
+                        let sp = if spine == EMPTY_SPINE {
+                            EMPTY_SPINE
+                        } else {
+                            spine_map[&spine]
+                        };
+                        intern_val(tc, NbeVal::NeutralFVar { fvar, spine: sp })
+                    }
+                    NbeVal::NeutralBVar { idx, spine } => {
+                        let sp = if spine == EMPTY_SPINE {
+                            EMPTY_SPINE
+                        } else {
+                            spine_map[&spine]
+                        };
+                        intern_val(tc, NbeVal::NeutralBVar { idx, spine: sp })
+                    }
+                    NbeVal::NeutralProj {
+                        struct_name,
+                        field_idx,
+                        struct_val,
+                        spine,
+                    } => {
+                        let sv = val_map[&struct_val];
+                        let sp = if spine == EMPTY_SPINE {
+                            EMPTY_SPINE
+                        } else {
+                            spine_map[&spine]
+                        };
+                        intern_val(
+                            tc,
+                            NbeVal::NeutralProj {
+                                struct_name,
+                                field_idx,
+                                struct_val: sv,
+                                spine: sp,
+                            },
+                        )
+                    }
+                };
+                val_map.insert(vid, mapped);
+            }
+            Task::VisitEnv(eid) => {
+                if eid == EMPTY_ENV || env_map.contains_key(&eid) {
+                    continue;
+                }
+                if tc.scratch.nbe_intern.is_env_interned(eid) {
+                    env_map.insert(eid, eid);
+                    continue;
+                }
+                visited += 1;
+                if visited > MAX_REINTERN_NODES {
+                    return root;
+                }
+                let fr = *tc.nbe.get_env(eid);
+                stack.push(Task::FinishEnv(eid));
+                stack.push(Task::VisitVal(fr.val));
+                if fr.prev != EMPTY_ENV {
+                    stack.push(Task::VisitEnv(fr.prev));
+                }
+            }
+            Task::FinishEnv(eid) => {
+                if env_map.contains_key(&eid) {
+                    continue;
+                }
+                let fr = *tc.nbe.get_env(eid);
+                let v = val_map[&fr.val];
+                let p = if fr.prev == EMPTY_ENV {
+                    EMPTY_ENV
+                } else {
+                    env_map[&fr.prev]
+                };
+                let interned = intern_env(tc, v, p, fr.len);
+                env_map.insert(eid, interned);
+            }
+            Task::VisitSpine(sid) => {
+                if sid == EMPTY_SPINE || spine_map.contains_key(&sid) {
+                    continue;
+                }
+                if tc.scratch.nbe_intern.is_spine_interned(sid) {
+                    spine_map.insert(sid, sid);
+                    continue;
+                }
+                visited += 1;
+                if visited > MAX_REINTERN_NODES {
+                    return root;
+                }
+                let sp = *tc.nbe.get_spine(sid);
+                stack.push(Task::FinishSpine(sid));
+                stack.push(Task::VisitVal(sp.arg));
+                if sp.prev != EMPTY_SPINE {
+                    stack.push(Task::VisitSpine(sp.prev));
+                }
+            }
+            Task::FinishSpine(sid) => {
+                if spine_map.contains_key(&sid) {
+                    continue;
+                }
+                let sp = *tc.nbe.get_spine(sid);
+                let a = val_map[&sp.arg];
+                let p = if sp.prev == EMPTY_SPINE {
+                    EMPTY_SPINE
+                } else {
+                    spine_map[&sp.prev]
+                };
+                let interned = intern_spine(tc, a, p);
+                spine_map.insert(sid, interned);
+            }
+        }
+    }
+
+    val_map.get(&root).copied().unwrap_or(root)
 }
 
 #[inline]

@@ -106,7 +106,7 @@ pub(super) fn compute_expr_used_bvars(pool: &ExprPool<'_>, root: ExprId) -> Opti
 }
 
 #[inline]
-pub(super) fn get_expr_used_bvars(tc: &mut TcState<'_>, expr: ExprId) -> Option<u64> {
+pub(crate) fn get_expr_used_bvars(tc: &mut TcState<'_>, expr: ExprId) -> Option<u64> {
     let hot = tc.pool.get_expr(expr)?;
     if hot.loose_bvar_range == 0 {
         return Some(0);

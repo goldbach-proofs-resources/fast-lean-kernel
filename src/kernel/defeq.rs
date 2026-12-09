@@ -56,7 +56,7 @@ pub(crate) struct DefEqValScratch {
     pub(crate) rec_ih_memo: GenMap<super::whnf::ValAppMemoKey, ValId>,
     pub(crate) lam_nat_memo: GenMap<(ValId, u64), ValId>,
     /// Monotonic counter bumped on Cheney GC so stale `CacheResult` frames skip insertion.
-    gc_epoch: u32,
+    pub(crate) gc_epoch: u32,
 }
 
 impl DefEqValScratch {
@@ -739,14 +739,18 @@ fn is_def_eq_val_loop<'a>(
                 // `Lam` bodies!). O(1) non-Prop fast bypass ONLY for guaranteed well-typed
                 // non-Prop heads; all other values fall back to `infer_cache` / `readback_val`
                 // + `infer_type` + strict `ensure_sort` (`#14807`).
-                if let Some(ty1_val) = check_val_is_prop(env, tc, w1, orig_e1, ds)? {
-                    if let Some(ty2_val) = check_val_is_prop(env, tc, w2, orig_e2, ds)? {
-                        state = DefEqValState::CheckPair {
-                            v1: ty1_val,
-                            v2: ty2_val,
-                        };
-                        continue;
-                    }
+                let p1 = check_val_is_prop(env, tc, w1, orig_e1, ds)?;
+                let p2 = if p1.is_some() {
+                    check_val_is_prop(env, tc, w2, orig_e2, ds)?
+                } else {
+                    None
+                };
+                if let (Some(ty1_val), Some(ty2_val)) = (p1, p2) {
+                    state = DefEqValState::CheckPair {
+                        v1: ty1_val,
+                        v2: ty2_val,
+                    };
+                    continue;
                 }
 
                 // Step 6: Lazy Delta + Same-Head Spine Loop directly in `NbeVal`.
@@ -2323,18 +2327,23 @@ fn try_same_expr_closure_env_shortcut(
     {
         return None;
     }
-    if env1 == env2 {
+    if env1 == env2 || lbr == 0 {
         return Some(EMPTY_PAIR_SLICE);
     }
     if lbr == u16::MAX {
         return None;
     }
+    let used_mask = whnf::get_expr_used_bvars(tc, expr)?;
+    if used_mask == 0 {
+        return Some(EMPTY_PAIR_SLICE);
+    }
     let v_mark = tc.scratch.val_buf.len();
     let mut cur1 = env1;
     let mut cur2 = env2;
     let mut pair_count = 0usize;
-    for _ in 0..lbr {
-        if cur1 == cur2 {
+    let mut remaining_mask = used_mask;
+    for idx in 0..lbr {
+        if cur1 == cur2 || remaining_mask == 0 {
             break;
         }
         if cur1 == EMPTY_ENV || cur2 == EMPTY_ENV {
@@ -2343,7 +2352,10 @@ fn try_same_expr_closure_env_shortcut(
         }
         let f1 = *tc.nbe.get_env(cur1);
         let f2 = *tc.nbe.get_env(cur2);
-        if f1.val != f2.val {
+        let is_used = (remaining_mask & 1) != 0;
+        remaining_mask >>= 1;
+        let _ = idx;
+        if is_used && f1.val != f2.val {
             if (f1.val == v1 && f2.val == v2) || (f1.val == v2 && f2.val == v1) {
                 tc.scratch.val_buf.truncate(v_mark);
                 return None;
