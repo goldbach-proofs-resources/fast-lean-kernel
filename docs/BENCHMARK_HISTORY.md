@@ -15,11 +15,108 @@
 | `2026-12-08T15:34:34Z` | `M5-Checkpoint08-32c` | `d394fd4` | `32c-sa5-8xlarge64-linux-x86_64` | `98 / 0 / 140` ✅ | `8.78s` | `1.28ms / 11.5ms` | — | — |
 | `2026-12-09T05:59:08Z` | `M5-CP08-48c-same-machine` | `d394fd4` | `48c-xeon-5118-linux-x86_64` | `98 / 0 / 140` ✅ | `17.08s` (`-j 4`, 8 jobs) | `3.61ms / 15.6ms` | — | — |
 | `2026-12-09T05:59:29Z` | `M5-WaveA-118-48c-same-machine` | `90810e7` | `48c-xeon-5118-linux-x86_64` | `98 / 0 / 140` ✅ | `21.44s` (`-j 4`, 8 jobs) | `3.64ms / 15.2ms` | — | — |
-| `2026-12-09T14:23:00Z` | `M5-PR289-32c-same-machine` | `2292476` | `32c-sa5-8xlarge64-linux-x86_64` | `98 / 0 / 140` ✅ | **`7.87s`** (`-j 4`, 8 jobs) | `2.37ms / 9.93ms` | — | — |
+| `2026-12-09T14:23:00Z` | `M5-PR289-32c-same-machine` | `2292476` | `32c-sa5-8xlarge64-linux-x86_64` | `98 / 0 / 140` ✅ | `7.87s` (`-j 4`, 8 jobs) | `2.37ms / 9.93ms` | — | — |
+| `2026-12-09T18:02:00Z` | `M5-PR252-Issue171-32c-same-machine` | `174fbb2` | `32c-sa5-8xlarge64-linux-x86_64` | `98 / 0 / 140` ✅ | **`3.31s`** (`-j 4`, 8 jobs) | `2.36ms / 10.54ms` | — | — |
 
 ---
 
-## Canonical Same-Machine 32C Linux A/B: CP08 (`d394fd4`) vs HEAD (`2292476`, PR #289)
+## Canonical Same-Machine 32C Linux 3-Way A/B: CP08 (`d394fd4`) vs PR #289 (`2292476`) vs M5 `#171` HEAD (`174fbb2`)
+
+> **Latest canonical baseline (`origin/main @ 174fbb2`)**: Incorporates `#216` (PR `#276`), `#287` (PR `#288`), `#249` (PR `#282` input anti-ambiguity + `--verify-builtins`, zero `mmap`), `#248` (PR `#291` 2-layer TCB isolation, `#![forbid(unsafe_code)]` library core, `wasm32` zero-I/O CI gate), `#250` (PR `#292` multi-oracle NDJSON quorum + Linux Landlock/seccomp `--sandbox-dir`), and **`#171` (PR `#252` Value-domain `is_def_eq_val` + compact 24-byte `NbeVal`)**.
+
+- **Host**: `32c-sa5-8xlarge64-linux-x86_64` (16C/32T AMD EPYC 9754, 61 GiB RAM, Ubuntu 24.04 Linux `6.8.0-139-generic` x86_64, `rustc 1.100.1`, `perf_event_paranoid = 1`, 100.00% hardware `instructions:u` coverage, 0 measurement errors).
+- **Binaries**: All three built on this exact host via `cargo build --release --locked --offline` in isolated target directories:
+  - CP08 (`d394fd407218`): SHA-256 `a770ad2f58986406ce1cf51ce0d086606d2a9d8d64f7241d74437113d9e96076`
+  - PR #289 (`229247660fee`): SHA-256 `ad710966172d76ed8505559e78d79916a02bc1f507ce5b6054ccd111f0501498`
+  - **HEAD (`174fbb27bcd5`, PR #252 / `#171`)**: SHA-256 `ccaa4ed408d5a31c0f7bcb33321e73144fbb521197143fe18f0d189e2e25f54b`
+- **Canonical Artifacts**:
+  - Structured 238-case 3-way A/B report: `bench_data/baselines/m5_pr252_32c_3way_ab.json`
+  - HEAD 4T parallel (`jobs=8`): `bench_data/baselines/m5_head_32c_arena238.json`
+  - HEAD 4T sequential (`jobs=1`): `bench_data/baselines/m5_head_32c_profile238_4t.json`
+  - HEAD 1T sequential (`jobs=1`): `bench_data/baselines/m5_head_32c_profile238_1t.json`
+  - Tightened 32C budget (`1.25×` headroom): `bench_data/budgets/m5_32c_default.json`
+  - Lean 4.36.0 `.olean` eager vs lazy RSS (`Init`/`Std`/`Lean`): `bench_data/baselines/m5_head_32c_olean_lazy_rss.json`
+
+### Suite-Level 3-Way Summary (Same-Machine 32C AMD EPYC 9754, 238/238 PASS, 0 Unsound)
+
+| Mode | Metric | CP08 (`d394fd4`) | PR #289 (`2292476`) | **HEAD (`174fbb2`)** | Delta (`174fbb2` vs CP08 / vs PR #289) |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| **4T Parallel** (`--threads 4 --jobs 8`) | Full-suite wall | `10.084 s` | `8.107 s` | **`3.311 s`** | **`3.05×` faster** vs CP08 / **`2.45×`** vs PR #289 🟢 |
+| **4T Sequential** (`--threads 4 --jobs 1`) | Total wall | `22.510 s` | `20.007 s` | **`9.367 s`** | **`2.40×` faster** vs CP08 / **`2.14×`** vs PR #289 🟢 |
+| **4T Sequential** | P50 / P90 / P99 / Max | `2.25 / 10.93 / 1855.2 / 8821.0 ms` | `2.31 / 9.57 / 1360.2 / 7414.7 ms` | **`2.36 / 10.54 / 859.8 / 2844.7 ms`** | P99 **`-53.7%`**, Max **`-67.8%`** vs CP08 (`-36.8%` / `-61.6%` vs PR #289) 🟢 |
+| **4T Sequential** | Suite Max Peak RSS | `7992.0 MiB` | `628.7 MiB` | **`441.4 MiB`** | **`18.1×` lower peak RSS** (`-94.5%` vs CP08 / `-29.8%` vs PR #289) 🟢 |
+| **4T Sequential** (`perf` pass) | Total `instructions:u` (`virtual s`) | `251.65B` (`41.941 s`) | `251.00B` (`41.834 s`) | **`108.35B` (`18.059 s`)** | **`2.32×` fewer instructions** (`-56.9%` vs CP08 / `-56.8%` vs PR #289) 🟢 |
+| **1T Sequential** (`--threads 1 --jobs 1`) | Total wall | `27.136 s` | `24.662 s` | **`12.291 s`** | **`2.21×` faster** vs CP08 / **`2.01×`** vs PR #289 🟢 |
+| **1T Sequential** | P50 / P90 / P99 / Max | `1.80 / 11.99 / 3379.6 / 8815.9 ms` | `1.85 / 10.96 / 4436.0 / 7597.6 ms` | **`1.90 / 13.41 / 1056.6 / 3205.0 ms`** | P99 **`-68.7%`**, Max **`-63.6%`** vs CP08 🟢 |
+| **1T Sequential** | Suite Max Peak RSS | `7989.5 MiB` | `626.2 MiB` | **`438.8 MiB`** | **`18.2×` lower peak RSS** (`-94.5%` vs CP08 / `-29.9%` vs PR #289) 🟢 |
+| **1T Sequential** (`perf` pass) | Total `instructions:u` (`virtual s`) | `236.89B` (`39.482 s`) | `235.02B` (`39.169 s`) | **`100.98B` (`16.829 s`)** | **`2.35×` fewer instructions** (`-57.4%` vs CP08 / `-57.0%` vs PR #289) 🟢 |
+
+### Key-Case Same-Machine 32C 3-Way A/B (`d394fd4` → `2292476` → `174fbb2`, 4T & 1T)
+
+| Case | 4T Wall: CP08 → PR#289 → HEAD | 4T Speedup (vs CP08 / PR#289) | 4T Peak RSS: CP08 → PR#289 → HEAD | 4T Instructions: CP08 → PR#289 → HEAD | 1T Wall: CP08 → PR#289 → HEAD |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `good/perf/magma-list-deep-n36.ndjson` | `8.821s → 7.415s → 1.050s` | **8.40×** / **7.06×** 🟢 | `7992.0 → 73.2 → 54.9 MiB` (**145.6×**) | `86.02B → 87.83B → 12.60B` | `8.816s → 7.598s → 1.057s` |
+| `good/perf/magma-list-pair-n21.ndjson` | `1.855s → 4.433s → 2.845s` | `0.65×` / **1.56×** 🟢 | `1719.6 → 628.7 → 441.4 MiB` (**3.9×**) | `17.26B → 24.34B → 18.04B` | `1.872s → 4.436s → 2.851s` |
+| `good/perf/grind-field-kernel-cancel.ndjson` | `1.836s → 1.360s → 0.860s` | **2.14×** / **1.58×** 🟢 | `1001.4 → 50.1 → 179.8 MiB` (**5.6×**) | `52.21B → 58.13B → 31.12B` | `5.766s → 5.248s → 3.205s` |
+| `good/perf/gf3-matrix-product.ndjson` | `3.461s → 0.511s → 0.510s` | **6.79×** / `1.00×` 🟢 | `3752.5 → 22.2 → 22.8 MiB` (**164.6×**) | `19.73B → 4.46B → 4.38B` | `3.380s → 0.516s → 0.563s` |
+| `bad/perf/ite-taken-branch-bad.ndjson` | `1.371s → 1.340s → 0.567s` | **2.42×** / **2.36×** 🟢 | `614.2 → 90.3 → 130.9 MiB` (**4.7×**) | `15.07B → 16.13B → 5.20B` | `1.438s → 1.411s → 0.640s` |
+| `good/perf/magma-list-deep-n21.ndjson` | `1.030s → 0.824s → 0.110s` | **9.33×** / **7.47×** 🟢 | `915.7 → 33.7 → 47.3 MiB` (**19.4×**) | `9.95B → 10.16B → 1.20B` | `1.059s → 0.838s → 0.124s` |
+| `bad/perf/proj-applied-struct-arg-bad.ndjson` | `0.565s → 0.850s → 0.328s` | **1.72×** / **2.59×** 🟢 | `744.9 → 512.5 → 397.6 MiB` (**1.9×**) | `14.35B → 19.79B → 8.58B` | `0.457s → 0.756s → 0.284s` |
+| `bad/perf/unfold-before-literal-bad.ndjson` | `0.444s → 0.661s → 0.432s` | **1.03×** / **1.53×** 🟢 | `252.3 → 184.2 → 137.0 MiB` (**1.8×**) | `4.69B → 6.05B → 4.97B` | `0.440s → 0.654s → 0.429s` |
+| `bad/perf/short-circuit-and-bad.ndjson` | `0.494s → 0.554s → 0.675s` | `0.73×` / `0.82×` 🔴 | `340.8 → 96.3 → 142.1 MiB` (**2.4×**) | `5.13B → 5.13B → 4.46B` (**-13.1%**) | `0.568s → 0.617s → 0.694s` |
+| `bad/perf/proj-applied-struct-bad.ndjson` | `0.289s → 0.417s → 0.288s` | `1.01×` / **1.45×** 🟢 | `252.9 → 158.1 → 140.4 MiB` (**1.8×**) | `2.58B → 3.39B → 2.87B` | `0.289s → 0.406s → 0.278s` |
+| `good/perf/magma-list-pair-n7.ndjson` | `0.209s → 0.286s → 0.171s` | **1.22×** / **1.68×** 🟢 | `178.8 → 99.9 → 70.6 MiB` (**2.5×**) | `1.86B → 2.28B → 1.62B` | `0.207s → 0.291s → 0.177s` |
+| `good/perf/grind-ring-5.ndjson` | `0.363s → 0.413s → 0.307s` | **1.18×** / **1.35×** 🟢 | `31.0 → 30.0 → 31.2 MiB` (`1.0×`) | `6.42B → 6.13B → 4.35B` | `0.691s → 0.654s → 0.498s` |
+| `good/perf/shared-subterm.ndjson` | `0.714s → 0.012s → 0.271s` | **2.63×** / `0.045×` 🔴 | `7.5 → 8.0 → 36.6 MiB` (`0.2×`) | `7.71B → 0.09B → 2.35B` | `0.715s → 0.011s → 0.269s` |
+| `good/perf/ite-taken-branch.ndjson` | `0.084s → 0.065s → 0.057s` | **1.47×** / **1.13×** 🟢 | `16.8 → 17.8 → 19.0 MiB` (`0.9×`) | `1.40B → 1.06B → 0.91B` | `0.181s → 0.136s → 0.125s` |
+| `good/init-prelude.ndjson` | `0.039s → 0.032s → 0.032s` | **1.21×** / `1.00×` 🟢 | `15.3 → 16.0 → 17.0 MiB` (`0.9×`) | `0.66B → 0.53B → 0.49B` | `0.088s → 0.070s → 0.072s` |
+
+**Honest Regression & Caveat Disclosure (`174fbb2`)**:
+- **Coverage boundary**: Local 238 corpus matches **45 / 55** official Arena reference paths (excludes 10 external large libraries pinned in `bench_data/manifests/issue238-3efc637b/sources.json`).
+- **`good/perf/shared-subterm.ndjson` regression vs PR #289**: Wall time moved from `0.012s` (`0.09B` ins) at `2292476` to `0.271s` (`2.35B` ins) at `174fbb2` (`36.6 MiB` RSS) because value-domain `is_def_eq_val` bypasses the previous syntactic `ExprId` memo hit on deeply shared DAG subterms (still `2.63×` faster than CP08's `0.714s`). Tracked for value-closure DAG caching follow-up.
+- **`bad/perf/short-circuit-and-bad.ndjson` wall vs instructions**: 4T wall moved `0.554s → 0.675s` (`0.82×`) even though retired `instructions:u` dropped `-13.1%` (`5.13B → 4.46B`), pointing to cache-miss / branch latency sensitivity on its 3.98 MB payload.
+- **`good/perf/magma-list-pair-n21.ndjson`**: Recovered `1.56×` vs PR #289 (`4.433s → 2.845s`, `441.4 MiB` vs `1,719.6 MiB` CP08), though still `0.65×` vs CP08's `1.855s` wall (`18.04B` vs `17.26B` ins).
+
+### 10-Checker Arena Leaderboard (`174fbb2`, 45 / 55 Common Cases — All 10 Checkers Disclosed)
+
+> Reference: `bench_data/baselines/arena_leaderboard_ref.json` (45 matched / 10 unmatched large libraries). Both Local 4T Wall (mixed-metric) and Same-Metric Virtual (`instructions:u / 6e9`) are shown below across all 10 competitors.
+
+| Checker | Local 4T Wall (`9.367s`) Wins / Geomean / Total | Same-Metric Virtual 4T (`18.059s`) Wins / Geomean / Total | Virtual 4T Heavy (18) Wins / Geomean / Total | Virtual 4T Tiny (23) Wins / Geomean | Same-Metric Virtual 1T (`16.829s`) Geomean / Total |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `official` | `44/45` (`97.8%`) · **25.85×** / **25.13×** | `44/45` (`97.8%`) · **21.98×** / **12.46×** | `17/18` (`94.4%`) · **8.06×** / **9.53×** | `23/23` (`100%`) · **56.02×** | **26.81×** / **13.34×** |
+| `con-ron` | `44/45` (`97.8%`) · **18.43×** / **17.48×** | `44/45` (`97.8%`) · **15.67×** / **8.66×** | `17/18` (`94.4%`) · **5.12×** / **6.42×** | `23/23` (`100%`) · **43.85×** | **19.11×** / **9.28×** |
+| `nanoda` | `34/45` (`75.6%`) · **8.24×** / **20.97×** | `35/45` (`77.8%`) · **7.01×** / **10.40×** | `17/18` (`94.4%`) · **5.13×** / **7.73×** | `14/23` (`60.9%`) · **8.77×** | **8.55×** / **11.13×** |
+| `alien` | `42/45` (`93.3%`) · **6.05×** / **18.36×** | `34/45` (`75.6%`) · **5.14×** / **9.10×** | `8/18` (`44.4%`) · **1.44×** / **6.49×** | `23/23` (`100%`) · **17.60×** | **6.27×** / **9.75×** |
+| `pestka` | `34/45` (`75.6%`) · **2.12×** / **6.13×** | `32/45` (`71.1%`) · **1.80×** / **3.04×** | `8/18` (`44.4%`) · **1.26×** / **2.23×** | `22/23` (`95.7%`) · **2.44×** | **2.20×** / **3.25×** |
+| `mathgraph` | `21/45` (`46.7%`) · **1.40×** / **3.47×** | `17/45` (`37.8%`) · **1.19×** / **1.72×** | `11/18` (`61.1%`) · **1.10×** / **1.44×** | `5/23` (`21.7%`) · **1.43×** | **1.45×** / **1.84×** |
+| `gruszka` | `15/45` (`33.3%`) · **1.03×** / **1.84×** | `17/45` (`37.8%`) · `0.88×` / `0.91×` | `4/18` (`22.2%`) · `0.47×` / `0.70×` | `12/23` (`52.2%`) · **1.50×** | **1.07×** / `0.98×` |
+| `kefir` | `21/45` (`46.7%`) · `0.92×` / **1.63×** | `17/45` (`37.8%`) · `0.78×` / `0.81×` | `6/18` (`33.3%`) · `0.68×` / `0.80×` | `10/23` (`43.5%`) · `0.84×` | `0.95×` / `0.86×` |
+| `rpylean` | `12/45` (`26.7%`) · `0.73×` / **4.34×** | `10/45` (`22.2%`) · `0.62×` / **2.15×** | `3/18` (`16.7%`) · `0.41×` / **1.81×** | `7/23` (`30.4%`) · `0.98×` | `0.76×` / **2.30×** |
+| `nano-lean` | `9/45` (`20.0%`) · `0.64×` / **1.90×** | `7/45` (`15.6%`) · `0.55×` / `0.94×` | `4/18` (`22.2%`) · `0.39×` / `0.65×` | `3/23` (`13.0%`) · `0.77×` | `0.66×` / **1.01×** |
+
+- **Highlights**: Under **Local 4T Wall (`9.367s`)**, `174fbb2` beats **all 10/10 Arena checkers in total time** (`1.63×–25.13×`). Under **Same-Metric Virtual 4T (`18.059s`)**, `174fbb2` beats **6/10 checkers on Heavy geomean & total** (`official` `8.06×`/`9.53×`, `nanoda` `5.13×`/`7.73×`, `con-ron` `5.12×`/`6.42×`, `alien` `1.44×`/`6.49×`, `pestka` `1.26×`/`2.23×`, `mathgraph` `1.10×`/`1.44×`) and beats `rpylean` `2.15×` in total time; under **Same-Metric Virtual 1T (`16.829s`)**, it beats **8/10 checkers in total time** (including `nano-lean` `1.01×`) and **all 10/10 checkers on Tiny geomean (`1.06×–76.83×`)**, while still trailing `gruszka` (`0.98×` total / `0.51×` Heavy geomean), `kefir` (`0.86×` / `0.74×`), `rpylean` (`0.45×` Heavy geomean), and `nano-lean` (`0.42×` Heavy geomean) on heavy `magma-*`/`grind-*` workloads. Sole loss vs `official` across all 45 cases is `good/perf/shared-subterm.ndjson` (`0.392s` virtual vs `0.062s`).
+
+### Verified Lean 4.36.0 `.olean` + `.olean.private` Lazy Proof-Reclamation RSS & Security Gates (`174fbb2`, 32C, `-j 4`)
+
+Canonical baseline: `bench_data/baselines/m5_head_32c_olean_lazy_rss.json` (`32c-sa5-8xlarge64-linux-x86_64`, `--threads 4`, `--wave-budget-mib 24`, `end_to_end_streaming_full_proofs_verified`, `unsound = []`):
+
+| Closure | Modules / Decls | Waves | Theorems Verified & Stripped | `safe_checked` (Eager → Lazy) | Eager Peak RSS | Lazy Peak RSS | RSS Drop | Exprs Reclaimed | Eager Wall (`check_s`) → Lazy Wall (`check_s`) |
+| :--- | :---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: | :---: |
+| `Init` | `668 / 66,150` | `16` | `45,588` | `66,020 → 66,091` (**+71**) ✅ | `389.1 MiB` | `197.5 MiB` | **-49.2%** | `81.5%` | **`7.296s`** (`5.741s`) → `9.901s` (`5.984s`, `+35.7%`) |
+| `Std` | `994 / 111,901` | `27` | `76,428` | `111,689 → 111,787` (**+98**) ✅ | `504.7 MiB` | `258.8 MiB` | **-48.7%** | `77.1%` | **`11.618s`** (`9.125s`) → `17.122s` (`10.607s`, `+47.4%`) |
+| `Lean` | `2,419 / 212,552` | `70` | `89,752` | `211,469 → 211,584` (**+115**) ✅ | `972.6 MiB` | `430.8 MiB` | **-55.7%** | `64.3%` | **`15.204s`** (`11.428s`) → `22.824s` (`13.414s`, `+50.1%`) |
+
+- **Same-Machine `.olean` Eager Speedup vs PR #289 (`2292476` → `174fbb2`)**: `Init` `10.47s → 7.30s` (**`1.43×`**), `Std` `15.77s → 11.62s` (**`1.36×`**), `Lean` `20.66s → 15.20s` (**`1.36×`**).
+- **`--verify-builtins` Overhead (`Init`, 44/44 Lean 4.36.0 builtin pins)**: `7.303s / 390.0 MiB` (`check_s = 5.754s`, `+0.007s` / `<0.1%` vs Eager `7.296s`), `ACCEPTED`.
+- **32C Security & CI Gates (`174fbb2`)**:
+  - `scripts/check_guard_mutation.py --jobs 16 --strict`: **`57/57 KILLED`**, `0` survived, `0` errors (`53.084s`).
+  - `cargo test --release --locked --test redteam_daemon_m6`: **`36/36 PASS`** (live Linux `6.8.0` Landlock ABI v4 + seccomp-BPF sandbox).
+  - `scripts/run_scripts_selftest.py --strict`: **PASS**.
+- **Tightened 32C Budget (`bench_data/budgets/m5_32c_default.json`)**: Extracted at `1.25×` headroom (`max_total_wall_s = 11.709 s`, `max_p90_ms = 13.177 ms`, `max_p99_ms = 1074.721 ms`, `max_case_ms = 500.0 ms`, `7` per-case caps `> 500 ms`, down from `10` at `2292476`); `174fbb2` passes both `m5_32c_default.json` and `m4_48c_default.json` with **0 violations**.
+
+---
+
+## Archived Same-Machine 32C Linux A/B: CP08 (`d394fd4`) vs PR #289 (`2292476`)
 
 > **Supersedes the archived `90810e7` 48C snapshot below**: `90810e7` was measured on a pre-merge local branch before Wave-A (`5237e76`) landed; actual merged `5237e76..75558fd` suffered O(N²) `levels_due` GC thrashing (`37.09s` parallel on 32C, `99.50B` instructions on `magma-list-pair-n21`) and a `shared-subterm` cache-harvest regression (`34.8×` slower). PR #289 (`2292476`) fixed all three regressions and is verified directly on the merged `origin/main` SHA below.
 

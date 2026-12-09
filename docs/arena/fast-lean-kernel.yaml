@@ -7,14 +7,16 @@
 #   3. Keep `threads` equal to `-j` in `run` so `lka.py` reserves the exact CPU slots.
 description: |
   **fast-lean-kernel** is an independent Lean 4 proof checker written in pure Rust
-  with zero `unsafe` in the typechecking kernel (the sole `unsafe` in the crate is
-  a single read-only `Mmap::map` at the input file loader boundary).
+  with a 100% `#![forbid(unsafe_code)]` library core (verified zero-I/O on
+  `wasm32-unknown-unknown --no-default-features` with 4 pure-Rust core crates and
+  zero `build.rs` / proc-macros).
 
   Key architectural components:
 
-  - **Lazy explicit-stack NbE**: iterative weak-head normalization (`whnf`),
-    bidirectional type inference (`infer_type`), and definitional equality
-    (`is_def_eq`) using heap work stacks with zero OS stack recursion.
+  - **Value-domain explicit-stack Lazy NbE**: iterative weak-head normalization
+    (`whnf`), bidirectional type inference (`infer_type`), and value-level
+    definitional equality (`is_def_eq_val`) over compact 24-byte `NbeVal` nodes
+    with call-local tracing NbE GC and zero OS stack recursion.
   - **Structural hash-consing**: cache-aligned 16-byte `ExprHot` terms, universe
     levels, and hierarchical names interned in a shared `GlobalArena`, paired with
     worker-local expression pools, NbE values/environments/spines, and scratch arenas.
@@ -23,18 +25,19 @@ description: |
     sharded monotonic cross-thread session cache (`MonotonicSessionCache`),
     preserving exact declaration-order visibility.
 
-  It parses raw `lean4export` v3.1.0 NDJSON directly via a zero-copy `mmap`
-  frontend with no `serde`, no external preprocessor, and no subprocesses. Under
-  `--strict-arena`, exit codes conform strictly to the Arena contract: `0` accept,
-  `1` reject (including `unsafe` and `partial` declarations), and `2` decline
-  (`Lean.trustCompiler`, `Lean.ofReduceBool`, `Lean.ofReduceNat`). Release builds
-  compile with `panic = "abort"` so allocation failure or fatal abort exits via
-  `SIGABRT` rather than colliding with exit code `1` (reject).
+  It parses raw `lean4export` v3.1.0 NDJSON directly via a bounded `O_NOFOLLOW`
+  regular-file reader (zero `mmap`, recursive duplicate-key rejection, no `serde`,
+  no external preprocessor, and no subprocesses). Under `--strict-arena`, exit
+  codes conform strictly to the Arena contract: `0` accept, `1` reject (including
+  `unsafe` and `partial` declarations), and `2` decline (`Lean.trustCompiler`,
+  `Lean.ofReduceBool`, `Lean.ofReduceNat`). Release builds compile with
+  `panic = "abort"` so allocation failure or fatal abort exits via `SIGABRT`
+  rather than colliding with exit code `1` (reject).
 language: rust
 url: https://github.com/goldbach-proofs-resources/fast-lean-kernel
 ref: main
 # Update `rev` to the target 40-char release commit SHA before submitting the upstream PR.
-rev: 229247660feeab4550027768c1c9eeb8547fe02f
+rev: 174fbb27bcd5474d2c85ffa77a313b3bb9ea4575
 # Reserve 4 CPU slots in the Arena parallel runner to match `-j 4` in `run`
 # (mirrors `gruszka`, `nano-lean`, and `con-ron` to avoid oversubscribing CI hosts).
 threads: 4

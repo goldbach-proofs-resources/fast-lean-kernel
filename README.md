@@ -1,20 +1,19 @@
 # `fast-lean-kernel`
 
-> **Rust 极速并行 Lean 4 独立校验内核**（显式栈 Lazy NbE + 调用局部追踪式 NbE GC + 零拷贝双前端 NDJSON / `.olean` + `KProof (KPRF\x01)` 增量流式/守护校验 + 单调会话缓存）
+> **Rust 极速并行 Lean 4 独立校验内核**（值域 `is_def_eq_val` 显式栈 Lazy NbE + 调用局部追踪式 NbE GC + 零 `mmap` 抗歧义双前端 NDJSON / `.olean` + `KProof (KPRF\x01)` 增量流式/守护校验与 Linux Landlock/seccomp 自沙箱 + 单调会话缓存）
 >
 > 双轨目标：
 > 1. **轨道 A（Arena）**：在 [`arena.lean-lang.org`](https://arena.lean-lang.org/) 保持 `0` 误放行（`98/98 bad`）+ `0` 误拒收（`140/140 good`）+ 完整 266 语料契约，持续推进大型库（`Init`/`Std`/`Cedar`/`Mathlib`）端到端核验与性能优化；
-> 2. **轨道 B（Goldbach / AI4S 生产引擎）**：通过 `.olean`/`.olean.private`/`.olean.server` + `--lazy-proofs` 两阶段流式回收 + `--serve-kproof` 常驻守护（含 `--kproof-root` 路径沙箱）+ `--allowed-axioms` 传递公理审计，替代并数倍提速官方 C++ `leanchecker`。
+> 2. **轨道 B（Goldbach / AI4S 生产引擎）**：通过 `.olean`/`.olean.private`/`.olean.server` + `--lazy-proofs` 两阶段流式回收 + `--serve-kproof` 常驻守护（含 `--kproof-root` / `--sandbox-dir` 沙箱）+ `--verify-builtins` + `--allowed-axioms` 传递公理审计与 Receipt v1，替代并数倍提速官方 C++ `leanchecker`。
 
-## 当前主干实况快照（`origin/main @ b4d801d`）
+## 当前主干实况快照（`origin/main @ 174fbb2`）
 
-- **代码规模**：`src/` 共 **71,231 LOC**（31 个 `.rs` 文件，`51,571` 生产 + `19,660` 内联单测；类型检查核 `0 unsafe`，全仓唯一 `unsafe` 为文件加载边界单处只读 `Mmap::map`）；`tests/` 共 **43,952 LOC**（26 个集成测试文件）；Rust `#[test]` 共 **640 条**（`255` 库单测 + `9` CLI 单测 + `376` 集成测试，含 `29` 条环境门控 `#[ignore]`；`cargo test --release --locked --lib` 在 `33a5b6d` 实测 `251/251 PASS`）；直接依赖固定为 **6 个纯 Rust/mmap crate**（无 `serde`）。
-- **脚本与基线治理**：`scripts/` 经 `#242` 精简后为 **56 个脚本**（`52` 个 `.py` + `4` 个 `.sh`，净删 `21` 个无引用冗余/碎片脚本）；`bench_data/` 共 **40** 个通过 `scripts/validate_baselines_schema.py --root bench_data --strict` 校验的受控基线与清单。
-- **最新实测里程碑**（详表与负向结果见 [`docs/HANDOFF_ROADMAP.md`](./docs/HANDOFF_ROADMAP.md) 与 [`docs/BENCHMARK_HISTORY.md`](./docs/BENCHMARK_HISTORY.md)）：
-  - **Arena 266 全量对拍与 48C 同机 A/B（`48c-xeon-5118-linux-x86_64`，PR `#281`）**：`266/266 PASS`（`98/98 bad` `0` 误放行 + `140/140 good` + `28/28` 上游静态预期完全一致）；4T 并发墙钟 `21.44s`（`--threads 4 --jobs 8`），4T 串行 `53.91s`（`p50 = 3.64 ms`, `p90 = 15.16 ms`），峰值 RSS 较 CP08 暴降 **`16.5×`**（`7,992.4 → 483.8 MiB`），同时如实记录 NbE GC 触发频率导致的 `magma-list-pair-n21` 延迟退化（`3.56s → 15.68s`）待调优。
-  - **Arena 提交就绪度（PR `#281`）**：[`docs/arena/fast-lean-kernel.yaml`](./docs/arena/fast-lean-kernel.yaml) `rev` 已锁定至代码等价提交 `33a5b6d717488dd4a20bebd224b11878c0d2539e`，`scripts/check_release_readiness.py` 严格 **10/10 GO**，LLVM 23.1.1 三阶段 PGO 流水线已打通。
-  - **真证明校验 `--lazy-proofs`（`90810e7`，48C 4T，Lean 4.36.0）**：`Init` `-47.1%`（`197.4 MiB`）、`Std` `-47.1%`（`282.1 MiB`）、`Lean` `-60.4%`（`418.4 MiB`），`safe_checked_lazy >= safe_checked_eager`（零漏检），全量 `ACCEPTED`。
-  - **同线程 `.olean` 对拍 `leanchecker --fresh`（`ed31908`，Windows 1T 外部墙钟）**：4 模块（18,290 声明）总墙钟 `1.293s` vs `4.102s`（**`3.17×`**），最大单模块峰值 RSS **`21.7` vs `62.8 MiB`（`0.35×`）**。
+- **代码规模与最小 TCB**：`src/` 共 **96,992 LOC**（44 个 `.rs` 文件，`src/lib.rs` 全库 **`#![forbid(unsafe_code)]`**，通过 `wasm32-unknown-unknown --no-default-features` 零 I/O CI 门禁；全仓唯一受控 `unsafe` 位于二进制专属 Linux 沙箱 `src/sandbox_linux.rs`）；`tests/` 共 **49,067 LOC**（26 个集成测试文件）；Rust `#[test]` 共 **706 条**（`311` 源码内联 + `395` 集成测试，含 `29` 条环境门控 `#[ignore]`）；直接依赖仅 **5 个 crate**（纯核 **4 个**，零 `memmap2` / `libc` / `serde` / `build.rs` / `proc-macro`）。
+- **脚本与基线治理**：`scripts/` 共 **59 个脚本**（`55` `.py` + `4` `.sh`），`run_scripts_selftest.py --strict`、`check_repo_docs.py` 与 `check_guard_mutation.py --strict`（**57/57 KILLED**）全绿；`bench_data/` 共 **49** 个通过 `scripts/validate_baselines_schema.py --root bench_data --strict` 校验的受控基线与清单。
+- **最新实测里程碑**（完整三方 A/B、全 10 家对照与负向结果见 [`docs/HANDOFF_ROADMAP.md`](./docs/HANDOFF_ROADMAP.md) 与 [`docs/BENCHMARK_HISTORY.md`](./docs/BENCHMARK_HISTORY.md)）：
+  - **32C 同机三方 A/B（`32c-sa5-8xlarge64-linux-x86_64`，AMD EPYC 9754，PR `#252`/`#171`）**：`238/238 PASS`（`98/98 bad` `0` 误放行 + `140/140 good`）；4T 并发墙钟 **`3.311s`**（较 CP08 `10.084s` 提速 **`3.05×`**，较 PR `#289` `8.107s` 提速 **`2.45×`**）；4T 串行 **`9.367s`**（`p50 = 2.36 ms`, `p90 = 10.54 ms`, `p99 = 859.8 ms`），硬件指令数 `108.35B`（较 CP08 **`2.32×`** 削减），峰值 RSS 较 CP08 暴降 **`18.1×`**（`7,992.0 → 441.4 MiB`）；本地 4T 墙钟总耗时领先全部 10/10 Arena 对手，同物理量虚拟时间（`instructions:u / 6e9`）下 Heavy 18 题领先 `official`/`con-ron`/`nanoda`/`alien`/`pestka`/`mathgraph` 6 家，同时如实记录 `shared-subterm` 较 PR `#289` 回退（`0.012s → 0.271s`）与 `short-circuit-and-bad` 墙钟波动（`0.554s → 0.675s`）。
+  - **Arena 提交就绪度**：[`docs/arena/fast-lean-kernel.yaml`](./docs/arena/fast-lean-kernel.yaml) `rev` 已锁定至 `174fbb27bcd5474d2c85ffa77a313b3bb9ea4575`，`scripts/check_release_readiness.py` 严格 **10/10 GO**，32C 预算 `bench_data/budgets/m5_32c_default.json` 收紧至 `11.709s`。
+  - **真证明校验 `--lazy-proofs`（`174fbb2`，32C 4T，Lean 4.36.0）**：`Init` Eager `7.296s / 389.1 MiB` → Lazy `9.901s / 197.5 MiB`（**`-49.2%` RSS**；`--verify-builtins` 仅 `7.303s`）、`Std` `11.618s / 504.7 MiB` → `17.122s / 258.8 MiB`（**`-48.7%`**）、`Lean` `15.204s / 972.6 MiB` → `22.824s / 430.8 MiB`（**`-55.7%`**），`safe_checked_lazy >= safe_checked_eager` 零漏检，全量 `ACCEPTED`。
   - **诚实覆盖边界**：本地 238 语料匹配官方 Arena 45/55 公共用例；10 个外部大型正例中 6 个已在独立 Windows 试测（`init`/`std`/`magma-string-n4`/`con-leche` 通过，`magma-string-pair-n9` 120s 超时，`cedar` 触达 9.2 GiB 本地护栏），其余 4 个大库（`cslib`/`mathlib`/`navier-stokes-euler`/`reachability`）待实测。
 
 ## 快速导航
@@ -23,7 +22,7 @@
 - **续跑 / 唤醒总账本（SSOT）**：[`docs/HANDOFF_ROADMAP.md`](./docs/HANDOFF_ROADMAP.md)
 - **架构全景、14 维遥测与巨石文件拆分路线**：[`docs/ARCHITECTURE_AND_METHODS.md`](./docs/ARCHITECTURE_AND_METHODS.md)
 - **Arena 提交 10 项门禁、实测 PGO 记录与 Checker YAML**：[`docs/arena/SUBMISSION_CHECKLIST.md`](./docs/arena/SUBMISSION_CHECKLIST.md) | [`docs/arena/fast-lean-kernel.yaml`](./docs/arena/fast-lean-kernel.yaml)
-- **Goldbach `KProof` 与 `--serve-kproof` 接入指南**（由 `#216` / PR `#276` 同步维护）：[`docs/GOLDBACH_INTEGRATION_GUIDE.md`](./docs/GOLDBACH_INTEGRATION_GUIDE.md)
+- **Goldbach `KProof` 与 `--serve-kproof` 接入指南**：[`docs/GOLDBACH_INTEGRATION_GUIDE.md`](./docs/GOLDBACH_INTEGRATION_GUIDE.md)
 - **基准演进账本与数据飞轮**：[`docs/BENCHMARK_HISTORY.md`](./docs/BENCHMARK_HISTORY.md) | [`docs/DATA_FLYWHEEL.md`](./docs/DATA_FLYWHEEL.md) | [`bench_data/README.md`](./bench_data/README.md)
 
 ### 多 Agent 治理与角色书
@@ -48,7 +47,7 @@ python3 scripts/check_repo_docs.py
 python3 scripts/verify_arena_yaml.py docs/arena/fast-lean-kernel.yaml
 python3 scripts/validate_baselines_schema.py --root bench_data --strict
 python3 scripts/run_scripts_selftest.py --strict
-python3 scripts/check_release_readiness.py --arena bench_data/baselines/m5_head_48c_arena238.json --profile bench_data/baselines/m5_head_48c_profile238_4t.json --yaml docs/arena/fast-lean-kernel.yaml --lazy-rss bench_data/baselines/m5_cp08_olean_lazy_rss.json
+python3 scripts/check_release_readiness.py --arena bench_data/baselines/m5_head_32c_arena238.json --profile bench_data/baselines/m5_head_32c_profile238_4t.json --yaml docs/arena/fast-lean-kernel.yaml --lazy-rss bench_data/baselines/m5_head_32c_olean_lazy_rss.json
 
 # 3. 本地 Arena 238/266 健全性与延迟基准
 python3 scripts/run_arena_bench.py --bin ./target/release/fast-lean-kernel --tests ~/arena-assets --threads 4 --jobs 8 --timeout 120

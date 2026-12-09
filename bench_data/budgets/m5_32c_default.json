@@ -1,18 +1,15 @@
 {
-  "max_total_wall_s": 24.825,
-  "max_p90_ms": 12.412,
-  "max_p99_ms": 1689.545,
+  "max_total_wall_s": 11.709,
+  "max_p90_ms": 13.177,
+  "max_p99_ms": 1074.721,
   "max_case_ms": 500.0,
   "per_case_max_ms": {
-    "good/perf/magma-list-deep-n36.ndjson": 9101.642,
-    "good/perf/magma-list-pair-n21.ndjson": 5675.481,
-    "bad/perf/ite-taken-branch-bad.ndjson": 1689.545,
-    "good/perf/grind-field-kernel-cancel.ndjson": 1610.629,
-    "good/perf/magma-list-deep-n21.ndjson": 1024.215,
-    "bad/perf/proj-applied-struct-arg-bad.ndjson": 998.402,
-    "bad/perf/unfold-before-literal-bad.ndjson": 817.228,
-    "bad/perf/short-circuit-and-bad.ndjson": 706.305,
-    "good/perf/gf3-matrix-product.ndjson": 634.124,
-    "good/perf/grind-ring-5.ndjson": 504.457
+    "good/perf/magma-list-pair-n21.ndjson": 3555.827,
+    "good/perf/magma-list-deep-n36.ndjson": 1312.21,
+    "good/perf/grind-field-kernel-cancel.ndjson": 1074.721,
+    "bad/perf/short-circuit-and-bad.ndjson": 843.84,
+    "bad/perf/ite-taken-branch-bad.ndjson": 708.835,
+    "good/perf/gf3-matrix-product.ndjson": 636.825,
+    "bad/perf/unfold-before-literal-bad.ndjson": 539.644
   }
 }

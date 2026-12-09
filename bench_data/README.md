@@ -5,7 +5,7 @@ This directory is the canonical append-only data store for the `fast-lean-kernel
 ## Layout
 - `history.jsonl`: Append-only newline-delimited JSON ledger (one verified run per line). Never commit runs with `bad.UNSOUND_FALSE_ACCEPT > 0` as accepted milestones.
 - `baselines/`: Pinned milestone JSON snapshots:
-  - Arena 238 summary, slowest-case profiles & same-machine A/B reports (`m3_demo2_48c_*`, `m4_infra_48c_*`, `m4_wave1_48c_*`, `m4_wave2a_48c_*`, `m4_wave2b_32c_*`, `m5_cp08_32c_*`, `m5_head_48c_*`, `m5_head_32c_*`, `m5_pr289_32c_cp08_vs_head_ab.json`)
+  - Arena 238 summary, slowest-case profiles & same-machine A/B reports (`m3_demo2_48c_*`, `m4_infra_48c_*`, `m4_wave1_48c_*`, `m4_wave2a_48c_*`, `m4_wave2b_32c_*`, `m5_cp08_32c_*`, `m5_head_48c_*`, `m5_head_32c_*`, `m5_pr289_32c_cp08_vs_head_ab.json`, `m5_pr252_32c_3way_ab.json`)
   - `.olean.private` vs `leanchecker --fresh`, 4-way local PK, `Init`/`Std` matrix & `#172` Gruszka lazy proof-block RSS baselines (`m4_infra_48c_leck_fresh.json`, `m4_infra_48c_4way_pk.json`, `m4_wave2a_48c_init_matrix.json`, `m5_cp08_olean_lazy_rss.json`, `m5_head_32c_olean_lazy_rss.json`)
   - Arena public competitor reference (`arena_leaderboard_ref.json`)
   - Canonical `perf` CPU flamegraph summaries (`m4_infra_perf_{proj,magma,init}.json`, consumed by `scripts/diff_flamegraph_summary.py`)
