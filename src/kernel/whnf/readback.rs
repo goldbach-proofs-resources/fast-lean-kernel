@@ -117,6 +117,26 @@ impl ReadbackScratch {
     }
 }
 
+/// Reify related closures without repeatedly traversing their shared environments.
+/// Memoized expressions remain definitionally equal after in-place thunk forcing;
+/// callers must clear this weak handle memo on GC and at the end of the session.
+pub(crate) fn canonical_readback_pair(
+    tc: &mut TcState<'_>,
+    v1: ValId,
+    v2: ValId,
+    rs: &mut ReadbackScratch,
+) -> (ExprId, ExprId) {
+    // Bound retention between pairs, without clearing half of a shared pair's DAG.
+    if rs.memo.len() > 16_384 {
+        rs.clear();
+    }
+    let mark = tc.scratch.val_buf.len();
+    let e1 = readback_val_inner(tc, v1, rs);
+    let e2 = readback_val_inner(tc, v2, rs);
+    tc.scratch.val_buf.truncate(mark);
+    (e1, e2)
+}
+
 pub(super) fn readback_val<'a>(
     _env: &KernelEnv<'a>,
     tc: &mut TcState<'a>,

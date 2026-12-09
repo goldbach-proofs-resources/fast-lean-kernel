@@ -2271,6 +2271,68 @@ fn defeq_val_closure_env_congruence_lparam_and_positive_fallback() {
 }
 
 #[test]
+fn closure_dag_cache_reuses_exact_proofs_across_fresh_handles() {
+    let mut arena = GlobalArena::new();
+    let one = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let sort = arena.intern_sort(one);
+    let nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+    let id = arena.intern_name_str(NameId::ANONYMOUS, "closureId");
+    let x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+    let nat_expr = arena.intern_const(nat, &[]);
+    let b0 = arena.intern_bvar(0);
+    let b1 = arena.intern_bvar(1);
+    let id_ty = arena.intern_forall(x, nat_expr, nat_expr, BinderInfo::Default);
+    let id_val = arena.intern_lam(x, nat_expr, b0, BinderInfo::Default);
+    let closure = arena.intern_lam(x, nat_expr, b1, BinderInfo::Default);
+    let arena = finalize_arena(arena, vec![
+        Decl::Axiom { name: nat, level_params: Box::new([]), ty: sort, is_unsafe: false },
+        Decl::Definition {
+            name: id, level_params: Box::new([]), ty: id_ty, val: id_val,
+            hints: ReducibilityHints::Regular(1), safety: DefinitionSafety::Safe,
+            all: Box::new([id]),
+        },
+    ]);
+    let (env, mut tc) = setup_env(&arena);
+    let five = tc.pool.mk_nat_u64(5);
+    let id_const = tc.pool.mk_const(id, &[]);
+    let id_five = tc.pool.mk_app(id_const, five);
+    let left_expr = tc.pool.mk_lam(x, nat_expr, five, BinderInfo::Default);
+    let right_expr = tc.pool.mk_lam(x, nat_expr, id_five, BinderInfo::Default);
+    let key = if left_expr.0 <= right_expr.0 {
+        (left_expr.0, right_expr.0)
+    } else {
+        (right_expr.0, left_expr.0)
+    };
+    let make_closure = |tc: &mut TcState<'_>, captured| {
+        let captured_env = tc.nbe.alloc_env(whnf::NbeEnvFrame {
+            val: captured, prev: EMPTY_ENV, len: 1,
+        });
+        tc.nbe.alloc_val(NbeVal::Lam {
+            expr: closure, body: b1, env: captured_env, lsubst: EMPTY_LEVEL_SUBST,
+        })
+    };
+    for round in 0..3 {
+        let number = tc.nbe.alloc_val(NbeVal::LitNatSmall(if round == 2 { 6 } else { 5 }));
+        let thunk = tc.nbe.alloc_val(NbeVal::Thunk {
+            expr: id_five, env: EMPTY_ENV, lsubst: EMPTY_LEVEL_SUBST,
+            alloc_delta: DeltaMode::Off,
+        });
+        let left = make_closure(&mut tc, number);
+        let right = make_closure(&mut tc, thunk);
+        let mut collector = whnf::NbeCollector::new(&tc);
+        let mut ds = DefEqValScratch::new();
+        let equal = is_def_eq_val_loop(&env, &mut tc, left, right, &mut collector, &mut ds).unwrap();
+        assert_eq!(equal, round != 2);
+        if round == 0 {
+            assert_eq!(tc.scratch.defeq_cache.get(&key), Some(&true));
+        } else if round == 1 {
+            assert!(matches!(tc.nbe.get_val(thunk), NbeVal::Thunk { .. }),
+                "the second pair should reuse the proof without forcing its new thunk");
+        }
+    }
+}
+
+#[test]
 fn defeq_val_mid_comparison_gc_and_deep_10000_stack() {
     let mut arena = GlobalArena::new();
     let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));

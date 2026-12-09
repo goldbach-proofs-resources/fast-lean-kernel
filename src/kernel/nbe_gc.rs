@@ -449,6 +449,30 @@ mod tests {
     use crate::arena::intern::GlobalArena;
 
     #[test]
+    fn canonical_readback_does_not_pin_dead_values_or_alias_reused_handles() {
+        let arena = GlobalArena::new();
+        let mut tc = TcState::new(&arena);
+        let previous = tc.nbe.begin_reuse_scope();
+        let mut gc = Collector::new(&tc);
+        let dead = tc.nbe.alloc_val(NbeVal::LitNatSmall(5));
+        let live = tc.nbe.alloc_val(NbeVal::LitNatSmall(7));
+        let mut ds = defeq::DefEqValScratch::new();
+        let old = ds.canonical_pair(&mut tc, dead, dead).0;
+        let cache = GenMap::with_capacity_pow2(16);
+        let mut roots = DefEqGcRoots { ds: &mut ds, cur_v1: live, cur_v2: live };
+        gc.collect_with_roots(
+            &mut tc, &EvalState::ReturnVal(live), &[], &cache, &cache,
+            None, None, &[], None, Some(&mut roots),
+        );
+        let reused = tc.nbe.alloc_val(NbeVal::LitNatSmall(6));
+        assert_eq!(reused, dead, "the readback memo must remain weak");
+        let fresh = ds.canonical_pair(&mut tc, reused, reused).0;
+        assert_ne!(fresh, old, "a recycled ValId must not hit the old representative");
+        assert_eq!(fresh, tc.pool.mk_nat_u64(6));
+        tc.nbe.end_reuse_scope(previous);
+    }
+
+    #[test]
     fn large_prefix_small_live_suffix_collection_cost() {
         let arena = GlobalArena::new();
         let mut tc = TcState::new(&arena);

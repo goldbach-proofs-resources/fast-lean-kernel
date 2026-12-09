@@ -1,0 +1,103 @@
+{
+  "timestamp": "2026-12-09T01:43:30.322935+00:00",
+  "label": "value-closure-dag-cache-local-prototype",
+  "status": "experimental_dependency_pr252",
+  "upstream_base": "cffb18b548aaaa99e1cb5bfe5f4c0e95a45005b5",
+  "upstream_main": "319d50321ee7673a85966afca40479432fd10569",
+  "comparison_base": "87e961c5b16385b95915a0beb35329fa43e115cf",
+  "final_production_diff_sha256": "050832353411851ec277e754fef164b73a5e1e4f1be3455d275228b6203c1245",
+  "host": {
+    "os": "Linux",
+    "release": "6.18.58.1-microsoft-standard-WSL2",
+    "machine": "x86_64",
+    "cpu": "Intel(R) Core(TM) Ultra 5 225H",
+    "logical_cpus": 14,
+    "threads": 1,
+    "native_cpu_flags": false
+  },
+  "method": "One bounded adjacent A/B of existing optimized Rust baseline and patched PR252; no repeated median or cross-host ranking.",
+  "selected_proof": {
+    "module": "Init.Data.String.Lemmas.Decode",
+    "target": "_private.Init.Data.String.Lemmas.Decode.0.String.utf8EncodeChar_lt_utf8EncodeChar_of_utf8Size_lt",
+    "loaded_decls": 34684,
+    "slice_decls": 2660,
+    "threads": 1,
+    "timeout_seconds": 10,
+    "rows": [
+      {
+        "variant": "baseline",
+        "exit": 0,
+        "binary_sha256": "56cbb15606cdcccd535f795e90aed1d11cb3d0eac1d42bcb5db38e7295d3fb86",
+        "wall": 2.36,
+        "user": 1.76,
+        "sys": 0.23,
+        "rss_kib": 145136,
+        "kernel_ms": 868.986022,
+        "selected_proof_ms": 446.716,
+        "accepted_safe_decls": 2660,
+        "excluded_extra_proofs": 0
+      },
+      {
+        "variant": "candidate",
+        "exit": 0,
+        "binary_sha256": "0f354f45e1dd779ec084b55b8fd5c05be0dfb308ececc0d7d3669dcf7f399726",
+        "wall": 1.53,
+        "user": 1.34,
+        "sys": 0.15,
+        "rss_kib": 144976,
+        "kernel_ms": 437.917445,
+        "selected_proof_ms": 80.211,
+        "accepted_safe_decls": 2660,
+        "excluded_extra_proofs": 0
+      }
+    ]
+  },
+  "validation": {
+    "unit_lib_passed": 238,
+    "unit_cli_passed": 4,
+    "unit_failed": 0,
+    "command": "cargo test --locked --lib --bins --no-fail-fast",
+    "exact_tested_production_diff_sha256": "050832353411851ec277e754fef164b73a5e1e4f1be3455d275228b6203c1245",
+    "parity": {
+      "total": 238,
+      "bad_pass": 98,
+      "bad_total": 98,
+      "good_pass": 140,
+      "good_total": 140,
+      "unsound_false_accept": 0,
+      "declined": 0,
+      "timeouts": 0,
+      "crashes": 0,
+      "wall_s": 6.348,
+      "ok": true
+    },
+    "parity_note": "238 locally available assets, not the full 266 release inventory; tested a diagnostic binary with the optimization enabled by default."
+  },
+  "known_limitations": {
+    "default_branch_promoted": false,
+    "dependency": "PR252 perf/171-value-level-defeq",
+    "init": "Patched backend reaches Int32.minValue_div_neg_one then aborts on allocation; no whole-Init speedup claimed.",
+    "baseline_init": "Existing optimized baseline completed all 66012 safe declarations in 22.923915s kernel time; final all-root axiom audit rejected compiler/sorry axioms. This is not an accepted end-to-end baseline.",
+    "int32_control": {
+      "module": "Init.Data.SInt.Lemmas",
+      "target": "Int32.minValue_div_neg_one",
+      "safe_decls": 507,
+      "address_space_limit_mib": 1024,
+      "binary_sha256": "46f42bbc4e5262ba2fb9f21d345afc87ce712e1d629fc6a33cd1d3b826e72a06",
+      "enabled_exit": 134,
+      "enabled_time": "Command terminated by signal 6\n{\"wall\":5.27,\"user\":2.06,\"sys\":0.77,\"rss_kib\":790916}\n",
+      "disabled_exit": 134,
+      "disabled_time": "Command terminated by signal 6\n{\"wall\":5.22,\"user\":2.12,\"sys\":0.94,\"rss_kib\":789428}\n",
+      "disabled_environment": {
+        "FLK_DISABLE_CANONICAL_CACHE": "1"
+      },
+      "conclusion": "Same allocation failure with the new exact-expression lookup disabled; separate value-evaluator regression remains.",
+      "diagnostic_switch": {
+        "diagnostic_source_diff_sha256": "7ceca82c8f0e38a1acbfa5a1c613eae295a7910ccf4bfb6fca8b10d0b7c7148c",
+        "placement": "is_def_eq_val_loop entry: let canonical_enabled = std::env::var_os(\"FLK_DISABLE_CANONICAL_CACHE\").is_none();",
+        "branch": "Guard the added canonical-expression lookup block with expr_key.is_none() && canonical_enabled.",
+        "removed_from_final_source": true
+      }
+    }
+  }
+}
