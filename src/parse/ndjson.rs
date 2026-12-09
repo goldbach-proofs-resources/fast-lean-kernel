@@ -723,6 +723,12 @@ impl Compact<'_> {
             }
             self.0 = &self.0[digits..];
         }
+        // Reject trailing ASCII digits (e.g. a 20th digit of a valid u64 ID or a
+        // leading-zero sequence) immediately so callers that look up the parsed ID
+        // before matching a delimiter fall back to `JsonCursor` cleanly.
+        if self.0.first().is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
         Some(value)
     }
 
@@ -2398,5 +2404,28 @@ mod tests {
             err_op.code, "PARSE_ERROR",
             "opaque missing required isUnsafe must be rejected"
         );
+    }
+
+    #[test]
+    fn issue269_ndjson_20_digit_u64_external_ids_in_compact_lines() {
+        // 20-digit u64 IDs (e.g. u64::MAX = 18446744073709551615 and 10^19 + 1) inside
+        // compact `const.us`, `thm.levelParams`, and `thm.all` must fall back from
+        // Compact::number() to JsonCursor rather than truncating to 19 digits and failing
+        // on immediate get_level/get_name lookup.
+        let doc = concat!(
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"BigThm\"}}\n",
+            "{\"in\":10000000000000000001,\"str\":{\"pre\":0,\"str\":\"u\"}}\n",
+            "{\"in\":18446744073709551615,\"str\":{\"pre\":0,\"str\":\"BigAll\"}}\n",
+            "{\"il\":18446744073709551615,\"param\":10000000000000000001}\n",
+            "{\"ie\":0,\"sort\":0}\n",
+            "{\"const\":{\"name\":1,\"us\":[18446744073709551615]},\"ie\":1}\n",
+            "{\"thm\":{\"name\":1,\"levelParams\":[10000000000000000001],\"type\":0,\"value\":1,\"all\":[18446744073709551615]}}\n",
+        );
+        let arena = parse_ndjson(doc.as_bytes())
+            .expect("valid 20-digit u64 external IDs must parse via fallback");
+        assert_eq!(arena.num_decls(), 1);
+        let thm_name = arena.lookup_name_path(&["BigThm"]).expect("BigThm name");
+        let did = arena.get_decl_id(thm_name).expect("BigThm decl");
+        assert!(matches!(arena.get_decl(did), Decl::Theorem { .. }));
     }
 }
