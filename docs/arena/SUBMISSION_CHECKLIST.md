@@ -11,14 +11,14 @@
 | # | 检查域 | 核心工具 / 证据源 | 阻塞级通过标准 |
 | :---: | :--- | :--- | :--- |
 | 1 | Soundness 绝对红线 | `scripts/run_arena_bench.py`, `tests/redteam_soundness_m4.rs`, `scripts/audit_bad98_coverage.py` | `98/98 bad` = `0` 误放行 + `redteam_soundness_m4` `45/45 PASS` |
-| 2 | Correctness 全覆盖与退出码契约 | `scripts/arena_manifest.py`, `tests/cli_e2e.rs`, Arena `lka` | `140/140 good` + 全量 266 `.ndjson` + `trustCompiler` 严格退出码 `2` |
-| 3 | Schema 静态校验 | `schemas/checker.json` + Python/YAML 校验器 | `additionalProperties: false`、`oneOf` 命中 Git 检查器、40 位 `rev`、`threads == -j`、含 `"$IN"` |
-| 4 | 干净环境可复现构建 | `Cargo.toml`, `Cargo.lock`, `cargo build --release --locked` | `Cargo.lock` 同步、`0` 外部非 Cargo 依赖、离线/在线均可通过 |
-| 5 | 栈深度与防 OOM 边界 | 显式堆工作栈、`src/kernel/nat_fast.rs`, `panic = "abort"` | 深嵌套/超大 `pow`/`shl` DoS 无 `SIGSEGV`、无 OOM 误报 exit `1` |
-| 6 | 性能基线与 Top-K 回归 | `scripts/flywheel_run.py`, `scripts/bench_diff.py`, `scripts/compare_arena_leaderboard.py` | 零退化（`bench_diff` exit `0`）、无超时/崩溃、预算达标 |
-| 7 | `.olean` / `Init` / `Std` 一致性 | `scripts/bench_leck_baseline.py`, `scripts/bench_olean_suite.py`, `scripts/render_olean_vs_leck.py` | 与官方 `leanchecker --fresh` 判定一致且性能/RSS 达标 |
+| 2 | Correctness 全覆盖与退出码契约 | `scripts/arena_manifest.py`, `scripts/check_arena_266_parity.py`, `tests/cli_e2e.rs`, Arena `lka` | `140/140 good` + 全量 266 `.ndjson` 冻结清单 + `trustCompiler` 严格退出码 `2` |
+| 3 | Schema 静态校验 | `scripts/verify_arena_yaml.py`, `schemas/checker.json` | `additionalProperties: false`、`oneOf` 命中 Git 检查器、40 位 `rev`、`threads == -j`、含 `"$IN"` |
+| 4 | 干净环境可复现构建 | `Cargo.toml`, `Cargo.lock`, `cargo build --release --locked` | `Cargo.lock` 同步、`0` 外部非 Cargo 依赖、`clippy -D warnings` 与 `fmt --check` 全绿 |
+| 5 | 栈深度与防 OOM 边界 | 显式堆工作栈、`src/kernel/nat_fast.rs`, `src/parse/kproof.rs`, `panic = "abort"` | 深嵌套/超大 `pow`/`shl`（`MAX_NAT_RESULT_BITS = 1 << 24`）无 `SIGSEGV`、无 OOM 误报 exit `1` |
+| 6 | 性能基线与 Top-K 回归 | `scripts/flywheel_run.py`, `scripts/bench_diff.py`, `scripts/compare_arena_leaderboard.py` | 零退化（`bench_diff` exit `0`）、无超时/崩溃、预算达标、全 10 家 Heavy/Tiny 披露 |
+| 7 | `.olean` / `--lazy-proofs` 一致性 | `scripts/bench_leck_baseline.py`, `scripts/bench_olean_suite.py`, `scripts/render_olean_vs_leck.py`, `scripts/render_lazy_rss_report.py` | 与官方 `leanchecker --fresh` 同线程口径一致，真证明 `--lazy-proofs` 全绿 |
 | 8 | PGO / LTO 构建与容器兼容性 | `Cargo.toml` (`lto = "fat"`), `scripts/pgo.sh`, Arena `flake.nix` | Arena `build` 不依赖 `rustup`/`llvm-profdata`/外网下载 |
-| 9 | 文档与仓库卫生门禁 | `scripts/audit_repo_hygiene.py`, `scripts/check_repo_docs.py`, `scripts/run_scripts_selftest.py` | Hygiene `--strict` PASS；新增文档 `0` 缺失引用；脚本自检全绿 |
+| 9 | 文档、Schema 与仓库卫生门禁 | `scripts/audit_repo_hygiene.py`, `scripts/check_repo_docs.py`, `scripts/validate_baselines_schema.py`, `scripts/run_scripts_selftest.py`, `scripts/check_release_readiness.py` | Hygiene `--strict` 5/5 PASS；全仓 `0` 缺失引用；`bench_data` schema 全绿；脚本自检全绿 |
 | 10 | 官方 PR 模板与版本更新流程 | `docs/arena/fast-lean-kernel.yaml`, `docs/BENCHMARK_HISTORY.md` | `rev` 与 `git rev-parse HEAD` 对齐、PR 附实测成绩单 |
 
 ---
@@ -75,7 +75,12 @@ print("Arena 238 PASS: 98/98 bad, 140/140 good")
 cargo test --release --locked --test cli_e2e -- ndjson_trust_compiler_strict_arena_exits_two
 cargo test --release --locked --test cli_e2e
 
-# 4) 验证全量 266 .ndjson（140 good + 98 bad + 28 lean-kernel-arena/tests 静态用例）及官方 lka 联调
+# 4) 验证全量 266 .ndjson（冻结清单 140 good + 98 bad + 28 static）及官方 lka 联调
+python3 scripts/check_arena_266_parity.py \
+  --bin ./target/release/fast-lean-kernel \
+  --assets ~/arena-assets \
+  --release-manifest bench_data/manifests/issue238-3efc637b/release.sha256
+
 find "$ARENA_REPO/tests" -name '*.ndjson' | sort | while read -r f; do
   IN="$f" /bin/sh -c './target/release/fast-lean-kernel --strict-arena -j 4 "$IN"' >/dev/null 2>&1
   rc=$?
@@ -109,6 +114,10 @@ cp docs/arena/fast-lean-kernel.yaml "$ARENA_REPO/checkers/fast-lean-kernel.yaml"
 
 ### 执行命令
 ```bash
+# 1) 本仓离线 YAML 校验器（CI 必跑）
+python3 scripts/verify_arena_yaml.py docs/arena/fast-lean-kernel.yaml
+
+# 2) 上游 schemas/checker.json Draft-07 全量校验
 python3 - "$ARENA_REPO/schemas/checker.json" docs/arena/fast-lean-kernel.yaml <<'PY'
 import json, re, sys, yaml
 from pathlib import Path
@@ -157,8 +166,9 @@ PY
 ### 执行命令
 ```bash
 # 验证 Cargo.lock 与 Cargo.toml 完全同步（离线 & 在线模式）
+cargo fmt --check
 cargo build --release --locked --offline
-cargo clippy --all-targets --locked --offline
+cargo clippy --all-targets --locked --offline -- -D warnings
 cargo test --release --locked --offline
 
 # 模拟 Arena `lka.py` 干净目录克隆构建（单 commit fetch + /bin/sh 执行）
@@ -184,7 +194,7 @@ rm -rf "$TMP_ARENA_SRC"
 
 ### 架构不变量核对
 - **显式堆工作栈（零内核 OS 栈递归）**：`src/kernel/{whnf,infer,defeq,inductive,level,expr_pool}.rs` 全程使用 `Vec` 显式栈迭代；`src/parse/ndjson.rs` 跳过未知字段强制受限于 `MAX_SKIP_DEPTH = 1024`。
-- **算术与内存 DoS 防护**：`NatVal::checked_pow` 与 `NatVal::checked_shift_left`（`src/kernel/nat_fast.rs`）对指数/移位超过 `u32::MAX` 的非平凡输入拒绝展开防爆内存；`TcState::shrink_if_bloated()`（`src/kernel/mod.rs`）在大声明后回收超阈值工作区缓冲。
+- **算术与内存 DoS 防护**：`NatVal::checked_pow` 与 `NatVal::checked_shift_left`（`src/kernel/nat_fast.rs`）强制施加 `MAX_NAT_RESULT_BITS = 1 << 24`（`#237`），拒绝超大指数/移位展开防爆内存；`src/parse/kproof.rs` 限制 `DEFAULT_MAX_KPROOF_FILE_BYTES = 256 MiB` 与 `MAX_PREALLOC_ELEMS = 65_536`（`#241`）；`TcState::shrink_if_bloated()`（`src/kernel/mod.rs`）在大声明后回收超阈值工作区缓冲。
 - **OOM 安全退出契约**：`Cargo.toml` 设置 `[profile.release]` `panic = "abort"`，任何不可恢复 Panic 或 OOM 中止均走 `SIGABRT`（非 exit `0/1/2`），绝不会伪装成 `exit 1`（误拒收合法证明）。
 
 ### 执行命令
@@ -223,13 +233,13 @@ python3 scripts/flywheel_run.py \
   --out-dir /tmp/arena_flywheel \
   --label "Arena-PreSubmit-$(git rev-parse --short HEAD)" \
   --commit "$(git rev-parse --short HEAD)" \
-  --jobs 16 \
-  --timeout 60 \
-  --baseline-arena bench_data/baselines/m3_demo2_48c_arena238.json \
+  --jobs 8 \
+  --timeout 120 \
+  --baseline-arena bench_data/baselines/m5_head_48c_arena238.json \
   --budget bench_data/budgets/m4_48c_default.json
 
 python3 scripts/bench_diff.py \
-  bench_data/baselines/m3_demo2_48c_arena238.json \
+  bench_data/baselines/m5_head_48c_arena238.json \
   /tmp/arena_flywheel/arena.json
 
 python3 scripts/compare_arena_leaderboard.py \
@@ -283,9 +293,16 @@ python3 scripts/render_olean_vs_leck.py \
   --ours /tmp/flk_olean.json \
   --leck /tmp/leck_fresh.json \
   --strict
+
+# 5) 核验真证明 --lazy-proofs RSS 基线门禁
+python3 scripts/render_lazy_rss_report.py \
+  --input bench_data/baselines/m5_cp08_olean_lazy_rss.json \
+  --require-accepted
 ```
 
-### 已冻结实测基线（`bench_data/baselines/m4_infra_48c_olean_suite.json` vs `m4_infra_48c_leck_fresh.json`）
+### 已冻结实测基线
+- **同线程 1T vs 1T 外部进程墙钟基线（`issue238_ed31908_win_1t_flk.json` vs `issue238_ed31908_win_1t_leck.json`，Windows `ed31908`）**：4 模块（`Init.Prelude`/`Init.Core`/`Init.Data.Nat.Basic`/`Init.Data.List.Basic`，我方闭包 `18,290` 声明）总墙钟 **`1.293s` vs `4.102s`（`3.17×`）**，最大单模块峰值 RSS **`21.7 MiB` vs `62.8 MiB`（`0.35×`）**。
+- **历史 48C 多线程参考（`bench_data/baselines/m4_infra_48c_olean_suite.json` vs `m4_infra_48c_leck_fresh.json`，注：非 1T 同线程口径）**：
 
 | 模块 | 常量数 | `fast-lean-kernel` 4T | `fast-lean-kernel` 8T | 官方 `leanchecker --fresh` |
 | :--- | ---: | ---: | ---: | ---: |
@@ -333,13 +350,21 @@ bash scripts/pgo.sh --ab-compare --tests ~/arena-assets --offline
 ```bash
 python3 scripts/audit_repo_hygiene.py --strict
 python3 scripts/check_repo_docs.py
+python3 scripts/verify_arena_yaml.py docs/arena/fast-lean-kernel.yaml
+python3 scripts/validate_baselines_schema.py --root bench_data --strict
 python3 scripts/run_scripts_selftest.py --strict
+python3 scripts/check_release_readiness.py \
+  --arena bench_data/baselines/m5_head_48c_arena238.json \
+  --profile bench_data/baselines/m5_head_48c_profile238_4t.json \
+  --yaml docs/arena/fast-lean-kernel.yaml \
+  --lazy-rss bench_data/baselines/m5_cp08_olean_lazy_rss.json
 ```
 
 ### 通过标准
-- `scripts/audit_repo_hygiene.py --strict` 退出码 `0`（四项全部 `PASS` / `0` findings）。
-- `scripts/check_repo_docs.py`：`0 syntax errors`，且 `docs/arena/SUBMISSION_CHECKLIST.md` 与 `docs/arena/fast-lean-kernel.yaml` **产生 `0` 条 `missing` 引用**（注：若存量历史文档尚有既知遗留条目，核实 `missing` 列表中绝不包含本次新增文件）。
-- `scripts/run_scripts_selftest.py --strict` 退出码 `0`（全量脚本 `--self-test` 通过）。
+- `scripts/audit_repo_hygiene.py --strict` 退出码 `0`（五项全部 `PASS` / `0` findings，含 `scripts/*.sh` 语法检查）。
+- `scripts/check_repo_docs.py` 退出码 `0`（`0 syntax errors`，**全仓 `README.md` 与 `docs/**/*.md` 共 `0` 条 `missing` 引用**）。
+- `scripts/validate_baselines_schema.py --root bench_data --strict` 与 `scripts/check_release_readiness.py`（10/10 `GO`）退出码 `0`。
+- `scripts/run_scripts_selftest.py --strict` 在 Linux CI 退出码 `0`（全量脚本 `--self-test` 通过）。
 
 ---
 
@@ -411,7 +436,7 @@ Add `fast-lean-kernel` (`checkers/fast-lean-kernel.yaml`), an independent Lean 4
 | 6 | 性能预算与排行榜对拍 | **PASS** | `check_perf_budget.py`（`m5_head_48c_profile238_4t.json` vs `m4_48c_default.json`）：`PASS`（`total = 53.910s`, `p90 = 15.161 ms`, `p99 = 3540.354 ms`）；`compare_arena_leaderboard.py --strict`：`45 / 45` 共同用例全绿（对 `official` 44/45 胜、`13.13x` geomean） |
 | 7 | `.olean` 一致性与惰性 RSS | **PASS** | `check_release_readiness.py` 校验 `m5_cp08_olean_lazy_rss.json` 三项惰性门禁全绿（`Init`/`Std`/`Lean` 均 `full_proof_verification = ACCEPTED`、`safe_checked_lazy >= safe_checked_eager`、RSS 降幅 `47.1%–60.4%`） |
 | 8 | PGO / LTO 与容器兼容性 | **PASS** | 真实 3 阶段 LLVM 23.1.1 PGO 闭环跑通（下表实测）；`docs/arena/fast-lean-kernel.yaml` 保持 POSIX `/bin/sh` 兼容 `cargo build --release --locked`（不含 `scripts/pgo.sh` / `rustup` / `-C target-cpu=native`） |
-| 9 | 文档与仓库卫生门禁 | **PASS** | `audit_repo_hygiene.py --strict` 5/5 项 `PASS` (`0` findings)；`check_repo_docs.py` `0` syntax errors / **`0` missing references**；`run_scripts_selftest.py --strict` **70 / 70 PASS** (`0` failed) |
+| 9 | 文档与仓库卫生门禁 | **PASS** | `audit_repo_hygiene.py --strict` 5/5 项 `PASS` (`0` findings)；`check_repo_docs.py` `0` syntax errors / **`0` missing references**；`run_scripts_selftest.py --strict` 在 `33a5b6d` 为 **70 / 70 PASS**（`#242` 精简 21 个无引用脚本后收束为全量 50 脚本自检，`0` failed） |
 | 10 | 发布就绪度聚合门禁 | **PASS** | `check_release_readiness.py` **10 / 10 PASS** -> Verdict **`GO`**（含 `arena_yaml_rev_matches_head` 与 `arena_yaml_threads_match`） |
 
 ### 11.2 Honest 3-Stage LLVM 23.1.1 PGO vs `native-release` vs `default-release` A/B Benchmark
