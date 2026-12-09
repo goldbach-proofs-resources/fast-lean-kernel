@@ -22,7 +22,7 @@ use crate::types::{
 /// Bit 31 of `ExprId.0` distinguishing thread-local scratch IDs from `GlobalArena` IDs.
 pub const SCRATCH_EXPR_BIT: u32 = 0x8000_0000;
 
-const MAX_SCRATCH_EXPR_IDX: usize = (u32::MAX & !SCRATCH_EXPR_BIT) as usize;
+const MAX_SCRATCH_EXPR_IDX: usize = (!SCRATCH_EXPR_BIT) as usize;
 const PROP_FLAGS: u8 = expr_flags::HAS_FVAR | expr_flags::HAS_LEVEL_PARAM;
 
 /// Read-only abstraction over `GlobalArena` and `ExprPool<'a>` keyed by `ExprId` / `LevelId`.
@@ -419,32 +419,40 @@ impl<'a> ExprPool<'a> {
     }
 
     /// Release excess capacity if a single extreme declaration bloated scratch tables/vectors.
+    ///
+    /// Clears all coupled scratch expression/level pools symmetrically whenever any backing
+    /// buffer or table is bloated so no stale `ExprId`/`LevelId`/intern-table slot can survive.
     pub fn shrink_if_bloated(&mut self) {
-        if self.scratch_exprs.capacity() > 65_536 {
-            self.scratch_exprs.clear();
-            self.scratch_exprs.shrink_to(16_384);
-        }
-        if self.scratch_cold_levels.capacity() > 65_536 {
-            self.scratch_cold_levels.clear();
-            self.scratch_cold_levels.shrink_to(16_384);
-        }
-        if self.scratch_cold_bignats.capacity() > 4_096 {
-            self.scratch_cold_bignats.clear();
-            self.scratch_cold_bignats.shrink_to(1_024);
-        }
-        if self.scratch_cold_strings.capacity() > 4_096 {
-            self.scratch_cold_strings.clear();
-            self.scratch_cold_strings.shrink_to(1_024);
-        }
-        if self.scratch_cold_binders.capacity() > 65_536 {
-            self.scratch_cold_binders.clear();
-            self.scratch_cold_binders.shrink_to(16_384);
-        }
-        if self.scratch_table.slots.capacity() > 131_072 {
-            self.scratch_table.slots.clear();
-            self.scratch_table.slots.shrink_to(0);
-            self.scratch_table.gen = 1;
-            self.scratch_table.len = 0;
+        let core_bloated = self.scratch_exprs.capacity() > 65_536
+            || self.scratch_cold_levels.capacity() > 65_536
+            || self.scratch_cold_bignats.capacity() > 4_096
+            || self.scratch_cold_strings.capacity() > 4_096
+            || self.scratch_cold_binders.capacity() > 65_536
+            || self.scratch_table.slots.capacity() > 131_072
+            || self.levels.is_core_bloated();
+        if core_bloated {
+            self.clear_scratch();
+            if self.scratch_exprs.capacity() > 65_536 {
+                self.scratch_exprs.shrink_to(16_384);
+            }
+            if self.scratch_cold_levels.capacity() > 65_536 {
+                self.scratch_cold_levels.shrink_to(16_384);
+            }
+            if self.scratch_cold_bignats.capacity() > 4_096 {
+                self.scratch_cold_bignats.shrink_to(1_024);
+            }
+            if self.scratch_cold_strings.capacity() > 4_096 {
+                self.scratch_cold_strings.shrink_to(1_024);
+            }
+            if self.scratch_cold_binders.capacity() > 65_536 {
+                self.scratch_cold_binders.shrink_to(16_384);
+            }
+            if self.scratch_table.slots.capacity() > 131_072 {
+                self.scratch_table.slots.clear();
+                self.scratch_table.slots.shrink_to(0);
+                self.scratch_table.gen = 1;
+                self.scratch_table.len = 0;
+            }
         }
         self.levels.shrink_if_bloated();
     }
@@ -476,7 +484,11 @@ impl<'a> ExprPool<'a> {
                 }
             }
         }
-        debug_assert_eq!(self.levels.len(), persistent_levels.len());
+        assert_eq!(
+            self.levels.len(),
+            persistent_levels.len(),
+            "sync_persistent_levels: LevelPool length diverged from persistent_levels"
+        );
     }
 
     #[inline]
@@ -1117,20 +1129,30 @@ impl<'a> ExprPool<'a> {
     /// Shift all loose `BVar(idx)` with `idx >= cutoff + depth` by `delta`.
     /// Iterative, DAG-memoized, with O(1) `loose_bvar_range` pruning.
     pub fn shift_bvars(&mut self, expr: ExprId, delta: i32, cutoff: u32) -> ExprId {
+        self.try_shift_bvars(expr, delta, cutoff)
+            .expect("ExprPool: ExprId out of bounds")
+    }
+
+    pub(crate) fn try_shift_bvars(
+        &mut self,
+        expr: ExprId,
+        delta: i32,
+        cutoff: u32,
+    ) -> Result<ExprId, ExprId> {
         if delta == 0 {
-            return expr;
+            return Ok(expr);
         }
-        let root_hot = self.get_expr_hot(expr);
+        let root_hot = self.get_expr(expr).ok_or(expr)?;
         if root_hot.loose_bvar_range != u16::MAX && (root_hot.loose_bvar_range as u32) <= cutoff {
-            return expr;
+            return Ok(expr);
         }
         if root_hot.tag == ExprTag::BVar {
             if root_hot.a >= cutoff {
                 let shifted = u32::try_from((root_hot.a as i64) + (delta as i64))
                     .expect("shift_bvars: shifted index out of u32 bounds");
-                return self.mk_bvar(shifted);
+                return Ok(self.mk_bvar(shifted));
             }
-            return expr;
+            return Ok(expr);
         }
 
         let DepthWorkspace { mut memo, mut stack } = self.depth_workspaces.pop().unwrap_or_default();
@@ -1142,7 +1164,10 @@ impl<'a> ExprPool<'a> {
                     if memo.contains_key(&(id, depth)) {
                         continue;
                     }
-                    let hot = self.get_expr_hot(id);
+                    let Some(hot) = self.get_expr(id) else {
+                        self.recycle_depth_workspace(memo, stack);
+                        return Err(id);
+                    };
                     let eff_cutoff = (cutoff as u64) + (depth as u64);
                     if hot.loose_bvar_range != u16::MAX
                         && (hot.loose_bvar_range as u64) <= eff_cutoff
@@ -1183,7 +1208,7 @@ impl<'a> ExprPool<'a> {
 
         let result = memo[&(expr, 0)];
         self.recycle_depth_workspace(memo, stack);
-        result
+        Ok(result)
     }
 
     /// Lower all loose `BVar(k)` with `k >= 1` by `1` (`shift_bvars(expr, -1, 1)`).
@@ -1195,19 +1220,29 @@ impl<'a> ExprPool<'a> {
     /// Substitute `BVar(0)` with `subst` and lower all higher loose `BVar`s by 1.
     /// Iterative, DAG-memoized, with O(1) `loose_bvar_range` pruning.
     pub fn instantiate_bvar0(&mut self, body: ExprId, subst: ExprId) -> ExprId {
-        let root_hot = self.get_expr_hot(body);
+        self.try_instantiate_bvar0(body, subst)
+            .expect("ExprPool: ExprId out of bounds")
+    }
+
+    pub(crate) fn try_instantiate_bvar0(
+        &mut self,
+        body: ExprId,
+        subst: ExprId,
+    ) -> Result<ExprId, ExprId> {
+        let root_hot = self.get_expr(body).ok_or(body)?;
         if root_hot.loose_bvar_range == 0 {
-            return body;
+            return Ok(body);
         }
         if root_hot.tag == ExprTag::BVar {
             return if root_hot.a == 0 {
-                subst
+                self.get_expr(subst).ok_or(subst)?;
+                Ok(subst)
             } else {
-                self.mk_bvar(root_hot.a - 1)
+                Ok(self.mk_bvar(root_hot.a - 1))
             };
         }
 
-        let subst_closed = self.get_expr_hot(subst).loose_bvar_range == 0;
+        let subst_closed = self.get_expr(subst).ok_or(subst)?.loose_bvar_range == 0;
         let mut shifted_subst_cache: FxHashMap<u32, ExprId> = FxHashMap::default();
         let DepthWorkspace { mut memo, mut stack } = self.depth_workspaces.pop().unwrap_or_default();
         stack.push(DepthTask::Enter(body, 0));
@@ -1218,7 +1253,10 @@ impl<'a> ExprPool<'a> {
                     if memo.contains_key(&(id, depth)) {
                         continue;
                     }
-                    let hot = self.get_expr_hot(id);
+                    let Some(hot) = self.get_expr(id) else {
+                        self.recycle_depth_workspace(memo, stack);
+                        return Err(id);
+                    };
                     if hot.loose_bvar_range != u16::MAX
                         && (hot.loose_bvar_range as u32) <= depth
                     {
@@ -1235,7 +1273,13 @@ impl<'a> ExprPool<'a> {
                                 } else if let Some(&cached) = shifted_subst_cache.get(&depth) {
                                     cached
                                 } else {
-                                    let s = self.shift_bvars(subst, depth as i32, 0);
+                                    let s = match self.try_shift_bvars(subst, depth as i32, 0) {
+                                        Ok(s) => s,
+                                        Err(bad) => {
+                                            self.recycle_depth_workspace(memo, stack);
+                                            return Err(bad);
+                                        }
+                                    };
                                     shifted_subst_cache.insert(depth, s);
                                     s
                                 }
@@ -1266,29 +1310,40 @@ impl<'a> ExprPool<'a> {
 
         let result = memo[&(body, 0)];
         self.recycle_depth_workspace(memo, stack);
-        result
+        Ok(result)
     }
 
     /// Batch substitution for `#0 .. #(args.len() - 1)` (`#i -> args[i]`, `#m -> #(m - args.len())` for `m >= args.len()`).
     /// Iterative, DAG-memoized, with O(1) `loose_bvar_range` pruning.
     pub fn instantiate_bvars(&mut self, body: ExprId, args: &[ExprId]) -> ExprId {
+        self.try_instantiate_bvars(body, args)
+            .expect("ExprPool: ExprId out of bounds")
+    }
+
+    pub(crate) fn try_instantiate_bvars(
+        &mut self,
+        body: ExprId,
+        args: &[ExprId],
+    ) -> Result<ExprId, ExprId> {
         if args.is_empty() {
-            return body;
+            return Ok(body);
         }
         if args.len() == 1 {
-            return self.instantiate_bvar0(body, args[0]);
+            return self.try_instantiate_bvar0(body, args[0]);
         }
         let n_args = u32::try_from(args.len()).expect("instantiate_bvars: args exceeds u32::MAX");
-        let root_hot = self.get_expr_hot(body);
+        let root_hot = self.get_expr(body).ok_or(body)?;
         if root_hot.loose_bvar_range == 0 {
-            return body;
+            return Ok(body);
         }
         if root_hot.tag == ExprTag::BVar {
             let idx = root_hot.a as usize;
             return if idx < args.len() {
-                args[idx]
+                let arg = args[idx];
+                self.get_expr(arg).ok_or(arg)?;
+                Ok(arg)
             } else {
-                self.mk_bvar(root_hot.a - n_args)
+                Ok(self.mk_bvar(root_hot.a - n_args))
             };
         }
 
@@ -1302,7 +1357,10 @@ impl<'a> ExprPool<'a> {
                     if memo.contains_key(&(id, depth)) {
                         continue;
                     }
-                    let hot = self.get_expr_hot(id);
+                    let Some(hot) = self.get_expr(id) else {
+                        self.recycle_depth_workspace(memo, stack);
+                        return Err(id);
+                    };
                     if hot.loose_bvar_range != u16::MAX
                         && (hot.loose_bvar_range as u32) <= depth
                     {
@@ -1317,14 +1375,27 @@ impl<'a> ExprPool<'a> {
                                 let rel = (hot.a - depth) as usize;
                                 if rel < args.len() {
                                     let arg = args[rel];
-                                    if depth == 0 || self.get_expr_hot(arg).loose_bvar_range == 0 {
+                                    let arg_hot = match self.get_expr(arg) {
+                                        Some(h) => h,
+                                        None => {
+                                            self.recycle_depth_workspace(memo, stack);
+                                            return Err(arg);
+                                        }
+                                    };
+                                    if depth == 0 || arg_hot.loose_bvar_range == 0 {
                                         arg
                                     } else if let Some(&cached) =
                                         shifted_arg_cache.get(&(rel, depth))
                                     {
                                         cached
                                     } else {
-                                        let s = self.shift_bvars(arg, depth as i32, 0);
+                                        let s = match self.try_shift_bvars(arg, depth as i32, 0) {
+                                            Ok(s) => s,
+                                            Err(bad) => {
+                                                self.recycle_depth_workspace(memo, stack);
+                                                return Err(bad);
+                                            }
+                                        };
                                         shifted_arg_cache.insert((rel, depth), s);
                                         s
                                     }
@@ -1356,7 +1427,7 @@ impl<'a> ExprPool<'a> {
 
         let result = memo[&(body, 0)];
         self.recycle_depth_workspace(memo, stack);
-        result
+        Ok(result)
     }
 
     /// Abstract free variable `fvar` to `BVar(depth)`.
@@ -2181,5 +2252,46 @@ mod tests {
         assert_ne!(s_const.0 & SCRATCH_EXPR_BIT, 0);
         let s_app = pool.mk_app(g_const, s_sort);
         assert_ne!(s_app.0 & SCRATCH_EXPR_BIT, 0);
+    }
+
+    #[test]
+    fn issue270_expr_pool_shrink_if_bloated_without_clear_keeps_intern_consistent() {
+        let mut arena = GlobalArena::new();
+        let n_u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+        let n_f = arena.intern_name_str(NameId::ANONYMOUS, "f");
+        let mut pool = ExprPool::new(&arena);
+        // Bloat `levels` (> 16,384) AND `scratch_exprs` via `mk_const` with scratch levels,
+        // then call `shrink_if_bloated()` directly WITHOUT a preceding `clear_scratch()`.
+        let mut lvl = pool.levels.mk_param(n_u);
+        for _ in 0..17_000 {
+            lvl = pool.levels.mk_succ(lvl);
+            let _ = pool.mk_const(n_f, &[lvl]);
+        }
+        assert!(pool.scratch_len() >= 17_000);
+        pool.shrink_if_bloated();
+        assert_eq!(pool.scratch_len(), 0);
+        assert_eq!(pool.levels.scratch_len(), 0);
+        // Subsequent scratch allocations and lookups must succeed cleanly without stale slots.
+        let lu = pool.levels.mk_param(n_u);
+        let c1 = pool.mk_const(n_f, &[lu]);
+        let c2 = pool.mk_const(n_f, &[lu]);
+        assert_eq!(c1, c2);
+        assert_eq!(pool.get_const_levels(c1), Some(&[lu][..]));
+    }
+
+    #[test]
+    #[should_panic(expected = "sync_persistent_levels")]
+    fn issue270_sync_persistent_levels_panics_on_diverged_len_even_in_release() {
+        let mut arena = GlobalArena::new();
+        let n_u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+        let mut pool = ExprPool::new(&arena);
+        // Duplicate `LevelNode::Param(n_u)` in suffix causes interning to deduplicate,
+        // diverging `self.levels.len()` from `persistent_levels.len()`.
+        let bad_persistent = vec![
+            LevelNode::Zero,
+            LevelNode::Param(n_u),
+            LevelNode::Param(n_u),
+        ];
+        pool.sync_persistent_levels(&bad_persistent);
     }
 }

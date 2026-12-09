@@ -108,19 +108,33 @@ impl<'a> LevelPool<'a> {
         self.inst_param_map.clear();
     }
 
+    /// Returns `true` if any of the coupled core scratch structures (`scratch`, `intern`,
+    /// `norm_cache`) exceeds its steady-state capacity bound.
+    #[inline]
+    pub(crate) fn is_core_bloated(&self) -> bool {
+        self.scratch.capacity() > 16_384
+            || self.intern.capacity() > 16_384
+            || self.norm_cache.capacity() > 16_384
+    }
+
     /// Release excess capacity if an extreme declaration bloated level scratch pools.
+    ///
+    /// Clears coupled core tables (`scratch`, `intern`, `norm_cache`) symmetrically whenever any
+    /// one of them is bloated so neither `intern` nor `norm_cache` can retain dangling `LevelId`s.
     pub fn shrink_if_bloated(&mut self) {
-        if self.scratch.capacity() > 16_384 {
+        if self.is_core_bloated() {
             self.scratch.clear();
-            self.scratch.shrink_to(4_096);
-        }
-        if self.intern.capacity() > 16_384 {
             self.intern.clear();
-            self.intern.shrink_to(4_096);
-        }
-        if self.norm_cache.capacity() > 16_384 {
             self.norm_cache.clear();
-            self.norm_cache.shrink_to(4_096);
+            if self.scratch.capacity() > 16_384 {
+                self.scratch.shrink_to(4_096);
+            }
+            if self.intern.capacity() > 16_384 {
+                self.intern.shrink_to(4_096);
+            }
+            if self.norm_cache.capacity() > 16_384 {
+                self.norm_cache.shrink_to(4_096);
+            }
         }
         if self.inst_stack.capacity() > 16_384 {
             self.inst_stack.clear();
@@ -1149,15 +1163,25 @@ impl<'a> LevelPool<'a> {
         self.is_geq(l2, l1)
     }
 
+    /// DoS protection budget on `imax` parameter case-splits inside a single `is_geq` call.
+    /// Exceeding this budget returns `false` conservatively (sound: never accepts invalid levels).
+    pub const MAX_IMAX_SPLITS: u32 = 4_096;
+
     /// Check `a >= b` (`forall sigma, [[a]]_sigma >= [[b]]_sigma`), iteratively with zero recursion.
     pub fn is_geq(&mut self, a_root: LevelId, b_root: LevelId) -> bool {
+        self.is_geq_with_stats(a_root, b_root).0
+    }
+
+    fn is_geq_with_stats(&mut self, a_root: LevelId, b_root: LevelId) -> (bool, u32, u32) {
         // 1-instruction fast paths before touching any hash table.
         if a_root == b_root || b_root == LevelId::ZERO {
-            return true;
+            return (true, 0, 0);
         }
 
         let mut work: Vec<(LevelId, LevelId)> = vec![(a_root, b_root)];
         let mut proved: Option<FxHashSet<(LevelId, LevelId)>> = None;
+        let mut cache_hits: u32 = 0;
+        let mut imax_splits: u32 = 0;
 
         while let Some((raw_a, raw_b)) = work.pop() {
             if raw_a == raw_b || raw_b == LevelId::ZERO {
@@ -1169,15 +1193,11 @@ impl<'a> LevelPool<'a> {
                 continue;
             }
             if a == LevelId::ZERO {
-                return false;
-            }
-            if let Some(ref pset) = proved {
-                if pset.contains(&(a, b)) {
-                    continue;
-                }
+                return (false, cache_hits, imax_splits);
             }
 
-            // Strip common outer Succ offsets: `a + m >= b + m <=> a >= b`.
+            // Strip common outer Succ offsets BEFORE cache lookup and insertion:
+            // `a + m >= b + m <=> a >= b`, so `(a + m, b + m)` and `(a, b)` share one cache key.
             let (a0, ka) = self.to_offset(a);
             let (b0, kb) = self.to_offset(b);
             let common = ka.min(kb);
@@ -1190,12 +1210,19 @@ impl<'a> LevelPool<'a> {
                     continue;
                 }
                 if na == LevelId::ZERO {
-                    return false;
+                    return (false, cache_hits, imax_splits);
                 }
                 (na, nb, nka, nkb)
             } else {
                 (a, b, ka, kb)
             };
+
+            if let Some(ref pset) = proved {
+                if pset.contains(&(a, b)) {
+                    cache_hits = cache_hits.saturating_add(1);
+                    continue;
+                }
+            }
 
             // Constant-on-left shortcut: since `b` is normalized, `const(ka) >= b`
             // iff `b` is a constant `<= ka`.
@@ -1203,7 +1230,7 @@ impl<'a> LevelPool<'a> {
                 if b0 == LevelId::ZERO && ka >= kb {
                     continue;
                 }
-                return false;
+                return (false, cache_hits, imax_splits);
             }
 
             // Split top-level `Max` on RHS: exact iff `a >= max(b1, b2) <=> a >= b1 && a >= b2`.
@@ -1231,9 +1258,16 @@ impl<'a> LevelPool<'a> {
 
             match split_param {
                 Some(p) => {
-                    if proved.is_none() {
-                        proved = Some(FxHashSet::default());
+                    if imax_splits >= Self::MAX_IMAX_SPLITS {
+                        return (false, cache_hits, imax_splits);
                     }
+                    imax_splits += 1;
+                    let pset = proved.get_or_insert_with(FxHashSet::default);
+                    // Sound because every `imax` split strictly removes `p` from all `IMax` RHSes
+                    // (strict DAG: zero cycles), and `is_geq` only returns `true` once both split
+                    // children pushed onto `work` succeed.
+                    pset.insert((a, b));
+
                     let a_zero = self.subst_param(a, p, LevelId::ZERO);
                     let b_zero = self.subst_param(b, p, LevelId::ZERO);
 
@@ -1249,12 +1283,12 @@ impl<'a> LevelPool<'a> {
                 None => {
                     // Both `a` and `b` are `imax`-free and normalized, `b` is an atom `(b0, kb)`,
                     // and no branch of `a` dominates `(b0, kb)` => guaranteed false!
-                    return false;
+                    return (false, cache_hits, imax_splits);
                 }
             }
         }
 
-        true
+        (true, cache_hits, imax_splits)
     }
 
     /// Check whether some `Max`-branch `(t_base, t_off)` of normalized `a` syntactically
@@ -2557,5 +2591,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn issue270_is_geq_common_offset_hits_proved_cache_and_imax_budget_caps_dos() {
+        let (mut p, u, v, w, _z) = pool_with_uvwz();
+        // `succ(max(u, max(v, w))) >= max(imax(u, v), imax(w, v))`:
+        // Both branches split on `v`, arriving at `(succ(max(u, succ(v), w)), succ(v))` with
+        // `common = 1 > 0`. Stripping `common` before lookup must hit `proved`.
+        let max_vw = p.mk_max_raw(v, w);
+        let max_uvw = p.mk_max_raw(u, max_vw);
+        let lhs = p.mk_succ(max_uvw);
+        let im_uv = p.mk_imax_raw(u, v);
+        let im_wv = p.mk_imax_raw(w, v);
+        let rhs = p.mk_max_raw(im_uv, im_wv);
+        let (ok, cache_hits, splits) = p.is_geq_with_stats(lhs, rhs);
+        assert!(ok, "valid inequality must hold");
+        assert!(
+            cache_hits >= 1,
+            "expected proved cache hit when common > 0, got cache_hits={cache_hits}"
+        );
+        assert!(splits >= 2);
+
+        // Adversarial 16-parameter `imax` blowup:
+        // `max(imax(v, p_0), ..., imax(v, p_15), max(1, imax(succ(u), u))) >= succ(u)`.
+        // Semantically true (`u=0 => 1 >= 1`, `u>=1 => u+1 >= u+1`), yet `branch_dominates_atom`
+        // cannot prove it before splitting `u`, and canonical order splits `p_0..p_15` first
+        // (2^16 = 65,536 branches). `MAX_IMAX_SPLITS` must cap it and return `false`.
+        let u_hi = p.mk_param(NameId(200));
+        let v_hi = p.mk_param(NameId(201));
+        let su_hi = p.mk_succ(u_hi);
+        let one = p.mk_const(1);
+        let im_su_u = p.mk_imax_raw(su_hi, u_hi);
+        let mut lhs_big = p.mk_max_raw(one, im_su_u);
+        for i in 10..26u32 {
+            let pk = p.mk_param(NameId(i));
+            let im = p.mk_imax_raw(v_hi, pk);
+            lhs_big = p.mk_max_raw(im, lhs_big);
+        }
+        let (ok_big, _, splits_big) = p.is_geq_with_stats(lhs_big, su_hi);
+        assert!(
+            !ok_big,
+            "exceeding MAX_IMAX_SPLITS must conservatively return false"
+        );
+        assert_eq!(splits_big, LevelPool::MAX_IMAX_SPLITS);
+    }
+
+    #[test]
+    fn issue270_level_pool_shrink_if_bloated_without_clear_keeps_tables_consistent() {
+        let mut p = LevelPool::new();
+        let u = p.mk_param(U);
+        // Push > 16,384 nodes so `scratch` / `intern` bloat, then call `shrink_if_bloated`
+        // directly WITHOUT a preceding `clear_scratch()`.
+        let mut cur = u;
+        for _ in 0..17_000 {
+            cur = p.mk_succ(cur);
+        }
+        let _ = p.normalize(cur);
+        p.shrink_if_bloated();
+        assert_eq!(p.scratch_len(), 0);
+        // Subsequent interning and normalization must not hit dangling `LevelId`s.
+        let u2 = p.mk_param(U);
+        let su2 = p.mk_succ(u2);
+        assert_eq!(p.normalize(su2), su2);
+        assert_eq!(p.mk_succ(u2), su2);
     }
 }

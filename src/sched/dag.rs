@@ -57,7 +57,9 @@ impl VisitSet {
     fn mark(&mut self, id: ExprId, node: u32) -> bool {
         match self {
             Self::Dense(marks) => {
-                let slot = &mut marks[id.0 as usize];
+                let Some(slot) = marks.get_mut(id.0 as usize) else {
+                    return false;
+                };
                 if *slot == node {
                     false
                 } else {
@@ -101,14 +103,19 @@ fn scan(
     mut reference: impl FnMut(NameId),
     mut on_lit_nat: impl FnMut(),
     mut on_lit_str: impl FnMut(),
-) -> u64 {
+) -> Result<u64, KernelError> {
     let mut distinct_exprs = 0u64;
     while let Some(id) = stack.pop() {
+        let Some(&e) = arena.expr_hot.get(id.0 as usize) else {
+            return Err(KernelError::new(
+                "INVALID_EXPR",
+                format!("ExprId({}) out of bounds in DeclDag::build", id.0),
+            ));
+        };
         if !visited.mark(id, node) {
             continue;
         }
         distinct_exprs += 1;
-        let e = arena.get_expr(id);
         match e.tag {
             ExprTag::Const => reference(NameId(e.a)),
             ExprTag::Proj => {
@@ -125,7 +132,7 @@ fn scan(
             ExprTag::Sort | ExprTag::BVar | ExprTag::FVar => {}
         }
     }
-    distinct_exprs.max(1)
+    Ok(distinct_exprs.max(1))
 }
 impl DeclDag {
     pub fn nodes(&self) -> &[DagNode] {
@@ -189,6 +196,42 @@ impl DeclDag {
                 "TOO_MANY_DECLS",
                 format!("arena declaration count {num_decls} exceeds u32 index capacity"),
             ));
+        }
+
+        // Validate that inductive block spans are in-bounds, non-inverted, non-overlapping,
+        // and sorted by `types_start` before binary search / single-pass grouping.
+        let mut prev_end = 0u32;
+        for span in &arena.inductive_blocks {
+            if span.types_start > span.recs_end {
+                return Err(KernelError::new(
+                    "INVALID_IND_BLOCK_SPAN",
+                    format!(
+                        "inductive block start {} exceeds end {}",
+                        span.types_start, span.recs_end
+                    ),
+                ));
+            }
+            if (span.recs_end as usize) > num_decls {
+                return Err(KernelError::new(
+                    "INVALID_IND_BLOCK_SPAN",
+                    format!(
+                        "inductive block end {} exceeds arena declaration count {num_decls}",
+                        span.recs_end
+                    ),
+                ));
+            }
+            if span.types_start < prev_end {
+                return Err(KernelError::new(
+                    "INVALID_IND_BLOCK_SPAN",
+                    format!(
+                        "inductive block {}..{} is out of order or overlaps previous block ending at {prev_end}",
+                        span.types_start, span.recs_end
+                    ),
+                ));
+            }
+            if span.recs_end > span.types_start {
+                prev_end = span.recs_end;
+            }
         }
 
         let first_span_idx = if base_decl_id == 0 {
@@ -294,7 +337,7 @@ impl DeclDag {
                 },
                 || saw_lit_nat = true,
                 || saw_lit_str = true,
-            );
+            )?;
             if let Some(ref wk) = well_known {
                 let mut add_opt = |opt: Option<NameId>| {
                     if let Some(n) = opt {

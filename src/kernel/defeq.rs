@@ -69,7 +69,7 @@ impl DefEqScratch {
 /// 3. `whnf_core` on both sides
 /// 4. Structural fast-paths (`==`, `Sort`, `LitNat`, `LitStr`, `ForallE` telescope)
 /// 5. Proof Irrelevance BEFORE comparing `Prop` ctor args or `Lam` bodies (Defense #2)
-/// 6. Lazy Delta + Same-Head Spine loop (`Lam`, cheap-first `Constructor`, positive-only `Definition`/`Theorem`)
+/// 6. Lazy Delta + Same-Head Spine loop (`Lam`, cheap-first `Constructor`, positive-only `Definition`)
 /// 7. Post-delta normal-form checks (`LitNat`, `LitStr`, `Lam`-Eta, Structure-Eta, stuck neutrals)
 /// 8. Store final `bool` in `tc.scratch.defeq_cache`
 pub fn is_def_eq<'a>(
@@ -265,6 +265,7 @@ fn is_def_eq_iter<'a>(
         }
     }
 
+    tc.enter_reentry("is_def_eq")?;
     let pair_mark = tc.scratch.defeq_pair_buf.len();
     let expr_mark = tc.scratch.expr_buf.len();
     let mut ds = tc.scratch.take_defeq_scratch();
@@ -280,6 +281,7 @@ fn is_def_eq_iter<'a>(
     tc.scratch.return_defeq_scratch(ds);
     tc.scratch.defeq_pair_buf.truncate(pair_mark);
     tc.scratch.expr_buf.truncate(expr_mark);
+    tc.leave_reentry();
     res
 }
 
@@ -1210,7 +1212,7 @@ fn is_def_eq_loop<'a>(
                 match frame {
                     DefEqFrame::CacheResult { cache_key } => {
                         tc.scratch.defeq_cache.insert(cache_key, res);
-                        if res {
+                        if res && tc.temp_inds.is_empty() {
                             if let Some(sc) = env.session_cache {
                                 if let (Some(c1), Some(c2)) = (
                                     closed_no_level_param(env.arena, ExprId(cache_key.0)),
@@ -1553,7 +1555,7 @@ fn is_unfoldable_def(env: &KernelEnv<'_>, cutoff: u32, name: NameId) -> bool {
         Decl::Definition {
             safety: DefinitionSafety::Safe,
             ..
-        } | Decl::Theorem { .. }
+        }
     )
 }
 
@@ -1566,6 +1568,7 @@ fn is_large_lit_nat(pool: &ExprPool<'_>, e: ExprId) -> bool {
 
 /// Positive-only pre-`whnf_core` structural congruence for same-head `Nat.rec` applications
 /// on large numeric majors (`LitNat >= 16`), avoiding `O(2^K)` unrolling into `PProd` / `Nat.below`.
+#[inline(never)]
 fn try_rec_shortcut<'a>(
     env: &KernelEnv<'a>,
     tc: &mut TcState<'a>,
@@ -1675,7 +1678,7 @@ fn should_try_args_before_unfold(env: &KernelEnv<'_>, cutoff: u32, name: NameId)
             hints: ReducibilityHints::Opaque,
             safety: DefinitionSafety::Safe,
             ..
-        } | Decl::Theorem { .. }
+        }
     )
 }
 
@@ -1736,7 +1739,7 @@ fn unwrap_spine_head_const(pool: &ExprPool<'_>, e: ExprId) -> Option<NameId> {
     None
 }
 
-#[inline]
+#[inline(never)]
 fn step_proj_once<'a>(
     env: &KernelEnv<'a>,
     tc: &mut TcState<'a>,
@@ -1766,6 +1769,7 @@ fn step_proj_once<'a>(
 /// Evaluates a pure numeric-literal native `Nat` operator (`Nat.succ` / 14 binary `Nat` ops)
 /// with full `whnf` before `LazyDelta` would otherwise unfold it into Peano `Nat.brecOn` / `Nat.div.go`.
 /// Excludes general closed recursive calls (`g 19 0`) so lazy `Nat.add` reductions preserve `unfold-before-literal`.
+#[inline(never)]
 fn try_eval_native_nat_before_unfold<'a>(
     env: &KernelEnv<'a>,
     tc: &mut TcState<'a>,
@@ -1948,7 +1952,7 @@ fn unwrap_typeclass_proj_field(
     None
 }
 
-#[inline]
+#[inline(never)]
 fn proj_se_may_reduce_to_struct_ctor(
     env: &KernelEnv<'_>,
     pool: &ExprPool<'_>,
@@ -2155,7 +2159,7 @@ fn is_irreducible_app_head_const(env: &KernelEnv<'_>, cutoff: u32, cname: NameId
     )
 }
 
-#[inline]
+#[inline(never)]
 fn is_ground_value(
     env: &KernelEnv<'_>,
     pool: &ExprPool<'_>,
@@ -2444,6 +2448,7 @@ fn is_pure_nat_lit_expr(
     res
 }
 
+#[inline(never)]
 fn is_pure_nat_lit_expr_inner(
     env: &KernelEnv<'_>,
     pool: &ExprPool<'_>,
@@ -2632,7 +2637,7 @@ fn is_pure_nat_lit_expr_inner(
 }
 
 /// Strictly cheap expressions for pre-unfold arg shortcuts:
-/// contains NO `Definition` (not even `Abbrev` or native `Nat` ops), NO `Theorem`,
+/// contains NO unfoldable `Definition` (not even `Abbrev` or native `Nat` ops),
 /// NO `Lam`/`ForallE`/`LetE`, and at most 16 AST nodes.
 #[inline]
 fn is_truly_cheap_expr(
@@ -2691,6 +2696,8 @@ fn is_truly_cheap_expr(
 /// Thus `false && expensive` unfolds immediately, while symbolic conditions can
 /// still use congruence before expanding costly arithmetic. Unknown syntax/budget
 /// exhaustion returns ALL bits. No result of this analysis establishes equality.
+#[cold]
+#[inline(never)]
 fn elim_wrapper_used_mask(
     env: &KernelEnv<'_>, pool: &ExprPool<'_>, cutoff: u32,
     did: crate::types::DeclId, args: &[ExprId],
@@ -2848,7 +2855,7 @@ fn elim_wrapper_used_mask(
 
 /// Reducibility priority for Lazy Delta:
 /// `Abbrev` > saturated non-recursive eliminator-wrapper `Regular` > `Regular(h)` descending `h`
-/// > `Definition(Opaque)` > `Theorem`.
+/// > `Definition(Opaque)`. `Decl::Theorem` is never unfolded.
 #[inline]
 fn delta_priority(
     env: &KernelEnv<'_>,
@@ -2932,7 +2939,6 @@ fn delta_priority(
             }
             ReducibilityHints::Opaque => Some((1, 0, non_nat_op)),
         },
-        Decl::Theorem { .. } => Some((0, 0, non_nat_op)),
         _ => None,
     }
 }
@@ -3180,6 +3186,8 @@ fn build_pairs_with_prefix_cheap_first_interleaved_into(
     }
 }
 
+#[cold]
+#[inline(never)]
 fn try_lit_nat_vs_expr<'a>(
     env: &KernelEnv<'a>,
     tc: &mut TcState<'a>,
@@ -3196,7 +3204,11 @@ fn try_lit_nat_vs_expr<'a>(
             break;
         };
         if hot.tag == ExprTag::Const {
-            if Some(NameId(hot.a)) == env.well_known.nat_zero {
+            let cname = NameId(hot.a);
+            if Some(cname) == env.well_known.nat_zero
+                && hot.c == 0
+                && env.is_registered(tc.decl_cutoff, cname)
+            {
                 return Ok(Some(DefEqState::Return(n.is_zero())));
             }
             break;
@@ -3204,14 +3216,20 @@ fn try_lit_nat_vs_expr<'a>(
         if hot.tag == ExprTag::App {
             let fn_clean = tc.pool.strip_mdata(ExprId(hot.a));
             if let Some(fh) = tc.pool.get_expr(fn_clean) {
-                if fh.tag == ExprTag::Const && Some(NameId(fh.a)) == env.well_known.nat_succ {
-                    if n.is_zero() {
-                        return Ok(Some(DefEqState::Return(false)));
+                if fh.tag == ExprTag::Const {
+                    let cname = NameId(fh.a);
+                    if Some(cname) == env.well_known.nat_succ
+                        && fh.c == 0
+                        && env.is_registered(tc.decl_cutoff, cname)
+                    {
+                        if n.is_zero() {
+                            return Ok(Some(DefEqState::Return(false)));
+                        }
+                        n = n.pred();
+                        other = ExprId(hot.b);
+                        peeled = true;
+                        continue;
                     }
-                    n = n.pred();
-                    other = ExprId(hot.b);
-                    peeled = true;
-                    continue;
                 }
             }
         }
@@ -3228,6 +3246,8 @@ fn try_lit_nat_vs_expr<'a>(
     }
 }
 
+#[cold]
+#[inline(never)]
 fn enter_lam_eta<'a>(
     env: &KernelEnv<'a>,
     tc: &mut TcState<'a>,
@@ -3314,6 +3334,8 @@ fn check_struct_ctor_app(
     Ok(Some((ctor.indep_ind, mark, end)))
 }
 
+#[cold]
+#[inline(never)]
 fn enter_structure_eta<'a>(
     env: &KernelEnv<'a>,
     tc: &mut TcState<'a>,

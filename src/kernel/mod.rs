@@ -23,7 +23,7 @@ use crate::kernel::whnf::{NbeEnvFrame, NbeSpine, NbeVal};
 use crate::sched::MonotonicSessionCache;
 use crate::types::{
     BinderInfo, ConstructorInfo, Decl, DeclId, DefinitionSafety, ExprId, ExprTag, FVarId,
-    InductiveInfo, LevelId, LevelNode, NameId, NameNode, RecursorInfo,
+    InductiveInfo, KernelError, LevelId, LevelNode, NameId, NameNode, RecursorInfo,
 };
 
 pub use expr_pool::{ExprStore, SCRATCH_EXPR_BIT};
@@ -156,7 +156,9 @@ fn expr_mentions_const(arena: &GlobalArena, root: ExprId, target: NameId) -> boo
         if !seen.insert(id) {
             continue;
         }
-        let e = arena.get_expr(id);
+        let Some(e) = <GlobalArena as ExprStore>::get_expr(arena, id) else {
+            continue;
+        };
         match e.tag {
             ExprTag::Const => {
                 if NameId(e.a) == target {
@@ -740,13 +742,14 @@ impl LocalCtx {
     }
 
     pub fn shrink_if_bloated(&mut self) {
-        if self.decls.capacity() > 16_384 {
-            self.decls.clear();
-            self.decls.shrink_to(4_096);
-        }
-        if self.index_by_fvar.capacity() > 16_384 {
-            self.index_by_fvar.clear();
-            self.index_by_fvar.shrink_to(4_096);
+        if self.decls.capacity() > 16_384 || self.index_by_fvar.capacity() > 16_384 {
+            self.clear_scope();
+            if self.decls.capacity() > 16_384 {
+                self.decls.shrink_to(4_096);
+            }
+            if self.index_by_fvar.capacity() > 16_384 {
+                self.index_by_fvar.shrink_to(4_096);
+            }
         }
     }
 
@@ -1379,9 +1382,28 @@ pub struct TcState<'a> {
     pub decl_cutoff: u32,
     /// Current declaration/block start ID used as monotonic timestamp for `MonotonicSessionCache`.
     pub current_decl_id: DeclId,
+    /// Active cross-module (`whnf` <-> `defeq` <-> `infer`) OS-stack reentry depth.
+    pub reentry_depth: u32,
+}
+
+#[cold]
+#[inline(never)]
+fn reentry_depth_exceeded_error(site: &'static str) -> KernelError {
+    KernelError::new(
+        "REENTRY_DEPTH_EXCEEDED",
+        format!(
+            "cross-module kernel reentry depth exceeded limit ({}) in {site}",
+            TcState::MAX_REENTRY_DEPTH
+        ),
+    )
 }
 
 impl<'a> TcState<'a> {
+    /// Maximum nested cross-module (`whnf` <-> `defeq` <-> `infer`) reentry entries before
+    /// returning a structured `REENTRY_DEPTH_EXCEEDED` error to protect OS thread stacks
+    /// (including 2 MiB default spawned worker thread stacks in both debug and release builds).
+    pub const MAX_REENTRY_DEPTH: u32 = 64;
+
     pub fn new(arena: &'a GlobalArena) -> Self {
         Self {
             pool: ExprPool::new(arena),
@@ -1392,7 +1414,23 @@ impl<'a> TcState<'a> {
             temp_inds: FxHashMap::default(),
             decl_cutoff: u32::MAX,
             current_decl_id: DeclId(0),
+            reentry_depth: 0,
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn enter_reentry(&mut self, site: &'static str) -> Result<(), KernelError> {
+        if self.reentry_depth >= Self::MAX_REENTRY_DEPTH {
+            return Err(reentry_depth_exceeded_error(site));
+        }
+        self.reentry_depth += 1;
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(crate) fn leave_reentry(&mut self) {
+        debug_assert!(self.reentry_depth > 0);
+        self.reentry_depth = self.reentry_depth.saturating_sub(1);
     }
 
     /// Configure prefix visibility cutoff and session-cache timestamp for a declaration/block.
@@ -1418,6 +1456,7 @@ impl<'a> TcState<'a> {
         self.allowed_level_params.clear();
         self.allowed_level_params
             .extend_from_slice(allowed_level_params);
+        self.reentry_depth = 0;
     }
 }
 

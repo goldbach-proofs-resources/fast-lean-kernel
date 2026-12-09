@@ -112,6 +112,30 @@ const _: () = assert!(std::mem::size_of::<NbeVal>() <= 40);
 const _: () = assert!(std::mem::size_of::<NbeEnvFrame>() == 12);
 const _: () = assert!(std::mem::size_of::<NbeSpine>() == 8);
 
+#[cold]
+#[inline(never)]
+fn invalid_expr_error(id: ExprId) -> KernelError {
+    KernelError::new("INVALID_EXPR", format!("ExprId({}) out of bounds", id.0))
+}
+
+#[cold]
+#[inline(never)]
+fn const_level_arity_error(
+    env: &KernelEnv<'_>,
+    kind: &str,
+    name: NameId,
+    expected: usize,
+    got: usize,
+) -> KernelError {
+    KernelError::new(
+        "CONST_LEVEL_ARITY",
+        format!(
+            "{kind} {} expects {expected} universe args, got {got}",
+            env.arena.format_name(name),
+        ),
+    )
+}
+
 #[inline]
 fn eval_and_readback_with_rollback<'a>(
     env: &KernelEnv<'a>,
@@ -130,6 +154,7 @@ fn eval_and_readback_with_rollback_impl<'a>(
     e: ExprId,
     force_root_proj: bool,
 ) -> Result<ExprId, KernelError> {
+    tc.enter_reentry("whnf")?;
     let nbe_mark = tc.nbe.mark();
     let level_mark = tc.scratch.level_buf.len();
     let big_nat_mark = tc.scratch.big_nats.len();
@@ -139,7 +164,8 @@ fn eval_and_readback_with_rollback_impl<'a>(
     let mut ws = tc.scratch.take_whnf_eval_scratch();
     let res = match eval_to_val_inner(env, tc, mode, e, force_root_proj, &mut ws) {
         Ok(val_id) => {
-            if ws.closed_memo.len() >= 16
+            if mode == DeltaMode::Full
+                && ws.closed_memo.len() >= 16
                 && ws.closed_memo.len().saturating_mul(16) >= ws.closed_memo.capacity()
                 && !is_trivial_readback_atom(tc.nbe.get_val(val_id))
             {
@@ -158,6 +184,7 @@ fn eval_and_readback_with_rollback_impl<'a>(
     tc.scratch.level_buf.truncate(level_mark);
     tc.scratch.big_nats.truncate(big_nat_mark);
     tc.scratch.big_nat_free.retain(|&id| (id as usize) < big_nat_mark);
+    tc.leave_reentry();
     res
 }
 
@@ -244,9 +271,6 @@ fn is_already_whnf_fast<'a>(
                             {
                                 return None;
                             }
-                            Decl::Theorem { .. } if mode == DeltaMode::Full => {
-                                return None;
-                            }
                             _ => {}
                         }
                     }
@@ -267,7 +291,7 @@ fn try_fast_beta_whnf<'a>(
     tc: &mut TcState<'a>,
     mode: DeltaMode,
     mut cur: ExprId,
-) -> Option<ExprId> {
+) -> Result<Option<ExprId>, KernelError> {
     let expr_mark = tc.scratch.expr_buf.len();
     let res = try_fast_beta_whnf_inner(env, tc, mode, &mut cur, expr_mark);
     tc.scratch.expr_buf.truncate(expr_mark);
@@ -280,29 +304,41 @@ fn try_fast_beta_whnf_inner<'a>(
     mode: DeltaMode,
     cur: &mut ExprId,
     expr_mark: usize,
-) -> Option<ExprId> {
+) -> Result<Option<ExprId>, KernelError> {
     let mut did_step = false;
     for _ in 0..8 {
         let clean = tc.pool.strip_mdata(*cur);
-        let hot = tc.pool.get_expr(clean)?;
+        let Some(hot) = tc.pool.get_expr(clean) else {
+            return Ok(None);
+        };
         if hot.tag == ExprTag::App {
             tc.scratch.expr_buf.truncate(expr_mark);
             let Ok(head) = unwrap_app_spine_into(&tc.pool, clean, &mut tc.scratch.expr_buf) else {
-                return None;
+                return Ok(None);
             };
             let args_len = tc.scratch.expr_buf.len() - expr_mark;
-            let hhot = tc.pool.get_expr(head)?;
+            let Some(hhot) = tc.pool.get_expr(head) else {
+                return Ok(None);
+            };
             if hhot.tag != ExprTag::Lam {
-                return if did_step {
+                return Ok(if did_step {
                     is_already_whnf_fast(env, tc, mode, *cur)
                 } else {
                     None
-                };
+                });
+            }
+            for i in expr_mark..expr_mark + args_len {
+                let arg = tc.scratch.expr_buf[i];
+                if tc.pool.get_expr(arg).is_none() {
+                    return Err(invalid_expr_error(arg));
+                }
             }
             let mut body = head;
             let mut peeled = 0usize;
             while peeled < args_len {
-                let bh = tc.pool.get_expr(tc.pool.strip_mdata(body))?;
+                let Some(bh) = tc.pool.get_expr(tc.pool.strip_mdata(body)) else {
+                    return Ok(None);
+                };
                 if bh.tag == ExprTag::Lam {
                     body = ExprId(bh.b);
                     peeled += 1;
@@ -312,15 +348,17 @@ fn try_fast_beta_whnf_inner<'a>(
             }
             let rem_len = args_len - peeled;
             if !is_body_head_guaranteed_whnf(env, tc, mode, body, rem_len) {
-                return if did_step {
+                return Ok(if did_step {
                     is_already_whnf_fast(env, tc, mode, *cur)
                 } else {
                     None
-                };
+                });
             }
             let inst = if peeled == 1 {
                 let a0 = tc.scratch.expr_buf[expr_mark];
-                tc.pool.instantiate_bvar0(body, a0)
+                tc.pool
+                    .try_instantiate_bvar0(body, a0)
+                    .map_err(invalid_expr_error)?
             } else if peeled <= 16 {
                 let mut rev = [ExprId::INVALID; 16];
                 for (dst, &src) in rev[..peeled]
@@ -329,7 +367,9 @@ fn try_fast_beta_whnf_inner<'a>(
                 {
                     *dst = src;
                 }
-                tc.pool.instantiate_bvars(body, &rev[..peeled])
+                tc.pool
+                    .try_instantiate_bvars(body, &rev[..peeled])
+                    .map_err(invalid_expr_error)?
             } else {
                 let rev_mark = tc.scratch.expr_buf.len();
                 for i in (expr_mark..expr_mark + peeled).rev() {
@@ -338,9 +378,9 @@ fn try_fast_beta_whnf_inner<'a>(
                 }
                 let inst_res = tc
                     .pool
-                    .instantiate_bvars(body, &tc.scratch.expr_buf[rev_mark..]);
+                    .try_instantiate_bvars(body, &tc.scratch.expr_buf[rev_mark..]);
                 tc.scratch.expr_buf.truncate(rev_mark);
-                inst_res
+                inst_res.map_err(invalid_expr_error)?
             };
             let mut next = inst;
             for &a in &tc.scratch.expr_buf[expr_mark + peeled..expr_mark + args_len] {
@@ -351,28 +391,37 @@ fn try_fast_beta_whnf_inner<'a>(
         } else if hot.tag == ExprTag::LetE {
             let val = ExprId(hot.b);
             let body = ExprId(hot.c);
+            if tc.pool.get_expr(val).is_none() {
+                return Err(invalid_expr_error(val));
+            }
+            if tc.pool.get_expr(body).is_none() {
+                return Err(invalid_expr_error(body));
+            }
             if !is_body_head_guaranteed_whnf(env, tc, mode, body, 0) {
-                return if did_step {
+                return Ok(if did_step {
                     is_already_whnf_fast(env, tc, mode, *cur)
                 } else {
                     None
-                };
+                });
             }
-            *cur = tc.pool.instantiate_bvar0(body, val);
+            *cur = tc
+                .pool
+                .try_instantiate_bvar0(body, val)
+                .map_err(invalid_expr_error)?;
             did_step = true;
         } else {
-            return if did_step {
+            return Ok(if did_step {
                 is_already_whnf_fast(env, tc, mode, *cur)
             } else {
                 None
-            };
+            });
         }
     }
-    if did_step {
+    Ok(if did_step {
         is_already_whnf_fast(env, tc, mode, *cur)
     } else {
         None
-    }
+    })
 }
 
 /// Checks if `e` applied to `extra_spine_len` trailing arguments is guaranteed in WHNF WITHOUT
@@ -454,9 +503,6 @@ fn is_body_head_guaranteed_whnf(
                             {
                                 return false;
                             }
-                            Decl::Theorem { .. } if mode == DeltaMode::Full => {
-                                return false;
-                            }
                             _ => {}
                         }
                     }
@@ -469,7 +515,8 @@ fn is_body_head_guaranteed_whnf(
 }
 
 /// Full Weak Head Normal Form reduction:
-/// beta, zeta (including let-`FVar`s), delta (`Definition`/`Theorem` with dead-arg skipping),
+/// beta, zeta (including let-`FVar`s), delta (safe `Definition` only with dead-arg skipping;
+/// `Decl::Theorem` is NEVER unfolded, matching official Lean 4 kernel semantics),
 /// iota (including K-like), `Quot`, `Proj` (including `LitStr`), 1+14 native `Nat`, `Nat.succ(LitNat)`.
 ///
 /// Results are memoized in `tc.scratch.whnf_cache` (which MUST ONLY hold full `whnf` results).
@@ -500,23 +547,25 @@ pub fn whnf<'a>(
             return Ok(hit_id);
         }
     }
-    if let Some(beta_fast) = try_fast_beta_whnf(env, tc, DeltaMode::Full, e) {
+    if let Some(beta_fast) = try_fast_beta_whnf(env, tc, DeltaMode::Full, e)? {
         tc.scratch.whnf_cache.insert(e.0, beta_fast.0);
         return Ok(beta_fast);
     }
     let res = eval_and_readback_with_rollback(env, tc, DeltaMode::Full, e)?;
     tc.scratch.whnf_cache.insert(e.0, res.0);
-    if let Some((sc, ce)) = session_key {
-        if res != e {
-            if let Some(cres) = ClosedExprId::try_from_arena(env.arena, res) {
-                sc.insert_whnf(ce, cres, tc.current_decl_id);
+    if tc.temp_inds.is_empty() {
+        if let Some((sc, ce)) = session_key {
+            if res != e {
+                if let Some(cres) = ClosedExprId::try_from_arena(env.arena, res) {
+                    sc.insert_whnf(ce, cres, tc.current_decl_id);
+                }
             }
         }
     }
     Ok(res)
 }
 
-/// Core Weak Head Normal Form reduction (NO head delta unfolding of `Definition`/`Theorem`):
+/// Core Weak Head Normal Form reduction (NO head delta unfolding of `Definition`):
 /// performs beta, zeta (including let-`FVar`s), iota (including K-like), `Quot`, `Proj`,
 /// 1+14 native `Nat`, and `Nat.succ(LitNat)`.
 ///
@@ -529,7 +578,7 @@ pub fn whnf_core<'a>(
     if let Some(fast) = is_already_whnf_fast(env, tc, DeltaMode::Off, e) {
         return Ok(fast);
     }
-    if let Some(beta_fast) = try_fast_beta_whnf(env, tc, DeltaMode::Off, e) {
+    if let Some(beta_fast) = try_fast_beta_whnf(env, tc, DeltaMode::Off, e)? {
         return Ok(beta_fast);
     }
     eval_and_readback_with_rollback(env, tc, DeltaMode::Off, e)
@@ -564,7 +613,7 @@ pub(crate) fn whnf_core_cached<'a>(
     if let Some(&cached) = core_cache.get(&e) {
         return Ok(cached);
     }
-    if let Some(beta_fast) = try_fast_beta_whnf(env, tc, DeltaMode::Off, e) {
+    if let Some(beta_fast) = try_fast_beta_whnf(env, tc, DeltaMode::Off, e)? {
         core_cache.insert(e, beta_fast);
         return Ok(beta_fast);
     }
@@ -587,8 +636,9 @@ pub(crate) fn whnf_proj_one_step<'a>(
     eval_and_readback_with_rollback_impl(env, tc, DeltaMode::Off, e, true)
 }
 
-/// Single delta-unfolding step for `Decl::Definition` or `Decl::Theorem` heads.
-/// Never unfolds `Decl::Opaque`, `Decl::Axiom`, `Constructor`, `Inductive`, `Recursor`, or `Quot`.
+/// Single delta-unfolding step for safe `Decl::Definition` heads.
+/// Never unfolds `Decl::Theorem`, `Decl::Opaque`, `Decl::Axiom`, `Constructor`, `Inductive`,
+/// `Recursor`, or `Quot`.
 /// Uses `DeclMeta::used_args` / `lam_arity` to peel leading lambdas and skip dead arguments.
 pub fn unfold_definition_step<'a>(
     env: &KernelEnv<'a>,
@@ -633,9 +683,6 @@ fn unfold_definition_step_inner<'a>(
             val,
             safety: DefinitionSafety::Safe,
             ..
-        } => (level_params.as_ref(), *val),
-        Decl::Theorem {
-            level_params, val, ..
         } => (level_params.as_ref(), *val),
         _ => return Ok(None),
     };
@@ -787,6 +834,7 @@ fn subst_level_with_ref(
     })
 }
 
+#[inline(never)]
 fn inst_const_levels_into(
     pool: &mut ExprPool<'_>,
     level_buf: &mut Vec<LevelId>,
@@ -1183,8 +1231,14 @@ fn val_as_nat_arg(tc: &TcState<'_>, env: &KernelEnv<'_>, val: ValId) -> Option<N
     match *tc.nbe.get_val(val) {
         NbeVal::LitNatSmall(n) => Some(NatArg::Small(n)),
         NbeVal::LitNatBig(idx) => Some(NatArg::Big(idx)),
-        NbeVal::ConstLazy { name, spine, .. }
-            if spine == EMPTY_SPINE && Some(name) == env.well_known.nat_zero =>
+        NbeVal::ConstLazy {
+            name,
+            levels,
+            spine,
+        } if spine == EMPTY_SPINE
+            && levels.len == 0
+            && Some(name) == env.well_known.nat_zero
+            && env.is_registered(tc.decl_cutoff, name) =>
         {
             Some(NatArg::Small(0))
         }
@@ -1306,6 +1360,7 @@ fn eval_to_val<'a>(
     root_expr: ExprId,
     force_root_proj: bool,
 ) -> Result<ValId, KernelError> {
+    tc.enter_reentry("whnf")?;
     let val_mark = tc.scratch.val_buf.len();
     let previous = tc.nbe.begin_reuse_scope();
     let previous_big = std::mem::take(&mut tc.scratch.big_nat_free);
@@ -1315,6 +1370,7 @@ fn eval_to_val<'a>(
     tc.nbe.end_reuse_scope(previous);
     tc.scratch.big_nat_free = previous_big;
     tc.scratch.val_buf.truncate(val_mark);
+    tc.leave_reentry();
     res
 }
 
@@ -1345,7 +1401,7 @@ fn eval_to_val_inner<'a>(
 
     loop {
         if collector.due(tc) {
-            collector.collect(tc, &state, stack, fvar_memo, closed_memo);
+            collector.collect(tc, &mut state, stack, fvar_memo, closed_memo);
         }
         match state {
             EvalState::EvalExpr {
@@ -1358,9 +1414,10 @@ fn eval_to_val_inner<'a>(
                 mut spine_len,
             } => {
                 expr = tc.pool.strip_mdata(expr);
-                let mut hot = tc.pool.get_expr(expr).ok_or_else(|| {
-                    KernelError::new("INVALID_EXPR", format!("ExprId({}) out of bounds", expr.0))
-                })?;
+                let mut hot = tc
+                    .pool
+                    .get_expr(expr)
+                    .ok_or_else(|| invalid_expr_error(expr))?;
 
                 if delta == DeltaMode::Full
                     && spine_len == 0
@@ -1370,12 +1427,10 @@ fn eval_to_val_inner<'a>(
                     if let Some(&w) = tc.scratch.whnf_cache.get(&expr.0) {
                         if w != expr.0 {
                             expr = tc.pool.strip_mdata(ExprId(w));
-                            hot = tc.pool.get_expr(expr).ok_or_else(|| {
-                                KernelError::new(
-                                    "INVALID_EXPR",
-                                    format!("ExprId({}) out of bounds", expr.0),
-                                )
-                            })?;
+                            hot = tc
+                                .pool
+                                .get_expr(expr)
+                                .ok_or_else(|| invalid_expr_error(expr))?;
                         }
                     }
                 }
@@ -1434,48 +1489,38 @@ fn eval_to_val_inner<'a>(
                     ExprTag::App => {
                         let fn_id = ExprId(hot.a);
                         let arg_id = ExprId(hot.b);
-                        let arg_val = if let Some(ah) = tc.pool.get_expr(arg_id) {
-                            match ah.tag {
-                                ExprTag::BVar if ah.a < env_len => {
-                                    env_lookup(tc, env_id, ah.a)
-                                }
-                                ExprTag::LitNat if ah.c == 0 => {
-                                    let n = ((ah.b as u64) << 32) | (ah.a as u64);
-                                    tc.nbe.alloc_val(NbeVal::LitNatSmall(n))
-                                }
-                                ExprTag::LitStr => tc.nbe.alloc_val(NbeVal::LitStr(arg_id)),
-                                ExprTag::Sort
-                                    if (ah.flags & expr_flags::HAS_LEVEL_PARAM) == 0 =>
-                                {
-                                    tc.nbe.alloc_val(NbeVal::Sort(LevelId(ah.a)))
-                                }
-                                _ => {
-                                    let (arg_env, arg_lp, arg_la) = if ah.loose_bvar_range == 0
-                                        && (ah.flags & expr_flags::HAS_LEVEL_PARAM) == 0
-                                    {
-                                        (EMPTY_ENV, EMPTY_LEVEL_SLICE, EMPTY_LEVEL_SLICE)
-                                    } else if ah.loose_bvar_range == 0 {
-                                        (EMPTY_ENV, lp, la)
-                                    } else if (ah.flags & expr_flags::HAS_LEVEL_PARAM) == 0 {
-                                        (env_id, EMPTY_LEVEL_SLICE, EMPTY_LEVEL_SLICE)
-                                    } else {
-                                        (env_id, lp, la)
-                                    };
-                                    tc.nbe.alloc_val(NbeVal::Thunk {
-                                        expr: arg_id,
-                                        env: arg_env,
-                                        level_params: arg_lp,
-                                        level_args: arg_la,
-                                    })
-                                }
+                        let Some(ah) = tc.pool.get_expr(arg_id) else {
+                            return Err(invalid_expr_error(arg_id));
+                        };
+                        let arg_val = match ah.tag {
+                            ExprTag::BVar if ah.a < env_len => env_lookup(tc, env_id, ah.a),
+                            ExprTag::LitNat if ah.c == 0 => {
+                                let n = ((ah.b as u64) << 32) | (ah.a as u64);
+                                tc.nbe.alloc_val(NbeVal::LitNatSmall(n))
                             }
-                        } else {
-                            tc.nbe.alloc_val(NbeVal::Thunk {
-                                expr: arg_id,
-                                env: env_id,
-                                level_params: lp,
-                                level_args: la,
-                            })
+                            ExprTag::LitStr => tc.nbe.alloc_val(NbeVal::LitStr(arg_id)),
+                            ExprTag::Sort if (ah.flags & expr_flags::HAS_LEVEL_PARAM) == 0 => {
+                                tc.nbe.alloc_val(NbeVal::Sort(LevelId(ah.a)))
+                            }
+                            _ => {
+                                let (arg_env, arg_lp, arg_la) = if ah.loose_bvar_range == 0
+                                    && (ah.flags & expr_flags::HAS_LEVEL_PARAM) == 0
+                                {
+                                    (EMPTY_ENV, EMPTY_LEVEL_SLICE, EMPTY_LEVEL_SLICE)
+                                } else if ah.loose_bvar_range == 0 {
+                                    (EMPTY_ENV, lp, la)
+                                } else if (ah.flags & expr_flags::HAS_LEVEL_PARAM) == 0 {
+                                    (env_id, EMPTY_LEVEL_SLICE, EMPTY_LEVEL_SLICE)
+                                } else {
+                                    (env_id, lp, la)
+                                };
+                                tc.nbe.alloc_val(NbeVal::Thunk {
+                                    expr: arg_id,
+                                    env: arg_env,
+                                    level_params: arg_lp,
+                                    level_args: arg_la,
+                                })
+                            }
                         };
                         spine = tc.nbe.alloc_spine(NbeSpine {
                             arg: arg_val,
@@ -1495,48 +1540,38 @@ fn eval_to_val_inner<'a>(
                     ExprTag::LetE => {
                         let val_id = ExprId(hot.b);
                         let body_id = ExprId(hot.c);
-                        let let_val = if let Some(vh) = tc.pool.get_expr(val_id) {
-                            match vh.tag {
-                                ExprTag::BVar if vh.a < env_len => {
-                                    env_lookup(tc, env_id, vh.a)
-                                }
-                                ExprTag::LitNat if vh.c == 0 => {
-                                    let n = ((vh.b as u64) << 32) | (vh.a as u64);
-                                    tc.nbe.alloc_val(NbeVal::LitNatSmall(n))
-                                }
-                                ExprTag::LitStr => tc.nbe.alloc_val(NbeVal::LitStr(val_id)),
-                                ExprTag::Sort
-                                    if (vh.flags & expr_flags::HAS_LEVEL_PARAM) == 0 =>
-                                {
-                                    tc.nbe.alloc_val(NbeVal::Sort(LevelId(vh.a)))
-                                }
-                                _ => {
-                                    let (val_env, val_lp, val_la) = if vh.loose_bvar_range == 0
-                                        && (vh.flags & expr_flags::HAS_LEVEL_PARAM) == 0
-                                    {
-                                        (EMPTY_ENV, EMPTY_LEVEL_SLICE, EMPTY_LEVEL_SLICE)
-                                    } else if vh.loose_bvar_range == 0 {
-                                        (EMPTY_ENV, lp, la)
-                                    } else if (vh.flags & expr_flags::HAS_LEVEL_PARAM) == 0 {
-                                        (env_id, EMPTY_LEVEL_SLICE, EMPTY_LEVEL_SLICE)
-                                    } else {
-                                        (env_id, lp, la)
-                                    };
-                                    tc.nbe.alloc_val(NbeVal::Thunk {
-                                        expr: val_id,
-                                        env: val_env,
-                                        level_params: val_lp,
-                                        level_args: val_la,
-                                    })
-                                }
+                        let Some(vh) = tc.pool.get_expr(val_id) else {
+                            return Err(invalid_expr_error(val_id));
+                        };
+                        let let_val = match vh.tag {
+                            ExprTag::BVar if vh.a < env_len => env_lookup(tc, env_id, vh.a),
+                            ExprTag::LitNat if vh.c == 0 => {
+                                let n = ((vh.b as u64) << 32) | (vh.a as u64);
+                                tc.nbe.alloc_val(NbeVal::LitNatSmall(n))
                             }
-                        } else {
-                            tc.nbe.alloc_val(NbeVal::Thunk {
-                                expr: val_id,
-                                env: env_id,
-                                level_params: lp,
-                                level_args: la,
-                            })
+                            ExprTag::LitStr => tc.nbe.alloc_val(NbeVal::LitStr(val_id)),
+                            ExprTag::Sort if (vh.flags & expr_flags::HAS_LEVEL_PARAM) == 0 => {
+                                tc.nbe.alloc_val(NbeVal::Sort(LevelId(vh.a)))
+                            }
+                            _ => {
+                                let (val_env, val_lp, val_la) = if vh.loose_bvar_range == 0
+                                    && (vh.flags & expr_flags::HAS_LEVEL_PARAM) == 0
+                                {
+                                    (EMPTY_ENV, EMPTY_LEVEL_SLICE, EMPTY_LEVEL_SLICE)
+                                } else if vh.loose_bvar_range == 0 {
+                                    (EMPTY_ENV, lp, la)
+                                } else if (vh.flags & expr_flags::HAS_LEVEL_PARAM) == 0 {
+                                    (env_id, EMPTY_LEVEL_SLICE, EMPTY_LEVEL_SLICE)
+                                } else {
+                                    (env_id, lp, la)
+                                };
+                                tc.nbe.alloc_val(NbeVal::Thunk {
+                                    expr: val_id,
+                                    env: val_env,
+                                    level_params: val_lp,
+                                    level_args: val_la,
+                                })
+                            }
                         };
                         env_id = tc.nbe.alloc_env(NbeEnvFrame {
                             val: let_val,
@@ -1948,6 +1983,7 @@ fn eval_to_val_inner<'a>(
             } => {
                 // 1. Native `Nat.succ` + 14 binary `Nat` ops (strictly excluding `Nat.log2`/`Nat.pred`).
                 if Some(name) == env.well_known.nat_succ
+                    && const_ls.len == 0
                     && spine_len >= 1
                     && env.is_registered(tc.decl_cutoff, name)
                 {
@@ -1990,7 +2026,7 @@ fn eval_to_val_inner<'a>(
                 }
 
                 if let Some(op) = env.well_known.nat_bin_op(name) {
-                    if env.is_registered(tc.decl_cutoff, name) {
+                    if const_ls.len == 0 && env.is_registered(tc.decl_cutoff, name) {
                         if spine_len >= 2 {
                             let sp0 = *tc.nbe.get_spine(spine);
                             let arg0 = sp0.arg;
@@ -2002,23 +2038,52 @@ fn eval_to_val_inner<'a>(
                                 let n0_opt = val_as_nat_arg(tc, env, arg0);
                                 let n1_opt = val_as_nat_arg(tc, env, arg1);
                                 if let (Some(n0), Some(n1)) = (n0_opt, n1_opt) {
-                                    if let Some(res_val) = eval_native_nat_binop_args(
+                                    match eval_native_nat_binop_args(
                                         env,
                                         tc,
                                         op,
                                         (n0, arg0),
                                         (n1, arg1),
                                     ) {
-                                        if spine_len == 2 {
-                                            state = EvalState::ReturnVal(res_val);
-                                        } else {
-                                            state = EvalState::ApplySpine {
-                                                val: res_val,
-                                                spine: sp1.prev,
-                                                spine_len: spine_len - 2,
-                                            };
+                                        NativeNatEval::Evaluated(res_val) => {
+                                            if spine_len == 2 {
+                                                state = EvalState::ReturnVal(res_val);
+                                            } else {
+                                                state = EvalState::ApplySpine {
+                                                    val: res_val,
+                                                    spine: sp1.prev,
+                                                    spine_len: spine_len - 2,
+                                                };
+                                            }
+                                            continue;
                                         }
-                                        continue;
+                                        NativeNatEval::CapExceeded => {
+                                            let stuck = tc.nbe.alloc_val(NbeVal::ConstLazy {
+                                                name,
+                                                levels: const_ls,
+                                                spine,
+                                            });
+                                            state = EvalState::ReturnVal(stuck);
+                                            continue;
+                                        }
+                                        NativeNatEval::CannotEval => {
+                                            if delta == DeltaMode::Full {
+                                                state = EvalState::DeltaUnfold {
+                                                    name,
+                                                    const_ls,
+                                                    spine,
+                                                    spine_len,
+                                                };
+                                            } else {
+                                                let stuck = tc.nbe.alloc_val(NbeVal::ConstLazy {
+                                                    name,
+                                                    levels: const_ls,
+                                                    spine,
+                                                });
+                                                state = EvalState::ReturnVal(stuck);
+                                            }
+                                            continue;
+                                        }
                                     }
                                 }
                                 let trailing = if spine_len == 2 {
@@ -2110,7 +2175,7 @@ fn eval_to_val_inner<'a>(
                                 };
                                 continue;
                             }
-                        } else if spine_len + pending_spine_args(stack) >= 2 {
+                        } else if delta != DeltaMode::Off && spine_len + pending_spine_args(stack) >= 2 {
                             // Do not delta-unfold a native `Nat` binary operator while pending
                             // caller arguments (`MemoThunk` / `MemoFVar` / `MemoClosedExpr`) are
                             // still waiting on `stack`; return `ConstLazy` so `ApplySpine` combines
@@ -2182,14 +2247,12 @@ fn eval_to_val_inner<'a>(
                         + rec.num_indices) as usize;
                     if (spine_len as usize) > major_idx {
                         if const_ls.len as usize != rec.level_params.len() {
-                            return Err(KernelError::new(
-                                "CONST_LEVEL_ARITY",
-                                format!(
-                                    "recursor {} expects {} universe args, got {}",
-                                    env.arena.format_name(name),
-                                    rec.level_params.len(),
-                                    const_ls.len
-                                ),
+                            return Err(const_level_arity_error(
+                                env,
+                                "recursor",
+                                name,
+                                rec.level_params.len(),
+                                const_ls.len as usize,
                             ));
                         }
                         let args = push_spine_to_val_buf(tc, spine);
@@ -2289,7 +2352,8 @@ fn eval_to_val_inner<'a>(
                     }
                 }
 
-                // 4. Delta unfolding (`Definition` / `Theorem` ONLY when `delta != Off`).
+                // 4. Delta unfolding (safe `Definition` ONLY when `delta != Off`;
+                // `Decl::Theorem` is never unfolded in `whnf`).
                 state = EvalState::DeltaUnfold {
                     name,
                     const_ls,
@@ -2318,21 +2382,16 @@ fn eval_to_val_inner<'a>(
                             {
                                 Some((level_params.as_ref(), *val))
                             }
-                            Decl::Theorem {
-                                level_params, val, ..
-                            } if delta == DeltaMode::Full => Some((level_params.as_ref(), *val)),
                             _ => None,
                         };
                         if let Some((level_params, val_expr)) = unfold_info {
                             if const_ls.len as usize != level_params.len() {
-                                return Err(KernelError::new(
-                                    "CONST_LEVEL_ARITY",
-                                    format!(
-                                        "constant {} expects {} universe args, got {}",
-                                        env.arena.format_name(name),
-                                        level_params.len(),
-                                        const_ls.len
-                                    ),
+                                return Err(const_level_arity_error(
+                                    env,
+                                    "constant",
+                                    name,
+                                    level_params.len(),
+                                    const_ls.len as usize,
                                 ));
                             }
 
@@ -2458,11 +2517,12 @@ fn eval_to_val_inner<'a>(
                         spine,
                         spine_len,
                     } => {
-                        let partial_nat = is_partial_nat_binop(env, tc, ret_val);
-                        if !partial_nat {
+                        let defer_partial_nat =
+                            delta_used != DeltaMode::Off && is_partial_nat_binop(env, tc, ret_val);
+                        if !defer_partial_nat {
                             fvar_memo.insert(fvar_memo_key(fvar, delta_used), ret_val);
                         }
-                        if spine_len == 0 && (!partial_nat || pending_spine_args(stack) > 0) {
+                        if spine_len == 0 && (!defer_partial_nat || pending_spine_args(stack) > 0) {
                             state = EvalState::ReturnVal(ret_val);
                         } else {
                             state = EvalState::ApplySpine {
@@ -2479,7 +2539,8 @@ fn eval_to_val_inner<'a>(
                         spine,
                         spine_len,
                     } => {
-                        let partial_nat = is_partial_nat_binop(env, tc, ret_val);
+                        let defer_partial_nat =
+                            delta_used != DeltaMode::Off && is_partial_nat_binop(env, tc, ret_val);
                         let admit = match tc.nbe.get_val(ret_val) {
                             NbeVal::LitNatBig(id) => {
                                 let bytes = tc.scratch.big_nats[*id as usize].bits().div_ceil(64).saturating_mul(8);
@@ -2490,10 +2551,10 @@ fn eval_to_val_inner<'a>(
                             }
                             _ => true,
                         };
-                        if !partial_nat && admit {
+                        if !defer_partial_nat && admit {
                             closed_memo.insert(closed_memo_key(expr, delta_used), ret_val);
                         }
-                        if spine_len == 0 && (!partial_nat || pending_spine_args(stack) > 0) {
+                        if spine_len == 0 && (!defer_partial_nat || pending_spine_args(stack) > 0) {
                             state = EvalState::ReturnVal(ret_val);
                         } else {
                             state = EvalState::ApplySpine {
@@ -2511,12 +2572,13 @@ fn eval_to_val_inner<'a>(
                         prev_delta,
                     } => {
                         delta = prev_delta;
-                        let partial_nat = is_partial_nat_binop(env, tc, ret_val);
-                        if ret_val != thunk_val && !partial_nat {
+                        let defer_partial_nat =
+                            prev_delta != DeltaMode::Off && is_partial_nat_binop(env, tc, ret_val);
+                        if ret_val != thunk_val && !defer_partial_nat {
                             let forced = *tc.nbe.get_val(ret_val);
                             *tc.nbe.get_val_mut(thunk_val) = forced;
                         }
-                        if spine_len == 0 && (!partial_nat || pending_spine_args(stack) > 0) {
+                        if spine_len == 0 && (!defer_partial_nat || pending_spine_args(stack) > 0) {
                             state = EvalState::ReturnVal(ret_val);
                         } else {
                             state = EvalState::ApplySpine {
@@ -2778,7 +2840,7 @@ fn eval_to_val_inner<'a>(
                         } else {
                             (first_val, ret_val)
                         };
-                        let reduced = if let Some(second_nat) = second_n_opt {
+                        let eval_res = if let Some(second_nat) = second_n_opt {
                             if arg1_first {
                                 eval_native_nat_binop_args(
                                     env,
@@ -2797,52 +2859,74 @@ fn eval_to_val_inner<'a>(
                                 )
                             }
                         } else {
-                            None
+                            NativeNatEval::CannotEval
                         };
-                        if let Some(res_val) = reduced {
-                            if trailing.len == 0 {
-                                state = EvalState::ReturnVal(res_val);
-                            } else {
-                                let t_len = trailing.len;
+                        match eval_res {
+                            NativeNatEval::Evaluated(res_val) => {
+                                if trailing.len == 0 {
+                                    state = EvalState::ReturnVal(res_val);
+                                } else {
+                                    let t_len = trailing.len;
+                                    let t_spine = push_spine_from_val_slice(
+                                        &mut tc.nbe,
+                                        EMPTY_SPINE,
+                                        get_val_slice(&tc.scratch.val_buf, trailing),
+                                    );
+                                    pop_val_slice(&mut tc.scratch.val_buf, trailing);
+                                    state = EvalState::ApplySpine {
+                                        val: res_val,
+                                        spine: t_spine,
+                                        spine_len: t_len,
+                                    };
+                                }
+                            }
+                            NativeNatEval::CapExceeded => {
                                 let t_spine = push_spine_from_val_slice(
                                     &mut tc.nbe,
                                     EMPTY_SPINE,
                                     get_val_slice(&tc.scratch.val_buf, trailing),
                                 );
                                 pop_val_slice(&mut tc.scratch.val_buf, trailing);
-                                state = EvalState::ApplySpine {
-                                    val: res_val,
-                                    spine: t_spine,
-                                    spine_len: t_len,
-                                };
-                            }
-                        } else {
-                            let sp_len = 2 + trailing.len;
-                            let t_spine = push_spine_from_val_slice(
-                                &mut tc.nbe,
-                                EMPTY_SPINE,
-                                get_val_slice(&tc.scratch.val_buf, trailing),
-                            );
-                            pop_val_slice(&mut tc.scratch.val_buf, trailing);
-                            let sp1 = tc.nbe.alloc_spine(NbeSpine {
-                                arg: v1,
-                                prev: t_spine,
-                            });
-                            let sp = tc.nbe.alloc_spine(NbeSpine { arg: v0, prev: sp1 });
-                            if delta == DeltaMode::Full && second_n_opt.is_none() {
-                                state = EvalState::DeltaUnfold {
-                                    name,
-                                    const_ls,
-                                    spine: sp,
-                                    spine_len: sp_len,
-                                };
-                            } else {
+                                let sp1 = tc.nbe.alloc_spine(NbeSpine {
+                                    arg: v1,
+                                    prev: t_spine,
+                                });
+                                let sp = tc.nbe.alloc_spine(NbeSpine { arg: v0, prev: sp1 });
                                 let stuck = tc.nbe.alloc_val(NbeVal::ConstLazy {
                                     name,
                                     levels: const_ls,
                                     spine: sp,
                                 });
                                 state = EvalState::ReturnVal(stuck);
+                            }
+                            NativeNatEval::CannotEval => {
+                                let sp_len = 2 + trailing.len;
+                                let t_spine = push_spine_from_val_slice(
+                                    &mut tc.nbe,
+                                    EMPTY_SPINE,
+                                    get_val_slice(&tc.scratch.val_buf, trailing),
+                                );
+                                pop_val_slice(&mut tc.scratch.val_buf, trailing);
+                                let sp1 = tc.nbe.alloc_spine(NbeSpine {
+                                    arg: v1,
+                                    prev: t_spine,
+                                });
+                                let sp = tc.nbe.alloc_spine(NbeSpine { arg: v0, prev: sp1 });
+                                if delta == DeltaMode::Full {
+                                    state = EvalState::DeltaUnfold {
+                                        name,
+                                        const_ls,
+                                        spine: sp,
+                                        spine_len: sp_len,
+                                    };
+                                } else {
+                                    let stuck = tc.nbe.alloc_val(NbeVal::ConstLazy {
+                                        name,
+                                        levels: const_ls,
+                                        spine: sp,
+                                    });
+                                    state = EvalState::ReturnVal(stuck);
+                                }
                             }
                         }
                     }
@@ -3139,6 +3223,7 @@ fn build_rec_prefix_tail_spine(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn try_reduce_recursor_with_major<'a>(
     env: &KernelEnv<'a>,
     tc: &mut TcState<'a>,
@@ -3442,6 +3527,8 @@ pub(crate) fn two_consts_levels_equiv(
 /// Strictly gated on `ind_meta.structure_eta.eligible` (single non-nested, single ctor,
 /// `num_indices == 0`, `!is_rec`, `!level_is_zero(result_level)`) AND runtime
 /// `!is_prop(whnf(infer_type(major)?)?)`.
+#[cold]
+#[inline(never)]
 fn try_structure_eta_recursor<'a>(
     env: &KernelEnv<'a>,
     tc: &mut TcState<'a>,
@@ -3519,7 +3606,7 @@ fn try_structure_eta_recursor<'a>(
     Ok(Some((ind_name, rule.nfields)))
 }
 
-#[inline]
+#[inline(never)]
 fn try_k_like_rec_step<'a>(
     env: &KernelEnv<'a>,
     tc: &mut TcState<'a>,
@@ -3557,6 +3644,8 @@ fn try_k_like_rec_step<'a>(
 /// - Infer `major_ty = whnf(infer_type(major)?)` and `ctor_ty = whnf(infer_type(ctor params)?)`
 /// - Both must unwrap to `Const(I, ls)` with `I == rec.all[0]` and equivalent levels
 /// - Check `is_def_eq(m_arg, c_arg)?` for EVERY index (and param) argument!
+#[cold]
+#[inline(never)]
 fn try_k_like_reduction<'a>(
     env: &KernelEnv<'a>,
     tc: &mut TcState<'a>,
@@ -3685,25 +3774,33 @@ fn bool_const_val(env: &KernelEnv<'_>, tc: &mut TcState<'_>, b: bool) -> Option<
     }))
 }
 
-#[inline]
+enum NativeNatEval {
+    /// Native fast-path produced a reduced value.
+    Evaluated(ValId),
+    /// Native result exceeds `MAX_NAT_RESULT_BITS` (`Pow` / `ShiftLeft`);
+    /// keep stuck as `ConstLazy` without re-evaluating or unfolding into Peano recursion.
+    CapExceeded,
+    /// Native fast-path cannot evaluate (non-literal operand, or `Bool` unregistered for `Beq`/`Ble`);
+    /// fall back to `DeltaUnfold` in `DeltaMode::Full`, otherwise remain stuck.
+    CannotEval,
+}
+
+#[inline(never)]
 fn eval_native_nat_binop_args(
     env: &KernelEnv<'_>,
     tc: &mut TcState<'_>,
     op: NativeNatBinOp,
     (n0, v0): (NatArg, ValId),
     (n1, v1): (NatArg, ValId),
-) -> Option<ValId> {
-    match op {
+) -> NativeNatEval {
+    let val = match op {
         NativeNatBinOp::Add => match (n0, n1) {
             (NatArg::Small(a), NatArg::Small(b)) => match a.checked_add(b) {
-                Some(s) => Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(s))),
-                None => Some(alloc_big_nat_val(
-                    tc,
-                    BigUint::from((a as u128) + (b as u128)),
-                )),
+                Some(s) => tc.nbe.alloc_val(NbeVal::LitNatSmall(s)),
+                None => alloc_big_nat_val(tc, BigUint::from((a as u128) + (b as u128))),
             },
-            (NatArg::Big(_), NatArg::Small(0)) => Some(v0),
-            (NatArg::Small(0), NatArg::Big(_)) => Some(v1),
+            (NatArg::Big(_), NatArg::Small(0)) => v0,
+            (NatArg::Small(0), NatArg::Big(_)) => v1,
             (NatArg::Big(i), NatArg::Small(s)) | (NatArg::Small(s), NatArg::Big(i)) => {
                 let res = {
                     let b = &tc.scratch.big_nats[i as usize];
@@ -3717,7 +3814,7 @@ fn eval_native_nat_binop_args(
                         b + s
                     }
                 };
-                Some(alloc_big_nat_val(tc, res))
+                alloc_big_nat_val(tc, res)
             }
             (NatArg::Big(i0), NatArg::Big(i1)) => {
                 let res = {
@@ -3733,34 +3830,40 @@ fn eval_native_nat_binop_args(
                         a + b
                     }
                 };
-                Some(alloc_big_nat_val(tc, res))
+                alloc_big_nat_val(tc, res)
             }
         },
         NativeNatBinOp::Sub => match (n0, n1) {
             (NatArg::Small(a), NatArg::Small(b)) => {
-                Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(a.saturating_sub(b))))
+                tc.nbe.alloc_val(NbeVal::LitNatSmall(a.saturating_sub(b)))
             }
-            (NatArg::Small(_), NatArg::Big(_)) => Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(0))),
-            (NatArg::Big(_), NatArg::Small(0)) => Some(v0),
+            (NatArg::Small(_), NatArg::Big(_)) => tc.nbe.alloc_val(NbeVal::LitNatSmall(0)),
+            (NatArg::Big(_), NatArg::Small(0)) => v0,
             (NatArg::Big(i), NatArg::Small(s)) => {
                 let b = &tc.scratch.big_nats[i as usize];
                 if let Some(bv) = big_to_u128(b) {
-                    return Some(alloc_nat_val(tc, NatVal::from_u128(bv - (s as u128))));
+                    return NativeNatEval::Evaluated(alloc_nat_val(
+                        tc,
+                        NatVal::from_u128(bv - (s as u128)),
+                    ));
                 }
                 let res = b - s;
-                Some(alloc_big_nat_val(tc, res))
+                alloc_big_nat_val(tc, res)
             }
             (NatArg::Big(i0), NatArg::Big(i1)) => {
                 let a = &tc.scratch.big_nats[i0 as usize];
                 let b = &tc.scratch.big_nats[i1 as usize];
                 if let (Some(av), Some(bv)) = (big_to_u128(a), big_to_u128(b)) {
-                    return Some(alloc_nat_val(tc, NatVal::from_u128(av.saturating_sub(bv))));
+                    return NativeNatEval::Evaluated(alloc_nat_val(
+                        tc,
+                        NatVal::from_u128(av.saturating_sub(bv)),
+                    ));
                 }
                 if i0 == i1 || a <= b {
-                    Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(0)))
+                    tc.nbe.alloc_val(NbeVal::LitNatSmall(0))
                 } else {
                     let res = a - b;
-                    Some(alloc_big_nat_val(tc, res))
+                    alloc_big_nat_val(tc, res)
                 }
             }
         },
@@ -3768,185 +3871,187 @@ fn eval_native_nat_binop_args(
             (NatArg::Small(a), NatArg::Small(b)) => {
                 let prod = (a as u128) * (b as u128);
                 if prod <= u64::MAX as u128 {
-                    Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(prod as u64)))
+                    tc.nbe.alloc_val(NbeVal::LitNatSmall(prod as u64))
                 } else {
-                    Some(alloc_big_nat_val(tc, BigUint::from(prod)))
+                    alloc_big_nat_val(tc, BigUint::from(prod))
                 }
             }
             (NatArg::Small(0), _) | (_, NatArg::Small(0)) => {
-                Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(0)))
+                tc.nbe.alloc_val(NbeVal::LitNatSmall(0))
             }
-            (NatArg::Big(_), NatArg::Small(1)) => Some(v0),
-            (NatArg::Small(1), NatArg::Big(_)) => Some(v1),
+            (NatArg::Big(_), NatArg::Small(1)) => v0,
+            (NatArg::Small(1), NatArg::Big(_)) => v1,
             (NatArg::Big(i), NatArg::Small(s)) | (NatArg::Small(s), NatArg::Big(i)) => {
                 let res = mul_big_small_ref(&tc.scratch.big_nats[i as usize], s);
-                Some(alloc_big_nat_val(tc, res))
+                alloc_big_nat_val(tc, res)
             }
             (NatArg::Big(i0), NatArg::Big(i1)) => {
                 let res = mul_big_ref(
                     &tc.scratch.big_nats[i0 as usize],
                     &tc.scratch.big_nats[i1 as usize],
                 );
-                Some(alloc_big_nat_val(tc, res))
+                alloc_big_nat_val(tc, res)
             }
         },
         NativeNatBinOp::Div => match (n0, n1) {
             (_, NatArg::Small(0)) | (NatArg::Small(_), NatArg::Big(_)) => {
-                Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(0)))
+                tc.nbe.alloc_val(NbeVal::LitNatSmall(0))
             }
-            (NatArg::Small(a), NatArg::Small(b)) => {
-                Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(a / b)))
-            }
-            (NatArg::Big(_), NatArg::Small(1)) => Some(v0),
+            (NatArg::Small(a), NatArg::Small(b)) => tc.nbe.alloc_val(NbeVal::LitNatSmall(a / b)),
+            (NatArg::Big(_), NatArg::Small(1)) => v0,
             (NatArg::Big(i), NatArg::Small(s)) => {
                 let a = &tc.scratch.big_nats[i as usize];
                 if s.is_power_of_two() {
                     let sh = s.trailing_zeros() as u64;
                     let bits = a.bits();
                     if bits - sh <= 64 {
-                        return Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(big_shr_to_u64(a, sh))));
+                        return NativeNatEval::Evaluated(
+                            tc.nbe.alloc_val(NbeVal::LitNatSmall(big_shr_to_u64(a, sh))),
+                        );
                     }
                     if bits - sh <= 128 {
                         let res = BigUint::from(big_shr_to_u128(a, sh));
-                        return Some(alloc_big_nat_val(tc, res));
+                        return NativeNatEval::Evaluated(alloc_big_nat_val(tc, res));
                     }
                     let res = a >> (sh as usize);
-                    return Some(alloc_big_nat_val(tc, res));
+                    return NativeNatEval::Evaluated(alloc_big_nat_val(tc, res));
                 }
                 if let Some(av) = big_to_u128(a) {
-                    return Some(alloc_nat_val(tc, NatVal::from_u128(av / (s as u128))));
+                    return NativeNatEval::Evaluated(alloc_nat_val(
+                        tc,
+                        NatVal::from_u128(av / (s as u128)),
+                    ));
                 }
                 let res = if s <= u32::MAX as u64 {
                     a / (s as u32)
                 } else {
                     a / s
                 };
-                Some(alloc_big_nat_val(tc, res))
+                alloc_big_nat_val(tc, res)
             }
             (NatArg::Big(i0), NatArg::Big(i1)) => {
                 if i0 == i1 {
-                    return Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(1)));
+                    return NativeNatEval::Evaluated(tc.nbe.alloc_val(NbeVal::LitNatSmall(1)));
                 }
                 let a = &tc.scratch.big_nats[i0 as usize];
                 let b = &tc.scratch.big_nats[i1 as usize];
                 if let (Some(av), Some(bv)) = (big_to_u128(a), big_to_u128(b)) {
-                    return Some(alloc_nat_val(tc, NatVal::from_u128(av / bv)));
+                    return NativeNatEval::Evaluated(alloc_nat_val(tc, NatVal::from_u128(av / bv)));
                 }
                 if a < b {
-                    Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(0)))
+                    tc.nbe.alloc_val(NbeVal::LitNatSmall(0))
                 } else {
                     let res = a / b;
-                    Some(alloc_big_nat_val(tc, res))
+                    alloc_big_nat_val(tc, res)
                 }
             }
         },
         NativeNatBinOp::Mod => match (n0, n1) {
-            (NatArg::Small(a), NatArg::Small(0)) => Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(a))),
-            (NatArg::Big(_), NatArg::Small(0)) => Some(v0),
-            (NatArg::Small(a), NatArg::Small(b)) => {
-                Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(a % b)))
-            }
-            (NatArg::Small(_), NatArg::Big(_)) => Some(v0),
-            (_, NatArg::Small(1)) => Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(0))),
+            (NatArg::Small(a), NatArg::Small(0)) => tc.nbe.alloc_val(NbeVal::LitNatSmall(a)),
+            (NatArg::Big(_), NatArg::Small(0)) => v0,
+            (NatArg::Small(a), NatArg::Small(b)) => tc.nbe.alloc_val(NbeVal::LitNatSmall(a % b)),
+            (NatArg::Small(_), NatArg::Big(_)) => v0,
+            (_, NatArg::Small(1)) => tc.nbe.alloc_val(NbeVal::LitNatSmall(0)),
             (NatArg::Big(i), NatArg::Small(s)) => {
                 let r = big_rem_u64(&tc.scratch.big_nats[i as usize], s);
-                Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(r)))
+                tc.nbe.alloc_val(NbeVal::LitNatSmall(r))
             }
             (NatArg::Big(i0), NatArg::Big(i1)) => {
                 if i0 == i1 {
-                    return Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(0)));
+                    return NativeNatEval::Evaluated(tc.nbe.alloc_val(NbeVal::LitNatSmall(0)));
                 }
                 let a = &tc.scratch.big_nats[i0 as usize];
                 let b = &tc.scratch.big_nats[i1 as usize];
                 if let (Some(av), Some(bv)) = (big_to_u128(a), big_to_u128(b)) {
-                    return Some(alloc_nat_val(tc, NatVal::from_u128(av % bv)));
+                    return NativeNatEval::Evaluated(alloc_nat_val(tc, NatVal::from_u128(av % bv)));
                 }
                 if a < b {
-                    Some(v0)
+                    v0
                 } else {
                     let res = rem_big_ref(a, b);
-                    Some(alloc_nat_val(tc, res))
+                    alloc_nat_val(tc, res)
                 }
             }
         },
         NativeNatBinOp::Pow => match (n0, n1) {
             (NatArg::Small(a), NatArg::Small(b)) => {
-                NatVal::Small(a)
-                    .checked_pow(&NatVal::Small(b))
-                    .map(|r| alloc_nat_val(tc, r))
+                match NatVal::Small(a).checked_pow(&NatVal::Small(b)) {
+                    Some(r) => alloc_nat_val(tc, r),
+                    None => return NativeNatEval::CapExceeded,
+                }
             }
-            (_, NatArg::Small(0)) => Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(1))),
-            (NatArg::Small(0), NatArg::Big(_)) => Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(0))),
-            (NatArg::Small(1), NatArg::Big(_)) => Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(1))),
-            (NatArg::Big(_), NatArg::Small(1)) => Some(v0),
+            (_, NatArg::Small(0)) => tc.nbe.alloc_val(NbeVal::LitNatSmall(1)),
+            (NatArg::Small(0), NatArg::Big(_)) => tc.nbe.alloc_val(NbeVal::LitNatSmall(0)),
+            (NatArg::Small(1), NatArg::Big(_)) => tc.nbe.alloc_val(NbeVal::LitNatSmall(1)),
+            (NatArg::Big(_), NatArg::Small(1)) => v0,
             (NatArg::Big(i), NatArg::Small(e_u64)) => {
-                let e = u32::try_from(e_u64).ok()?;
-                let res = pow_big_u32_ref(&tc.scratch.big_nats[i as usize], e)?;
-                Some(alloc_big_nat_val(tc, res))
+                let Ok(e) = u32::try_from(e_u64) else {
+                    return NativeNatEval::CapExceeded;
+                };
+                let Some(res) = pow_big_u32_ref(&tc.scratch.big_nats[i as usize], e) else {
+                    return NativeNatEval::CapExceeded;
+                };
+                alloc_big_nat_val(tc, res)
             }
-            (_, NatArg::Big(_)) => None,
+            (_, NatArg::Big(_)) => return NativeNatEval::CapExceeded,
         },
         NativeNatBinOp::Gcd => match (n0, n1) {
             (NatArg::Small(a), NatArg::Small(b)) => {
-                Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(gcd_u64(a, b))))
+                tc.nbe.alloc_val(NbeVal::LitNatSmall(gcd_u64(a, b)))
             }
-            (NatArg::Small(0), NatArg::Big(_)) => Some(v1),
-            (NatArg::Big(_), NatArg::Small(0)) => Some(v0),
+            (NatArg::Small(0), NatArg::Big(_)) => v1,
+            (NatArg::Big(_), NatArg::Small(0)) => v0,
             (NatArg::Small(s), NatArg::Big(i)) | (NatArg::Big(i), NatArg::Small(s)) => {
                 let r = big_rem_u64(&tc.scratch.big_nats[i as usize], s);
-                Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(gcd_u64(s, r))))
+                tc.nbe.alloc_val(NbeVal::LitNatSmall(gcd_u64(s, r)))
             }
             (NatArg::Big(i0), NatArg::Big(i1)) => {
                 if i0 == i1 {
-                    return Some(v0);
+                    return NativeNatEval::Evaluated(v0);
                 }
                 let res = {
                     let a = &tc.scratch.big_nats[i0 as usize];
                     let b = &tc.scratch.big_nats[i1 as usize];
                     if a == b {
-                        return Some(v0);
+                        return NativeNatEval::Evaluated(v0);
                     }
                     gcd_big_ref(a, b)
                 };
-                Some(alloc_nat_val(tc, res))
+                alloc_nat_val(tc, res)
             }
         },
         NativeNatBinOp::Land => match (n0, n1) {
-            (NatArg::Small(a), NatArg::Small(b)) => {
-                Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(a & b)))
-            }
+            (NatArg::Small(a), NatArg::Small(b)) => tc.nbe.alloc_val(NbeVal::LitNatSmall(a & b)),
             (NatArg::Small(s), NatArg::Big(i)) | (NatArg::Big(i), NatArg::Small(s)) => {
                 let lo = tc.scratch.big_nats[i as usize]
                     .iter_u64_digits()
                     .next()
                     .unwrap_or(0);
-                Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(s & lo)))
+                tc.nbe.alloc_val(NbeVal::LitNatSmall(s & lo))
             }
             (NatArg::Big(i0), NatArg::Big(i1)) => {
                 if i0 == i1 {
-                    return Some(v0);
+                    return NativeNatEval::Evaluated(v0);
                 }
                 let a = &tc.scratch.big_nats[i0 as usize];
                 let b = &tc.scratch.big_nats[i1 as usize];
                 if let (Some(av), Some(bv)) = (big_to_u128(a), big_to_u128(b)) {
-                    return Some(alloc_nat_val(tc, NatVal::from_u128(av & bv)));
+                    return NativeNatEval::Evaluated(alloc_nat_val(tc, NatVal::from_u128(av & bv)));
                 }
                 let mut ia = a.iter_u64_digits();
                 let mut ib = b.iter_u64_digits();
                 let lo = ia.next().unwrap_or(0) & ib.next().unwrap_or(0);
                 if ia.zip(ib).all(|(da, db)| (da & db) == 0) {
-                    return Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(lo)));
+                    return NativeNatEval::Evaluated(tc.nbe.alloc_val(NbeVal::LitNatSmall(lo)));
                 }
                 let res = a & b;
-                Some(alloc_big_nat_val(tc, res))
+                alloc_big_nat_val(tc, res)
             }
         },
         NativeNatBinOp::Lor => match (n0, n1) {
-            (NatArg::Small(a), NatArg::Small(b)) => {
-                Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(a | b)))
-            }
-            (NatArg::Small(0), NatArg::Big(_)) => Some(v1),
-            (NatArg::Big(_), NatArg::Small(0)) => Some(v0),
+            (NatArg::Small(a), NatArg::Small(b)) => tc.nbe.alloc_val(NbeVal::LitNatSmall(a | b)),
+            (NatArg::Small(0), NatArg::Big(_)) => v1,
+            (NatArg::Big(_), NatArg::Small(0)) => v0,
             (NatArg::Small(s), NatArg::Big(i)) | (NatArg::Big(i), NatArg::Small(s)) => {
                 let res = {
                     let b = &tc.scratch.big_nats[i as usize];
@@ -3956,22 +4061,20 @@ fn eval_native_nat_binop_args(
                         b | &BigUint::from(s)
                     }
                 };
-                Some(alloc_big_nat_val(tc, res))
+                alloc_big_nat_val(tc, res)
             }
             (NatArg::Big(i0), NatArg::Big(i1)) => {
                 if i0 == i1 {
-                    return Some(v0);
+                    return NativeNatEval::Evaluated(v0);
                 }
                 let res = &tc.scratch.big_nats[i0 as usize] | &tc.scratch.big_nats[i1 as usize];
-                Some(alloc_big_nat_val(tc, res))
+                alloc_big_nat_val(tc, res)
             }
         },
         NativeNatBinOp::Xor => match (n0, n1) {
-            (NatArg::Small(a), NatArg::Small(b)) => {
-                Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(a ^ b)))
-            }
-            (NatArg::Small(0), NatArg::Big(_)) => Some(v1),
-            (NatArg::Big(_), NatArg::Small(0)) => Some(v0),
+            (NatArg::Small(a), NatArg::Small(b)) => tc.nbe.alloc_val(NbeVal::LitNatSmall(a ^ b)),
+            (NatArg::Small(0), NatArg::Big(_)) => v1,
+            (NatArg::Big(_), NatArg::Small(0)) => v0,
             (NatArg::Small(s), NatArg::Big(i)) | (NatArg::Big(i), NatArg::Small(s)) => {
                 let res = {
                     let b = &tc.scratch.big_nats[i as usize];
@@ -3981,69 +4084,77 @@ fn eval_native_nat_binop_args(
                         b ^ &BigUint::from(s)
                     }
                 };
-                Some(alloc_big_nat_val(tc, res))
+                alloc_big_nat_val(tc, res)
             }
             (NatArg::Big(i0), NatArg::Big(i1)) => {
                 if i0 == i1 {
-                    return Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(0)));
+                    return NativeNatEval::Evaluated(tc.nbe.alloc_val(NbeVal::LitNatSmall(0)));
                 }
                 let a = &tc.scratch.big_nats[i0 as usize];
                 let b = &tc.scratch.big_nats[i1 as usize];
                 if let (Some(av), Some(bv)) = (big_to_u128(a), big_to_u128(b)) {
-                    return Some(alloc_nat_val(tc, NatVal::from_u128(av ^ bv)));
+                    return NativeNatEval::Evaluated(alloc_nat_val(tc, NatVal::from_u128(av ^ bv)));
                 }
                 let mut ia = a.iter_u64_digits();
                 let mut ib = b.iter_u64_digits();
                 if ia.len() == ib.len() {
                     let lo = ia.next().unwrap_or(0) ^ ib.next().unwrap_or(0);
                     if ia.eq(ib) {
-                        return Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(lo)));
+                        return NativeNatEval::Evaluated(tc.nbe.alloc_val(NbeVal::LitNatSmall(lo)));
                     }
                 }
                 let res = a ^ b;
-                Some(alloc_big_nat_val(tc, res))
+                alloc_big_nat_val(tc, res)
             }
         },
         NativeNatBinOp::ShiftLeft => match (n0, n1) {
-            (NatArg::Small(0), _) => Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(0))),
-            (_, NatArg::Small(0)) => Some(v0),
+            (NatArg::Small(0), _) => tc.nbe.alloc_val(NbeVal::LitNatSmall(0)),
+            (_, NatArg::Small(0)) => v0,
             (NatArg::Small(a), NatArg::Small(s_u64)) => {
-                let s_u32 = u32::try_from(s_u64).ok()?;
+                let Ok(s_u32) = u32::try_from(s_u64) else {
+                    return NativeNatEval::CapExceeded;
+                };
                 if s_u32 < 64 && a.leading_zeros() >= s_u32 {
-                    Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(a << s_u32)))
+                    tc.nbe.alloc_val(NbeVal::LitNatSmall(a << s_u32))
                 } else {
-                    NatVal::Small(a)
-                        .checked_shift_left(&NatVal::Small(s_u64))
-                        .map(|r| alloc_nat_val(tc, r))
+                    match NatVal::Small(a).checked_shift_left(&NatVal::Small(s_u64)) {
+                        Some(r) => alloc_nat_val(tc, r),
+                        None => return NativeNatEval::CapExceeded,
+                    }
                 }
             }
             (NatArg::Big(i), NatArg::Small(s_u64)) => {
-                let s_u32 = u32::try_from(s_u64).ok()?;
-                let res = shift_left_big_u32_checked(&tc.scratch.big_nats[i as usize], s_u32)?;
-                Some(alloc_big_nat_val(tc, res))
+                let Ok(s_u32) = u32::try_from(s_u64) else {
+                    return NativeNatEval::CapExceeded;
+                };
+                let Some(res) = shift_left_big_u32_checked(&tc.scratch.big_nats[i as usize], s_u32)
+                else {
+                    return NativeNatEval::CapExceeded;
+                };
+                alloc_big_nat_val(tc, res)
             }
-            (_, NatArg::Big(_)) => None,
+            (_, NatArg::Big(_)) => return NativeNatEval::CapExceeded,
         },
         NativeNatBinOp::ShiftRight => match (n0, n1) {
-            (_, NatArg::Small(0)) => Some(v0),
+            (_, NatArg::Small(0)) => v0,
             (NatArg::Small(a), NatArg::Small(s)) => {
                 let res = if s >= 64 { 0 } else { a >> s };
-                Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(res)))
+                tc.nbe.alloc_val(NbeVal::LitNatSmall(res))
             }
-            (_, NatArg::Big(_)) => Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(0))),
+            (_, NatArg::Big(_)) => tc.nbe.alloc_val(NbeVal::LitNatSmall(0)),
             (NatArg::Big(i), NatArg::Small(s)) => {
                 let a = &tc.scratch.big_nats[i as usize];
                 let bits = a.bits();
                 if s >= bits {
-                    Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(0)))
+                    tc.nbe.alloc_val(NbeVal::LitNatSmall(0))
                 } else if bits - s <= 64 {
-                    Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(big_shr_to_u64(a, s))))
+                    tc.nbe.alloc_val(NbeVal::LitNatSmall(big_shr_to_u64(a, s)))
                 } else if bits - s <= 128 {
                     let res = BigUint::from(big_shr_to_u128(a, s));
-                    Some(alloc_big_nat_val(tc, res))
+                    alloc_big_nat_val(tc, res)
                 } else {
                     let res = a >> (s as usize);
-                    Some(alloc_big_nat_val(tc, res))
+                    alloc_big_nat_val(tc, res)
                 }
             }
         },
@@ -4055,7 +4166,10 @@ fn eval_native_nat_binop_args(
                 }
                 _ => false,
             };
-            bool_const_val(env, tc, b)
+            return match bool_const_val(env, tc, b) {
+                Some(v) => NativeNatEval::Evaluated(v),
+                None => NativeNatEval::CannotEval,
+            };
         }
         NativeNatBinOp::Ble => {
             let b = match (n0, n1) {
@@ -4066,9 +4180,13 @@ fn eval_native_nat_binop_args(
                     i0 == i1 || tc.scratch.big_nats[i0 as usize] <= tc.scratch.big_nats[i1 as usize]
                 }
             };
-            bool_const_val(env, tc, b)
+            return match bool_const_val(env, tc, b) {
+                Some(v) => NativeNatEval::Evaluated(v),
+                None => NativeNatEval::CannotEval,
+            };
         }
-    }
+    };
+    NativeNatEval::Evaluated(val)
 }
 
 #[inline]

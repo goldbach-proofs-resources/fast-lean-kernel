@@ -1760,7 +1760,11 @@ pub fn mul_big_small_ref(b: &BigUint, a: u64) -> BigUint {
 /// Left-to-right (MSB-first) ensures every `1`-bit multiplies by the single-limb `base_u64`
 /// (`O(n)` scalar mul) instead of a full `Big × Big` multiply, while squarings automatically
 /// dispatch through schoolbook -> Karatsuba -> Radix-4 NTT.
-fn pow_odd_u64_shifted(base_u64: u64, exp: u32, shift: usize) -> BigUint {
+fn pow_odd_u64_shifted(base_u64: u64, exp: u32, shift: usize) -> Option<BigUint> {
+    let max_odd_bits = MAX_NAT_RESULT_BITS.checked_sub(shift as u64)?;
+    if max_odd_bits == 0 {
+        return None;
+    }
     let top_bit = 31 - exp.leading_zeros();
     let mut acc128: u128 = base_u64 as u128;
     let mut bit = top_bit;
@@ -1783,13 +1787,17 @@ fn pow_odd_u64_shifted(base_u64: u64, exp: u32, shift: usize) -> BigUint {
         }
     }
 
-    if shift == 0 {
+    let acc_bits = (128 - acc128.leading_zeros()) as u64;
+    if acc_bits > max_odd_bits {
+        return None;
+    }
+    Some(if shift == 0 {
         BigUint::from(acc128)
     } else if shift < 128 && (acc128.leading_zeros() as usize) >= shift {
         BigUint::from(acc128 << shift)
     } else {
         BigUint::from(acc128) << shift
-    }
+    })
 }
 
 /// Inline 2-limb squaring `out[..4] = a[..2]^2`, returning normalized limb length (3 or 4).
@@ -1823,7 +1831,11 @@ fn pow_odd_u64_finish_limbs(
     mut rem_bits: u32,
     mul_first: bool,
     shift: usize,
-) -> BigUint {
+) -> Option<BigUint> {
+    let max_odd_bits = MAX_NAT_RESULT_BITS.checked_sub(shift as u64)?;
+    if max_odd_bits == 0 {
+        return None;
+    }
     let base_bits = (64 - base_u64.leading_zeros()) as u64;
     let est_bits = base_bits.saturating_mul(exp as u64);
 
@@ -1851,8 +1863,11 @@ fn pow_odd_u64_finish_limbs(
             }
             std::mem::swap(&mut a, &mut b);
         }
+        if limbs_bit_len(&a[..len]) > max_odd_bits {
+            return None;
+        }
         let res = limbs_to_biguint_small::<16>(&a[..len]);
-        return if shift == 0 { res } else { res << shift };
+        return Some(if shift == 0 { res } else { res << shift });
     }
 
     // Zero-allocation stack path for `385..=1024`-bit results (<= 16 u64 limbs).
@@ -1879,11 +1894,15 @@ fn pow_odd_u64_finish_limbs(
             }
             std::mem::swap(&mut a, &mut b);
         }
+        if limbs_bit_len(&a[..len]) > max_odd_bits {
+            return None;
+        }
         let res = limbs_to_biguint_small::<36>(&a[..len]);
-        return if shift == 0 { res } else { res << shift };
+        return Some(if shift == 0 { res } else { res << shift });
     }
 
-    let res = with_mul_scratch(|sc| {
+    let max_odd_limbs = (max_odd_bits as usize).div_ceil(64);
+    let res = with_mul_scratch(|sc| -> Option<BigUint> {
         let mut acc = if (seed >> 64) != 0 {
             vec![seed as u64, (seed >> 64) as u64]
         } else {
@@ -1891,23 +1910,34 @@ fn pow_odd_u64_finish_limbs(
         };
         if mul_first {
             mul_u64_vec_in_place(&mut acc, base_u64);
+            if acc.len() > max_odd_limbs || limbs_bit_len(&acc) > max_odd_bits {
+                return None;
+            }
         }
         let mut tmp = Vec::new();
         while rem_bits > 0 {
             rem_bits -= 1;
+            // `bits(acc^2) >= 2 * bits(acc) - 1`, so abort early before an over-cap squaring.
+            if acc.len().saturating_mul(2) > max_odd_limbs + 1
+                || limbs_bit_len(&acc).saturating_mul(2).saturating_sub(1) > max_odd_bits
+            {
+                return None;
+            }
             sqr_limbs_into(sc, &acc, &mut tmp);
             std::mem::swap(&mut acc, &mut tmp);
             if (exp >> rem_bits) & 1 == 1 {
                 mul_u64_vec_in_place(&mut acc, base_u64);
             }
+            if acc.len() > max_odd_limbs || limbs_bit_len(&acc) > max_odd_bits {
+                return None;
+            }
         }
-        limbs_to_biguint_with_pack(&acc, &mut sc.u32_pack)
-    });
-    if shift == 0 {
-        res
-    } else {
-        res << shift
+        Some(limbs_to_biguint_with_pack(&acc, &mut sc.u32_pack))
+    })?;
+    if res.bits() > max_odd_bits {
+        return None;
     }
+    Some(if shift == 0 { res } else { res << shift })
 }
 
 /// Fast `Big ^ e` (`e: u32`) using squaring fast path, power-of-two shift extraction,
@@ -1954,8 +1984,7 @@ pub fn pow_big_u32_ref(a: &BigUint, e: u32) -> Option<BigUint> {
         &odd_owned
     };
     if let Some(u) = base_ref.to_u64() {
-        let res = pow_odd_u64_shifted(u, e, total_shift);
-        return (res.bits() <= MAX_NAT_RESULT_BITS).then_some(res);
+        return pow_odd_u64_shifted(u, e, total_shift);
     }
 
     let max_limbs = (MAX_NAT_RESULT_BITS as usize).div_ceil(64);
@@ -2580,7 +2609,7 @@ fn pow_u64_overflow(a: u64, e: u32) -> Option<NatVal> {
         }
         usize::try_from(s).ok()?
     };
-    let big = pow_odd_u64_shifted(odd, e, shift);
+    let big = pow_odd_u64_shifted(odd, e, shift)?;
     if big.bits() > MAX_NAT_RESULT_BITS {
         return None;
     }

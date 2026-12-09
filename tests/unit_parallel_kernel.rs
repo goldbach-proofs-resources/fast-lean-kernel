@@ -2442,7 +2442,6 @@ fn shrink_if_bloated_across_consecutive_declarations_remains_sound() {
             val: n_val,
             prev: fast_lean_kernel::types::EnvId(u32::MAX),
             len: i + 1,
-            ..Default::default()
         });
         tc.nbe.alloc_spine(whnf::NbeSpine {
             arg: n_val,
@@ -6165,4 +6164,755 @@ fn incremental_upgraded_base_theorem_unfolded_by_delta_and_ordering_parity() {
         matches!(full_out, KernelOutcome::Accepted),
         "full check must accept upgraded arena, got {full_out:?}"
     );
+}
+
+// ============================================================================
+// Issue #270: NbE / DefEq / Level Stability, No-Theorem-Unfold & GC Regressions
+// ============================================================================
+
+fn build_registered_env<'a>(arena: &'a GlobalArena) -> (fast_lean_kernel::kernel::KernelEnv<'a>, fast_lean_kernel::kernel::TcState<'a>) {
+    use fast_lean_kernel::kernel::{KernelEnv, TcState};
+    use fast_lean_kernel::types::DeclId;
+    let mut env = KernelEnv::new(arena);
+    for (i, d) in arena.decls.iter().enumerate() {
+        env.registered.insert(d.name(), DeclId(i as u32));
+        match d {
+            Decl::Constructor(c) => {
+                env.ctors.insert(c.name, c.clone());
+            }
+            Decl::Recursor(r) => {
+                env.recs.insert(r.name, r.clone());
+            }
+            _ => {}
+        }
+    }
+    let tc = TcState::new(arena);
+    (env, tc)
+}
+
+#[test]
+fn issue270_forbid_whnf_delta_unfold_of_theorem_and_omega_no_hang() {
+    use fast_lean_kernel::kernel::{defeq, whnf};
+
+    let mut b = Builder::new();
+    let prop = b.prop();
+    let p_n = b.name(&["P"]);
+    let q_n = b.name(&["Q"]);
+    let p_c = b.cnst(p_n, &[]);
+    let q_c = b.cnst(q_n, &[]);
+    let thm_omega1_n = b.name(&["thm_omega_1"]);
+    let thm_omega2_n = b.name(&["thm_omega_2"]);
+    let thm_other_n = b.name(&["thm_other"]);
+    let thm_omega1_c = b.cnst(thm_omega1_n, &[]);
+    let thm_omega2_c = b.cnst(thm_omega2_n, &[]);
+    let thm_other_c = b.cnst(thm_other_n, &[]);
+
+    // Self-referential / non-terminating omega-style proof bodies: if `whnf` or `unfold_definition_step`
+    // ever delta-unfolded `Decl::Theorem`, evaluating these would diverge indefinitely.
+    b.arena.push_decl(Decl::Axiom {
+        name: p_n,
+        level_params: Box::new([]),
+        ty: prop,
+        is_unsafe: false,
+    });
+    b.arena.push_decl(Decl::Axiom {
+        name: q_n,
+        level_params: Box::new([]),
+        ty: prop,
+        is_unsafe: false,
+    });
+    b.arena.push_decl(Decl::Theorem {
+        name: thm_omega1_n,
+        level_params: Box::new([]),
+        ty: p_c,
+        val: thm_omega1_c,
+        all: Box::new([thm_omega1_n]),
+    });
+    b.arena.push_decl(Decl::Theorem {
+        name: thm_omega2_n,
+        level_params: Box::new([]),
+        ty: p_c,
+        val: thm_omega2_c,
+        all: Box::new([thm_omega2_n]),
+    });
+    b.arena.push_decl(Decl::Theorem {
+        name: thm_other_n,
+        level_params: Box::new([]),
+        ty: q_c,
+        val: thm_other_c,
+        all: Box::new([thm_other_n]),
+    });
+
+    let (env, mut tc) = build_registered_env(&b.arena);
+
+    // 1. `whnf`, `whnf_core`, `whnf_abbrev`, and `unfold_definition_step` NEVER unfold `Decl::Theorem`.
+    assert_eq!(whnf::whnf(&env, &mut tc, thm_omega1_c).unwrap(), thm_omega1_c);
+    assert_eq!(whnf::whnf_core(&env, &mut tc, thm_omega1_c).unwrap(), thm_omega1_c);
+    assert_eq!(whnf::whnf_abbrev(&env, &mut tc, thm_omega1_c).unwrap(), thm_omega1_c);
+    assert_eq!(whnf::unfold_definition_step(&env, &mut tc, thm_omega1_c).unwrap(), None);
+
+    // 2. Two distinct `Decl::Theorem`s with the same `Prop` type are def-eq via Proof Irrelevance
+    // without ever unfolding their proof bodies.
+    assert!(defeq::is_def_eq(&env, &mut tc, thm_omega1_c, thm_omega2_c).unwrap());
+
+    // 3. Two `Decl::Theorem`s with distinct `Prop` types are NOT def-eq and do not hang.
+    assert!(!defeq::is_def_eq(&env, &mut tc, thm_omega1_c, thm_other_c).unwrap());
+}
+
+#[test]
+fn issue270_cross_module_reentry_depth_guardrail_protects_os_stack() {
+    use fast_lean_kernel::kernel::{defeq, whnf, TcState};
+
+    let handle = std::thread::Builder::new()
+        .name("issue270-reentry-2mb".into())
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let mut b = Builder::new();
+            let l1 = b.l_succ(LevelId::ZERO);
+            let (nat_n, _zero_n, _succ_n, _nat_rec_n) = b.add_nat();
+            let (eq_n, _refl_n) = b.add_eq();
+            let eq_rec_n = b.name(&["Eq", "rec"]);
+
+            let nat_c = b.cnst(nat_n, &[]);
+            let zero_lit = b.arena.intern_nat_u64(0);
+            let eq_1 = b.cnst(eq_n, &[l1]);
+            let eq_rec_1_1 = b.cnst(eq_rec_n, &[l1, l1]);
+            let b0 = b.bvar(0);
+
+            // Build nested dependent K-like `Eq.rec` tower:
+            //   rec_0 = 0
+            //   ax_k  : Eq Nat rec_{k-1} 0
+            //   rec_k = Eq.rec Nat rec_{k-1} (fun x _ => Nat) 0 0 ax_k
+            // Reducing `rec_k` invokes `whnf -> try_k_like_reduction -> defeq::is_def_eq(0, rec_{k-1}) -> whnf_core(rec_{k-1})`.
+            let depth = (TcState::MAX_REENTRY_DEPTH as usize) + 8;
+            let mut tower = Vec::with_capacity(depth + 1);
+            tower.push(zero_lit);
+            for k in 1..=depth {
+                let prev = tower[k - 1];
+                let eq_prev_0 = b.app(eq_1, &[nat_c, prev, zero_lit]);
+                let ax_n = b.name(&[&format!("ax_reentry_{k}")]);
+                b.arena.push_decl(Decl::Axiom {
+                    name: ax_n,
+                    level_params: Box::new([]),
+                    ty: eq_prev_0,
+                    is_unsafe: false,
+                });
+                let ax_c = b.cnst(ax_n, &[]);
+                let eq_prev_b0 = b.app(eq_1, &[nat_c, prev, b0]);
+                let mot = b.lam(&[nat_c, eq_prev_b0], nat_c);
+                let rec_k = b.app(eq_rec_1_1, &[nat_c, prev, mot, zero_lit, zero_lit, ax_c]);
+                tower.push(rec_k);
+            }
+
+            let (env, mut tc) = build_registered_env(&b.arena);
+
+            // Shallow tower succeeds cleanly and leaves `reentry_depth == 0`.
+            assert_eq!(whnf::whnf(&env, &mut tc, tower[4]).unwrap(), zero_lit);
+            assert_eq!(tc.reentry_depth, 0);
+
+            // Deep tower exceeds `TcState::MAX_REENTRY_DEPTH` and returns structured error
+            // without overflowing the 2 MiB thread stack, restoring `reentry_depth == 0`.
+            tc.scratch.clear_caches_o1();
+            let err = whnf::whnf(&env, &mut tc, tower[depth])
+                .expect_err("deep cross-module reentry must return REENTRY_DEPTH_EXCEEDED");
+            assert_eq!(err.code, "REENTRY_DEPTH_EXCEEDED", "err={err:?}");
+            assert_eq!(tc.reentry_depth, 0);
+
+            // Direct `is_def_eq` reentry check when already at limit.
+            tc.reentry_depth = TcState::MAX_REENTRY_DEPTH;
+            let defeq_err = defeq::is_def_eq(&env, &mut tc, tower[1], zero_lit)
+                .expect_err("is_def_eq at MAX_REENTRY_DEPTH must return REENTRY_DEPTH_EXCEEDED");
+            assert_eq!(defeq_err.code, "REENTRY_DEPTH_EXCEEDED");
+            assert_eq!(tc.reentry_depth, TcState::MAX_REENTRY_DEPTH);
+            tc.reentry_depth = 0;
+        })
+        .expect("spawn 2 MiB reentry test thread");
+    handle.join().expect("2 MiB reentry thread must not stack-overflow");
+}
+
+#[test]
+fn issue270_try_fast_beta_whnf_invalid_expr_returns_error_not_panic() {
+    use fast_lean_kernel::kernel::whnf;
+    use fast_lean_kernel::types::{ExprHot, ExprTag};
+
+    let mut b = Builder::new();
+    let prop = b.prop();
+    let n_x = b.name(&["x"]);
+    let n_f = b.name(&["f"]);
+    let f_c = b.cnst(n_f, &[]);
+    let b0 = b.bvar(0);
+    let f_b0 = b.app(f_c, &[b0]);
+    let lam_use = b.lam(&[prop], f_b0);
+    let lam_const = b.lam(&[prop], prop);
+    let lam_f = b.lam(&[prop], f_c);
+
+    // 1. `(fun x => f x) ExprId(999_999)` (`App.b` out-of-bounds, used in body).
+    let bad_app_used = ExprId(b.arena.expr_hot.len() as u32);
+    b.arena.expr_hot.push(ExprHot {
+        tag: ExprTag::App,
+        flags: 0,
+        loose_bvar_range: 0,
+        a: lam_use.0,
+        b: 999_999,
+        c: 0,
+    });
+    // 2. `(fun _ => Prop) ExprId(999_999)` (`App.b` out-of-bounds, dead in body).
+    let bad_app_dead = ExprId(b.arena.expr_hot.len() as u32);
+    b.arena.expr_hot.push(ExprHot {
+        tag: ExprTag::App,
+        flags: 0,
+        loose_bvar_range: 0,
+        a: lam_const.0,
+        b: 999_999,
+        c: 0,
+    });
+    // 3. `(fun _ => f) Prop ExprId(999_999)` (trailing `App.b` out-of-bounds).
+    let inner_ok = b.app(lam_f, &[prop]);
+    let bad_app_trailing = ExprId(b.arena.expr_hot.len() as u32);
+    b.arena.expr_hot.push(ExprHot {
+        tag: ExprTag::App,
+        flags: 0,
+        loose_bvar_range: 0,
+        a: inner_ok.0,
+        b: 999_999,
+        c: 0,
+    });
+    // 4. `let x : Prop := ExprId(999_999) in f x` (`LetE.b` out-of-bounds).
+    let bad_let_val = ExprId(b.arena.expr_hot.len() as u32);
+    b.arena.expr_hot.push(ExprHot {
+        tag: ExprTag::LetE,
+        flags: 0,
+        loose_bvar_range: 0,
+        a: prop.0,
+        b: 999_999,
+        c: f_b0.0,
+    });
+    // 5. `(fun x => f (App(x, ExprId(999_999)))) Prop` (malformed child inside body).
+    let bad_inner_app = ExprId(b.arena.expr_hot.len() as u32);
+    b.arena.expr_hot.push(ExprHot {
+        tag: ExprTag::App,
+        flags: 0,
+        loose_bvar_range: 1,
+        a: b0.0,
+        b: 999_999,
+        c: 0,
+    });
+    let f_bad_inner = b.app(f_c, &[bad_inner_app]);
+    let lam_bad_body = b.arena.intern_lam(n_x, prop, f_bad_inner, BinderInfo::Default);
+    let bad_body_redex = b.app(lam_bad_body, &[prop]);
+
+    let (env, mut tc) = build_registered_env(&b.arena);
+    for (label, expr) in [
+        ("bad_app_used", bad_app_used),
+        ("bad_app_dead", bad_app_dead),
+        ("bad_app_trailing", bad_app_trailing),
+        ("bad_let_val", bad_let_val),
+        ("bad_body_redex", bad_body_redex),
+    ] {
+        let err_full = whnf::whnf(&env, &mut tc, expr)
+            .expect_err(&format!("whnf({label}) must return Err(INVALID_EXPR), not panic"));
+        assert_eq!(err_full.code, "INVALID_EXPR", "{label}: {err_full:?}");
+        let err_core = whnf::whnf_core(&env, &mut tc, expr)
+            .expect_err(&format!("whnf_core({label}) must return Err(INVALID_EXPR), not panic"));
+        assert_eq!(err_core.code, "INVALID_EXPR", "{label}: {err_core:?}");
+    }
+}
+
+#[test]
+fn issue270_nbe_gc_bounds_level_buf_in_long_polymorphic_loop() {
+    use fast_lean_kernel::kernel::whnf;
+
+    let mut b = Builder::new();
+    let (nat_n, _zero_n, _succ_n, nat_rec_n) = b.add_nat();
+    let nat_c = b.cnst(nat_n, &[]);
+    let l1 = b.l_succ(LevelId::ZERO);
+    let l2 = b.l_succ(l1);
+    let l3 = b.l_succ(l2);
+    let u1 = b.name(&["u1"]);
+    let u2 = b.name(&["u2"]);
+    let u3 = b.name(&["u3"]);
+    let u4 = b.name(&["u4"]);
+    let lu1 = b.l_param(u1);
+    let lu2 = b.l_param(u2);
+    let b0 = b.bvar(0);
+    let b1 = b.bvar(1);
+
+    // Universe-polymorphic helper `polyStep.{u1,u2,u3,u4} (x : Nat) : Nat := (fun (_ : Sort u1) => x) (Sort u2)`
+    // so `HAS_LEVEL_PARAM` is set on the body and every call pushes both `level_params` (4) and `const_ls` (4).
+    let poly_n = b.name(&["polyStep"]);
+    let sort_u1 = b.sort(lu1);
+    let sort_u2 = b.sort(lu2);
+    let poly_inner = b.lam(&[sort_u1], b1);
+    let poly_body = b.app(poly_inner, &[sort_u2]);
+    let poly_val = b.lam(&[nat_c], poly_body);
+    let poly_ty = b.pi(&[nat_c], nat_c);
+    b.arena.push_decl(Decl::Definition {
+        name: poly_n,
+        level_params: Box::new([u1, u2, u3, u4]),
+        ty: poly_ty,
+        val: poly_val,
+        hints: ReducibilityHints::Regular(0),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([poly_n]),
+    });
+
+    // `Nat.rec.{1} (fun _ => Nat) 42 (fun _ ih => polyStep.{0,1,2,3} ih) 60_000`
+    // Without `level_buf` compaction, 60_000 steps push > 600_000 `LevelId`s into `level_buf`.
+    let mot = b.lam(&[nat_c], nat_c);
+    let lit42 = b.arena.intern_nat_u64(42);
+    let poly_inst = b.cnst(poly_n, &[LevelId::ZERO, l1, l2, l3]);
+    let step_body = b.app(poly_inst, &[b0]);
+    let m_succ = b.lam(&[nat_c, nat_c], step_body);
+    let n_iters = b.arena.intern_nat_u64(60_000);
+    let nat_rec_1 = b.cnst(nat_rec_n, &[l1]);
+    let expr = b.app(nat_rec_1, &[mot, lit42, m_succ, n_iters]);
+
+    let (env, mut tc) = build_registered_env(&b.arena);
+    let res = whnf::whnf(&env, &mut tc, expr).expect("long polymorphic reduction must succeed");
+    assert_eq!(res, lit42);
+    // `level_buf` is truncated on return, so `capacity()` reflects the true peak high-water mark.
+    // With GC compaction every 65,536 `LevelId`s, peak capacity stays strictly <= 131,072
+    // instead of ballooning to >= 524,288.
+    assert!(
+        tc.scratch.level_buf.capacity() <= 131_072,
+        "expected bounded level_buf peak capacity <= 131_072, got {}",
+        tc.scratch.level_buf.capacity()
+    );
+}
+
+#[test]
+fn issue270_temp_inds_blocks_session_cache_writes_in_whnf_and_defeq() {
+    use fast_lean_kernel::kernel::{defeq, whnf};
+    use fast_lean_kernel::sched::{ClosedExprId, MonotonicSessionCache};
+    use fast_lean_kernel::types::DeclId;
+
+    let mut b = Builder::new();
+    let prop = b.prop();
+    let target_n = b.name(&["Target"]);
+    let alias_n = b.name(&["Alias"]);
+    let tmp_n = b.name(&["TempInd"]);
+    let target_c = b.cnst(target_n, &[]);
+    let alias_c = b.cnst(alias_n, &[]);
+
+    b.arena.push_decl(Decl::Axiom {
+        name: target_n,
+        level_params: Box::new([]),
+        ty: prop,
+        is_unsafe: false,
+    });
+    b.arena.push_decl(Decl::Definition {
+        name: alias_n,
+        level_params: Box::new([]),
+        ty: prop,
+        val: target_c,
+        hints: ReducibilityHints::Regular(0),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([alias_n]),
+    });
+
+    let cache = MonotonicSessionCache::new(&b.arena, 1024);
+    let (mut env, mut tc) = build_registered_env(&b.arena);
+    env.session_cache = Some(&cache);
+    tc.set_decl_context(u32::MAX, DeclId(2));
+
+    let ce_alias = ClosedExprId::try_from_arena(&b.arena, alias_c).unwrap();
+    let ce_target = ClosedExprId::try_from_arena(&b.arena, target_c).unwrap();
+
+    // Populate speculative `temp_inds`: neither `whnf` nor `is_def_eq` may write to `session_cache`.
+    tc.temp_inds.insert(
+        tmp_n,
+        InductiveInfo {
+            name: tmp_n,
+            level_params: Box::new([]),
+            ty: prop,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([tmp_n]),
+            ctors: Box::new([]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        },
+    );
+
+    assert_eq!(whnf::whnf(&env, &mut tc, alias_c).unwrap(), target_c);
+    assert!(
+        cache.get_whnf(ce_alias, DeclId(3)).is_none(),
+        "whnf must not write MonotonicSessionCache while tc.temp_inds is non-empty"
+    );
+    assert!(defeq::is_def_eq(&env, &mut tc, alias_c, target_c).unwrap());
+    assert!(
+        !cache.get_defeq_true(ce_alias, ce_target, DeclId(3)),
+        "is_def_eq must not write MonotonicSessionCache while tc.temp_inds is non-empty"
+    );
+
+    // Once `temp_inds` is empty, both `whnf` and `is_def_eq` populate `session_cache`.
+    tc.temp_inds.clear();
+    tc.scratch.clear_caches_o1();
+    assert_eq!(whnf::whnf(&env, &mut tc, alias_c).unwrap(), target_c);
+    assert!(cache.get_whnf(ce_alias, DeclId(3)).is_some());
+    assert!(defeq::is_def_eq(&env, &mut tc, alias_c, target_c).unwrap());
+    assert!(cache.get_defeq_true(ce_alias, ce_target, DeclId(3)));
+}
+
+#[test]
+fn issue270_level_is_geq_common_offset_and_imax_budget_public() {
+    use fast_lean_kernel::kernel::level::LevelPool;
+
+    let mut lp = LevelPool::new();
+    let u = lp.mk_param(NameId(1));
+    let v = lp.mk_param(NameId(2));
+    let w = lp.mk_param(NameId(3));
+
+    // `succ(max(u, max(v, w))) >= max(imax(u, v), imax(w, v))` holds with `common > 0` sub-obligations.
+    let max_vw = lp.mk_max_raw(v, w);
+    let max_uvw = lp.mk_max_raw(u, max_vw);
+    let lhs = lp.mk_succ(max_uvw);
+    let im_uv = lp.mk_imax_raw(u, v);
+    let im_wv = lp.mk_imax_raw(w, v);
+    let rhs = lp.mk_max_raw(im_uv, im_wv);
+    assert!(lp.is_geq(lhs, rhs));
+    assert!(!lp.is_geq(rhs, lhs));
+
+    // 16-parameter `imax` blowup tautology:
+    // `max(imax(v_hi, p_0), ..., imax(v_hi, p_15), max(1, imax(succ(u_hi), u_hi))) >= succ(u_hi)`
+    // requires 2^16 = 65,536 splits before reaching `u_hi`; `MAX_IMAX_SPLITS` stops it cleanly.
+    let u_hi = lp.mk_param(NameId(200));
+    let v_hi = lp.mk_param(NameId(201));
+    let su_hi = lp.mk_succ(u_hi);
+    let one = lp.mk_const(1);
+    let im_su_u = lp.mk_imax_raw(su_hi, u_hi);
+    let mut big_lhs = lp.mk_max_raw(one, im_su_u);
+    for i in 10..26u32 {
+        let pk = lp.mk_param(NameId(i));
+        let im = lp.mk_imax_raw(v_hi, pk);
+        big_lhs = lp.mk_max_raw(im, big_lhs);
+    }
+    assert!(!lp.is_geq(big_lhs, su_hi));
+}
+
+#[test]
+fn issue270_nat_cap_bool_fallback_whnf_core_isolation_and_partial_nat_memo() {
+    use fast_lean_kernel::kernel::nat_fast::NatVal;
+    use fast_lean_kernel::kernel::whnf;
+
+    // 1. `pow_odd_u64_finish_limbs` early `max_limbs` stop + `CapExceeded` in `whnf` (no Peano unfold).
+    // `7 ^ 8_000_000`: lower bound `(3 - 1) * 8M = 16M < 16.77M`, actual bits ~22.46M > 16.77M.
+    assert!(NatVal::Small(7).checked_pow(&NatVal::Small(8_000_000)).is_none());
+
+    let mut b = Builder::new();
+    let (nat_n, _zero_n, _succ_n, _rec_n) = b.add_nat();
+    let nat_c = b.cnst(nat_n, &[]);
+    let b0 = b.bvar(0);
+    let b1 = b.bvar(1);
+    let nat_pow_n = b.name(&["Nat", "pow"]);
+    let nat_beq_n = b.name(&["Nat", "beq"]);
+    let nat_add_n = b.name(&["Nat", "add"]);
+    let custom_true_n = b.name(&["CustomTrue"]);
+    let custom_true_c = b.cnst(custom_true_n, &[]);
+
+    b.arena.push_decl(Decl::Axiom {
+        name: custom_true_n,
+        level_params: Box::new([]),
+        ty: nat_c,
+        is_unsafe: false,
+    });
+    // Define `Nat.pow := fun a b => a` as a sentinel: if `CapExceeded` erroneously fell back
+    // to `DeltaUnfold`, `whnf(Nat.pow 7 8_000_000)` would return `7` instead of staying stuck!
+    let pow_ty = b.pi(&[nat_c, nat_c], nat_c);
+    let pow_val = b.lam(&[nat_c, nat_c], b1);
+    b.arena.push_decl(Decl::Definition {
+        name: nat_pow_n,
+        level_params: Box::new([]),
+        ty: pow_ty,
+        val: pow_val,
+        hints: ReducibilityHints::Regular(0),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([nat_pow_n]),
+    });
+    // Define `Nat.beq := fun _ _ => CustomTrue` WITHOUT registering `Bool`:
+    // in `DeltaMode::Full`, `CannotEval` must fall back to `DeltaUnfold` -> `CustomTrue`!
+    let beq_ty = b.pi(&[nat_c, nat_c], nat_c);
+    let beq_val = b.lam(&[nat_c, nat_c], custom_true_c);
+    b.arena.push_decl(Decl::Definition {
+        name: nat_beq_n,
+        level_params: Box::new([]),
+        ty: beq_ty,
+        val: beq_val,
+        hints: ReducibilityHints::Regular(0),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([nat_beq_n]),
+    });
+    // Register `Nat.add` for partial-application DAG thunk memoization under `whnf_core`.
+    let add_ty = b.pi(&[nat_c, nat_c], nat_c);
+    let add_val = b.lam(&[nat_c, nat_c], b0);
+    b.arena.push_decl(Decl::Definition {
+        name: nat_add_n,
+        level_params: Box::new([]),
+        ty: add_ty,
+        val: add_val,
+        hints: ReducibilityHints::Regular(0),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([nat_add_n]),
+    });
+
+    // Build `Box` and `idBox` so `whnf_core` on `Box.rec` evaluates 24 closed `App` redexes
+    // under `DeltaMode::Full` inside `RecursorMajor`, returning a non-trivial `ConstLazy` spine
+    // (`Box.mk.{0} Nat 7`) that would trigger `readback_val_with_closed_harvest` without the
+    // `mode == DeltaMode::Full` guard at `whnf.rs:142`.
+    let (box_n, box_mk_n) = b.add_box_inductive();
+    let box_rec_n = b.name(&["Box", "rec"]);
+    let id_n = b.name(&["idBox"]);
+    let box_c = b.cnst(box_n, &[LevelId::ZERO]);
+    let box_mk_c = b.cnst(box_mk_n, &[LevelId::ZERO]);
+    let l1 = b.l_succ(LevelId::ZERO);
+    let box_rec_c = b.cnst(box_rec_n, &[l1, LevelId::ZERO]);
+    let box_nat = b.app(box_c, &[nat_c]);
+    let id_ty = b.pi(&[box_nat], box_nat);
+    let id_val = b.lam(&[box_nat], b0);
+    b.arena.push_decl(Decl::Definition {
+        name: id_n,
+        level_params: Box::new([]),
+        ty: id_ty,
+        val: id_val,
+        hints: ReducibilityHints::Regular(0),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([id_n]),
+    });
+
+    // Construct all test expressions BEFORE borrowing `&b.arena` for `KernelEnv`.
+    let pow_c = b.cnst(nat_pow_n, &[]);
+    let lit7 = b.arena.intern_nat_u64(7);
+    let lit8m = b.arena.intern_nat_u64(8_000_000);
+    let pow_over_cap = b.app(pow_c, &[lit7, lit8m]);
+
+    let beq_c = b.cnst(nat_beq_n, &[]);
+    let lit1 = b.arena.intern_nat_u64(1);
+    let beq_1_1 = b.app(beq_c, &[lit1, lit1]);
+
+    let id_c = b.cnst(id_n, &[]);
+    let mk_7 = b.app(box_mk_c, &[nat_c, lit7]);
+    let mut wrapped = mk_7;
+    for _ in 0..24 {
+        wrapped = b.app(id_c, &[wrapped]);
+    }
+    let rec_mot = b.lam(&[box_nat], box_nat);
+    let rec_minor_body = b.app(box_mk_c, &[nat_c, b0]);
+    let rec_minor = b.lam(&[nat_c], rec_minor_body);
+    let rec_wrapped = b.app(box_rec_c, &[nat_c, rec_mot, rec_minor, wrapped]);
+
+    let add_c = b.cnst(nat_add_n, &[]);
+    let nat_to_nat = b.pi(&[nat_c], nat_c);
+    let lit0 = b.arena.intern_nat_u64(0);
+    let step_fn = {
+        // `fun (g : Nat -> Nat) => (fun (_ : Nat) => g) (g 0)`
+        let inner_lam = b.lam(&[nat_c], b1);
+        let g_0 = b.app(b0, &[lit0]);
+        let body = b.app(inner_lam, &[g_0]);
+        b.lam(&[nat_to_nat], body)
+    };
+    // Build `let f0 := Nat.add 1 in let f1 := step_fn f0 in ... in f26 41`.
+    let lit41 = b.arena.intern_nat_u64(41);
+    let lit42 = b.arena.intern_nat_u64(42);
+    let mut body = b.app(b0, &[lit41]);
+    for _ in 0..26 {
+        let next_val = b.app(step_fn, &[b0]);
+        body = b
+            .arena
+            .intern_let(NameId::ANONYMOUS, nat_to_nat, next_val, body, false);
+    }
+    let f0_val = b.app(add_c, &[lit1]);
+    let dag_expr = b
+        .arena
+        .intern_let(NameId::ANONYMOUS, nat_to_nat, f0_val, body, false);
+
+    let (env, mut tc) = build_registered_env(&b.arena);
+
+    // 1a. `CapExceeded` keeps `Nat.pow 7 8_000_000` stuck without unfolding to `7`.
+    assert_eq!(whnf::whnf(&env, &mut tc, pow_over_cap).unwrap(), pow_over_cap);
+
+    // 2. Unregistered `Bool`: `whnf(Nat.beq 1 1)` falls back to `DeltaUnfold` -> `CustomTrue`,
+    // while `whnf_core(Nat.beq 1 1)` stays stuck.
+    assert_eq!(whnf::whnf(&env, &mut tc, beq_1_1).unwrap(), custom_true_c);
+    assert_eq!(whnf::whnf_core(&env, &mut tc, beq_1_1).unwrap(), beq_1_1);
+
+    // 3. `whnf_core` cache isolation (`whnf.rs:142`): even with >= 24 closed `DeltaMode::Full`
+    // sub-evaluations inside `RecursorMajor` returning a non-trivial `ConstLazy` spine,
+    // `whnf_core` must NEVER write `tc.scratch.whnf_cache`.
+    tc.scratch.clear_caches_o1();
+    let rec_res = whnf::whnf_core(&env, &mut tc, rec_wrapped).unwrap();
+    assert_eq!(rec_res, mk_7);
+    assert!(
+        tc.scratch.whnf_cache.is_empty(),
+        "whnf_core must never populate tc.scratch.whnf_cache (len={})",
+        tc.scratch.whnf_cache.len()
+    );
+
+    // 4. Partially applied native `Nat` DAG thunk memoization under `whnf_core`:
+    // Without `MemoThunk`/`MemoClosedExpr` memoization under `DeltaMode::Off`, this performs
+    // 2^26 (~67M) re-evaluations; with memoization it runs in <5ms.
+    let dag_res = whnf::whnf_core(&env, &mut tc, dag_expr).unwrap();
+    assert_eq!(dag_res, lit42);
+}
+
+#[test]
+fn issue270_public_boundaries_expr_mentions_const_dag_and_lit_nat_defeq() {
+    use fast_lean_kernel::arena::intern::InductiveBlockSpan;
+    use fast_lean_kernel::kernel::{defeq, ParallelEnv};
+    use fast_lean_kernel::sched::DeclDag;
+    use fast_lean_kernel::types::DeclId;
+
+    // 1. `expr_mentions_const` via `ParallelEnv::new`: out-of-bounds `Partial` val must NOT panic.
+    {
+        let mut b = Builder::new();
+        let prop = b.prop();
+        let bad_partial_n = b.name(&["badPartial"]);
+        b.arena.push_decl(Decl::Definition {
+            name: bad_partial_n,
+            level_params: Box::new([]),
+            ty: prop,
+            val: ExprId(999_999),
+            hints: ReducibilityHints::Regular(0),
+            safety: DefinitionSafety::Partial,
+            all: Box::new([bad_partial_n]),
+        });
+        let _penv = ParallelEnv::new(&b.arena);
+        let dag_err = DeclDag::from_arena_range(&b.arena, 0)
+            .expect_err("malformed Partial decl val must fail DAG build with INVALID_EXPR");
+        assert_eq!(dag_err.code, "INVALID_EXPR", "err={dag_err:?}");
+        let out = check_arena(&b.arena);
+        assert!(
+            matches!(out, KernelOutcome::Rejected(_)),
+            "malformed Partial decl must be Rejected, got {out:?}"
+        );
+    }
+
+    // 2. `DeclDag::from_arena_range`: out-of-bounds `ExprId` returns `Err(INVALID_EXPR)` (both Dense & Sparse).
+    {
+        let mut b = Builder::new();
+        let prop = b.prop();
+        for i in 0..8u32 {
+            let n = b.name(&[&format!("base_{i}")]);
+            b.arena.push_decl(Decl::Axiom {
+                name: n,
+                level_params: Box::new([]),
+                ty: prop,
+                is_unsafe: false,
+            });
+        }
+        let bad_n = b.name(&["badExprDecl"]);
+        b.arena.push_decl(Decl::Axiom {
+            name: bad_n,
+            level_params: Box::new([]),
+            ty: ExprId(999_999),
+            is_unsafe: false,
+        });
+        let err_dense = DeclDag::from_arena_range(&b.arena, 0)
+            .expect_err("out-of-bounds ExprId in Dense VisitSet must return Err(INVALID_EXPR)");
+        assert_eq!(err_dense.code, "INVALID_EXPR", "err={err_dense:?}");
+
+        // Trigger Sparse VisitSet by padding arena expressions above `delta_decls * 32`.
+        let mut e = prop;
+        for _ in 0..100 {
+            e = b.arena.intern_app(e, prop);
+        }
+        let err_sparse = DeclDag::from_arena_range(&b.arena, 8)
+            .expect_err("out-of-bounds ExprId in Sparse VisitSet must return Err(INVALID_EXPR)");
+        assert_eq!(err_sparse.code, "INVALID_EXPR", "err={err_sparse:?}");
+    }
+
+    // 3. `DeclDag::from_arena_range`: out-of-order / overlapping / inverted `inductive_blocks` -> `Err(INVALID_IND_BLOCK_SPAN)`.
+    {
+        let mut b = Builder::new();
+        let prop = b.prop();
+        for i in 0..6u32 {
+            let n = b.name(&[&format!("d_{i}")]);
+            b.arena.push_decl(Decl::Axiom {
+                name: n,
+                level_params: Box::new([]),
+                ty: prop,
+                is_unsafe: false,
+            });
+        }
+        // Out-of-order spans: [3..5, 0..2].
+        b.arena.inductive_blocks.push(InductiveBlockSpan {
+            types_start: 3,
+            types_end: 4,
+            ctors_start: 4,
+            ctors_end: 5,
+            recs_start: 5,
+            recs_end: 5,
+        });
+        b.arena.inductive_blocks.push(InductiveBlockSpan {
+            types_start: 0,
+            types_end: 1,
+            ctors_start: 1,
+            ctors_end: 2,
+            recs_start: 2,
+            recs_end: 2,
+        });
+        let err_order = DeclDag::from_arena_range(&b.arena, 0)
+            .expect_err("out-of-order inductive_blocks must return Err(INVALID_IND_BLOCK_SPAN)");
+        assert_eq!(err_order.code, "INVALID_IND_BLOCK_SPAN", "err={err_order:?}");
+
+        // Inverted span: types_start > recs_end.
+        b.arena.inductive_blocks.clear();
+        b.arena.inductive_blocks.push(InductiveBlockSpan {
+            types_start: 4,
+            types_end: 4,
+            ctors_start: 4,
+            ctors_end: 4,
+            recs_start: 2,
+            recs_end: 2,
+        });
+        let err_inv = DeclDag::from_arena_range(&b.arena, 0)
+            .expect_err("inverted inductive_blocks must return Err(INVALID_IND_BLOCK_SPAN)");
+        assert_eq!(err_inv.code, "INVALID_IND_BLOCK_SPAN", "err={err_inv:?}");
+    }
+
+    // 4. `try_lit_nat_vs_expr`: requires `is_registered` AND empty universe args.
+    {
+        let mut b = Builder::new();
+        let (_nat_n, zero_n, succ_n, _rec_n) = b.add_nat();
+        let lit0 = b.arena.intern_nat_u64(0);
+        let lit1 = b.arena.intern_nat_u64(1);
+        let zero_ok = b.cnst(zero_n, &[]);
+        let zero_bad_lvl = b.cnst(zero_n, &[LevelId::ZERO]);
+        let succ_ok = b.cnst(succ_n, &[]);
+        let succ_bad_lvl = b.cnst(succ_n, &[LevelId::ZERO]);
+        let succ_0_ok = b.app(succ_ok, &[lit0]);
+        let succ_0_bad_lvl = b.app(succ_bad_lvl, &[lit0]);
+
+        let (env, mut tc) = build_registered_env(&b.arena);
+        // Valid registered monomorphic `Nat.zero` / `Nat.succ 0` match literals.
+        assert!(defeq::is_def_eq(&env, &mut tc, lit0, zero_ok).unwrap());
+        assert!(defeq::is_def_eq(&env, &mut tc, lit1, succ_0_ok).unwrap());
+        // Spurious universe argument must NOT match `LitNat`!
+        assert!(!defeq::is_def_eq(&env, &mut tc, lit0, zero_bad_lvl).unwrap());
+        assert!(!defeq::is_def_eq(&env, &mut tc, lit1, succ_0_bad_lvl).unwrap());
+
+        // Unregistered `Nat.zero` / `Nat.succ` in parallel env: must NOT match `LitNat`!
+        let penv = ParallelEnv::new(&b.arena);
+        let env_unreg = fast_lean_kernel::kernel::KernelEnv::new_parallel(
+            &b.arena,
+            &penv,
+            None,
+            CheckPolicy::StrictArena,
+        );
+        let mut tc_unreg = fast_lean_kernel::kernel::TcState::new(&b.arena);
+        // Cutoff = 1: `Nat` (DeclId 0) is registered, while `Nat.zero` (1) & `Nat.succ` (2) are NOT.
+        tc_unreg.set_decl_context(1, DeclId(1));
+        assert!(!defeq::is_def_eq(&env_unreg, &mut tc_unreg, lit0, zero_ok).unwrap());
+        assert!(!defeq::is_def_eq(&env_unreg, &mut tc_unreg, lit1, succ_0_ok).unwrap());
+        // Cutoff = 0: even `Nat` is unregistered — must NOT short-circuit to `Ok(true)`.
+        tc_unreg.scratch.clear_caches_o1();
+        tc_unreg.set_decl_context(0, DeclId(0));
+        let err0 = defeq::is_def_eq(&env_unreg, &mut tc_unreg, lit0, zero_ok)
+            .expect_err("unregistered Nat + Nat.zero must not equate LitNat(0) with Nat.zero");
+        assert_eq!(err0.code, "UNKNOWN_CONST", "err={err0:?}");
+        let err1 = defeq::is_def_eq(&env_unreg, &mut tc_unreg, lit1, succ_0_ok)
+            .expect_err("unregistered Nat + Nat.succ must not equate LitNat(1) with Nat.succ 0");
+        assert_eq!(err1.code, "UNKNOWN_CONST", "err={err1:?}");
+    }
 }
