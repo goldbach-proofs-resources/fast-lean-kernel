@@ -120,12 +120,8 @@ fn alloc_single_rec_ih<const INTERN: bool>(
             prev: EMPTY_SPINE,
         },
     );
-    rec_sp = push_spine_from_val_slice_mode::<INTERN>(
-        tc,
-        rec_sp,
-        args_start,
-        args_start + prefix_count,
-    );
+    rec_sp =
+        push_spine_from_val_slice_mode::<INTERN>(tc, rec_sp, args_start, args_start + prefix_count);
     alloc_val_mode::<INTERN>(
         tc,
         NbeVal::MemoConst {
@@ -268,7 +264,9 @@ pub(super) fn dispatch_fast_rec_rule<const INTERN: bool>(
                 NbeVal::Lam {
                     expr, env, lsubst, ..
                 }
-                | NbeVal::Thunk { expr, env, lsubst, .. } => Some((expr, env, lsubst)),
+                | NbeVal::Thunk {
+                    expr, env, lsubst, ..
+                } => Some((expr, env, lsubst)),
                 _ => None,
             };
             if let Some((m_expr, m_env, m_ls)) = minor_closure {
@@ -598,13 +596,11 @@ pub(super) fn try_reduce_recursor_with_major<'a, const INTERN: bool>(
     }
 
     // Case B: major is `LitNatSmall` or `LitNatBig` and `Nat` is in `rec.all`.
-    if matches!(
-        major_copy,
-        NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_)
-    ) && env
-        .well_known
-        .nat
-        .is_some_and(|nat_n| rec.all.contains(&nat_n))
+    if matches!(major_copy, NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_))
+        && env
+            .well_known
+            .nat
+            .is_some_and(|nat_n| rec.all.contains(&nat_n))
     {
         match major_copy {
             NbeVal::LitNatSmall(0) => {
@@ -717,8 +713,7 @@ pub(super) fn try_reduce_recursor_with_major<'a, const INTERN: bool>(
 
     // Case E: Structure-Eta on recursor major premise (`ind_meta.structure_eta.can_apply_at_runtime`).
     if allow_infer_eta {
-        if let Some((ind_name, nf)) =
-            try_structure_eta_recursor(env, tc, rec, const_ls, major_val)?
+        if let Some((ind_name, nf)) = try_structure_eta_recursor(env, tc, rec, const_ls, major_val)?
         {
             let f_mark = tc.scratch.val_buf.len();
             for i in 0..nf {
@@ -886,14 +881,14 @@ pub(super) fn try_structure_eta_recursor<'a>(
     if rec.all.len() == 1 && rec.all[0] == ind_name {
         let rec_view = tc.scratch.nbe_levels.get_levels(rec_ls);
         let rec_levels = rec_view.as_slice();
-        let expected_ind_levels: &[LevelId] =
-            if rec_levels.len() == ind_meta.level_params.len() + 1 {
-                &rec_levels[1..]
-            } else if rec_levels.len() == ind_meta.level_params.len() {
-                rec_levels
-            } else {
-                return Ok(None);
-            };
+        let expected_ind_levels: &[LevelId] = if rec_levels.len() == ind_meta.level_params.len() + 1
+        {
+            &rec_levels[1..]
+        } else if rec_levels.len() == ind_meta.level_params.len() {
+            rec_levels
+        } else {
+            return Ok(None);
+        };
         if !const_levels_equiv_to_slice(&mut tc.pool, m_head, expected_ind_levels)? {
             return Ok(None);
         }
@@ -995,7 +990,11 @@ pub(super) fn try_k_like_reduction<'a>(
     for i in 0..param_slice.len as usize {
         let pv = tc.scratch.val_buf[param_slice.start as usize + i];
         let pe = readback_val(env, tc, pv)?;
-        if tc.pool.get_expr(pe).is_some_and(|h| h.loose_bvar_range != 0) {
+        if tc
+            .pool
+            .get_expr(pe)
+            .is_some_and(|h| h.loose_bvar_range != 0)
+        {
             return Ok(false);
         }
         ctor_app = tc.pool.mk_app(ctor_app, pe);
@@ -1265,11 +1264,9 @@ pub(super) fn eval_native_nat_binop_args(
             }
         },
         NativeNatBinOp::Pow => match (n0, n1) {
-            (NatArg::Small(a), NatArg::Small(b)) => {
-                NatVal::Small(a)
-                    .checked_pow(&NatVal::Small(b))
-                    .map(|r| alloc_nat_val(tc, r))
-            }
+            (NatArg::Small(a), NatArg::Small(b)) => NatVal::Small(a)
+                .checked_pow(&NatVal::Small(b))
+                .map(|r| alloc_nat_val(tc, r)),
             (_, NatArg::Small(0)) => Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(1))),
             (NatArg::Small(0), NatArg::Big(_)) => Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(0))),
             (NatArg::Small(1), NatArg::Big(_)) => Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(1))),

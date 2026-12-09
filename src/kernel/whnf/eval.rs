@@ -1,10 +1,7 @@
 use super::*;
 
 #[inline]
-fn swap_session_memos(
-    ws: &mut WhnfEvalScratch,
-    defeq_gc: &mut Option<&mut DefEqGcRoots<'_>>,
-) {
+fn swap_session_memos(ws: &mut WhnfEvalScratch, defeq_gc: &mut Option<&mut DefEqGcRoots<'_>>) {
     if let Some(dgc) = defeq_gc.as_deref_mut() {
         std::mem::swap(&mut ws.thunk_delta_memo, &mut dgc.ds.thunk_delta_memo);
         std::mem::swap(&mut ws.val_app_memo, &mut dgc.ds.val_app_memo);
@@ -287,7 +284,10 @@ pub(crate) fn unfold_val_one_step_whnf_core<'a>(
                     None => {
                         tc.scratch.return_whnf_eval_scratch(ws);
                         tc.scratch.val_buf.truncate(val_mark);
-                        return Err(KernelError::new("INVALID_EXPR", "invalid Const level slice"));
+                        return Err(KernelError::new(
+                            "INVALID_EXPR",
+                            "invalid Const level slice",
+                        ));
                     }
                 }
             } else {
@@ -321,10 +321,7 @@ pub(crate) fn unfold_val_one_step_whnf_core<'a>(
             ..
         } if spine_len >= arity as u32 => {
             let lsubst = if body_has_lparam {
-                let lp = tc
-                    .scratch
-                    .nbe_levels
-                    .intern_names_as_levels(level_params);
+                let lp = tc.scratch.nbe_levels.intern_names_as_levels(level_params);
                 tc.scratch.nbe_levels.intern_subst(lp, const_ls)
             } else {
                 EMPTY_LEVEL_SUBST
@@ -358,10 +355,7 @@ pub(crate) fn unfold_val_one_step_whnf_core<'a>(
             body_has_lparam,
         } => {
             let lsubst = if body_has_lparam {
-                let lp = tc
-                    .scratch
-                    .nbe_levels
-                    .intern_names_as_levels(level_params);
+                let lp = tc.scratch.nbe_levels.intern_names_as_levels(level_params);
                 tc.scratch.nbe_levels.intern_subst(lp, const_ls)
             } else {
                 EMPTY_LEVEL_SUBST
@@ -382,10 +376,7 @@ pub(crate) fn unfold_val_one_step_whnf_core<'a>(
                     .get_expr(val_expr)
                     .is_some_and(|h| (h.flags & expr_flags::HAS_LEVEL_PARAM) != 0)
             {
-                let lp = tc
-                    .scratch
-                    .nbe_levels
-                    .intern_names_as_levels(level_params);
+                let lp = tc.scratch.nbe_levels.intern_names_as_levels(level_params);
                 tc.scratch.nbe_levels.intern_subst(lp, const_ls)
             } else {
                 EMPTY_LEVEL_SUBST
@@ -680,7 +671,9 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                             if let Some(let_expr) = decl.val {
                                 // Let-bound FVar zeta-unfolds in BOTH `whnf` and `whnf_core`,
                                 // memoized by `(fvar, delta)` to prevent exponential DAG blowup.
-                                if let Some(&cached_val) = fvar_memo.get(&fvar_memo_key(fvar, delta)) {
+                                if let Some(&cached_val) =
+                                    fvar_memo.get(&fvar_memo_key(fvar, delta))
+                                {
                                     if spine_len == 0 {
                                         state = EvalState::ReturnVal(cached_val);
                                     } else {
@@ -828,7 +821,9 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                             let b = tc
                                 .pool
                                 .get_bignat(expr)
-                                .ok_or_else(|| KernelError::new("INVALID_EXPR", "invalid LitNat node"))?
+                                .ok_or_else(|| {
+                                    KernelError::new("INVALID_EXPR", "invalid LitNat node")
+                                })?
                                 .clone();
                             alloc_big_nat_val(tc, b)
                         };
@@ -907,282 +902,276 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                 val,
                 spine,
                 spine_len,
-            } => {
-                match *tc.nbe.get_val(val) {
-                    NbeVal::Thunk {
+            } => match *tc.nbe.get_val(val) {
+                NbeVal::Thunk {
+                    expr,
+                    env: t_env,
+                    lsubst,
+                    alloc_delta,
+                } => {
+                    if delta != alloc_delta {
+                        if let Some(&cached) = thunk_delta_memo.get(&thunk_delta_key(val, delta)) {
+                            if spine_len == 0 {
+                                state = EvalState::ReturnVal(cached);
+                            } else {
+                                state = EvalState::ApplySpine {
+                                    val: cached,
+                                    spine,
+                                    spine_len,
+                                };
+                            }
+                            continue;
+                        }
+                    }
+                    let t_env_len = compute_env_len(tc, t_env);
+                    stack.push(WhnfFrame::MemoThunk {
+                        thunk_val: val,
+                        spine,
+                        spine_len,
+                        prev_delta: delta,
+                    });
+                    state = EvalState::EvalExpr {
                         expr,
                         env: t_env,
+                        env_len: t_env_len,
                         lsubst,
-                        alloc_delta,
-                    } => {
-                        if delta != alloc_delta {
-                            if let Some(&cached) =
-                                thunk_delta_memo.get(&thunk_delta_key(val, delta))
-                            {
-                                if spine_len == 0 {
-                                    state = EvalState::ReturnVal(cached);
-                                } else {
-                                    state = EvalState::ApplySpine {
-                                        val: cached,
-                                        spine,
-                                        spine_len,
-                                    };
-                                }
-                                continue;
+                        spine: EMPTY_SPINE,
+                        spine_len: 0,
+                    };
+                }
+                NbeVal::MemoConst {
+                    name,
+                    levels,
+                    spine: mc_spine,
+                    alloc_delta,
+                } => {
+                    if delta != alloc_delta {
+                        if let Some(&cached) = thunk_delta_memo.get(&thunk_delta_key(val, delta)) {
+                            if spine_len == 0 {
+                                state = EvalState::ReturnVal(cached);
+                            } else {
+                                state = EvalState::ApplySpine {
+                                    val: cached,
+                                    spine,
+                                    spine_len,
+                                };
                             }
+                            continue;
                         }
-                        let t_env_len = compute_env_len(tc, t_env);
-                        stack.push(WhnfFrame::MemoThunk {
-                            thunk_val: val,
-                            spine,
-                            spine_len,
-                            prev_delta: delta,
-                        });
-                        state = EvalState::EvalExpr {
-                            expr,
-                            env: t_env,
-                            env_len: t_env_len,
-                            lsubst,
-                            spine: EMPTY_SPINE,
-                            spine_len: 0,
-                        };
                     }
-                    NbeVal::MemoConst {
+                    let mc_len = compute_spine_len(tc, mc_spine);
+                    stack.push(WhnfFrame::MemoThunk {
+                        thunk_val: val,
+                        spine,
+                        spine_len,
+                        prev_delta: delta,
+                    });
+                    state = EvalState::ApplyConst {
                         name,
-                        levels,
+                        const_ls: levels,
                         spine: mc_spine,
-                        alloc_delta,
-                    } => {
-                        if delta != alloc_delta {
-                            if let Some(&cached) =
-                                thunk_delta_memo.get(&thunk_delta_key(val, delta))
-                            {
-                                if spine_len == 0 {
-                                    state = EvalState::ReturnVal(cached);
-                                } else {
-                                    state = EvalState::ApplySpine {
-                                        val: cached,
-                                        spine,
-                                        spine_len,
-                                    };
+                        spine_len: mc_len,
+                    };
+                }
+                NbeVal::Lam {
+                    expr: lam_expr,
+                    body,
+                    env: mut c_env,
+                    lsubst,
+                } => {
+                    if spine_len == 0 {
+                        state = EvalState::ReturnVal(val);
+                    } else {
+                        let sp_node = *tc.nbe.get_spine(spine);
+                        if spine_len == 1
+                            && delta == DeltaMode::Full
+                            && !allow_root_proj
+                            && lam_expr != *active_memo_lam_expr
+                        {
+                            if let NbeVal::LitNatSmall(arg_nat) = *tc.nbe.get_val(sp_node.arg) {
+                                if arg_nat >= 2 {
+                                    if let Some(&cached) = lam_nat_memo.get(&(val, arg_nat)) {
+                                        state = EvalState::ReturnVal(cached);
+                                        continue;
+                                    }
+                                    stack.push(WhnfFrame::MemoLamNat {
+                                        lam_val: val,
+                                        arg_nat,
+                                        prev_expr: *active_memo_lam_expr,
+                                    });
+                                    *active_memo_lam_expr = lam_expr;
                                 }
-                                continue;
                             }
                         }
-                        let mc_len = compute_spine_len(tc, mc_spine);
-                        stack.push(WhnfFrame::MemoThunk {
-                            thunk_val: val,
-                            spine,
-                            spine_len,
-                            prev_delta: delta,
-                        });
-                        state = EvalState::ApplyConst {
-                            name,
-                            const_ls: levels,
-                            spine: mc_spine,
-                            spine_len: mc_len,
-                        };
-                    }
-                    NbeVal::Lam {
-                        expr: lam_expr,
-                        body,
-                        env: mut c_env,
-                        lsubst,
-                    } => {
-                        if spine_len == 0 {
-                            state = EvalState::ReturnVal(val);
-                        } else {
-                            let sp_node = *tc.nbe.get_spine(spine);
-                            if spine_len == 1
-                                && delta == DeltaMode::Full
-                                && !allow_root_proj
-                                && lam_expr != *active_memo_lam_expr
-                            {
-                                if let NbeVal::LitNatSmall(arg_nat) = *tc.nbe.get_val(sp_node.arg) {
-                                    if arg_nat >= 2 {
-                                        if let Some(&cached) = lam_nat_memo.get(&(val, arg_nat)) {
-                                            state = EvalState::ReturnVal(cached);
-                                            continue;
-                                        }
-                                        stack.push(WhnfFrame::MemoLamNat {
-                                            lam_val: val,
-                                            arg_nat,
-                                            prev_expr: *active_memo_lam_expr,
-                                        });
-                                        *active_memo_lam_expr = lam_expr;
-                                    }
-                                }
+                        let mut cur_spine = sp_node.prev;
+                        let mut cur_spine_len = spine_len - 1;
+                        let mut c_env_len = compute_env_len(tc, c_env) + 1;
+                        c_env = alloc_env_mode::<INTERN>(
+                            tc,
+                            NbeEnvFrame {
+                                val: sp_node.arg,
+                                prev: c_env,
+                                len: c_env_len,
+                            },
+                        );
+                        let mut cur = tc.pool.strip_mdata(body);
+                        while cur_spine_len > 0 {
+                            let cur_hot = tc.pool.get_expr(cur).ok_or_else(|| {
+                                KernelError::new(
+                                    "INVALID_EXPR",
+                                    format!("ExprId({}) out of bounds", cur.0),
+                                )
+                            })?;
+                            if cur_hot.tag != ExprTag::Lam {
+                                break;
                             }
-                            let mut cur_spine = sp_node.prev;
-                            let mut cur_spine_len = spine_len - 1;
-                            let mut c_env_len = compute_env_len(tc, c_env) + 1;
+                            let next_sp = *tc.nbe.get_spine(cur_spine);
+                            cur_spine = next_sp.prev;
+                            cur_spine_len -= 1;
+                            c_env_len += 1;
                             c_env = alloc_env_mode::<INTERN>(
                                 tc,
                                 NbeEnvFrame {
-                                    val: sp_node.arg,
+                                    val: next_sp.arg,
                                     prev: c_env,
                                     len: c_env_len,
                                 },
                             );
-                            let mut cur = tc.pool.strip_mdata(body);
-                            while cur_spine_len > 0 {
-                                let cur_hot = tc.pool.get_expr(cur).ok_or_else(|| {
-                                    KernelError::new(
-                                        "INVALID_EXPR",
-                                        format!("ExprId({}) out of bounds", cur.0),
-                                    )
-                                })?;
-                                if cur_hot.tag != ExprTag::Lam {
-                                    break;
-                                }
-                                let next_sp = *tc.nbe.get_spine(cur_spine);
-                                cur_spine = next_sp.prev;
-                                cur_spine_len -= 1;
-                                c_env_len += 1;
-                                c_env = alloc_env_mode::<INTERN>(
-                                    tc,
-                                    NbeEnvFrame {
-                                        val: next_sp.arg,
-                                        prev: c_env,
-                                        len: c_env_len,
-                                    },
-                                );
-                                cur = tc.pool.strip_mdata(ExprId(cur_hot.b));
-                            }
-                            state = EvalState::EvalExpr {
-                                expr: cur,
-                                env: c_env,
-                                env_len: c_env_len,
-                                lsubst,
-                                spine: cur_spine,
-                                spine_len: cur_spine_len,
-                            };
+                            cur = tc.pool.strip_mdata(ExprId(cur_hot.b));
                         }
-                    }
-                    NbeVal::ConstLazy {
-                        name,
-                        levels,
-                        spine: old_spine,
-                    } => {
-                        if spine_len == 0 && old_spine == EMPTY_SPINE {
-                            state = EvalState::ApplyConst {
-                                name,
-                                const_ls: levels,
-                                spine: EMPTY_SPINE,
-                                spine_len: 0,
-                            };
-                        } else {
-                            let (combined, comb_len) =
-                                concat_spines_mode::<INTERN>(tc, old_spine, spine, spine_len);
-                            state = EvalState::ApplyConst {
-                                name,
-                                const_ls: levels,
-                                spine: combined,
-                                spine_len: comb_len,
-                            };
-                        }
-                    }
-                    NbeVal::NeutralFVar {
-                        fvar,
-                        spine: old_spine,
-                    } => {
-                        if spine_len == 0 {
-                            state = EvalState::ReturnVal(val);
-                        } else {
-                            let (combined, _) =
-                                concat_spines_mode::<INTERN>(tc, old_spine, spine, spine_len);
-                            let nv = alloc_val_mode::<INTERN>(
-                                tc,
-                                NbeVal::NeutralFVar {
-                                    fvar,
-                                    spine: combined,
-                                },
-                            );
-                            state = EvalState::ReturnVal(nv);
-                        }
-                    }
-                    NbeVal::NeutralBVar {
-                        idx,
-                        spine: old_spine,
-                    } => {
-                        if spine_len == 0 {
-                            state = EvalState::ReturnVal(val);
-                        } else {
-                            let (combined, _) =
-                                concat_spines_mode::<INTERN>(tc, old_spine, spine, spine_len);
-                            let nv = alloc_val_mode::<INTERN>(
-                                tc,
-                                NbeVal::NeutralBVar {
-                                    idx,
-                                    spine: combined,
-                                },
-                            );
-                            state = EvalState::ReturnVal(nv);
-                        }
-                    }
-                    NbeVal::NeutralProj {
-                        struct_name,
-                        field_idx,
-                        struct_val,
-                        spine: old_spine,
-                    } => {
-                        if delta != DeltaMode::Off
-                            && !is_proj_struct_irreducible(env, tc, struct_name, struct_val)
-                        {
-                            let (combined, comb_len) = if spine_len == 0 {
-                                (old_spine, compute_spine_len(tc, old_spine))
-                            } else {
-                                concat_spines_mode::<INTERN>(tc, old_spine, spine, spine_len)
-                            };
-                            stack.push(WhnfFrame::ReduceProj {
-                                struct_name,
-                                field_idx,
-                                spine: combined,
-                                spine_len: comb_len,
-                                prev_delta: delta,
-                            });
-                            delta = match delta {
-                                DeltaMode::Off => DeltaMode::Off,
-                                DeltaMode::AbbrevStrict => DeltaMode::AbbrevStrict,
-                                DeltaMode::AbbrevNat | DeltaMode::Full => DeltaMode::Full,
-                            };
-                            state = EvalState::ApplySpine {
-                                val: struct_val,
-                                spine: EMPTY_SPINE,
-                                spine_len: 0,
-                            };
-                        } else if spine_len == 0 {
-                            state = EvalState::ReturnVal(val);
-                        } else {
-                            let (combined, _) =
-                                concat_spines_mode::<INTERN>(tc, old_spine, spine, spine_len);
-                            let nv = alloc_val_mode::<INTERN>(
-                                tc,
-                                NbeVal::NeutralProj {
-                                    struct_name,
-                                    field_idx,
-                                    struct_val,
-                                    spine: combined,
-                                },
-                            );
-                            state = EvalState::ReturnVal(nv);
-                        }
-                    }
-                    NbeVal::Sort(_)
-                    | NbeVal::Pi { .. }
-                    | NbeVal::LitNatSmall(_)
-                    | NbeVal::LitNatBig(_)
-                    | NbeVal::LitStr(_) => {
-                        if spine_len > 0 {
-                            return Err(KernelError::new(
-                                "APP_NON_FUNCTION",
-                                "non-function value applied to arguments",
-                            ));
-                        }
-                        state = EvalState::ReturnVal(val);
+                        state = EvalState::EvalExpr {
+                            expr: cur,
+                            env: c_env,
+                            env_len: c_env_len,
+                            lsubst,
+                            spine: cur_spine,
+                            spine_len: cur_spine_len,
+                        };
                     }
                 }
-            }
+                NbeVal::ConstLazy {
+                    name,
+                    levels,
+                    spine: old_spine,
+                } => {
+                    if spine_len == 0 && old_spine == EMPTY_SPINE {
+                        state = EvalState::ApplyConst {
+                            name,
+                            const_ls: levels,
+                            spine: EMPTY_SPINE,
+                            spine_len: 0,
+                        };
+                    } else {
+                        let (combined, comb_len) =
+                            concat_spines_mode::<INTERN>(tc, old_spine, spine, spine_len);
+                        state = EvalState::ApplyConst {
+                            name,
+                            const_ls: levels,
+                            spine: combined,
+                            spine_len: comb_len,
+                        };
+                    }
+                }
+                NbeVal::NeutralFVar {
+                    fvar,
+                    spine: old_spine,
+                } => {
+                    if spine_len == 0 {
+                        state = EvalState::ReturnVal(val);
+                    } else {
+                        let (combined, _) =
+                            concat_spines_mode::<INTERN>(tc, old_spine, spine, spine_len);
+                        let nv = alloc_val_mode::<INTERN>(
+                            tc,
+                            NbeVal::NeutralFVar {
+                                fvar,
+                                spine: combined,
+                            },
+                        );
+                        state = EvalState::ReturnVal(nv);
+                    }
+                }
+                NbeVal::NeutralBVar {
+                    idx,
+                    spine: old_spine,
+                } => {
+                    if spine_len == 0 {
+                        state = EvalState::ReturnVal(val);
+                    } else {
+                        let (combined, _) =
+                            concat_spines_mode::<INTERN>(tc, old_spine, spine, spine_len);
+                        let nv = alloc_val_mode::<INTERN>(
+                            tc,
+                            NbeVal::NeutralBVar {
+                                idx,
+                                spine: combined,
+                            },
+                        );
+                        state = EvalState::ReturnVal(nv);
+                    }
+                }
+                NbeVal::NeutralProj {
+                    struct_name,
+                    field_idx,
+                    struct_val,
+                    spine: old_spine,
+                } => {
+                    if delta != DeltaMode::Off
+                        && !is_proj_struct_irreducible(env, tc, struct_name, struct_val)
+                    {
+                        let (combined, comb_len) = if spine_len == 0 {
+                            (old_spine, compute_spine_len(tc, old_spine))
+                        } else {
+                            concat_spines_mode::<INTERN>(tc, old_spine, spine, spine_len)
+                        };
+                        stack.push(WhnfFrame::ReduceProj {
+                            struct_name,
+                            field_idx,
+                            spine: combined,
+                            spine_len: comb_len,
+                            prev_delta: delta,
+                        });
+                        delta = match delta {
+                            DeltaMode::Off => DeltaMode::Off,
+                            DeltaMode::AbbrevStrict => DeltaMode::AbbrevStrict,
+                            DeltaMode::AbbrevNat | DeltaMode::Full => DeltaMode::Full,
+                        };
+                        state = EvalState::ApplySpine {
+                            val: struct_val,
+                            spine: EMPTY_SPINE,
+                            spine_len: 0,
+                        };
+                    } else if spine_len == 0 {
+                        state = EvalState::ReturnVal(val);
+                    } else {
+                        let (combined, _) =
+                            concat_spines_mode::<INTERN>(tc, old_spine, spine, spine_len);
+                        let nv = alloc_val_mode::<INTERN>(
+                            tc,
+                            NbeVal::NeutralProj {
+                                struct_name,
+                                field_idx,
+                                struct_val,
+                                spine: combined,
+                            },
+                        );
+                        state = EvalState::ReturnVal(nv);
+                    }
+                }
+                NbeVal::Sort(_)
+                | NbeVal::Pi { .. }
+                | NbeVal::LitNatSmall(_)
+                | NbeVal::LitNatBig(_)
+                | NbeVal::LitStr(_) => {
+                    if spine_len > 0 {
+                        return Err(KernelError::new(
+                            "APP_NON_FUNCTION",
+                            "non-function value applied to arguments",
+                        ));
+                    }
+                    state = EvalState::ReturnVal(val);
+                }
+            },
 
             EvalState::ApplyConst {
                 name,
@@ -1253,7 +1242,8 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                         (n0, arg0),
                                         (n1, arg1),
                                     ) {
-                                        let res_val = canonicalize_nat_result::<INTERN>(tc, res_raw);
+                                        let res_val =
+                                            canonicalize_nat_result::<INTERN>(tc, res_raw);
                                         if spine_len == 2 {
                                             state = EvalState::ReturnVal(res_val);
                                         } else {
@@ -1424,10 +1414,9 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
 
                 // 3. Recursor iota reduction (major-only evaluation!).
                 if let Some(rec) = env.get_rec(tc.decl_cutoff, name) {
-                    let major_idx = (rec.num_params
-                        + rec.num_motives
-                        + rec.num_minors
-                        + rec.num_indices) as usize;
+                    let major_idx =
+                        (rec.num_params + rec.num_motives + rec.num_minors + rec.num_indices)
+                            as usize;
                     if (spine_len as usize) > major_idx {
                         let const_ls_len = const_ls.len(&tc.scratch.nbe_levels);
                         if const_ls_len != rec.level_params.len() {
@@ -1472,14 +1461,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                             // before forcing `major` so large Prop proofs (`Nat.eq_of_beq_eq_true`
                             // on `10^9`) are not unfolded unnecessarily.
                             try_k_like_rec_step::<INTERN>(
-                                env,
-                                tc,
-                                rec,
-                                const_ls,
-                                args,
-                                major_idx,
-                                major,
-                                delta,
+                                env, tc, rec, const_ls, args, major_idx, major, delta,
                             )?
                         } else {
                             None
@@ -1799,8 +1781,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                             s = sp_node.prev;
                                             if ((used_args >> i) & 1) != 0 {
                                                 raw_args[i] = sp_node.arg;
-                                                key_args[i] =
-                                                    canonicalize_val_key(tc, sp_node.arg);
+                                                key_args[i] = canonicalize_val_key(tc, sp_node.arg);
                                             }
                                         }
                                         let key = ValAppMemoKey {
@@ -2234,14 +2215,10 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                 {
                                     let total_expected =
                                         (ctor.num_params + ctor.num_fields) as usize;
-                                    let target_idx =
-                                        ctor.num_params as usize + field_idx as usize;
-                                    if let Some(field_val) = spine_exact_len_get(
-                                        tc,
-                                        c_spine,
-                                        total_expected,
-                                        target_idx,
-                                    ) {
+                                    let target_idx = ctor.num_params as usize + field_idx as usize;
+                                    if let Some(field_val) =
+                                        spine_exact_len_get(tc, c_spine, total_expected, target_idx)
+                                    {
                                         if stack.is_empty() {
                                             *root_proj_extracted = true;
                                         }
@@ -2386,7 +2363,8 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                     prev: t_spine,
                                 },
                             );
-                            let sp = alloc_spine_mode::<INTERN>(tc, NbeSpine { arg: v0, prev: sp1 });
+                            let sp =
+                                alloc_spine_mode::<INTERN>(tc, NbeSpine { arg: v0, prev: sp1 });
                             if delta == DeltaMode::Full {
                                 state = EvalState::DeltaUnfold {
                                     name,
@@ -2488,7 +2466,8 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                     prev: t_spine,
                                 },
                             );
-                            let sp = alloc_spine_mode::<INTERN>(tc, NbeSpine { arg: v0, prev: sp1 });
+                            let sp =
+                                alloc_spine_mode::<INTERN>(tc, NbeSpine { arg: v0, prev: sp1 });
                             if delta == DeltaMode::Full && second_n_opt.is_none() {
                                 state = EvalState::DeltaUnfold {
                                     name,

@@ -10,7 +10,11 @@ pub(crate) fn compute_env_len(tc: &TcState<'_>, env: EnvId) -> u32 {
 }
 
 #[inline]
-pub(super) fn push_env_capped_to_val_buf(tc: &mut TcState<'_>, mut env: EnvId, cap: usize) -> ValSliceRef {
+pub(super) fn push_env_capped_to_val_buf(
+    tc: &mut TcState<'_>,
+    mut env: EnvId,
+    cap: usize,
+) -> ValSliceRef {
     if env == EMPTY_ENV || cap == 0 {
         return EMPTY_VAL_SLICE;
     }
@@ -585,8 +589,12 @@ pub(super) fn readback_val_inner<'a>(
                         };
                         let env_vals = push_env_capped_to_val_buf(tc, t_env, needed);
                         if env_vals.len == 0 {
-                            let e1 =
-                                subst_expr_with_id(&mut tc.pool, &tc.scratch.nbe_levels, expr, lsubst);
+                            let e1 = subst_expr_with_id(
+                                &mut tc.pool,
+                                &tc.scratch.nbe_levels,
+                                expr,
+                                lsubst,
+                            );
                             memo.insert(vid, e1);
                         } else {
                             stack.push(RbTask::FinishThunk {
@@ -707,9 +715,7 @@ pub(super) fn subst_expr_with_id(
     let (lp, la) = store.get_subst(lsubst);
     let a_view = store.get_levels(la);
     let a_slice = a_view.as_slice();
-    with_name_slice_from_levels(store, lp, |params| {
-        pool.subst_levels(expr, params, a_slice)
-    })
+    with_name_slice_from_levels(store, lp, |params| pool.subst_levels(expr, params, a_slice))
 }
 
 pub(super) fn finish_lam_pi_readback(
@@ -803,9 +809,7 @@ pub(crate) fn instantiate_bvars_under_binder(
                             if rel < args.len() {
                                 let arg = args[rel];
                                 if depth == 0
-                                    || pool
-                                        .get_expr(arg)
-                                        .is_some_and(|h| h.loose_bvar_range == 0)
+                                    || pool.get_expr(arg).is_some_and(|h| h.loose_bvar_range == 0)
                                 {
                                     arg
                                 } else if let Some(&cached) = shifted_arg_cache.get(&(rel, depth)) {
@@ -821,12 +825,19 @@ pub(crate) fn instantiate_bvars_under_binder(
                         };
                         memo.insert((id, depth), res);
                     }
-                    ExprTag::Sort | ExprTag::Const | ExprTag::LitNat | ExprTag::LitStr
+                    ExprTag::Sort
+                    | ExprTag::Const
+                    | ExprTag::LitNat
+                    | ExprTag::LitStr
                     | ExprTag::FVar => {
                         memo.insert((id, depth), id);
                     }
-                    ExprTag::App | ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE
-                    | ExprTag::Proj | ExprTag::MData => {
+                    ExprTag::App
+                    | ExprTag::Lam
+                    | ExprTag::ForallE
+                    | ExprTag::LetE
+                    | ExprTag::Proj
+                    | ExprTag::MData => {
                         stack.push(Task::Finish {
                             orig: id,
                             depth,

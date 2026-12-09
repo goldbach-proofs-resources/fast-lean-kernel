@@ -14,7 +14,9 @@ pub(super) fn get_or_analyze_fast_decl(
 ) -> FastDecl {
     let arena_id = env.arena.arena_id();
     let mutation_epoch = env.arena.mutation_epoch();
-    tc.scratch.nbe_fast_cache.ensure_arena(arena_id, mutation_epoch);
+    tc.scratch
+        .nbe_fast_cache
+        .ensure_arena(arena_id, mutation_epoch);
     let idx = decl_id.0 as usize;
     if idx < tc.scratch.nbe_fast_cache.decls.len() {
         if let Some(fd) = tc.scratch.nbe_fast_cache.decls[idx] {
@@ -97,11 +99,7 @@ pub(super) fn compute_expr_used_bvars(pool: &ExprPool<'_>, root: ExprId) -> Opti
             ExprTag::MData => {
                 push(ExprId(hot.a), depth);
             }
-            ExprTag::Sort
-            | ExprTag::Const
-            | ExprTag::FVar
-            | ExprTag::LitNat
-            | ExprTag::LitStr => {}
+            ExprTag::Sort | ExprTag::Const | ExprTag::FVar | ExprTag::LitNat | ExprTag::LitStr => {}
         }
     }
     Some(mask)
@@ -246,11 +244,12 @@ pub(super) fn canonicalize_val_key(tc: &mut TcState<'_>, val: ValId) -> SmallVal
             expr, env, lsubst, ..
         } => (0u8, expr, env, lsubst),
         NbeVal::Pi { expr, env, lsubst } => (1u8, expr, env, lsubst),
-        NbeVal::Thunk { expr, env, lsubst, .. }
-            if tc
-                .pool
-                .get_expr(expr)
-                .is_some_and(|h| h.loose_bvar_range > 0) =>
+        NbeVal::Thunk {
+            expr, env, lsubst, ..
+        } if tc
+            .pool
+            .get_expr(expr)
+            .is_some_and(|h| h.loose_bvar_range > 0) =>
         {
             (2u8, expr, env, lsubst)
         }
@@ -659,9 +658,10 @@ pub(super) fn analyze_fast_decl(
                     let target_has_lparam = (hh.flags & expr_flags::HAS_LEVEL_PARAM) != 0;
                     let same_levels_as_decl = pool.get_const_levels(cur).is_some_and(|ls| {
                         ls.len() == level_params.len()
-                            && ls.iter().zip(level_params.iter()).all(|(&l, &p)| {
-                                pool.get_level(l) == Some(LevelNode::Param(p))
-                            })
+                            && ls
+                                .iter()
+                                .zip(level_params.iter())
+                                .all(|(&l, &p)| pool.get_level(l) == Some(LevelNode::Param(p)))
                     });
                     return FastDecl::ForwardConst {
                         arity: peeled as u8,
@@ -677,9 +677,10 @@ pub(super) fn analyze_fast_decl(
         }
     }
 
-    let body_has_lparam = !level_params.is_empty() && (bhot.flags & expr_flags::HAS_LEVEL_PARAM) != 0;
-    let memoize = (1..=4).contains(&peeled)
-        && body_reaches_recursive_rec(env, pool, decl_id.0, body);
+    let body_has_lparam =
+        !level_params.is_empty() && (bhot.flags & expr_flags::HAS_LEVEL_PARAM) != 0;
+    let memoize =
+        (1..=4).contains(&peeled) && body_reaches_recursive_rec(env, pool, decl_id.0, body);
     FastDecl::PeeledBody {
         arity: peeled as u16,
         body,
@@ -704,7 +705,9 @@ pub(super) fn get_or_analyze_fast_rec_rule(
     }
     let arena_id = env.arena.arena_id();
     let mutation_epoch = env.arena.mutation_epoch();
-    tc.scratch.nbe_fast_cache.ensure_arena(arena_id, mutation_epoch);
+    tc.scratch
+        .nbe_fast_cache
+        .ensure_arena(arena_id, mutation_epoch);
     let idx = did.0 as usize;
     if idx < tc.scratch.nbe_fast_cache.rec_spans.len() {
         let (start, len) = tc.scratch.nbe_fast_cache.rec_spans[idx];

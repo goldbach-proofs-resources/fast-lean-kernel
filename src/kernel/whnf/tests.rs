@@ -343,14 +343,54 @@ fn whnf_nat_1_plus_14_and_excludes_log2_pred() {
     let nat2_to_bool = arena.intern_forall(nx, nat_c, nat_to_bool, BinderInfo::Default);
 
     let decls = vec![
-        Decl::Axiom { name: n_nat, level_params: Box::new([]), ty: sort1, is_unsafe: false },
-        Decl::Axiom { name: n_zero, level_params: Box::new([]), ty: nat_c, is_unsafe: false },
-        Decl::Axiom { name: n_succ, level_params: Box::new([]), ty: nat_to_nat, is_unsafe: false },
-        Decl::Axiom { name: n_add, level_params: Box::new([]), ty: nat2_to_nat, is_unsafe: false },
-        Decl::Axiom { name: n_beq, level_params: Box::new([]), ty: nat2_to_bool, is_unsafe: false },
-        Decl::Axiom { name: n_bool, level_params: Box::new([]), ty: sort1, is_unsafe: false },
-        Decl::Axiom { name: n_true, level_params: Box::new([]), ty: bool_c, is_unsafe: false },
-        Decl::Axiom { name: n_false, level_params: Box::new([]), ty: bool_c, is_unsafe: false },
+        Decl::Axiom {
+            name: n_nat,
+            level_params: Box::new([]),
+            ty: sort1,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_zero,
+            level_params: Box::new([]),
+            ty: nat_c,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_succ,
+            level_params: Box::new([]),
+            ty: nat_to_nat,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_add,
+            level_params: Box::new([]),
+            ty: nat2_to_nat,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_beq,
+            level_params: Box::new([]),
+            ty: nat2_to_bool,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_bool,
+            level_params: Box::new([]),
+            ty: sort1,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_true,
+            level_params: Box::new([]),
+            ty: bool_c,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_false,
+            level_params: Box::new([]),
+            ty: bool_c,
+            is_unsafe: false,
+        },
         // Custom `Nat.log2 := fun n => n` (attack `nat-log2-not-native-bad`)
         Decl::Definition {
             name: n_log2,
@@ -440,23 +480,108 @@ fn whnf_quot_and_utf8_litstr_expansion() {
     let n_char_of_nat = arena.intern_name_str(n_char, "ofNat");
 
     let decls = vec![
-        Decl::Quot { name: n_quot, level_params: Box::new([]), ty: prop, kind: QuotKind::Type },
-        Decl::Quot { name: n_qmk, level_params: Box::new([]), ty: prop, kind: QuotKind::Ctor },
-        Decl::Quot { name: n_qlift, level_params: Box::new([]), ty: prop, kind: QuotKind::Lift },
-        Decl::Quot { name: n_qind, level_params: Box::new([]), ty: prop, kind: QuotKind::Ind },
-        Decl::Axiom { name: n_a, level_params: Box::new([]), ty: sort1, is_unsafe: false },
-        Decl::Axiom { name: n_r, level_params: Box::new([]), ty: prop, is_unsafe: false },
-        Decl::Axiom { name: n_b, level_params: Box::new([]), ty: sort1, is_unsafe: false },
-        Decl::Axiom { name: n_f, level_params: Box::new([]), ty: prop, is_unsafe: false },
-        Decl::Axiom { name: n_h, level_params: Box::new([]), ty: prop, is_unsafe: false },
-        Decl::Axiom { name: n_x, level_params: Box::new([]), ty: prop, is_unsafe: false },
-        Decl::Axiom { name: n_str, level_params: Box::new([]), ty: sort1, is_unsafe: false },
-        Decl::Axiom { name: n_str_of_list, level_params: Box::new([]), ty: prop, is_unsafe: false },
-        Decl::Axiom { name: n_list, level_params: Box::new([]), ty: sort1, is_unsafe: false },
-        Decl::Axiom { name: n_nil, level_params: Box::new([]), ty: prop, is_unsafe: false },
-        Decl::Axiom { name: n_cons, level_params: Box::new([]), ty: prop, is_unsafe: false },
-        Decl::Axiom { name: n_char, level_params: Box::new([]), ty: sort1, is_unsafe: false },
-        Decl::Axiom { name: n_char_of_nat, level_params: Box::new([]), ty: prop, is_unsafe: false },
+        Decl::Quot {
+            name: n_quot,
+            level_params: Box::new([]),
+            ty: prop,
+            kind: QuotKind::Type,
+        },
+        Decl::Quot {
+            name: n_qmk,
+            level_params: Box::new([]),
+            ty: prop,
+            kind: QuotKind::Ctor,
+        },
+        Decl::Quot {
+            name: n_qlift,
+            level_params: Box::new([]),
+            ty: prop,
+            kind: QuotKind::Lift,
+        },
+        Decl::Quot {
+            name: n_qind,
+            level_params: Box::new([]),
+            ty: prop,
+            kind: QuotKind::Ind,
+        },
+        Decl::Axiom {
+            name: n_a,
+            level_params: Box::new([]),
+            ty: sort1,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_r,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_b,
+            level_params: Box::new([]),
+            ty: sort1,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_f,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_h,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_x,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_str,
+            level_params: Box::new([]),
+            ty: sort1,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_str_of_list,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_list,
+            level_params: Box::new([]),
+            ty: sort1,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_nil,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_cons,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_char,
+            level_params: Box::new([]),
+            ty: sort1,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_char_of_nat,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        },
     ];
     let arena = finalize_arena(arena, decls);
     let (env, mut tc) = setup_env(&arena);
@@ -581,9 +706,24 @@ fn whnf_structure_eta_rec_reduction_type_singleton_and_1_field_struct() {
     let nat_to_nat = arena.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
 
     let decls = vec![
-        Decl::Axiom { name: n_nat, level_params: Box::new([]), ty: sort1, is_unsafe: false },
-        Decl::Axiom { name: n_f, level_params: Box::new([]), ty: nat_to_nat, is_unsafe: false },
-        Decl::Axiom { name: n_single, level_params: Box::new([]), ty: sort1, is_unsafe: false },
+        Decl::Axiom {
+            name: n_nat,
+            level_params: Box::new([]),
+            ty: sort1,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_f,
+            level_params: Box::new([]),
+            ty: nat_to_nat,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_single,
+            level_params: Box::new([]),
+            ty: sort1,
+            is_unsafe: false,
+        },
         Decl::Constructor(ConstructorInfo {
             name: n_single_mk,
             level_params: Box::new([]),
@@ -603,12 +743,26 @@ fn whnf_structure_eta_rec_reduction_type_singleton_and_1_field_struct() {
             num_indices: 0,
             num_motives: 1,
             num_minors: 1,
-            rules: Box::new([RecursorRule { ctor: n_single_mk, nfields: 0, rhs: s_rhs }]),
+            rules: Box::new([RecursorRule {
+                ctor: n_single_mk,
+                nfields: 0,
+                rhs: s_rhs,
+            }]),
             k: false,
             is_unsafe: false,
         }),
-        Decl::Axiom { name: n_s_ax, level_params: Box::new([]), ty: single_c, is_unsafe: false },
-        Decl::Axiom { name: n_wrap, level_params: Box::new([]), ty: sort1, is_unsafe: false },
+        Decl::Axiom {
+            name: n_s_ax,
+            level_params: Box::new([]),
+            ty: single_c,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_wrap,
+            level_params: Box::new([]),
+            ty: sort1,
+            is_unsafe: false,
+        },
         Decl::Constructor(ConstructorInfo {
             name: n_wrap_mk,
             level_params: Box::new([]),
@@ -628,11 +782,20 @@ fn whnf_structure_eta_rec_reduction_type_singleton_and_1_field_struct() {
             num_indices: 0,
             num_motives: 1,
             num_minors: 1,
-            rules: Box::new([RecursorRule { ctor: n_wrap_mk, nfields: 1, rhs: w_rhs }]),
+            rules: Box::new([RecursorRule {
+                ctor: n_wrap_mk,
+                nfields: 1,
+                rhs: w_rhs,
+            }]),
             k: false,
             is_unsafe: false,
         }),
-        Decl::Axiom { name: n_w_ax, level_params: Box::new([]), ty: wrap_c, is_unsafe: false },
+        Decl::Axiom {
+            name: n_w_ax,
+            level_params: Box::new([]),
+            ty: wrap_c,
+            is_unsafe: false,
+        },
     ];
     let arena = finalize_arena(arena, decls);
     let (mut env, mut tc) = setup_env(&arena);
@@ -692,7 +855,9 @@ fn whnf_structure_eta_rec_reduction_type_singleton_and_1_field_struct() {
 
     // `Single.rec motive minor s` -> `minor` (even though `s` is an axiom, `k = false`)
     let s_rec_c = tc.pool.mk_const(n_single_rec, &[l1]);
-    let s_motive = tc.pool.mk_lam(nx, single_c, nat_to_nat, BinderInfo::Default);
+    let s_motive = tc
+        .pool
+        .mk_lam(nx, single_c, nat_to_nat, BinderInfo::Default);
     let f_c = tc.pool.mk_const(n_f, &[]);
     let s_ax = tc.pool.mk_const(n_s_ax, &[]);
     let sr1 = tc.pool.mk_app(s_rec_c, s_motive);
@@ -772,9 +937,24 @@ fn whnf_structure_eta_rec_blocks_indexed_recursive_and_prop() {
     let pu_rhs = arena.intern_lam(nx, pu_motive_ty, pu_rhs_in, BinderInfo::Default);
 
     let decls = vec![
-        Decl::Axiom { name: n_nat, level_params: Box::new([]), ty: sort1, is_unsafe: false },
-        Decl::Axiom { name: n_zero, level_params: Box::new([]), ty: nat_c, is_unsafe: false },
-        Decl::Axiom { name: n_idx, level_params: Box::new([]), ty: sort1, is_unsafe: false },
+        Decl::Axiom {
+            name: n_nat,
+            level_params: Box::new([]),
+            ty: sort1,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_zero,
+            level_params: Box::new([]),
+            ty: nat_c,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_idx,
+            level_params: Box::new([]),
+            ty: sort1,
+            is_unsafe: false,
+        },
         Decl::Constructor(ConstructorInfo {
             name: n_idx_mk,
             level_params: Box::new([]),
@@ -794,12 +974,26 @@ fn whnf_structure_eta_rec_blocks_indexed_recursive_and_prop() {
             num_indices: 0,
             num_motives: 1,
             num_minors: 1,
-            rules: Box::new([RecursorRule { ctor: n_idx_mk, nfields: 0, rhs: idx_rhs }]),
+            rules: Box::new([RecursorRule {
+                ctor: n_idx_mk,
+                nfields: 0,
+                rhs: idx_rhs,
+            }]),
             k: false,
             is_unsafe: false,
         }),
-        Decl::Axiom { name: n_ix, level_params: Box::new([]), ty: idx_c, is_unsafe: false },
-        Decl::Axiom { name: n_punit, level_params: Box::new([nu]), ty: sort_u, is_unsafe: false },
+        Decl::Axiom {
+            name: n_ix,
+            level_params: Box::new([]),
+            ty: idx_c,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_punit,
+            level_params: Box::new([nu]),
+            ty: sort_u,
+            is_unsafe: false,
+        },
         Decl::Constructor(ConstructorInfo {
             name: n_punit_mk,
             level_params: Box::new([nu]),
@@ -819,11 +1013,20 @@ fn whnf_structure_eta_rec_blocks_indexed_recursive_and_prop() {
             num_indices: 0,
             num_motives: 1,
             num_minors: 1,
-            rules: Box::new([RecursorRule { ctor: n_punit_mk, nfields: 0, rhs: pu_rhs }]),
+            rules: Box::new([RecursorRule {
+                ctor: n_punit_mk,
+                nfields: 0,
+                rhs: pu_rhs,
+            }]),
             k: false,
             is_unsafe: false,
         }),
-        Decl::Axiom { name: n_pu, level_params: Box::new([]), ty: punit0_c, is_unsafe: false },
+        Decl::Axiom {
+            name: n_pu,
+            level_params: Box::new([]),
+            ty: punit0_c,
+            is_unsafe: false,
+        },
     ];
     let arena = finalize_arena(arena, decls);
     let (mut env, mut tc) = setup_env(&arena);
@@ -973,10 +1176,30 @@ fn whnf_structure_eta_nested_aux_recursor_uses_ctor_indep_ind() {
     let nat_to_nat = arena.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
 
     let decls = vec![
-        Decl::Axiom { name: n_nat, level_params: Box::new([]), ty: sort1, is_unsafe: false },
-        Decl::Axiom { name: n_f, level_params: Box::new([]), ty: nat_to_nat, is_unsafe: false },
-        Decl::Axiom { name: n_outer, level_params: Box::new([]), ty: sort1, is_unsafe: false },
-        Decl::Axiom { name: n_wrap, level_params: Box::new([]), ty: sort1, is_unsafe: false },
+        Decl::Axiom {
+            name: n_nat,
+            level_params: Box::new([]),
+            ty: sort1,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_f,
+            level_params: Box::new([]),
+            ty: nat_to_nat,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_outer,
+            level_params: Box::new([]),
+            ty: sort1,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_wrap,
+            level_params: Box::new([]),
+            ty: sort1,
+            is_unsafe: false,
+        },
         Decl::Constructor(ConstructorInfo {
             name: n_wrap_mk,
             level_params: Box::new([]),
@@ -997,12 +1220,26 @@ fn whnf_structure_eta_nested_aux_recursor_uses_ctor_indep_ind() {
             num_indices: 0,
             num_motives: 1,
             num_minors: 1,
-            rules: Box::new([RecursorRule { ctor: n_wrap_mk, nfields: 1, rhs: w_rhs }]),
+            rules: Box::new([RecursorRule {
+                ctor: n_wrap_mk,
+                nfields: 1,
+                rhs: w_rhs,
+            }]),
             k: false,
             is_unsafe: false,
         }),
-        Decl::Axiom { name: n_w_ax, level_params: Box::new([]), ty: wrap_c, is_unsafe: false },
-        Decl::Axiom { name: n_pwrap, level_params: Box::new([]), ty: prop, is_unsafe: false },
+        Decl::Axiom {
+            name: n_w_ax,
+            level_params: Box::new([]),
+            ty: wrap_c,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_pwrap,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        },
         Decl::Constructor(ConstructorInfo {
             name: n_pwrap_mk,
             level_params: Box::new([]),
@@ -1022,11 +1259,20 @@ fn whnf_structure_eta_nested_aux_recursor_uses_ctor_indep_ind() {
             num_indices: 0,
             num_motives: 1,
             num_minors: 1,
-            rules: Box::new([RecursorRule { ctor: n_pwrap_mk, nfields: 1, rhs: pw_rhs }]),
+            rules: Box::new([RecursorRule {
+                ctor: n_pwrap_mk,
+                nfields: 1,
+                rhs: pw_rhs,
+            }]),
             k: false,
             is_unsafe: false,
         }),
-        Decl::Axiom { name: n_pw_ax, level_params: Box::new([]), ty: pwrap_c, is_unsafe: false },
+        Decl::Axiom {
+            name: n_pw_ax,
+            level_params: Box::new([]),
+            ty: pwrap_c,
+            is_unsafe: false,
+        },
     ];
     let arena = finalize_arena(arena, decls);
     let (mut env, mut tc) = setup_env(&arena);
@@ -1173,14 +1419,54 @@ fn whnf_p2a_is_already_whnf_fast_and_p3a_p4a_contracts() {
     let pair_mk_ty = arena.intern_forall(nx, nat_c, nat_to_pair, BinderInfo::Default);
 
     let decls = vec![
-        Decl::Axiom { name: n_nat, level_params: Box::new([]), ty: sort1, is_unsafe: false },
-        Decl::Axiom { name: n_zero, level_params: Box::new([]), ty: nat_c, is_unsafe: false },
-        Decl::Axiom { name: n_succ, level_params: Box::new([]), ty: nat_to_nat, is_unsafe: false },
-        Decl::Axiom { name: n_add, level_params: Box::new([]), ty: nat2_to_nat, is_unsafe: false },
-        Decl::Axiom { name: n_sub, level_params: Box::new([]), ty: nat2_to_nat, is_unsafe: false },
-        Decl::Axiom { name: n_pow, level_params: Box::new([]), ty: nat2_to_nat, is_unsafe: false },
-        Decl::Axiom { name: n_ax, level_params: Box::new([]), ty: nat_c, is_unsafe: false },
-        Decl::Axiom { name: n_pair, level_params: Box::new([]), ty: sort1, is_unsafe: false },
+        Decl::Axiom {
+            name: n_nat,
+            level_params: Box::new([]),
+            ty: sort1,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_zero,
+            level_params: Box::new([]),
+            ty: nat_c,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_succ,
+            level_params: Box::new([]),
+            ty: nat_to_nat,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_add,
+            level_params: Box::new([]),
+            ty: nat2_to_nat,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_sub,
+            level_params: Box::new([]),
+            ty: nat2_to_nat,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_pow,
+            level_params: Box::new([]),
+            ty: nat2_to_nat,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_ax,
+            level_params: Box::new([]),
+            ty: nat_c,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_pair,
+            level_params: Box::new([]),
+            ty: sort1,
+            is_unsafe: false,
+        },
         Decl::Constructor(ConstructorInfo {
             name: n_pair_mk,
             level_params: Box::new([]),
@@ -1242,18 +1528,42 @@ fn whnf_p2a_is_already_whnf_fast_and_p3a_p4a_contracts() {
     let lit5 = tc.pool.mk_nat_u64(5);
 
     // 1. P2a `is_already_whnf_fast` checks
-    assert_eq!(is_already_whnf_fast(&env, &tc, DeltaMode::Full, prop), Some(prop));
+    assert_eq!(
+        is_already_whnf_fast(&env, &tc, DeltaMode::Full, prop),
+        Some(prop)
+    );
     let mdata_prop = tc.pool.mk_mdata(prop);
-    assert_eq!(is_already_whnf_fast(&env, &tc, DeltaMode::Full, mdata_prop), Some(prop));
-    assert_eq!(is_already_whnf_fast(&env, &tc, DeltaMode::Off, reg_c), Some(reg_c));
-    assert_eq!(is_already_whnf_fast(&env, &tc, DeltaMode::AbbrevStrict, reg_c), Some(reg_c));
-    assert_eq!(is_already_whnf_fast(&env, &tc, DeltaMode::Full, reg_c), None);
-    assert_eq!(is_already_whnf_fast(&env, &tc, DeltaMode::Off, abb_c), Some(abb_c));
-    assert_eq!(is_already_whnf_fast(&env, &tc, DeltaMode::AbbrevStrict, abb_c), None);
+    assert_eq!(
+        is_already_whnf_fast(&env, &tc, DeltaMode::Full, mdata_prop),
+        Some(prop)
+    );
+    assert_eq!(
+        is_already_whnf_fast(&env, &tc, DeltaMode::Off, reg_c),
+        Some(reg_c)
+    );
+    assert_eq!(
+        is_already_whnf_fast(&env, &tc, DeltaMode::AbbrevStrict, reg_c),
+        Some(reg_c)
+    );
+    assert_eq!(
+        is_already_whnf_fast(&env, &tc, DeltaMode::Full, reg_c),
+        None
+    );
+    assert_eq!(
+        is_already_whnf_fast(&env, &tc, DeltaMode::Off, abb_c),
+        Some(abb_c)
+    );
+    assert_eq!(
+        is_already_whnf_fast(&env, &tc, DeltaMode::AbbrevStrict, abb_c),
+        None
+    );
     // MData on `fn` chain must NOT fast-path.
     let mdata_ax = tc.pool.mk_mdata(ax_c);
     let mdata_fn_app = tc.pool.mk_app(mdata_ax, lit2);
-    assert_eq!(is_already_whnf_fast(&env, &tc, DeltaMode::Full, mdata_fn_app), None);
+    assert_eq!(
+        is_already_whnf_fast(&env, &tc, DeltaMode::Full, mdata_fn_app),
+        None
+    );
     // LetE and Proj must NEVER fast-path.
     let b0 = tc.pool.mk_bvar(0);
     let let_e = tc.pool.mk_let(nx, nat_c, lit2, b0, false);
@@ -1262,15 +1572,24 @@ fn whnf_p2a_is_already_whnf_fast_and_p3a_p4a_contracts() {
     let abb_pair_c = tc.pool.mk_const(n_abb_pair, &[]);
     let proj_reg = tc.pool.mk_proj(n_pair, 0, reg_pair_c);
     let proj_abb = tc.pool.mk_proj(n_pair, 1, abb_pair_c);
-    assert_eq!(is_already_whnf_fast(&env, &tc, DeltaMode::Off, proj_reg), None);
+    assert_eq!(
+        is_already_whnf_fast(&env, &tc, DeltaMode::Off, proj_reg),
+        None
+    );
 
     // Non-let FVar fast-paths; let FVar does NOT.
     let fv_local = tc.local_ctx.push_local(nat_c, BinderInfo::Default);
     let fv_local_e = tc.pool.mk_fvar(fv_local);
     let fv_let = tc.local_ctx.push_let(nat_c, lit2, BinderInfo::Default);
     let fv_let_e = tc.pool.mk_fvar(fv_let);
-    assert_eq!(is_already_whnf_fast(&env, &tc, DeltaMode::Off, fv_local_e), Some(fv_local_e));
-    assert_eq!(is_already_whnf_fast(&env, &tc, DeltaMode::Off, fv_let_e), None);
+    assert_eq!(
+        is_already_whnf_fast(&env, &tc, DeltaMode::Off, fv_local_e),
+        Some(fv_local_e)
+    );
+    assert_eq!(
+        is_already_whnf_fast(&env, &tc, DeltaMode::Off, fv_let_e),
+        None
+    );
 
     // 2. P3a `NatBinOp` arg1-first operand order preservation (`sub`, `pow`)
     let add_2 = tc.pool.mk_app(add_c, lit2);
@@ -1358,11 +1677,36 @@ fn whnf_core_reduces_nat_add_ofnat_regular_inst() {
     let ofnat_val = arena.intern_lam(nx, sort1, ofnat_lam_n, BinderInfo::Default);
 
     let decls = vec![
-        Decl::Axiom { name: n_nat, level_params: Box::new([]), ty: sort1, is_unsafe: false },
-        Decl::Axiom { name: n_zero, level_params: Box::new([]), ty: nat_c, is_unsafe: false },
-        Decl::Axiom { name: n_succ, level_params: Box::new([]), ty: nat_to_nat, is_unsafe: false },
-        Decl::Axiom { name: n_add, level_params: Box::new([]), ty: nat2_to_nat, is_unsafe: false },
-        Decl::Axiom { name: n_ofnat_cls, level_params: Box::new([]), ty: sort1, is_unsafe: false },
+        Decl::Axiom {
+            name: n_nat,
+            level_params: Box::new([]),
+            ty: sort1,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_zero,
+            level_params: Box::new([]),
+            ty: nat_c,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_succ,
+            level_params: Box::new([]),
+            ty: nat_to_nat,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_add,
+            level_params: Box::new([]),
+            ty: nat2_to_nat,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_ofnat_cls,
+            level_params: Box::new([]),
+            ty: sort1,
+            is_unsafe: false,
+        },
         Decl::Constructor(ConstructorInfo {
             name: n_ofnat_mk,
             level_params: Box::new([]),
@@ -1452,7 +1796,12 @@ fn whnf_proj_one_step_extracts_without_unfolding_field() {
     let add_cls_nat = arena.intern_app(add_cls_c, nat_c);
 
     let decls = vec![
-        Decl::Axiom { name: n_nat, level_params: Box::new([]), ty: sort1, is_unsafe: false },
+        Decl::Axiom {
+            name: n_nat,
+            level_params: Box::new([]),
+            ty: sort1,
+            is_unsafe: false,
+        },
         Decl::Definition {
             name: n_nat_add,
             level_params: Box::new([]),
@@ -1462,7 +1811,12 @@ fn whnf_proj_one_step_extracts_without_unfolding_field() {
             safety: DefinitionSafety::Safe,
             all: Box::new([n_nat_add]),
         },
-        Decl::Axiom { name: n_add_cls, level_params: Box::new([]), ty: sort1, is_unsafe: false },
+        Decl::Axiom {
+            name: n_add_cls,
+            level_params: Box::new([]),
+            ty: sort1,
+            is_unsafe: false,
+        },
         Decl::Constructor(ConstructorInfo {
             name: n_add_mk,
             level_params: Box::new([]),
@@ -1494,7 +1848,10 @@ fn whnf_proj_one_step_extracts_without_unfolding_field() {
     assert_eq!(whnf_core(&env, &mut tc, proj_add).unwrap(), proj_add);
 
     // `whnf_proj_one_step` reduces `instAddNat` and returns `Nat.add` WITHOUT unfolding `Nat.add`.
-    assert_eq!(whnf_proj_one_step(&env, &mut tc, proj_add).unwrap(), nat_add_e);
+    assert_eq!(
+        whnf_proj_one_step(&env, &mut tc, proj_add).unwrap(),
+        nat_add_e
+    );
 }
 
 #[test]
@@ -1527,9 +1884,24 @@ fn nbe_val_is_copy_and_compact() {
     let arena = finalize_arena(
         arena,
         vec![
-            Decl::Axiom { name: n_nat, level_params: Box::new([]), ty: sort1, is_unsafe: false },
-            Decl::Axiom { name: n_succ, level_params: Box::new([]), ty: nat_to_nat, is_unsafe: false },
-            Decl::Axiom { name: n_add, level_params: Box::new([]), ty: nat2_to_nat, is_unsafe: false },
+            Decl::Axiom {
+                name: n_nat,
+                level_params: Box::new([]),
+                ty: sort1,
+                is_unsafe: false,
+            },
+            Decl::Axiom {
+                name: n_succ,
+                level_params: Box::new([]),
+                ty: nat_to_nat,
+                is_unsafe: false,
+            },
+            Decl::Axiom {
+                name: n_add,
+                level_params: Box::new([]),
+                ty: nat2_to_nat,
+                is_unsafe: false,
+            },
         ],
     );
     let (env, mut tc) = setup_env(&arena);
@@ -1754,7 +2126,12 @@ fn whnf_k_like_skips_huge_major_unfold_and_preserves_soundness() {
     let ax_wrap_ty = arena.intern_app(wrap_c, lit1);
 
     let decls = vec![
-        Decl::Axiom { name: n_nat, level_params: Box::new([]), ty: sort1, is_unsafe: false },
+        Decl::Axiom {
+            name: n_nat,
+            level_params: Box::new([]),
+            ty: sort1,
+            is_unsafe: false,
+        },
         Decl::Constructor(ConstructorInfo {
             name: n_zero,
             level_params: Box::new([]),
@@ -1785,16 +2162,44 @@ fn whnf_k_like_skips_huge_major_unfold_and_preserves_soundness() {
             num_motives: 1,
             num_minors: 2,
             rules: Box::new([
-                RecursorRule { ctor: n_zero, nfields: 0, rhs: nat_z_rhs },
-                RecursorRule { ctor: n_succ, nfields: 1, rhs: nat_s_rhs },
+                RecursorRule {
+                    ctor: n_zero,
+                    nfields: 0,
+                    rhs: nat_z_rhs,
+                },
+                RecursorRule {
+                    ctor: n_succ,
+                    nfields: 1,
+                    rhs: nat_s_rhs,
+                },
             ]),
             k: false,
             is_unsafe: false,
         }),
-        Decl::Axiom { name: n_bool, level_params: Box::new([]), ty: sort1, is_unsafe: false },
-        Decl::Axiom { name: n_true, level_params: Box::new([]), ty: bool_c, is_unsafe: false },
-        Decl::Axiom { name: n_false, level_params: Box::new([]), ty: bool_c, is_unsafe: false },
-        Decl::Axiom { name: n_eq, level_params: Box::new([nv]), ty: eq_ty, is_unsafe: false },
+        Decl::Axiom {
+            name: n_bool,
+            level_params: Box::new([]),
+            ty: sort1,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_true,
+            level_params: Box::new([]),
+            ty: bool_c,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_false,
+            level_params: Box::new([]),
+            ty: bool_c,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_eq,
+            level_params: Box::new([nv]),
+            ty: eq_ty,
+            is_unsafe: false,
+        },
         Decl::Constructor(ConstructorInfo {
             name: n_eq_refl,
             level_params: Box::new([nv]),
@@ -1814,11 +2219,20 @@ fn whnf_k_like_skips_huge_major_unfold_and_preserves_soundness() {
             num_indices: 1,
             num_motives: 1,
             num_minors: 1,
-            rules: Box::new([RecursorRule { ctor: n_eq_refl, nfields: 0, rhs: eq_rhs }]),
+            rules: Box::new([RecursorRule {
+                ctor: n_eq_refl,
+                nfields: 0,
+                rhs: eq_rhs,
+            }]),
             k: true,
             is_unsafe: false,
         }),
-        Decl::Axiom { name: n_dec, level_params: Box::new([]), ty: dec_ty, is_unsafe: false },
+        Decl::Axiom {
+            name: n_dec,
+            level_params: Box::new([]),
+            ty: dec_ty,
+            is_unsafe: false,
+        },
         Decl::Constructor(ConstructorInfo {
             name: n_dec_intro,
             level_params: Box::new([]),
@@ -1829,7 +2243,12 @@ fn whnf_k_like_skips_huge_major_unfold_and_preserves_soundness() {
             num_fields: 2,
             is_unsafe: false,
         }),
-        Decl::Axiom { name: n_wrap, level_params: Box::new([]), ty: wrap_ty, is_unsafe: false },
+        Decl::Axiom {
+            name: n_wrap,
+            level_params: Box::new([]),
+            ty: wrap_ty,
+            is_unsafe: false,
+        },
         Decl::Constructor(ConstructorInfo {
             name: n_wrap_mk,
             level_params: Box::new([]),
@@ -1849,7 +2268,11 @@ fn whnf_k_like_skips_huge_major_unfold_and_preserves_soundness() {
             num_indices: 0,
             num_motives: 1,
             num_minors: 1,
-            rules: Box::new([RecursorRule { ctor: n_wrap_mk, nfields: 1, rhs: wrap_rhs }]),
+            rules: Box::new([RecursorRule {
+                ctor: n_wrap_mk,
+                nfields: 1,
+                rhs: wrap_rhs,
+            }]),
             k: false,
             is_unsafe: false,
         }),
@@ -1860,9 +2283,24 @@ fn whnf_k_like_skips_huge_major_unfold_and_preserves_soundness() {
             val: huge_val,
             all: Box::new([n_huge_eq]),
         },
-        Decl::Axiom { name: n_ax_bad_idx, level_params: Box::new([]), ty: ax_bad_idx_ty, is_unsafe: false },
-        Decl::Axiom { name: n_ax_good_11, level_params: Box::new([]), ty: ax_good_11_ty, is_unsafe: false },
-        Decl::Axiom { name: n_ax_wrap, level_params: Box::new([]), ty: ax_wrap_ty, is_unsafe: false },
+        Decl::Axiom {
+            name: n_ax_bad_idx,
+            level_params: Box::new([]),
+            ty: ax_bad_idx_ty,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_ax_good_11,
+            level_params: Box::new([]),
+            ty: ax_good_11_ty,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_ax_wrap,
+            level_params: Box::new([]),
+            ty: ax_wrap_ty,
+            is_unsafe: false,
+        },
     ];
     let arena = finalize_arena(arena, decls);
     let (env, mut tc) = setup_env(&arena);
@@ -1886,14 +2324,15 @@ fn whnf_k_like_skips_huge_major_unfold_and_preserves_soundness() {
         let t2 = pool.mk_app(t1, a);
         pool.mk_app(t2, b)
     };
-    let mk_eq_rec_e = |pool: &mut ExprPool<'_>, a: ExprId, mot: ExprId, min: ExprId, b: ExprId, h: ExprId| {
-        let t1 = pool.mk_app(eq_rec_1_1, nat_e);
-        let t2 = pool.mk_app(t1, a);
-        let t3 = pool.mk_app(t2, mot);
-        let t4 = pool.mk_app(t3, min);
-        let t5 = pool.mk_app(t4, b);
-        pool.mk_app(t5, h)
-    };
+    let mk_eq_rec_e =
+        |pool: &mut ExprPool<'_>, a: ExprId, mot: ExprId, min: ExprId, b: ExprId, h: ExprId| {
+            let t1 = pool.mk_app(eq_rec_1_1, nat_e);
+            let t2 = pool.mk_app(t1, a);
+            let t3 = pool.mk_app(t2, mot);
+            let t4 = pool.mk_app(t3, min);
+            let t5 = pool.mk_app(t4, b);
+            pool.mk_app(t5, h)
+        };
 
     // 1. Positive: `Eq.rec Nat 1_000_000_000 mot true 1_000_000_000 (hugeEqProof 1_000_000_000)`
     // reduces in O(1) without unfolding `hugeEqProof` in both `whnf` and `whnf_core`!
@@ -1914,7 +2353,9 @@ fn whnf_k_like_skips_huge_major_unfold_and_preserves_soundness() {
         let t2 = tc.pool.mk_app(t1, true_e);
         tc.pool.mk_app(t2, huge_n)
     };
-    let mot_dec_in = tc.pool.mk_lam(nx, eq_big_b0, dec_eq_nn, BinderInfo::Default);
+    let mot_dec_in = tc
+        .pool
+        .mk_lam(nx, eq_big_b0, dec_eq_nn, BinderInfo::Default);
     let mot_dec = tc.pool.mk_lam(nx, nat_e, mot_dec_in, BinderInfo::Default);
     let rec_dec = mk_eq_rec_e(&mut tc.pool, big_n, mot_dec, dec_witness, big_n, huge_n);
     let proj_dec = tc.pool.mk_proj(n_dec, 0, rec_dec);
@@ -1934,7 +2375,9 @@ fn whnf_k_like_skips_huge_major_unfold_and_preserves_soundness() {
     // 5. Negative soundness: index mismatch (`1 != 2`) must stay stuck!
     let eq_1_b0 = mk_eq_e(&mut tc.pool, lit1_e, b0_e);
     let mot_1_bool_in = tc.pool.mk_lam(nx, eq_1_b0, bool_e, BinderInfo::Default);
-    let mot_1_bool = tc.pool.mk_lam(nx, nat_e, mot_1_bool_in, BinderInfo::Default);
+    let mot_1_bool = tc
+        .pool
+        .mk_lam(nx, nat_e, mot_1_bool_in, BinderInfo::Default);
     let ax_bad = tc.pool.mk_const(n_ax_bad_idx, &[]);
     let rec_bad_idx = mk_eq_rec_e(&mut tc.pool, lit1_e, mot_1_bool, true_e, lit2_e, ax_bad);
     assert_eq!(whnf(&env, &mut tc, rec_bad_idx).unwrap(), rec_bad_idx);
@@ -1943,7 +2386,9 @@ fn whnf_k_like_skips_huge_major_unfold_and_preserves_soundness() {
     // 6. Negative soundness: param mismatch (`2 != 1`) must stay stuck!
     let eq_2_b0 = mk_eq_e(&mut tc.pool, lit2_e, b0_e);
     let mot_2_bool_in = tc.pool.mk_lam(nx, eq_2_b0, bool_e, BinderInfo::Default);
-    let mot_2_bool = tc.pool.mk_lam(nx, nat_e, mot_2_bool_in, BinderInfo::Default);
+    let mot_2_bool = tc
+        .pool
+        .mk_lam(nx, nat_e, mot_2_bool_in, BinderInfo::Default);
     let ax_good = tc.pool.mk_const(n_ax_good_11, &[]);
     let rec_bad_param = mk_eq_rec_e(&mut tc.pool, lit2_e, mot_2_bool, true_e, lit1_e, ax_good);
     assert_eq!(whnf(&env, &mut tc, rec_bad_param).unwrap(), rec_bad_param);
@@ -1957,7 +2402,14 @@ fn whnf_k_like_skips_huge_major_unfold_and_preserves_soundness() {
     };
     let bad_lam = tc.pool.mk_lam(nx, bool_e, refl_nat_1, BinderInfo::Default);
     let ill_typed_app = tc.pool.mk_app(bad_lam, lit1_e);
-    let rec_ill_app = mk_eq_rec_e(&mut tc.pool, lit1_e, mot_1_bool, true_e, lit1_e, ill_typed_app);
+    let rec_ill_app = mk_eq_rec_e(
+        &mut tc.pool,
+        lit1_e,
+        mot_1_bool,
+        true_e,
+        lit1_e,
+        ill_typed_app,
+    );
     assert!(whnf(&env, &mut tc, rec_ill_app).is_err());
 
     // 8. Negative soundness: non-`k` (`rec.k = false`) `WrapEq.rec` must NOT K-reduce an Axiom!
@@ -2098,7 +2550,9 @@ fn single_rec_minor_skips_unused_ih_and_direct_beta() {
     // 1. Unused IH: `Nat.rec (λ _ => Nat) 0 (λ n _ih => n) 1_000_000_000` must return
     //    `999_999_999` in O(1) without allocating or forcing the 1B recursive chain!
     let minor_pred_in = tc.pool.mk_lam(nx, nat_e, b1_e, BinderInfo::Default);
-    let minor_pred = tc.pool.mk_lam(nx, nat_e, minor_pred_in, BinderInfo::Default);
+    let minor_pred = tc
+        .pool
+        .mk_lam(nx, nat_e, minor_pred_in, BinderInfo::Default);
     let big = tc.pool.mk_nat_u64(1_000_000_000);
     let app_pred = {
         let t1 = tc.pool.mk_app(rec_1, mot);
@@ -2480,8 +2934,8 @@ fn issue239_fast_beta_whnf_does_not_swallow_invalid_expr_after_step() {
 #[test]
 fn p0_1_analyze_decl_prop_info_resolves_persisted_level_without_caching_scratch_id() {
     use crate::kernel::inductive::{ExternalInductiveView, InductiveMetadata, StructureEtaInfo};
-    use crate::kernel::ParallelEnv;
     use crate::kernel::CheckPolicy;
+    use crate::kernel::ParallelEnv;
     use crate::types::{DeclId, InductiveInfo};
 
     // Build an `eval_arena` with `levels.len() == 1` (`[Zero]`) containing two inductives
@@ -2578,16 +3032,8 @@ fn p0_1_analyze_decl_prop_info_resolves_persisted_level_without_caching_scratch_
         is_unsafe: false,
         positive_params: None,
     };
-    penv.publish_inductive(
-        DeclId(0),
-        mk_meta(n_poly2, persisted_u),
-        mk_ext(n_poly2),
-    );
-    penv.publish_inductive(
-        DeclId(1),
-        mk_meta(n_box2, persisted_succ_u),
-        mk_ext(n_box2),
-    );
+    penv.publish_inductive(DeclId(0), mk_meta(n_poly2, persisted_u), mk_ext(n_poly2));
+    penv.publish_inductive(DeclId(1), mk_meta(n_box2, persisted_succ_u), mk_ext(n_box2));
 
     let env = KernelEnv::new_parallel(&eval_arena, &penv, None, CheckPolicy::StrictArena);
     let mut tc = TcState::new(&eval_arena);
@@ -2869,14 +3315,20 @@ fn p1_3_whnf_core_and_abbrev_do_not_leak_full_reduction_into_outer_pair_and_p2_2
     let (env, mut tc) = setup_env(&arena);
     let nat_arrow_pair = tc.pool.mk_forall(ny, nat_c, pair_c, BinderInfo::Default);
     let rec_1 = tc.pool.mk_const(n_rec, &[l1]);
-    let motive = tc.pool.mk_lam(nx, nat_c, nat_arrow_pair, BinderInfo::Default);
+    let motive = tc
+        .pool
+        .mk_lam(nx, nat_c, nat_arrow_pair, BinderInfo::Default);
     let pair_mk_p = tc.pool.mk_const(n_pmk, &[]);
     let pair_yy_inner = {
         let f = tc.pool.mk_app(pair_mk_p, b0);
         tc.pool.mk_app(f, b0)
     };
-    let z_minor = tc.pool.mk_lam(ny, nat_c, pair_yy_inner, BinderInfo::Default);
-    let step_inner = tc.pool.mk_lam(ny, nat_arrow_pair, z_minor, BinderInfo::Default);
+    let z_minor = tc
+        .pool
+        .mk_lam(ny, nat_c, pair_yy_inner, BinderInfo::Default);
+    let step_inner = tc
+        .pool
+        .mk_lam(ny, nat_arrow_pair, z_minor, BinderInfo::Default);
     let step = tc.pool.mk_lam(nx, nat_c, step_inner, BinderInfo::Default);
 
     // Build `inner_pair_rec x : Pair` returning `Pair.mk 0 0` when major `x` reduces to `0`.
@@ -2886,7 +3338,9 @@ fn p1_3_whnf_core_and_abbrev_do_not_leak_full_reduction_into_outer_pair_and_p2_2
     };
     let inner_motive = tc.pool.mk_lam(nx, nat_c, pair_c, BinderInfo::Default);
     let inner_step_in = tc.pool.mk_lam(ny, pair_c, pair_zz, BinderInfo::Default);
-    let inner_step = tc.pool.mk_lam(nx, nat_c, inner_step_in, BinderInfo::Default);
+    let inner_step = tc
+        .pool
+        .mk_lam(nx, nat_c, inner_step_in, BinderInfo::Default);
     let inner_rec_m = tc.pool.mk_app(rec_1, inner_motive);
     let inner_rec_z = tc.pool.mk_app(inner_rec_m, pair_zz);
     let inner_rec_s = tc.pool.mk_app(inner_rec_z, inner_step);
@@ -2918,7 +3372,10 @@ fn p1_3_whnf_core_and_abbrev_do_not_leak_full_reduction_into_outer_pair_and_p2_2
     // furthermore, evaluating an `AbbrevStrict`-allocated thunk under `DeltaMode::Full` must
     // store in `thunk_delta_memo` and never overwrite the original thunk readback.
     let w_abbrev = whnf_abbrev(&env, &mut tc, redex).unwrap();
-    assert_ne!(w_abbrev, pair_zz, "whnf_abbrev must not unfold Regular myDef");
+    assert_ne!(
+        w_abbrev, pair_zz,
+        "whnf_abbrev must not unfold Regular myDef"
+    );
     let abbrev_thunk = tc.nbe.alloc_val(NbeVal::Thunk {
         expr: mydef_zero,
         env: EMPTY_ENV,
@@ -2952,7 +3409,10 @@ fn p1_3_whnf_core_and_abbrev_do_not_leak_full_reduction_into_outer_pair_and_p2_2
         lsubst: EMPTY_LEVEL_SUBST,
         alloc_delta: DeltaMode::Full,
     });
-    assert_eq!(full_thunk, off_thunk, "rollback must recycle Off thunk ValId slot");
+    assert_eq!(
+        full_thunk, off_thunk,
+        "rollback must recycle Off thunk ValId slot"
+    );
     let ws = tc.scratch.take_whnf_eval_scratch();
     let memo_before = ws.thunk_delta_memo.len();
     tc.scratch.return_whnf_eval_scratch(ws);
@@ -2961,8 +3421,7 @@ fn p1_3_whnf_core_and_abbrev_do_not_leak_full_reduction_into_outer_pair_and_p2_2
     let memo_after = ws.thunk_delta_memo.len();
     tc.scratch.return_whnf_eval_scratch(ws);
     assert_eq!(
-        memo_after,
-        memo_before,
+        memo_after, memo_before,
         "Full thunk with alloc_delta == Full must not spill into thunk_delta_memo"
     );
     assert!(matches!(*tc.nbe.get_val(res), NbeVal::ConstLazy { name, .. } if name == n_zero));
@@ -3081,5 +3540,3 @@ fn p1_4_nbe_level_store_overflow_dedup_rollback_and_arena_epoch_invalidation() {
         "GlobalArena::rollback mutation_epoch must invalidate stale NbeFastCache entries"
     );
 }
-
-

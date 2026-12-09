@@ -69,9 +69,11 @@ pub(super) fn domain_expr_trivially_sort_checked(
                 if hot.c != 0 || (hot.flags & expr_flags::HAS_LEVEL_PARAM) != 0 {
                     return false;
                 }
-                return env.get_ind_meta(tc.decl_cutoff, NameId(hot.a)).is_some_and(|m| {
-                    m.level_params.is_empty() && m.num_params == 0 && m.num_indices == 0
-                });
+                return env
+                    .get_ind_meta(tc.decl_cutoff, NameId(hot.a))
+                    .is_some_and(|m| {
+                        m.level_params.is_empty() && m.num_params == 0 && m.num_indices == 0
+                    });
             }
             ExprTag::ForallE => {
                 let Some(dhot) = tc.pool.get_expr(tc.pool.strip_mdata(ExprId(hot.a))) else {
@@ -92,11 +94,13 @@ pub(super) fn domain_expr_trivially_sort_checked(
                     ExprTag::Const => {
                         dhot.c == 0
                             && (dhot.flags & expr_flags::HAS_LEVEL_PARAM) == 0
-                            && env.get_ind_meta(tc.decl_cutoff, NameId(dhot.a)).is_some_and(|m| {
-                                m.level_params.is_empty()
-                                    && m.num_params == 0
-                                    && m.num_indices == 0
-                            })
+                            && env
+                                .get_ind_meta(tc.decl_cutoff, NameId(dhot.a))
+                                .is_some_and(|m| {
+                                    m.level_params.is_empty()
+                                        && m.num_params == 0
+                                        && m.num_indices == 0
+                                })
                     }
                     _ => false,
                 };
@@ -177,12 +181,8 @@ pub(super) fn decl_const_known_non_prop(
             }
             let lp = tc.scratch.nbe_levels.intern_names_as_levels(decl_lparams);
             let lsubst = tc.scratch.nbe_levels.intern_subst(lp, levels);
-            let inst_l = whnf::subst_level_with_id(
-                &mut tc.pool,
-                &tc.scratch.nbe_levels,
-                level_expr,
-                lsubst,
-            );
+            let inst_l =
+                whnf::subst_level_with_id(&mut tc.pool, &tc.scratch.nbe_levels, level_expr, lsubst);
             !tc.pool.levels.is_zero(inst_l)
         }
         _ => false,
@@ -192,7 +192,11 @@ pub(super) fn decl_const_known_non_prop(
 /// Conservative O(1) non-Prop bypass (Defense #2): returns `true` ONLY when `val` is guaranteed
 /// to have a non-Prop, non-stuck sort (zero `readback_val`, zero `infer_type`).
 #[inline]
-pub(super) fn try_val_known_non_prop(env: &KernelEnv<'_>, tc: &mut TcState<'_>, val: ValId) -> bool {
+pub(super) fn try_val_known_non_prop(
+    env: &KernelEnv<'_>,
+    tc: &mut TcState<'_>,
+    val: ValId,
+) -> bool {
     match *tc.nbe.get_val(val) {
         NbeVal::Sort(_) => true,
         NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) => env
@@ -985,22 +989,19 @@ fn val_type_is_prop_inner<'a>(
                                 .is_none_or(|bh| bh.loose_bvar_range > 0);
                         if need_env {
                             let dom_clean = tc.pool.strip_mdata(dom_raw);
-                            let d_expr =
-                                if domain_expr_trivially_sort_checked(env, tc, dom_clean) {
-                                    dom_clean
-                                } else {
-                                    let d_val = whnf::intern_thunk_with_env(
-                                        env,
-                                        tc,
-                                        dom_clean,
-                                        cur_env,
-                                        cur_env_len,
-                                        lsubst,
-                                    );
-                                    materialize_dom_expr(
-                                        env, tc, dom_clean, cur_env, lsubst, d_val,
-                                    )?
-                                };
+                            let d_expr = if domain_expr_trivially_sort_checked(env, tc, dom_clean) {
+                                dom_clean
+                            } else {
+                                let d_val = whnf::intern_thunk_with_env(
+                                    env,
+                                    tc,
+                                    dom_clean,
+                                    cur_env,
+                                    cur_env_len,
+                                    lsubst,
+                                );
+                                materialize_dom_expr(env, tc, dom_clean, cur_env, lsubst, d_val)?
+                            };
                             let info = tc
                                 .pool
                                 .get_binder(cur)
@@ -1235,14 +1236,8 @@ pub(super) fn check_lam_val_is_prop_fast<'a>(
                     cur_lsubst,
                 )?;
                 let val_raw = ExprId(hot.b);
-                let val_v = whnf::intern_thunk_with_env(
-                    env,
-                    tc,
-                    val_raw,
-                    cur_env,
-                    cur_env_len,
-                    cur_lsubst,
-                );
+                let val_v =
+                    whnf::intern_thunk_with_env(env, tc, val_raw, cur_env, cur_env_len, cur_lsubst);
                 cur_env_len += 1;
                 cur_env = whnf::intern_env(tc, val_v, cur_env, cur_env_len);
                 cur = tc.pool.strip_mdata(ExprId(hot.c));
@@ -1432,12 +1427,11 @@ pub(super) fn is_prop_cached<'a>(
             return Ok(false);
         }
         if (hot.flags & expr_flags::HAS_FVAR) == 0 {
-            if let Some(&cached) = tc
-                .scratch
-                .prop_cache
-                .get(&ty.0)
-                .or_else(|| (clean != ty).then(|| tc.scratch.prop_cache.get(&clean.0)).flatten())
-            {
+            if let Some(&cached) = tc.scratch.prop_cache.get(&ty.0).or_else(|| {
+                (clean != ty)
+                    .then(|| tc.scratch.prop_cache.get(&clean.0))
+                    .flatten()
+            }) {
                 return Ok(cached);
             }
             let res = infer::is_prop_only(env, tc, ty)?;
@@ -1455,4 +1449,3 @@ pub(super) fn is_prop_cached<'a>(
     open_prop_cache.insert(ty, res);
     Ok(res)
 }
-

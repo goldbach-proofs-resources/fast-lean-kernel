@@ -146,8 +146,7 @@ pub(super) fn try_rec_shortcut_val<'a>(
     let Some(rec) = env.get_rec(tc.decl_cutoff, rname) else {
         return Ok(None);
     };
-    let major_idx =
-        (rec.num_params + rec.num_motives + rec.num_minors + rec.num_indices) as usize;
+    let major_idx = (rec.num_params + rec.num_motives + rec.num_minors + rec.num_indices) as usize;
     let v_mark = tc.scratch.val_buf.len();
     let Some((ls1, a1_len)) = unwrap_nat_rec_val_into(env, tc, v1)? else {
         tc.scratch.val_buf.truncate(v_mark);
@@ -199,7 +198,11 @@ pub(super) fn try_rec_shortcut_val<'a>(
 }
 
 #[inline]
-pub(super) fn should_try_args_before_unfold(env: &KernelEnv<'_>, cutoff: u32, name: NameId) -> bool {
+pub(super) fn should_try_args_before_unfold(
+    env: &KernelEnv<'_>,
+    cutoff: u32,
+    name: NameId,
+) -> bool {
     let Some(did) = env.get_registered(cutoff, name) else {
         return false;
     };
@@ -229,7 +232,12 @@ pub(super) fn is_abbrev_def(env: &KernelEnv<'_>, cutoff: u32, name: NameId) -> b
 }
 
 #[inline]
-pub(super) fn is_nat_rec_app(pool: &ExprPool<'_>, env: &KernelEnv<'_>, cutoff: u32, e: ExprId) -> bool {
+pub(super) fn is_nat_rec_app(
+    pool: &ExprPool<'_>,
+    env: &KernelEnv<'_>,
+    cutoff: u32,
+    e: ExprId,
+) -> bool {
     let mut cur = pool.strip_mdata(e);
     let Some(hot) = pool.get_expr(cur) else {
         return false;
@@ -755,7 +763,11 @@ pub(super) fn is_irreducible_const(env: &KernelEnv<'_>, cutoff: u32, cname: Name
 }
 
 #[inline]
-pub(super) fn is_irreducible_app_head_const(env: &KernelEnv<'_>, cutoff: u32, cname: NameId) -> bool {
+pub(super) fn is_irreducible_app_head_const(
+    env: &KernelEnv<'_>,
+    cutoff: u32,
+    cname: NameId,
+) -> bool {
     if let Some(ctor) = env.get_ctor(cutoff, cname) {
         return env
             .get_ind_meta(cutoff, ctor.indep_ind)
@@ -1010,13 +1022,7 @@ pub(super) fn def_reaches_rec_ind(
                 if next == NameId::ANONYMOUS {
                     if let Some(tc_target) = if use_args {
                         unwrap_typeclass_proj_fields_from_slice(
-                            env,
-                            pool,
-                            cutoff,
-                            did,
-                            args_buf,
-                            args_start,
-                            args_end,
+                            env, pool, cutoff, did, args_buf, args_start, args_end,
                         )
                     } else {
                         unwrap_typeclass_proj_field(env, pool, cutoff, did, &[], args_buf)
@@ -1046,7 +1052,6 @@ pub(super) fn def_reaches_rec_ind(
     false
 }
 
-
 /// Strictly cheap expressions for pre-unfold arg shortcuts:
 /// contains NO `Definition` (not even `Abbrev` or native `Nat` ops), NO `Theorem`,
 /// NO `Lam`/`ForallE`/`LetE`, and at most 16 AST nodes.
@@ -1073,8 +1078,7 @@ pub(super) fn is_truly_cheap_expr(
             return false;
         };
         match hot.tag {
-            ExprTag::LitNat | ExprTag::LitStr | ExprTag::Sort | ExprTag::FVar
-            | ExprTag::BVar => {}
+            ExprTag::LitNat | ExprTag::LitStr | ExprTag::Sort | ExprTag::FVar | ExprTag::BVar => {}
             ExprTag::Const => {
                 if is_unfoldable_def(env, cutoff, NameId(hot.a)) {
                     return false;
@@ -1111,13 +1115,12 @@ pub(super) fn delta_priority_for_const(
     name: NameId,
     spine_len: usize,
 ) -> Option<(u8, u32, u8)> {
-    let non_nat_op = if Some(name) == env.well_known.nat_succ
-        || env.well_known.nat_bin_op(name).is_some()
-    {
-        0
-    } else {
-        1
-    };
+    let non_nat_op =
+        if Some(name) == env.well_known.nat_succ || env.well_known.nat_bin_op(name).is_some() {
+            0
+        } else {
+            1
+        };
     let did = env.get_registered(cutoff, name)?;
     match env.arena.get_decl(did) {
         Decl::Definition {
@@ -1136,8 +1139,7 @@ pub(super) fn delta_priority_for_const(
                         }
                         if let Some(rec) = env.get_rec(cutoff, target) {
                             if rec.all.iter().all(|&ind| {
-                                env.get_ind_meta(cutoff, ind)
-                                    .is_some_and(|m| !m.is_rec)
+                                env.get_ind_meta(cutoff, ind).is_some_and(|m| !m.is_rec)
                             }) {
                                 return Some((3, u32::MAX - 1, non_nat_op));
                             }
@@ -1171,7 +1173,11 @@ pub(super) fn delta_priority_for_const(
 }
 
 #[inline]
-pub(super) fn delta_priority_val(env: &KernelEnv<'_>, tc: &TcState<'_>, val: ValId) -> Option<(u8, u32, u8)> {
+pub(super) fn delta_priority_val(
+    env: &KernelEnv<'_>,
+    tc: &TcState<'_>,
+    val: ValId,
+) -> Option<(u8, u32, u8)> {
     let NbeVal::ConstLazy { name, spine, .. } = *tc.nbe.get_val(val) else {
         return None;
     };
@@ -1237,10 +1243,170 @@ pub(super) fn wrapper_abs_eval_def(
     wrapper_abs_eval_expr(env, pool, cutoff, expr, &bindings[..len], budget, depth - 1)
 }
 
+#[derive(Clone, Copy)]
+struct WrapperAbsCtx<'a> {
+    env: &'a KernelEnv<'a>,
+    pool: &'a ExprPool<'a>,
+    nbe: Option<(&'a TcState<'a>, EnvId)>,
+    cutoff: u32,
+}
+
+fn wrapper_abs_eval_val(
+    env: &KernelEnv<'_>,
+    tc: &TcState<'_>,
+    cutoff: u32,
+    val: ValId,
+    budget: &mut usize,
+    depth: usize,
+) -> Option<NameId> {
+    if depth == 0 || *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+    match *tc.nbe.get_val(val) {
+        NbeVal::ConstLazy {
+            name,
+            spine: EMPTY_SPINE,
+            ..
+        }
+        | NbeVal::MemoConst {
+            name,
+            spine: EMPTY_SPINE,
+            ..
+        } => env
+            .get_ctor(cutoff, name)
+            .is_some_and(|c| c.num_params == 0 && c.num_fields == 0)
+            .then_some(name),
+        NbeVal::ConstLazy { name, spine, .. } | NbeVal::MemoConst { name, spine, .. } => {
+            let mut args = [ValId(0); 64];
+            let mut len = 0usize;
+            let mut cur = spine;
+            while cur != EMPTY_SPINE {
+                if len >= args.len() {
+                    return None;
+                }
+                let node = *tc.nbe.get_spine(cur);
+                args[len] = node.arg;
+                len += 1;
+                cur = node.prev;
+            }
+            args[..len].reverse();
+            if let Some(rec) = env.get_rec(cutoff, name) {
+                let minors = (rec.num_params as usize) + (rec.num_motives as usize);
+                let end = minors + rec.num_minors as usize;
+                let major = end + rec.num_indices as usize;
+                if major >= len
+                    || rec.all.len() != 1
+                    || rec.num_motives != 1
+                    || !env
+                        .get_ind_meta(cutoff, rec.all[0])
+                        .is_some_and(|m| !m.is_rec)
+                {
+                    return None;
+                }
+                let scrut_ctor =
+                    wrapper_abs_eval_val(env, tc, cutoff, args[major], budget, depth - 1);
+                if let Some(ctor) = scrut_ctor.and_then(|n| env.get_ctor(cutoff, n)) {
+                    if ctor.indep_ind == rec.all[0] && ctor.cidx < rec.num_minors {
+                        if ctor.num_fields == 0 {
+                            return wrapper_abs_eval_val(
+                                env,
+                                tc,
+                                cutoff,
+                                args[minors + ctor.cidx as usize],
+                                budget,
+                                depth - 1,
+                            );
+                        }
+                        return None;
+                    }
+                }
+                if minors == end {
+                    return None;
+                }
+                let mut consensus: Option<NameId> = None;
+                for (i, &minor) in args[minors..end].iter().enumerate() {
+                    let branch = wrapper_abs_eval_val(env, tc, cutoff, minor, budget, depth - 1)?;
+                    if i == 0 {
+                        consensus = Some(branch);
+                    } else if consensus != Some(branch) {
+                        return None;
+                    }
+                }
+                consensus
+            } else {
+                let did = env.get_registered(cutoff, name)?;
+                let expandable = match env.arena.get_decl(did) {
+                    Decl::Definition {
+                        hints: ReducibilityHints::Abbrev,
+                        ..
+                    } => true,
+                    Decl::Definition {
+                        hints: ReducibilityHints::Regular(_),
+                        ..
+                    } => matches!(
+                        delta_priority_for_const(env, cutoff, name, len),
+                        Some((3, _, _))
+                    ),
+                    _ => false,
+                };
+                if !expandable {
+                    return None;
+                }
+                let mut actual = [WRAPPER_ABS_LOCAL; 64];
+                for (i, &arg) in args[..len].iter().enumerate() {
+                    actual[i] = WrapperAbsVal {
+                        used: 0,
+                        ctor: wrapper_abs_eval_val(env, tc, cutoff, arg, budget, depth - 1),
+                    };
+                }
+                wrapper_abs_eval_def(
+                    env,
+                    &tc.pool,
+                    cutoff,
+                    did,
+                    &actual[..len],
+                    budget,
+                    depth - 1,
+                )
+                .ctor
+            }
+        }
+        NbeVal::Thunk {
+            expr, env: val_env, ..
+        } => {
+            let ctx = WrapperAbsCtx {
+                env,
+                pool: &tc.pool,
+                nbe: Some((tc, val_env)),
+                cutoff,
+            };
+            wrapper_abs_eval_expr_in(ctx, expr, &[], budget, depth).ctor
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn wrapper_abs_eval_expr(
     env: &KernelEnv<'_>,
     pool: &ExprPool<'_>,
     cutoff: u32,
+    expr: ExprId,
+    bindings: &[WrapperAbsVal],
+    budget: &mut usize,
+    depth: usize,
+) -> WrapperAbsVal {
+    let ctx = WrapperAbsCtx {
+        env,
+        pool,
+        nbe: None,
+        cutoff,
+    };
+    wrapper_abs_eval_expr_in(ctx, expr, bindings, budget, depth)
+}
+
+fn wrapper_abs_eval_expr_in(
+    ctx: WrapperAbsCtx<'_>,
     mut expr: ExprId,
     bindings: &[WrapperAbsVal],
     budget: &mut usize,
@@ -1250,18 +1416,45 @@ pub(super) fn wrapper_abs_eval_expr(
         return WRAPPER_ABS_UNKNOWN;
     }
     *budget -= 1;
-    let Some(hot) = pool.get_expr(expr) else {
+    let Some(hot) = ctx.pool.get_expr(expr) else {
         return WRAPPER_ABS_UNKNOWN;
     };
     match hot.tag {
-        ExprTag::BVar => bindings
-            .len()
-            .checked_sub(hot.a as usize + 1)
-            .map_or(WRAPPER_ABS_UNKNOWN, |i| bindings[i]),
+        ExprTag::BVar => {
+            if let Some(i) = bindings.len().checked_sub(hot.a as usize + 1) {
+                bindings[i]
+            } else if let Some((tc, val_env)) = ctx.nbe {
+                let mut cur_env = val_env;
+                let mut rem = hot.a - bindings.len() as u32;
+                while rem > 0 && cur_env != EMPTY_ENV {
+                    cur_env = tc.nbe.get_env(cur_env).prev;
+                    rem -= 1;
+                }
+                if cur_env != EMPTY_ENV {
+                    let captured = tc.nbe.get_env(cur_env).val;
+                    WrapperAbsVal {
+                        used: 0,
+                        ctor: wrapper_abs_eval_val(
+                            ctx.env,
+                            tc,
+                            ctx.cutoff,
+                            captured,
+                            budget,
+                            depth - 1,
+                        ),
+                    }
+                } else {
+                    WRAPPER_ABS_UNKNOWN
+                }
+            } else {
+                WRAPPER_ABS_UNKNOWN
+            }
+        }
         ExprTag::Const => {
             let name = NameId(hot.a);
-            if env
-                .get_ctor(cutoff, name)
+            if ctx
+                .env
+                .get_ctor(ctx.cutoff, name)
                 .is_some_and(|c| c.num_params == 0 && c.num_fields == 0)
             {
                 WrapperAbsVal {
@@ -1272,9 +1465,7 @@ pub(super) fn wrapper_abs_eval_expr(
                 WRAPPER_ABS_UNKNOWN
             }
         }
-        ExprTag::MData => {
-            wrapper_abs_eval_expr(env, pool, cutoff, ExprId(hot.a), bindings, budget, depth - 1)
-        }
+        ExprTag::MData => wrapper_abs_eval_expr_in(ctx, ExprId(hot.a), bindings, budget, depth - 1),
         ExprTag::Lam => {
             let mut extended = [WRAPPER_ABS_LOCAL; 64];
             extended[..bindings.len()].copy_from_slice(bindings);
@@ -1284,7 +1475,7 @@ pub(super) fn wrapper_abs_eval_expr(
                     return WRAPPER_ABS_UNKNOWN;
                 }
                 *budget -= 1;
-                let Some(h) = pool.get_expr(expr) else {
+                let Some(h) = ctx.pool.get_expr(expr) else {
                     return WRAPPER_ABS_UNKNOWN;
                 };
                 match h.tag {
@@ -1296,7 +1487,7 @@ pub(super) fn wrapper_abs_eval_expr(
                     _ => break,
                 }
             }
-            wrapper_abs_eval_expr(env, pool, cutoff, expr, &extended[..len], budget, depth - 1)
+            wrapper_abs_eval_expr_in(ctx, expr, &extended[..len], budget, depth - 1)
         }
         ExprTag::App => {
             let mut args = [ExprId(0); 64];
@@ -1306,7 +1497,7 @@ pub(super) fn wrapper_abs_eval_expr(
                     return WRAPPER_ABS_UNKNOWN;
                 }
                 *budget -= 1;
-                let Some(h) = pool.get_expr(expr) else {
+                let Some(h) = ctx.pool.get_expr(expr) else {
                     return WRAPPER_ABS_UNKNOWN;
                 };
                 match h.tag {
@@ -1321,32 +1512,32 @@ pub(super) fn wrapper_abs_eval_expr(
                 }
             }
             args[..len].reverse();
-            let Some(head) = pool.get_expr(expr) else {
+            let Some(head) = ctx.pool.get_expr(expr) else {
                 return WRAPPER_ABS_UNKNOWN;
             };
             if head.tag != ExprTag::Const {
-                return wrapper_abs_eval_expr(env, pool, cutoff, expr, bindings, budget, depth - 1);
+                return wrapper_abs_eval_expr_in(ctx, expr, bindings, budget, depth - 1);
             }
             let name = NameId(head.a);
-            if let Some(rec) = env.get_rec(cutoff, name) {
+            if let Some(rec) = ctx.env.get_rec(ctx.cutoff, name) {
                 let minors = (rec.num_params as usize) + (rec.num_motives as usize);
                 let end = minors + rec.num_minors as usize;
                 let major = end + rec.num_indices as usize;
                 if major >= len
                     || rec.all.len() != 1
                     || rec.num_motives != 1
-                    || !env.get_ind_meta(cutoff, rec.all[0]).is_some_and(|m| !m.is_rec)
+                    || !ctx
+                        .env
+                        .get_ind_meta(ctx.cutoff, rec.all[0])
+                        .is_some_and(|m| !m.is_rec)
                 {
                     return WRAPPER_ABS_UNKNOWN;
                 }
-                let scrut =
-                    wrapper_abs_eval_expr(env, pool, cutoff, args[major], bindings, budget, depth - 1);
-                if let Some(ctor) = scrut.ctor.and_then(|n| env.get_ctor(cutoff, n)) {
+                let scrut = wrapper_abs_eval_expr_in(ctx, args[major], bindings, budget, depth - 1);
+                if let Some(ctor) = scrut.ctor.and_then(|n| ctx.env.get_ctor(ctx.cutoff, n)) {
                     if ctor.indep_ind == rec.all[0] && ctor.cidx < rec.num_minors {
-                        let mut selected = wrapper_abs_eval_expr(
-                            env,
-                            pool,
-                            cutoff,
+                        let mut selected = wrapper_abs_eval_expr_in(
+                            ctx,
                             args[minors + ctor.cidx as usize],
                             bindings,
                             budget,
@@ -1361,8 +1552,7 @@ pub(super) fn wrapper_abs_eval_expr(
                     ctor: None,
                 };
                 for (i, &minor) in args[minors..end].iter().enumerate() {
-                    let branch =
-                        wrapper_abs_eval_expr(env, pool, cutoff, minor, bindings, budget, depth - 1);
+                    let branch = wrapper_abs_eval_expr_in(ctx, minor, bindings, budget, depth - 1);
                     result.used |= branch.used;
                     if i == 0 {
                         result.ctor = branch.ctor;
@@ -1372,10 +1562,10 @@ pub(super) fn wrapper_abs_eval_expr(
                 }
                 result
             } else {
-                let Some(did) = env.get_registered(cutoff, name) else {
+                let Some(did) = ctx.env.get_registered(ctx.cutoff, name) else {
                     return WRAPPER_ABS_UNKNOWN;
                 };
-                let expandable = match env.arena.get_decl(did) {
+                let expandable = match ctx.env.arena.get_decl(did) {
                     Decl::Definition {
                         hints: ReducibilityHints::Abbrev,
                         ..
@@ -1383,7 +1573,10 @@ pub(super) fn wrapper_abs_eval_expr(
                     Decl::Definition {
                         hints: ReducibilityHints::Regular(_),
                         ..
-                    } => matches!(delta_priority_for_const(env, cutoff, name, len), Some((3, _, _))),
+                    } => matches!(
+                        delta_priority_for_const(ctx.env, ctx.cutoff, name, len),
+                        Some((3, _, _))
+                    ),
                     _ => false,
                 };
                 if !expandable {
@@ -1391,10 +1584,17 @@ pub(super) fn wrapper_abs_eval_expr(
                 }
                 let mut actual = [WRAPPER_ABS_LOCAL; 64];
                 for (i, &arg) in args[..len].iter().enumerate() {
-                    actual[i] =
-                        wrapper_abs_eval_expr(env, pool, cutoff, arg, bindings, budget, depth - 1);
+                    actual[i] = wrapper_abs_eval_expr_in(ctx, arg, bindings, budget, depth - 1);
                 }
-                wrapper_abs_eval_def(env, pool, cutoff, did, &actual[..len], budget, depth - 1)
+                wrapper_abs_eval_def(
+                    ctx.env,
+                    ctx.pool,
+                    ctx.cutoff,
+                    did,
+                    &actual[..len],
+                    budget,
+                    depth - 1,
+                )
             }
         }
         _ => WRAPPER_ABS_UNKNOWN,
@@ -1416,28 +1616,7 @@ pub(super) fn elim_wrapper_used_mask_val(
     }
     let cutoff = tc.decl_cutoff;
     for (i, &arg) in args.iter().enumerate() {
-        let ctor = match *tc.nbe.get_val(arg) {
-            NbeVal::ConstLazy {
-                name,
-                spine: EMPTY_SPINE,
-                ..
-            } => {
-                if env
-                    .get_ctor(cutoff, name)
-                    .is_some_and(|c| c.num_params == 0 && c.num_fields == 0)
-                {
-                    Some(name)
-                } else {
-                    None
-                }
-            }
-            NbeVal::Thunk {
-                expr,
-                env: EMPTY_ENV,
-                ..
-            } => wrapper_abs_eval_expr(env, &tc.pool, cutoff, expr, &[], &mut 64, 16).ctor,
-            _ => None,
-        };
+        let ctor = wrapper_abs_eval_val(env, tc, cutoff, arg, &mut 64, 16);
         actual[i] = WrapperAbsVal {
             used: 1u64 << i,
             ctor,
@@ -1451,7 +1630,16 @@ pub(super) fn elim_wrapper_used_mask_val(
     if actual[..args.len()].iter().all(|v| v.ctor.is_none()) {
         return tracked;
     }
-    wrapper_abs_eval_def(env, &tc.pool, cutoff, did, &actual[..args.len()], &mut 512, 24).used
+    wrapper_abs_eval_def(
+        env,
+        &tc.pool,
+        cutoff,
+        did,
+        &actual[..args.len()],
+        &mut 512,
+        24,
+    )
+    .used
         & tracked
 }
 
@@ -1482,8 +1670,7 @@ pub(super) fn elim_wrapper_used_mask(
     if actual[..args.len()].iter().all(|v| v.ctor.is_none()) {
         return tracked;
     }
-    wrapper_abs_eval_def(env, pool, cutoff, did, &actual[..args.len()], &mut 512, 24).used
-        & tracked
+    wrapper_abs_eval_def(env, pool, cutoff, did, &actual[..args.len()], &mut 512, 24).used & tracked
 }
 
 #[cfg(test)]
@@ -1521,9 +1708,7 @@ pub(super) fn delta_priority(
 #[inline]
 pub(super) fn is_val_ground_value(env: &KernelEnv<'_>, tc: &TcState<'_>, root: ValId) -> bool {
     match *tc.nbe.get_val(root) {
-        NbeVal::Sort(_) | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) => {
-            true
-        }
+        NbeVal::Sort(_) | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) => true,
         NbeVal::ConstLazy { name, spine, .. } => {
             if spine == EMPTY_SPINE {
                 return env.has_ctor(tc.decl_cutoff, name);
@@ -1636,10 +1821,8 @@ pub(super) fn is_val_truly_cheap(env: &KernelEnv<'_>, tc: &TcState<'_>, root: Va
         budget -= 1;
         sp -= 1;
         match *tc.nbe.get_val(stack[sp]) {
-            NbeVal::LitNatSmall(_)
-            | NbeVal::LitNatBig(_)
-            | NbeVal::LitStr(_)
-            | NbeVal::Sort(_) => {}
+            NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) | NbeVal::Sort(_) => {
+            }
             NbeVal::NeutralFVar { spine, .. } | NbeVal::NeutralBVar { spine, .. } => {
                 let mut c = spine;
                 while c != EMPTY_SPINE {
@@ -1708,7 +1891,11 @@ pub(super) fn is_val_truly_cheap(env: &KernelEnv<'_>, tc: &TcState<'_>, root: Va
 }
 
 #[inline]
-pub(super) fn is_val_cheap_or_ctor_proj(env: &KernelEnv<'_>, tc: &mut TcState<'_>, root: ValId) -> bool {
+pub(super) fn is_val_cheap_or_ctor_proj(
+    env: &KernelEnv<'_>,
+    tc: &mut TcState<'_>,
+    root: ValId,
+) -> bool {
     if is_val_truly_cheap(env, tc, root) {
         return true;
     }
@@ -1718,7 +1905,13 @@ pub(super) fn is_val_cheap_or_ctor_proj(env: &KernelEnv<'_>, tc: &mut TcState<'_
             expr,
             env: EMPTY_ENV,
             ..
-        } => is_cheap_or_ctor_proj(env, &tc.pool, tc.decl_cutoff, expr, &mut tc.scratch.expr_buf),
+        } => is_cheap_or_ctor_proj(
+            env,
+            &tc.pool,
+            tc.decl_cutoff,
+            expr,
+            &mut tc.scratch.expr_buf,
+        ),
         NbeVal::NeutralProj {
             struct_name,
             struct_val,
@@ -1806,9 +1999,7 @@ fn def_reaches_rec_ind_val(
         } = env.arena.get_decl(did)
         {
             let spine_len = whnf::compute_spine_len(tc, spine) as usize;
-            if let Some((field_idx, arg_pos)) =
-                extract_proj_bvar_field(&tc.pool, *val, spine_len)
-            {
+            if let Some((field_idx, arg_pos)) = extract_proj_bvar_field(&tc.pool, *val, spine_len) {
                 let mut cur = spine;
                 for _ in 0..arg_pos {
                     cur = tc.nbe.get_spine(cur).prev;
@@ -1863,8 +2054,7 @@ fn def_reaches_rec_ind_expr_with_env(
         } = env.arena.get_decl(did)
         {
             let args_len = args_range.len();
-            if let Some((field_idx, arg_pos)) = extract_proj_bvar_field(&tc.pool, *val, args_len)
-            {
+            if let Some((field_idx, arg_pos)) = extract_proj_bvar_field(&tc.pool, *val, args_len) {
                 let arg_expr = tc
                     .pool
                     .strip_mdata(tc.scratch.expr_buf[args_range.start + arg_pos]);
@@ -1953,10 +2143,9 @@ pub(super) fn is_val_pure_nat_lit(env: &KernelEnv<'_>, tc: &mut TcState<'_>, roo
                 return false;
             }
         }
-        NbeVal::NeutralBVar { .. }
-        | NbeVal::Lam { .. }
-        | NbeVal::Pi { .. }
-        | NbeVal::LitStr(_) => return false,
+        NbeVal::NeutralBVar { .. } | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::LitStr(_) => {
+            return false
+        }
         NbeVal::NeutralFVar { fvar, .. } => {
             if !tc.local_ctx.get(fvar).is_some_and(|d| d.val.is_some()) {
                 return false;
@@ -2044,9 +2233,7 @@ pub(super) fn is_val_pure_nat_lit(env: &KernelEnv<'_>, tc: &mut TcState<'_>, roo
                 NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::Sort(_) => {}
                 NbeVal::NeutralBVar { .. } | NbeVal::LitStr(_) => return false,
                 NbeVal::Lam {
-                    body,
-                    env: l_env,
-                    ..
+                    body, env: l_env, ..
                 } => {
                     if !allow_binder {
                         return false;
@@ -2070,9 +2257,7 @@ pub(super) fn is_val_pure_nat_lit(env: &KernelEnv<'_>, tc: &mut TcState<'_>, roo
                     );
                 }
                 NbeVal::Pi {
-                    expr,
-                    env: p_env,
-                    ..
+                    expr, env: p_env, ..
                 } => {
                     if !allow_binder {
                         return false;
@@ -2154,9 +2339,7 @@ pub(super) fn is_val_pure_nat_lit(env: &KernelEnv<'_>, tc: &mut TcState<'_>, roo
                     }
                 }
                 NbeVal::Thunk {
-                    expr,
-                    env: t_env,
-                    ..
+                    expr, env: t_env, ..
                 } => {
                     let t_env_len = if t_env == EMPTY_ENV {
                         0
@@ -2176,8 +2359,7 @@ pub(super) fn is_val_pure_nat_lit(env: &KernelEnv<'_>, tc: &mut TcState<'_>, roo
                         },
                     );
                 }
-                NbeVal::ConstLazy { name, spine, .. }
-                | NbeVal::MemoConst { name, spine, .. } => {
+                NbeVal::ConstLazy { name, spine, .. } | NbeVal::MemoConst { name, spine, .. } => {
                     let is_native_nat = Some(name) == env.well_known.nat_succ
                         || env.well_known.nat_bin_op(name).is_some();
                     if !is_native_nat && !env.has_ctor(tc.decl_cutoff, name) {
@@ -2283,8 +2465,7 @@ pub(super) fn is_val_pure_nat_lit(env: &KernelEnv<'_>, tc: &mut TcState<'_>, roo
                         }
                     }
                     ExprTag::FVar => {
-                        let Some(let_expr) =
-                            tc.local_ctx.get(FVarId(hot.a)).and_then(|d| d.val)
+                        let Some(let_expr) = tc.local_ctx.get(FVarId(hot.a)).and_then(|d| d.val)
                         else {
                             return false;
                         };
@@ -2592,7 +2773,12 @@ pub(super) fn is_val_pure_nat_lit(env: &KernelEnv<'_>, tc: &mut TcState<'_>, roo
 }
 
 /// Cheapness weight for comparing `(a1, a2)` pairs in Constructor / Neutral spines (Defense #5).
-pub(super) fn expr_cheapness(pool: &ExprPool<'_>, env: &KernelEnv<'_>, cutoff: u32, e: ExprId) -> u8 {
+pub(super) fn expr_cheapness(
+    pool: &ExprPool<'_>,
+    env: &KernelEnv<'_>,
+    cutoff: u32,
+    e: ExprId,
+) -> u8 {
     let clean = pool.strip_mdata(e);
     let Some(hot) = pool.get_expr(clean) else {
         return 5;
@@ -2636,10 +2822,7 @@ pub(super) fn expr_cheapness(pool: &ExprPool<'_>, env: &KernelEnv<'_>, cutoff: u
 #[inline]
 pub(super) fn val_cheapness(tc: &TcState<'_>, env: &KernelEnv<'_>, v: ValId) -> u8 {
     match *tc.nbe.get_val(v) {
-        NbeVal::LitNatSmall(_)
-        | NbeVal::LitNatBig(_)
-        | NbeVal::LitStr(_)
-        | NbeVal::Sort(_) => 1,
+        NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) | NbeVal::Sort(_) => 1,
         NbeVal::NeutralFVar { spine, .. } | NbeVal::NeutralBVar { spine, .. } => {
             if spine == EMPTY_SPINE {
                 1
@@ -2667,7 +2850,12 @@ pub(super) fn val_cheapness(tc: &TcState<'_>, env: &KernelEnv<'_>, v: ValId) -> 
 }
 
 #[inline(always)]
-pub(super) fn val_pair_cheap_weight(tc: &TcState<'_>, env: &KernelEnv<'_>, v1: ValId, v2: ValId) -> u8 {
+pub(super) fn val_pair_cheap_weight(
+    tc: &TcState<'_>,
+    env: &KernelEnv<'_>,
+    v1: ValId,
+    v2: ValId,
+) -> u8 {
     let w1 = val_cheapness(tc, env, v1);
     let w2 = val_cheapness(tc, env, v2);
     if w1 == 1 && w2 == 1 {
@@ -2701,8 +2889,8 @@ pub(super) fn build_val_pairs_with_prefix_cheap_first_into(
         if v1 == v2 {
             return EMPTY_PAIR_SLICE;
         }
-        let start =
-            u32::try_from(tc.scratch.defeq_val_pair_buf.len()).expect("defeq_val_pair_buf overflow");
+        let start = u32::try_from(tc.scratch.defeq_val_pair_buf.len())
+            .expect("defeq_val_pair_buf overflow");
         tc.scratch.defeq_val_pair_buf.push((v1, v2));
         return PairSliceRef { start, len: 1 };
     }
@@ -2735,8 +2923,8 @@ pub(super) fn build_val_pairs_with_prefix_cheap_first_into(
             return EMPTY_PAIR_SLICE;
         }
         weighted[..w_len].sort_unstable_by_key(|&(w, i)| (w, i));
-        let start =
-            u32::try_from(tc.scratch.defeq_val_pair_buf.len()).expect("defeq_val_pair_buf overflow");
+        let start = u32::try_from(tc.scratch.defeq_val_pair_buf.len())
+            .expect("defeq_val_pair_buf overflow");
         for &(_, idx) in &weighted[..w_len] {
             let pair = get_pair(&tc.scratch.val_buf, idx);
             tc.scratch.defeq_val_pair_buf.push(pair);
@@ -2759,8 +2947,8 @@ pub(super) fn build_val_pairs_with_prefix_cheap_first_into(
             return EMPTY_PAIR_SLICE;
         }
         weighted.sort_unstable_by_key(|&(w, i)| (w, i));
-        let start =
-            u32::try_from(tc.scratch.defeq_val_pair_buf.len()).expect("defeq_val_pair_buf overflow");
+        let start = u32::try_from(tc.scratch.defeq_val_pair_buf.len())
+            .expect("defeq_val_pair_buf overflow");
         let len = u32::try_from(weighted.len()).expect("PairSliceRef length overflow");
         for (_, idx) in weighted {
             let pair = get_pair(&tc.scratch.val_buf, idx);

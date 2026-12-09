@@ -49,12 +49,42 @@ fn defeq_no_union_find_and_proof_irrelevance_prop_only() {
     let arena = finalize_arena(
         arena,
         vec![
-            Decl::Axiom { name: n_p, level_params: Box::new([]), ty: prop, is_unsafe: false },
-            Decl::Axiom { name: n_h1, level_params: Box::new([]), ty: p_c, is_unsafe: false },
-            Decl::Axiom { name: n_h2, level_params: Box::new([]), ty: p_c, is_unsafe: false },
-            Decl::Axiom { name: n_t, level_params: Box::new([]), ty: sort1, is_unsafe: false },
-            Decl::Axiom { name: n_x1, level_params: Box::new([]), ty: t_c, is_unsafe: false },
-            Decl::Axiom { name: n_x2, level_params: Box::new([]), ty: t_c, is_unsafe: false },
+            Decl::Axiom {
+                name: n_p,
+                level_params: Box::new([]),
+                ty: prop,
+                is_unsafe: false,
+            },
+            Decl::Axiom {
+                name: n_h1,
+                level_params: Box::new([]),
+                ty: p_c,
+                is_unsafe: false,
+            },
+            Decl::Axiom {
+                name: n_h2,
+                level_params: Box::new([]),
+                ty: p_c,
+                is_unsafe: false,
+            },
+            Decl::Axiom {
+                name: n_t,
+                level_params: Box::new([]),
+                ty: sort1,
+                is_unsafe: false,
+            },
+            Decl::Axiom {
+                name: n_x1,
+                level_params: Box::new([]),
+                ty: t_c,
+                is_unsafe: false,
+            },
+            Decl::Axiom {
+                name: n_x2,
+                level_params: Box::new([]),
+                ty: t_c,
+                is_unsafe: false,
+            },
         ],
     );
     let (env, mut tc) = setup_env(&arena);
@@ -97,7 +127,12 @@ fn defeq_cheap_first_ctor_refutes_without_evaluating_expensive_arg() {
     let slow_val = arena.intern_lam(nx, bool_c, b0, BinderInfo::Default);
 
     let decls = vec![
-        Decl::Axiom { name: n_bool, level_params: Box::new([]), ty: sort1, is_unsafe: false },
+        Decl::Axiom {
+            name: n_bool,
+            level_params: Box::new([]),
+            ty: sort1,
+            is_unsafe: false,
+        },
         Decl::Constructor(ConstructorInfo {
             name: n_true,
             level_params: Box::new([]),
@@ -118,7 +153,12 @@ fn defeq_cheap_first_ctor_refutes_without_evaluating_expensive_arg() {
             num_fields: 0,
             is_unsafe: false,
         }),
-        Decl::Axiom { name: n_pair, level_params: Box::new([]), ty: sort1, is_unsafe: false },
+        Decl::Axiom {
+            name: n_pair,
+            level_params: Box::new([]),
+            ty: sort1,
+            is_unsafe: false,
+        },
         Decl::Constructor(ConstructorInfo {
             name: n_pair_mk,
             level_params: Box::new([]),
@@ -138,8 +178,18 @@ fn defeq_cheap_first_ctor_refutes_without_evaluating_expensive_arg() {
             safety: DefinitionSafety::Safe,
             all: Box::new([n_slow]),
         },
-        Decl::Axiom { name: n_a, level_params: Box::new([]), ty: bool_c, is_unsafe: false },
-        Decl::Axiom { name: n_b, level_params: Box::new([]), ty: bool_c, is_unsafe: false },
+        Decl::Axiom {
+            name: n_a,
+            level_params: Box::new([]),
+            ty: bool_c,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_b,
+            level_params: Box::new([]),
+            ty: bool_c,
+            is_unsafe: false,
+        },
     ];
     let arena = finalize_arena(arena, decls);
     let (env, mut tc) = setup_env(&arena);
@@ -230,7 +280,12 @@ fn defeq_k_like_checks_indices_strictly_defense_5() {
     let eq_t_t = arena.intern_app(eq_t, true_c);
 
     let decls = vec![
-        Decl::Axiom { name: n_bool, level_params: Box::new([]), ty: sort1, is_unsafe: false },
+        Decl::Axiom {
+            name: n_bool,
+            level_params: Box::new([]),
+            ty: sort1,
+            is_unsafe: false,
+        },
         Decl::Constructor(ConstructorInfo {
             name: n_true,
             level_params: Box::new([]),
@@ -251,7 +306,12 @@ fn defeq_k_like_checks_indices_strictly_defense_5() {
             num_fields: 0,
             is_unsafe: false,
         }),
-        Decl::Axiom { name: n_eq, level_params: Box::new([]), ty: eq_ty, is_unsafe: false },
+        Decl::Axiom {
+            name: n_eq,
+            level_params: Box::new([]),
+            ty: eq_ty,
+            is_unsafe: false,
+        },
         Decl::Constructor(ConstructorInfo {
             name: n_refl,
             level_params: Box::new([]),
@@ -279,8 +339,18 @@ fn defeq_k_like_checks_indices_strictly_defense_5() {
             k: true,
             is_unsafe: false,
         }),
-        Decl::Axiom { name: n_h_bad, level_params: Box::new([]), ty: eq_t_f, is_unsafe: false },
-        Decl::Axiom { name: n_h_good, level_params: Box::new([]), ty: eq_t_t, is_unsafe: false },
+        Decl::Axiom {
+            name: n_h_bad,
+            level_params: Box::new([]),
+            ty: eq_t_f,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_h_good,
+            level_params: Box::new([]),
+            ty: eq_t_t,
+            is_unsafe: false,
+        },
     ];
     let arena = finalize_arena(arena, decls);
     let (env, mut tc) = setup_env(&arena);
@@ -289,7 +359,9 @@ fn defeq_k_like_checks_indices_strictly_defense_5() {
     let eq_tc = tc.pool.mk_app(eq_c, true_c);
     let eq_tc_b0 = tc.pool.mk_app(eq_tc, b0);
     let motive_inner = tc.pool.mk_lam(nx, eq_tc_b0, bool_c, BinderInfo::Default);
-    let motive = tc.pool.mk_lam(nx, bool_c, motive_inner, BinderInfo::Default);
+    let motive = tc
+        .pool
+        .mk_lam(nx, bool_c, motive_inner, BinderInfo::Default);
 
     let rb1 = tc.pool.mk_app(rec_c, true_c);
     let rb2 = tc.pool.mk_app(rb1, motive);
@@ -329,7 +401,12 @@ fn defeq_structure_eta_and_lam_eta_and_positive_only_def_shortcut() {
     let const_true_val = arena.intern_lam(nx, bool_c, true_c, BinderInfo::Default);
 
     let decls = vec![
-        Decl::Axiom { name: n_unit, level_params: Box::new([]), ty: sort1, is_unsafe: false },
+        Decl::Axiom {
+            name: n_unit,
+            level_params: Box::new([]),
+            ty: sort1,
+            is_unsafe: false,
+        },
         Decl::Constructor(ConstructorInfo {
             name: n_unit_mk,
             level_params: Box::new([]),
@@ -340,11 +417,36 @@ fn defeq_structure_eta_and_lam_eta_and_positive_only_def_shortcut() {
             num_fields: 0,
             is_unsafe: false,
         }),
-        Decl::Axiom { name: n_u1, level_params: Box::new([]), ty: unit_c, is_unsafe: false },
-        Decl::Axiom { name: n_u2, level_params: Box::new([]), ty: unit_c, is_unsafe: false },
-        Decl::Axiom { name: n_bool, level_params: Box::new([]), ty: sort1, is_unsafe: false },
-        Decl::Axiom { name: n_true, level_params: Box::new([]), ty: bool_c, is_unsafe: false },
-        Decl::Axiom { name: n_false, level_params: Box::new([]), ty: bool_c, is_unsafe: false },
+        Decl::Axiom {
+            name: n_u1,
+            level_params: Box::new([]),
+            ty: unit_c,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_u2,
+            level_params: Box::new([]),
+            ty: unit_c,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_bool,
+            level_params: Box::new([]),
+            ty: sort1,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_true,
+            level_params: Box::new([]),
+            ty: bool_c,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_false,
+            level_params: Box::new([]),
+            ty: bool_c,
+            is_unsafe: false,
+        },
         Decl::Definition {
             name: n_fn,
             level_params: Box::new([]),
@@ -354,7 +456,12 @@ fn defeq_structure_eta_and_lam_eta_and_positive_only_def_shortcut() {
             safety: DefinitionSafety::Safe,
             all: Box::new([n_fn]),
         },
-        Decl::Axiom { name: n_f, level_params: Box::new([]), ty: bool_to_bool, is_unsafe: false },
+        Decl::Axiom {
+            name: n_f,
+            level_params: Box::new([]),
+            ty: bool_to_bool,
+            is_unsafe: false,
+        },
     ];
     let arena = finalize_arena(arena, decls);
     let (mut env, mut tc) = setup_env(&arena);
@@ -422,9 +529,24 @@ fn defeq_deep_church_chain_no_stack_overflow() {
     let id_val = arena.intern_lam(nx, t_c, b0, BinderInfo::Default);
 
     let decls = vec![
-        Decl::Axiom { name: n_t, level_params: Box::new([]), ty: sort1, is_unsafe: false },
-        Decl::Axiom { name: n_f, level_params: Box::new([]), ty: t_to_t, is_unsafe: false },
-        Decl::Axiom { name: n_x, level_params: Box::new([]), ty: t_c, is_unsafe: false },
+        Decl::Axiom {
+            name: n_t,
+            level_params: Box::new([]),
+            ty: sort1,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_f,
+            level_params: Box::new([]),
+            ty: t_to_t,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_x,
+            level_params: Box::new([]),
+            ty: t_c,
+            is_unsafe: false,
+        },
         Decl::Definition {
             name: n_id,
             level_params: Box::new([]),
@@ -502,11 +624,36 @@ fn defeq_type_and_prop_singleton_rec_reduction() {
     let sub_rule_rhs = arena.intern_lam(nx, motive_ty, r_l2, BinderInfo::Default);
 
     let decls = vec![
-        Decl::Axiom { name: n_p, level_params: Box::new([]), ty: prop, is_unsafe: false },
-        Decl::Axiom { name: n_hp, level_params: Box::new([]), ty: p_c, is_unsafe: false },
-        Decl::Axiom { name: n_nat, level_params: Box::new([]), ty: sort1, is_unsafe: false },
-        Decl::Axiom { name: n_x, level_params: Box::new([]), ty: nat_c, is_unsafe: false },
-        Decl::Axiom { name: n_sub, level_params: Box::new([]), ty: prop, is_unsafe: false },
+        Decl::Axiom {
+            name: n_p,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_hp,
+            level_params: Box::new([]),
+            ty: p_c,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_nat,
+            level_params: Box::new([]),
+            ty: sort1,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_x,
+            level_params: Box::new([]),
+            ty: nat_c,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_sub,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        },
         Decl::Constructor(ConstructorInfo {
             name: n_sub_mk,
             level_params: Box::new([]),
@@ -822,13 +969,26 @@ fn defeq_unit_like_eta_symmetric_under_recursor_type() {
             num_motives: 1,
             num_minors: 2,
             rules: Box::new([
-                RecursorRule { ctor: n_true, nfields: 0, rhs: rhs_true },
-                RecursorRule { ctor: n_false, nfields: 0, rhs: rhs_false },
+                RecursorRule {
+                    ctor: n_true,
+                    nfields: 0,
+                    rhs: rhs_true,
+                },
+                RecursorRule {
+                    ctor: n_false,
+                    nfields: 0,
+                    rhs: rhs_false,
+                },
             ]),
             k: false,
             is_unsafe: false,
         }),
-        Decl::Axiom { name: n_nat, level_params: Box::new([]), ty: sort1, is_unsafe: false },
+        Decl::Axiom {
+            name: n_nat,
+            level_params: Box::new([]),
+            ty: sort1,
+            is_unsafe: false,
+        },
         Decl::Inductive(InductiveInfo {
             name: n_unit,
             level_params: Box::new([]),
@@ -852,8 +1012,18 @@ fn defeq_unit_like_eta_symmetric_under_recursor_type() {
             num_fields: 0,
             is_unsafe: false,
         }),
-        Decl::Axiom { name: n_x, level_params: Box::new([]), ty: x_ty, is_unsafe: false },
-        Decl::Axiom { name: n_y, level_params: Box::new([]), ty: unit_c, is_unsafe: false },
+        Decl::Axiom {
+            name: n_x,
+            level_params: Box::new([]),
+            ty: x_ty,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_y,
+            level_params: Box::new([]),
+            ty: unit_c,
+            is_unsafe: false,
+        },
     ];
     let arena = finalize_arena(arena, decls);
     let (mut env, mut tc) = setup_env(&arena);
@@ -929,12 +1099,10 @@ fn defeq_p4b_proj_shortcut_positive_and_fallback_to_reduction() {
     let pair_mk_inner = arena.intern_forall(nx, nat_c, pair_c, BinderInfo::Default);
     let pair_mk_ty = arena.intern_forall(nx, nat_c, pair_mk_inner, BinderInfo::Default);
     let pair_fn_mk_inner = arena.intern_forall(nx, nat_c, pair_fn_c, BinderInfo::Default);
-    let pair_fn_mk_ty =
-        arena.intern_forall(nx, nat_to_nat, pair_fn_mk_inner, BinderInfo::Default);
+    let pair_fn_mk_ty = arena.intern_forall(nx, nat_to_nat, pair_fn_mk_inner, BinderInfo::Default);
 
     let pair_to_pair = arena.intern_forall(nx, pair_c, pair_c, BinderInfo::Default);
-    let pair_fn_to_pair_fn =
-        arena.intern_forall(nx, pair_fn_c, pair_fn_c, BinderInfo::Default);
+    let pair_fn_to_pair_fn = arena.intern_forall(nx, pair_fn_c, pair_fn_c, BinderInfo::Default);
     let id_nat_val = arena.intern_lam(nx, nat_c, b0, BinderInfo::Default);
     let id_pair_val = arena.intern_lam(nx, pair_c, b0, BinderInfo::Default);
     let id_pair_fn_val = arena.intern_lam(nx, pair_fn_c, b0, BinderInfo::Default);
@@ -955,7 +1123,12 @@ fn defeq_p4b_proj_shortcut_positive_and_fallback_to_reduction() {
     let pair_fn_2 = arena.intern_app(pair_fn_lam, lit2);
 
     let decls = vec![
-        Decl::Axiom { name: n_nat, level_params: Box::new([]), ty: sort1, is_unsafe: false },
+        Decl::Axiom {
+            name: n_nat,
+            level_params: Box::new([]),
+            ty: sort1,
+            is_unsafe: false,
+        },
         Decl::Inductive(InductiveInfo {
             name: n_pair,
             level_params: Box::new([]),
@@ -1065,8 +1238,18 @@ fn defeq_p4b_proj_shortcut_positive_and_fallback_to_reduction() {
             safety: DefinitionSafety::Safe,
             all: Box::new([n_pair_fn_b]),
         },
-        Decl::Axiom { name: n_ax_pair, level_params: Box::new([]), ty: pair_c, is_unsafe: false },
-        Decl::Axiom { name: n_ax_pair_fn, level_params: Box::new([]), ty: pair_fn_c, is_unsafe: false },
+        Decl::Axiom {
+            name: n_ax_pair,
+            level_params: Box::new([]),
+            ty: pair_c,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_ax_pair_fn,
+            level_params: Box::new([]),
+            ty: pair_fn_c,
+            is_unsafe: false,
+        },
     ];
     let arena = finalize_arena(arena, decls);
     let (mut env, mut tc) = setup_env(&arena);
@@ -1273,7 +1456,12 @@ fn defeq_p3b_is_ground_value_non_eta_ctor_app_and_nat_shortcut() {
             num_fields: 1,
             is_unsafe: false,
         }),
-        Decl::Axiom { name: n_add_impl, level_params: Box::new([]), ty: nat2_to_nat, is_unsafe: false },
+        Decl::Axiom {
+            name: n_add_impl,
+            level_params: Box::new([]),
+            ty: nat2_to_nat,
+            is_unsafe: false,
+        },
         Decl::Definition {
             name: n_add,
             level_params: Box::new([]),
@@ -1292,7 +1480,12 @@ fn defeq_p3b_is_ground_value_non_eta_ctor_app_and_nat_shortcut() {
             safety: DefinitionSafety::Safe,
             all: Box::new([n_id_nat]),
         },
-        Decl::Axiom { name: n_x, level_params: Box::new([]), ty: nat_c, is_unsafe: false },
+        Decl::Axiom {
+            name: n_x,
+            level_params: Box::new([]),
+            ty: nat_c,
+            is_unsafe: false,
+        },
         Decl::Inductive(InductiveInfo {
             name: n_pair,
             level_params: Box::new([]),
@@ -1800,6 +1993,375 @@ fn defeq_p5b_delta_priority_non_rec_elim_wrapper() {
 }
 
 #[test]
+fn defeq_elim_wrapper_used_mask_val_closures_and_short_circuit() {
+    let mut arena = GlobalArena::new();
+    let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let sort1 = arena.intern_sort(l1);
+    let nu = arena.intern_name_str(NameId::ANONYMOUS, "u");
+    let lu = arena.intern_level(LevelNode::Param(nu));
+    let sort_u = arena.intern_sort(lu);
+
+    let n_bool = arena.intern_name_str(NameId::ANONYMOUS, "Bool");
+    let n_true = arena.intern_name_str(n_bool, "true");
+    let n_false = arena.intern_name_str(n_bool, "false");
+    let n_brec = arena.intern_name_str(n_bool, "rec");
+    let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+    let n_and = arena.intern_name_str(NameId::ANONYMOUS, "lazyAnd");
+    let n_other = arena.intern_name_str(NameId::ANONYMOUS, "otherBool");
+    let nx = arena.intern_name_str(NameId::ANONYMOUS, "x");
+
+    let bool_c = arena.intern_const(n_bool, &[]);
+    let true_c = arena.intern_const(n_true, &[]);
+    let false_c = arena.intern_const(n_false, &[]);
+    let nat_c = arena.intern_const(n_nat, &[]);
+    let brec_1 = arena.intern_const(n_brec, &[l1]);
+
+    let b0 = arena.intern_bvar(0);
+    let b1 = arena.intern_bvar(1);
+    let b3 = arena.intern_bvar(3);
+    let bool_mot_ty = arena.intern_forall(nx, bool_c, sort_u, BinderInfo::Default);
+    let m_false_ty = arena.intern_app(b0, false_c);
+    let m_true_ty = arena.intern_app(b1, true_c);
+    let ret_ty = arena.intern_app(b3, b0);
+    let rec_ty_3 = arena.intern_forall(nx, bool_c, ret_ty, BinderInfo::Default);
+    let rec_ty_2 = arena.intern_forall(nx, m_true_ty, rec_ty_3, BinderInfo::Default);
+    let rec_ty_1 = arena.intern_forall(nx, m_false_ty, rec_ty_2, BinderInfo::Default);
+    let rec_ty = arena.intern_forall(nx, bool_mot_ty, rec_ty_1, BinderInfo::Default);
+    let rhs_false = {
+        let l = arena.intern_lam(nx, m_true_ty, b1, BinderInfo::Default);
+        let l = arena.intern_lam(nx, m_false_ty, l, BinderInfo::Default);
+        arena.intern_lam(nx, bool_mot_ty, l, BinderInfo::Default)
+    };
+    let rhs_true = {
+        let l = arena.intern_lam(nx, m_true_ty, b0, BinderInfo::Default);
+        let l = arena.intern_lam(nx, m_false_ty, l, BinderInfo::Default);
+        arena.intern_lam(nx, bool_mot_ty, l, BinderInfo::Default)
+    };
+    let motive = arena.intern_lam(nx, bool_c, bool_c, BinderInfo::Default);
+    let and_body = {
+        let e = arena.intern_app(brec_1, motive);
+        let e = arena.intern_app(e, false_c);
+        let e = arena.intern_app(e, b0);
+        arena.intern_app(e, b1)
+    };
+    let and_inner = arena.intern_lam(nx, bool_c, and_body, BinderInfo::Default);
+    let and_val = arena.intern_lam(nx, bool_c, and_inner, BinderInfo::Default);
+    let and_ty_1 = arena.intern_forall(nx, bool_c, bool_c, BinderInfo::Default);
+    let and_ty = arena.intern_forall(nx, bool_c, and_ty_1, BinderInfo::Default);
+    let nat_to_bool = arena.intern_forall(nx, nat_c, bool_c, BinderInfo::Default);
+
+    // Chain of 80 Regular definitions to detect eager expansion on dead branches.
+    let mut chain_names = Vec::with_capacity(80);
+    for i in 0..80 {
+        chain_names.push(arena.intern_name_str(NameId::ANONYMOUS, &format!("chain_{i}")));
+    }
+
+    let mut decls = vec![
+        Decl::Inductive(InductiveInfo {
+            name: n_bool,
+            level_params: Box::new([]),
+            ty: sort1,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([n_bool]),
+            ctors: Box::new([n_false, n_true]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }),
+        Decl::Constructor(ConstructorInfo {
+            name: n_true,
+            level_params: Box::new([]),
+            ty: bool_c,
+            indep_ind: n_bool,
+            cidx: 1,
+            num_params: 0,
+            num_fields: 0,
+            is_unsafe: false,
+        }),
+        Decl::Constructor(ConstructorInfo {
+            name: n_false,
+            level_params: Box::new([]),
+            ty: bool_c,
+            indep_ind: n_bool,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 0,
+            is_unsafe: false,
+        }),
+        Decl::Recursor(RecursorInfo {
+            name: n_brec,
+            level_params: Box::new([nu]),
+            ty: rec_ty,
+            all: Box::new([n_bool]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 2,
+            rules: Box::new([
+                RecursorRule {
+                    ctor: n_false,
+                    nfields: 0,
+                    rhs: rhs_false,
+                },
+                RecursorRule {
+                    ctor: n_true,
+                    nfields: 0,
+                    rhs: rhs_true,
+                },
+            ]),
+            k: false,
+            is_unsafe: false,
+        }),
+        Decl::Axiom {
+            name: n_nat,
+            level_params: Box::new([]),
+            ty: sort1,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_other,
+            level_params: Box::new([]),
+            ty: nat_to_bool,
+            is_unsafe: false,
+        },
+        Decl::Definition {
+            name: n_and,
+            level_params: Box::new([]),
+            ty: and_ty,
+            val: and_val,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_and]),
+        },
+    ];
+
+    let other_c = arena.intern_const(n_other, &[]);
+    let other_b0 = arena.intern_app(other_c, b0);
+    for (idx, &cname) in chain_names.iter().enumerate() {
+        let body = if idx == 0 {
+            other_b0
+        } else {
+            let prev_c = arena.intern_const(chain_names[idx - 1], &[]);
+            arena.intern_app(prev_c, b0)
+        };
+        let val = arena.intern_lam(nx, nat_c, body, BinderInfo::Default);
+        decls.push(Decl::Definition {
+            name: cname,
+            level_params: Box::new([]),
+            ty: nat_to_bool,
+            val,
+            hints: ReducibilityHints::Regular(idx as u32 + 2),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([cname]),
+        });
+    }
+
+    let arena = finalize_arena(arena, decls);
+    let (mut env, mut tc) = setup_env(&arena);
+    env.ind_metas.insert(
+        n_bool,
+        InductiveMetadata {
+            name: n_bool,
+            level_params: Box::new([]),
+            all: Box::new([n_bool]),
+            ctors: Box::new([n_false, n_true]),
+            num_params: 0,
+            num_indices: 0,
+            num_nested: 0,
+            result_level: l1,
+            is_rec: false,
+            is_reflexive: false,
+            is_prop: false,
+            can_elim_to_type: true,
+            is_k: false,
+            is_unsafe: false,
+            structure_eta: StructureEtaInfo {
+                eligible: false,
+                ctor_name: None,
+                num_params: 0,
+                num_fields: 0,
+                is_unit_like: false,
+            },
+        },
+    );
+
+    let and_did = env.get_registered(tc.decl_cutoff, n_and).unwrap();
+    let fv = tc.local_ctx.push_local(nat_c, BinderInfo::Default);
+    let fv_val = whnf::intern_val(
+        &mut tc,
+        whnf::NbeVal::NeutralFVar {
+            fvar: fv,
+            spine: whnf::EMPTY_SPINE,
+        },
+    );
+    let non_empty_env = whnf::intern_env(&mut tc, fv_val, whnf::EMPTY_ENV, 1);
+
+    let false_closed_val = whnf::intern_expr_to_val(&env, &mut tc, false_c);
+    let false_closure_val = whnf::intern_thunk_with_env(
+        &env,
+        &mut tc,
+        false_c,
+        non_empty_env,
+        1,
+        whnf::EMPTY_LEVEL_SUBST,
+    );
+    let true_closure_val = whnf::intern_thunk_with_env(
+        &env,
+        &mut tc,
+        true_c,
+        non_empty_env,
+        1,
+        whnf::EMPTY_LEVEL_SUBST,
+    );
+
+    let and_c = tc.pool.mk_const(n_and, &[]);
+    let app_false_b0 = {
+        let a0 = tc.pool.mk_app(and_c, false_c);
+        tc.pool.mk_app(a0, b0)
+    };
+    let nested_false_closure = whnf::intern_thunk_with_env(
+        &env,
+        &mut tc,
+        app_false_b0,
+        non_empty_env,
+        1,
+        whnf::EMPTY_LEVEL_SUBST,
+    );
+
+    let env_with_false = whnf::intern_env(&mut tc, false_closed_val, non_empty_env, 2);
+    let app_b1_b0 = {
+        let a0 = tc.pool.mk_app(and_c, b1);
+        tc.pool.mk_app(a0, b0)
+    };
+    let captured_false_closure = whnf::intern_thunk_with_env(
+        &env,
+        &mut tc,
+        app_b1_b0,
+        env_with_false,
+        2,
+        whnf::EMPTY_LEVEL_SUBST,
+    );
+
+    let sp_false = whnf::intern_spine(&mut tc, false_closure_val, whnf::EMPTY_SPINE);
+    let sp_false_fv = whnf::intern_spine(&mut tc, fv_val, sp_false);
+    let lazy_const_false = whnf::intern_val(
+        &mut tc,
+        whnf::NbeVal::ConstLazy {
+            name: n_and,
+            levels: whnf::EMPTY_LEVEL_SLICE,
+            spine: sp_false_fv,
+        },
+    );
+    let sp_true = whnf::intern_spine(&mut tc, true_closure_val, whnf::EMPTY_SPINE);
+    let sp_true_fv = whnf::intern_spine(&mut tc, fv_val, sp_true);
+    let lazy_const_true = whnf::intern_val(
+        &mut tc,
+        whnf::NbeVal::ConstLazy {
+            name: n_and,
+            levels: whnf::EMPTY_LEVEL_SLICE,
+            spine: sp_true_fv,
+        },
+    );
+
+    assert_eq!(
+        heuristics::elim_wrapper_used_mask_val(&env, &tc, and_did, &[false_closure_val, fv_val]),
+        1
+    );
+    assert_eq!(
+        heuristics::elim_wrapper_used_mask_val(&env, &tc, and_did, &[nested_false_closure, fv_val]),
+        1
+    );
+    assert_eq!(
+        heuristics::elim_wrapper_used_mask_val(
+            &env,
+            &tc,
+            and_did,
+            &[captured_false_closure, fv_val]
+        ),
+        1
+    );
+    assert_eq!(
+        heuristics::elim_wrapper_used_mask_val(&env, &tc, and_did, &[lazy_const_false, fv_val]),
+        1
+    );
+    assert_eq!(
+        heuristics::elim_wrapper_used_mask_val(&env, &tc, and_did, &[true_closure_val, fv_val]),
+        3
+    );
+    assert_eq!(
+        heuristics::elim_wrapper_used_mask_val(&env, &tc, and_did, &[lazy_const_true, fv_val]),
+        3
+    );
+
+    // End-to-end `is_def_eq` under binder: `false && chain_79 p` == `false && other p`
+    // MUST short-circuit without unfolding `chain_79` (bounded `nbe.vals.len()` growth).
+    let chain_top_c = tc.pool.mk_const(*chain_names.last().unwrap(), &[]);
+    let chain_b0 = tc.pool.mk_app(chain_top_c, b0);
+    let distinct_c = tc.pool.mk_const(n_and, &[]);
+    let lhs_false_body = {
+        let a0 = tc.pool.mk_app(and_c, false_c);
+        tc.pool.mk_app(a0, chain_b0)
+    };
+    let rhs_false_body = {
+        let a0 = tc.pool.mk_app(and_c, false_c);
+        tc.pool.mk_app(a0, other_b0)
+    };
+    let lhs_false_lam = tc
+        .pool
+        .mk_lam(nx, nat_c, lhs_false_body, BinderInfo::Default);
+    let rhs_false_lam = tc
+        .pool
+        .mk_lam(nx, nat_c, rhs_false_body, BinderInfo::Default);
+
+    let allocs_before = tc.nbe.allocations();
+    assert!(is_def_eq(&env, &mut tc, lhs_false_lam, rhs_false_lam).unwrap());
+    let allocs_delta = tc.nbe.allocations() - allocs_before;
+    assert!(
+        allocs_delta < 80,
+        "false && chain_79 must short-circuit without expanding 80-deep chain (allocs_delta={allocs_delta})"
+    );
+
+    // Nested `lazyAnd (lazyAnd false (other p)) (chain_79 p)` == `lazyAnd (lazyAnd false (other p)) (other p)`.
+    let nested_false_expr = {
+        let a0 = tc.pool.mk_app(distinct_c, false_c);
+        tc.pool.mk_app(a0, other_b0)
+    };
+    let lhs_nested = {
+        let a0 = tc.pool.mk_app(and_c, nested_false_expr);
+        tc.pool.mk_app(a0, chain_b0)
+    };
+    let rhs_nested = {
+        let a0 = tc.pool.mk_app(and_c, nested_false_expr);
+        tc.pool.mk_app(a0, other_b0)
+    };
+    let lhs_nested_lam = tc.pool.mk_lam(nx, nat_c, lhs_nested, BinderInfo::Default);
+    let rhs_nested_lam = tc.pool.mk_lam(nx, nat_c, rhs_nested, BinderInfo::Default);
+    assert!(is_def_eq(&env, &mut tc, lhs_nested_lam, rhs_nested_lam).unwrap());
+
+    // Negative test: `true && (chain_79 p)` != `true && false` (MUST NOT falsely short-circuit!).
+    let lhs_true_body = {
+        let a0 = tc.pool.mk_app(and_c, true_c);
+        tc.pool.mk_app(a0, chain_b0)
+    };
+    let rhs_true_body = {
+        let a0 = tc.pool.mk_app(and_c, true_c);
+        tc.pool.mk_app(a0, false_c)
+    };
+    let lhs_true_lam = tc
+        .pool
+        .mk_lam(nx, nat_c, lhs_true_body, BinderInfo::Default);
+    let rhs_true_lam = tc
+        .pool
+        .mk_lam(nx, nat_c, rhs_true_body, BinderInfo::Default);
+    assert!(
+        !is_def_eq(&env, &mut tc, lhs_true_lam, rhs_true_lam).unwrap(),
+        "true && chain_79 p must NOT falsely short-circuit against true && false"
+    );
+}
+
+#[test]
 fn defeq_proj_hadd_reduces_before_nat_add_delta() {
     let mut arena = GlobalArena::new();
     let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
@@ -1937,7 +2499,12 @@ fn defeq_proj_hadd_reduces_before_nat_add_delta() {
             num_fields: 1,
             is_unsafe: false,
         }),
-        Decl::Axiom { name: n_add_impl, level_params: Box::new([]), ty: nat2_to_nat, is_unsafe: false },
+        Decl::Axiom {
+            name: n_add_impl,
+            level_params: Box::new([]),
+            ty: nat2_to_nat,
+            is_unsafe: false,
+        },
         Decl::Definition {
             name: n_add_trap,
             level_params: Box::new([]),
@@ -3142,17 +3709,22 @@ fn p0_p1_2_defense2_stuck_non_sort_domains_return_type_expected() {
         !try_val_known_non_prop(&env, &mut tc, bad_lam_sort_v),
         "try_val_known_non_prop must not skip ensure_sort on non-sort Lam domain"
     );
-    let err_lam_nonprop = check_val_is_prop(&env, &mut tc, bad_lam_sort_v, Some(bad_lam_sort), &mut ds)
-        .expect_err("check_val_is_prop must enforce ensure_sort on stuck non-sort Lam domain");
+    let err_lam_nonprop =
+        check_val_is_prop(&env, &mut tc, bad_lam_sort_v, Some(bad_lam_sort), &mut ds)
+            .expect_err("check_val_is_prop must enforce ensure_sort on stuck non-sort Lam domain");
     assert_eq!(err_lam_nonprop.code, "TYPE_EXPECTED");
 
     // 3. Multi-binder `Lam` with non-sort domain on 2nd binder, and `LetE` with non-sort type
     //    inside `check_lam_val_is_prop_fast` and `is_def_eq` (two distinct bodies so `is_def_eq`
     //    cannot bypass via pointer equality `t == s`!).
     let inner_bad_lam_1 = tc.pool.mk_lam(n_y, bad_c, hp_c, BinderInfo::Default);
-    let outer_bad_lam_1 = tc.pool.mk_lam(n_x, p_c, inner_bad_lam_1, BinderInfo::Default);
+    let outer_bad_lam_1 = tc
+        .pool
+        .mk_lam(n_x, p_c, inner_bad_lam_1, BinderInfo::Default);
     let inner_bad_lam_2 = tc.pool.mk_lam(n_y, bad_c, hp2_c, BinderInfo::Default);
-    let outer_bad_lam_2 = tc.pool.mk_lam(n_x, p_c, inner_bad_lam_2, BinderInfo::Default);
+    let outer_bad_lam_2 = tc
+        .pool
+        .mk_lam(n_x, p_c, inner_bad_lam_2, BinderInfo::Default);
     let err_nested = check_lam_val_is_prop_fast(
         &env,
         &mut tc,
@@ -3239,11 +3811,36 @@ fn p1_1_church_numeral_val_type_is_prop_nested_lam_over_64_and_unit_eta() {
     let mut arena = finalize_arena(
         arena,
         vec![
-            Decl::Axiom { name: n_p, level_params: Box::new([]), ty: prop, is_unsafe: false },
-            Decl::Axiom { name: n_h1, level_params: Box::new([]), ty: p_c, is_unsafe: false },
-            Decl::Axiom { name: n_h2, level_params: Box::new([]), ty: p_c, is_unsafe: false },
-            Decl::Axiom { name: n_nat, level_params: Box::new([]), ty: sort1, is_unsafe: false },
-            Decl::Axiom { name: n_bad, level_params: Box::new([]), ty: nat_c, is_unsafe: false },
+            Decl::Axiom {
+                name: n_p,
+                level_params: Box::new([]),
+                ty: prop,
+                is_unsafe: false,
+            },
+            Decl::Axiom {
+                name: n_h1,
+                level_params: Box::new([]),
+                ty: p_c,
+                is_unsafe: false,
+            },
+            Decl::Axiom {
+                name: n_h2,
+                level_params: Box::new([]),
+                ty: p_c,
+                is_unsafe: false,
+            },
+            Decl::Axiom {
+                name: n_nat,
+                level_params: Box::new([]),
+                ty: sort1,
+                is_unsafe: false,
+            },
+            Decl::Axiom {
+                name: n_bad,
+                level_params: Box::new([]),
+                ty: nat_c,
+                is_unsafe: false,
+            },
             Decl::Inductive(InductiveInfo {
                 name: n_unit,
                 level_params: Box::new([]),
@@ -3284,7 +3881,12 @@ fn p1_1_church_numeral_val_type_is_prop_nested_lam_over_64_and_unit_eta() {
                 k: false,
                 is_unsafe: false,
             }),
-            Decl::Axiom { name: n_uval, level_params: Box::new([]), ty: unit_c, is_unsafe: false },
+            Decl::Axiom {
+                name: n_uval,
+                level_params: Box::new([]),
+                ty: unit_c,
+                is_unsafe: false,
+            },
         ],
     );
     let _ = sort2;
@@ -3339,8 +3941,12 @@ fn p1_1_church_numeral_val_type_is_prop_nested_lam_over_64_and_unit_eta() {
     let mut lam_overflow_bad_1 = tc.pool.mk_lam(n_x, bad_c, h1_c, BinderInfo::Default);
     let mut lam_overflow_bad_2 = tc.pool.mk_lam(n_x, bad_c, h2_c, BinderInfo::Default);
     for _ in 0..68 {
-        lam_overflow_bad_1 = tc.pool.mk_lam(n_x, p_c, lam_overflow_bad_1, BinderInfo::Default);
-        lam_overflow_bad_2 = tc.pool.mk_lam(n_x, p_c, lam_overflow_bad_2, BinderInfo::Default);
+        lam_overflow_bad_1 = tc
+            .pool
+            .mk_lam(n_x, p_c, lam_overflow_bad_1, BinderInfo::Default);
+        lam_overflow_bad_2 = tc
+            .pool
+            .mk_lam(n_x, p_c, lam_overflow_bad_2, BinderInfo::Default);
     }
     let err_overflow = is_def_eq(&env, &mut tc, lam_overflow_bad_1, lam_overflow_bad_2)
         .expect_err("binder #69 with non-sort domain in extra_binders must fail TYPE_EXPECTED");
@@ -3469,8 +4075,7 @@ fn is_val_pure_nat_lit_closures_let_caseson_and_rec_guard() {
     let minor_s_wrap = arena.intern_forall(n_x, nat_c, minor_s, BinderInfo::Default);
     let nat_rec_ret = arena.intern_app(b3, b0);
     let nat_rec_body3 = arena.intern_forall(n_x, nat_c, nat_rec_ret, BinderInfo::Default);
-    let nat_rec_body2 =
-        arena.intern_forall(n_x, minor_s_wrap, nat_rec_body3, BinderInfo::Default);
+    let nat_rec_body2 = arena.intern_forall(n_x, minor_s_wrap, nat_rec_body3, BinderInfo::Default);
     let nat_rec_body1 = arena.intern_forall(n_x, app_b0_zero, nat_rec_body2, BinderInfo::Default);
     let nat_rec_ty = arena.intern_forall(n_x, mot_ty, nat_rec_body1, BinderInfo::Default);
     let r_z2 = arena.intern_lam(n_x, minor_s_wrap, b1, BinderInfo::Default);
@@ -3740,6 +4345,3 @@ fn is_val_pure_nat_lit_closures_let_caseson_and_rec_guard() {
     let lam_v = whnf::intern_expr_to_val(&env, &mut tc, nat_mot);
     assert!(!heuristics::is_val_pure_nat_lit(&env, &mut tc, lam_v));
 }
-
-
-
