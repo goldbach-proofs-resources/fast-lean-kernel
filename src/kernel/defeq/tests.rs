@@ -3430,3 +3430,316 @@ fn p2_1_try_lit_nat_val_vs_val_big_and_small_without_unwrap() {
     assert!(is_def_eq(&env, &mut tc, big_n, big_n2).unwrap());
 }
 
+#[test]
+fn is_val_pure_nat_lit_closures_let_caseson_and_rec_guard() {
+    let mut arena = GlobalArena::new();
+    let prop = arena.intern_sort(LevelId::ZERO);
+    let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let sort1 = arena.intern_sort(l1);
+    let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+    let n_zero = arena.intern_name_str(n_nat, "zero");
+    let n_succ = arena.intern_name_str(n_nat, "succ");
+    let n_rec = arena.intern_name_str(n_nat, "rec");
+    let n_pow = arena.intern_name_str(n_nat, "pow");
+    let n_g = arena.intern_name_str(NameId::ANONYMOUS, "gRec");
+    let n_cases = arena.intern_name_str(n_nat, "casesWrap");
+    let n_u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+    let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+    let n_ih = arena.intern_name_str(NameId::ANONYMOUS, "ih");
+
+    let lu = arena.intern_level(LevelNode::Param(n_u));
+    let sort_u = arena.intern_sort(lu);
+    let nat_c = arena.intern_const(n_nat, &[]);
+    let zero_c = arena.intern_const(n_zero, &[]);
+    let succ_c = arena.intern_const(n_succ, &[]);
+    let nat_rec_1 = arena.intern_const(n_rec, &[l1]);
+    let nat_rec_u = arena.intern_const(n_rec, &[lu]);
+    let b0 = arena.intern_bvar(0);
+    let b1 = arena.intern_bvar(1);
+    let b2 = arena.intern_bvar(2);
+    let b3 = arena.intern_bvar(3);
+
+    let succ_ty = arena.intern_forall(n_x, nat_c, nat_c, BinderInfo::Default);
+    let mot_ty = arena.intern_forall(n_x, nat_c, sort_u, BinderInfo::Default);
+    let app_b0_zero = arena.intern_app(b0, zero_c);
+    let app_succ_b0 = arena.intern_app(succ_c, b0);
+    let app_b2_sb0 = arena.intern_app(b2, app_succ_b0);
+    let app_b1_b0 = arena.intern_app(b1, b0);
+    let minor_s = arena.intern_forall(n_ih, app_b1_b0, app_b2_sb0, BinderInfo::Default);
+    let minor_s_wrap = arena.intern_forall(n_x, nat_c, minor_s, BinderInfo::Default);
+    let nat_rec_ret = arena.intern_app(b3, b0);
+    let nat_rec_body3 = arena.intern_forall(n_x, nat_c, nat_rec_ret, BinderInfo::Default);
+    let nat_rec_body2 =
+        arena.intern_forall(n_x, minor_s_wrap, nat_rec_body3, BinderInfo::Default);
+    let nat_rec_body1 = arena.intern_forall(n_x, app_b0_zero, nat_rec_body2, BinderInfo::Default);
+    let nat_rec_ty = arena.intern_forall(n_x, mot_ty, nat_rec_body1, BinderInfo::Default);
+    let r_z2 = arena.intern_lam(n_x, minor_s_wrap, b1, BinderInfo::Default);
+    let r_z1 = arena.intern_lam(n_x, app_b0_zero, r_z2, BinderInfo::Default);
+    let rule_z_rhs = arena.intern_lam(n_x, mot_ty, r_z1, BinderInfo::Default);
+    let app_b2_b0 = arena.intern_app(b2, b0);
+    let rec_rec = arena.intern_app(nat_rec_u, b3);
+    let rec_rec = arena.intern_app(rec_rec, b2);
+    let rec_rec = arena.intern_app(rec_rec, b1);
+    let rec_rec = arena.intern_app(rec_rec, b0);
+    let step_inner = arena.intern_app(b1, b0);
+    let step_rec = arena.intern_app(step_inner, rec_rec);
+    let r_s3 = arena.intern_lam(n_x, nat_c, step_rec, BinderInfo::Default);
+    let r_s2 = arena.intern_lam(n_x, minor_s_wrap, r_s3, BinderInfo::Default);
+    let r_s1 = arena.intern_lam(n_x, app_b0_zero, r_s2, BinderInfo::Default);
+    let rule_s_rhs = arena.intern_lam(n_x, mot_ty, r_s1, BinderInfo::Default);
+
+    let fn_nat1 = arena.intern_forall(n_x, nat_c, nat_c, BinderInfo::Default);
+    let fn_nat2 = arena.intern_forall(n_x, nat_c, fn_nat1, BinderInfo::Default);
+    let nat_mot = arena.intern_lam(n_x, nat_c, nat_c, BinderInfo::Default);
+    let step_succ = arena.intern_app(succ_c, b0);
+    let step_rec_inner = arena.intern_lam(n_ih, nat_c, step_succ, BinderInfo::Default);
+    let rec_step_rec = arena.intern_lam(n_x, nat_c, step_rec_inner, BinderInfo::Default);
+    let step_cases_inner = arena.intern_lam(n_ih, nat_c, b1, BinderInfo::Default);
+    let rec_step_cases = arena.intern_lam(n_x, nat_c, step_cases_inner, BinderInfo::Default);
+
+    let rec_mot = arena.intern_app(nat_rec_1, nat_mot);
+    let pow_1 = arena.intern_app(rec_mot, b1);
+    let pow_2 = arena.intern_app(pow_1, rec_step_rec);
+    let pow_body = arena.intern_app(pow_2, b0);
+    let pow_inner = arena.intern_lam(n_x, nat_c, pow_body, BinderInfo::Default);
+    let pow_val = arena.intern_lam(n_x, nat_c, pow_inner, BinderInfo::Default);
+    let rec_zero = arena.intern_app(rec_mot, zero_c);
+    let g_2 = arena.intern_app(rec_zero, rec_step_rec);
+    let g_body = arena.intern_app(g_2, b0);
+    let g_val = arena.intern_lam(n_x, nat_c, g_body, BinderInfo::Default);
+    let cases_2 = arena.intern_app(rec_zero, rec_step_cases);
+    let cases_body = arena.intern_app(cases_2, b0);
+    let cases_val = arena.intern_lam(n_x, nat_c, cases_body, BinderInfo::Default);
+
+    let arena = finalize_arena(
+        arena,
+        vec![
+            Decl::Inductive(InductiveInfo {
+                name: n_nat,
+                level_params: Box::new([]),
+                ty: sort1,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([n_nat]),
+                ctors: Box::new([n_zero, n_succ]),
+                num_nested: 0,
+                is_rec: true,
+                is_unsafe: false,
+                is_reflexive: false,
+            }),
+            Decl::Constructor(ConstructorInfo {
+                name: n_zero,
+                level_params: Box::new([]),
+                ty: nat_c,
+                indep_ind: n_nat,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            }),
+            Decl::Constructor(ConstructorInfo {
+                name: n_succ,
+                level_params: Box::new([]),
+                ty: succ_ty,
+                indep_ind: n_nat,
+                cidx: 1,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            }),
+            Decl::Recursor(RecursorInfo {
+                name: n_rec,
+                level_params: Box::new([n_u]),
+                ty: nat_rec_ty,
+                all: Box::new([n_nat]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
+                rules: Box::new([
+                    RecursorRule {
+                        ctor: n_zero,
+                        nfields: 0,
+                        rhs: rule_z_rhs,
+                    },
+                    RecursorRule {
+                        ctor: n_succ,
+                        nfields: 1,
+                        rhs: rule_s_rhs,
+                    },
+                ]),
+                k: false,
+                is_unsafe: false,
+            }),
+            Decl::Definition {
+                name: n_pow,
+                level_params: Box::new([]),
+                ty: fn_nat2,
+                val: pow_val,
+                hints: ReducibilityHints::Regular(0),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_pow]),
+            },
+            Decl::Definition {
+                name: n_g,
+                level_params: Box::new([]),
+                ty: fn_nat1,
+                val: g_val,
+                hints: ReducibilityHints::Regular(0),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_g]),
+            },
+            Decl::Definition {
+                name: n_cases,
+                level_params: Box::new([]),
+                ty: fn_nat1,
+                val: cases_val,
+                hints: ReducibilityHints::Regular(0),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_cases]),
+            },
+        ],
+    );
+    let _ = app_b2_b0;
+    let (mut env, mut tc) = setup_env(&arena);
+    env.ind_metas.insert(
+        n_nat,
+        InductiveMetadata {
+            name: n_nat,
+            level_params: Box::new([]),
+            all: Box::new([n_nat]),
+            ctors: Box::new([n_zero, n_succ]),
+            num_params: 0,
+            num_indices: 0,
+            num_nested: 0,
+            result_level: l1,
+            is_rec: true,
+            is_reflexive: false,
+            is_prop: false,
+            can_elim_to_type: true,
+            is_k: false,
+            is_unsafe: false,
+            structure_eta: StructureEtaInfo {
+                eligible: false,
+                ctor_name: None,
+                num_params: 0,
+                num_fields: 0,
+                is_unit_like: false,
+            },
+        },
+    );
+    env.well_known.nat = Some(n_nat);
+    env.well_known.nat_zero = Some(n_zero);
+    env.well_known.nat_succ = Some(n_succ);
+    env.well_known.nat_pow = Some(n_pow);
+
+    let lit2 = tc.pool.mk_nat_u64(2);
+    let lit32 = tc.pool.mk_nat_u64(32);
+    let pow_c = tc.pool.mk_const(n_pow, &[]);
+    let g_c = tc.pool.mk_const(n_g, &[]);
+    let cases_c = tc.pool.mk_const(n_cases, &[]);
+    let rec_1_e = tc.pool.mk_const(n_rec, &[l1]);
+
+    // 1. Closure Thunk with non-empty EnvId + LevelSubstId (`Nat.pow 2 b0` with `env = [32]`)
+    let v32 = whnf::intern_val(&mut tc, whnf::NbeVal::LitNatSmall(32));
+    let env32 = whnf::intern_env(&mut tc, v32, whnf::EMPTY_ENV, 1);
+    let lp_u = tc.scratch.nbe_levels.intern_levels(&[lu]);
+    let ls_l1 = tc.scratch.nbe_levels.intern_levels(&[l1]);
+    let lsub = tc.scratch.nbe_levels.intern_subst(lp_u, ls_l1);
+    let pow_2 = tc.pool.mk_app(pow_c, lit2);
+    let pow_2_b0 = tc.pool.mk_app(pow_2, b0);
+    let thunk_pow = whnf::intern_thunk_with_env(&env, &mut tc, pow_2_b0, env32, 1, lsub);
+    assert!(
+        heuristics::is_val_pure_nat_lit(&env, &mut tc, thunk_pow),
+        "closed-over Nat.pow Thunk must count as pure nat lit"
+    );
+
+    // 2. MemoConst (`Nat.pow 2 32`) & casesWrap (`Nat.casesOn`-style ih-unused def)
+    let memo_sp2 = tc.nbe.alloc_spine(whnf::NbeSpine {
+        arg: v32,
+        prev: whnf::EMPTY_SPINE,
+    });
+    let v2 = tc.nbe.alloc_val(whnf::NbeVal::LitNatSmall(2));
+    let memo_sp1 = tc.nbe.alloc_spine(whnf::NbeSpine {
+        arg: v2,
+        prev: memo_sp2,
+    });
+    let memo_pow = tc.nbe.alloc_val(whnf::NbeVal::MemoConst {
+        name: n_pow,
+        levels: whnf::EMPTY_LEVEL_SLICE,
+        spine: memo_sp1,
+        alloc_delta: whnf::DeltaMode::Off,
+    });
+    assert!(
+        heuristics::is_val_pure_nat_lit(&env, &mut tc, memo_pow),
+        "MemoConst Nat.pow must count as pure nat lit"
+    );
+
+    let cases_app = tc.pool.mk_app(cases_c, lit32);
+    let cases_val_id = whnf::intern_expr_to_val(&env, &mut tc, cases_app);
+    assert!(
+        heuristics::is_val_pure_nat_lit(&env, &mut tc, cases_val_id),
+        "ih-unused casesWrap must count as pure nat lit"
+    );
+
+    // 3. LetE + let-bound local FVar
+    let let_e = tc.pool.mk_let(n_x, nat_c, lit32, pow_2_b0, false);
+    let let_v = whnf::intern_expr_to_val(&env, &mut tc, let_e);
+    assert!(
+        heuristics::is_val_pure_nat_lit(&env, &mut tc, let_v),
+        "LetE wrapping Nat.pow must count as pure nat lit"
+    );
+    let let_fv = tc.local_ctx.push_let(nat_c, lit32, BinderInfo::Default);
+    let fv_v = whnf::intern_val(
+        &mut tc,
+        whnf::NbeVal::NeutralFVar {
+            fvar: let_fv,
+            spine: whnf::EMPTY_SPINE,
+        },
+    );
+    assert!(
+        heuristics::is_val_pure_nat_lit(&env, &mut tc, fv_v),
+        "let-bound FVar must count as pure nat lit"
+    );
+
+    // 4. Negative / unfold-before-literal guards: `gRec` (`ih`-used `Nat.rec`), unbound FVar, bare Lam, direct Nat.rec
+    let g_b0 = tc.pool.mk_app(g_c, b0);
+    let thunk_g = whnf::intern_thunk_with_env(&env, &mut tc, g_b0, env32, 1, lsub);
+    assert!(
+        !heuristics::is_val_pure_nat_lit(&env, &mut tc, thunk_g),
+        "recursive gRec inside closure Thunk must be rejected (unfold-before-literal safety)"
+    );
+    let let_g = tc.pool.mk_let(n_x, nat_c, g_b0, pow_2_b0, false);
+    let let_gv = whnf::intern_expr_to_val(&env, &mut tc, let_g);
+    assert!(
+        !heuristics::is_val_pure_nat_lit(&env, &mut tc, let_gv),
+        "recursive gRec inside LetE value must be rejected"
+    );
+    let dr_1 = tc.pool.mk_app(rec_1_e, nat_mot);
+    let dr_2 = tc.pool.mk_app(dr_1, zero_c);
+    let dr_3 = tc.pool.mk_app(dr_2, rec_step_rec);
+    let direct_rec = tc.pool.mk_app(dr_3, lit32);
+    let direct_rec_v = whnf::intern_expr_to_val(&env, &mut tc, direct_rec);
+    assert!(
+        !heuristics::is_val_pure_nat_lit(&env, &mut tc, direct_rec_v),
+        "direct Nat.rec with ih used must be rejected"
+    );
+    let free_fv = tc.local_ctx.push_local(nat_c, BinderInfo::Default);
+    let free_v = whnf::intern_val(
+        &mut tc,
+        whnf::NbeVal::NeutralFVar {
+            fvar: free_fv,
+            spine: whnf::EMPTY_SPINE,
+        },
+    );
+    assert!(!heuristics::is_val_pure_nat_lit(&env, &mut tc, free_v));
+    let prop_v = whnf::intern_expr_to_val(&env, &mut tc, prop);
+    assert!(heuristics::is_val_pure_nat_lit(&env, &mut tc, prop_v));
+    let pi_v = whnf::intern_expr_to_val(&env, &mut tc, fn_nat1);
+    assert!(!heuristics::is_val_pure_nat_lit(&env, &mut tc, pi_v));
+    let lam_v = whnf::intern_expr_to_val(&env, &mut tc, nat_mot);
+    assert!(!heuristics::is_val_pure_nat_lit(&env, &mut tc, lam_v));
+}
+
+
+

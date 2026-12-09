@@ -295,7 +295,9 @@ pub(super) fn try_eval_native_nat_val_before_unfold<'a>(
     collector: &mut whnf::NbeCollector,
     ds: &mut DefEqValScratch,
 ) -> Result<Option<ValId>, KernelError> {
-    let NbeVal::ConstLazy { name, spine, .. } = *tc.nbe.get_val(cur) else {
+    let (NbeVal::ConstLazy { name, spine, .. } | NbeVal::MemoConst { name, spine, .. }) =
+        *tc.nbe.get_val(cur)
+    else {
         return Ok(None);
     };
     let is_succ = Some(name) == env.well_known.nat_succ;
@@ -968,6 +970,7 @@ pub(super) fn def_reaches_rec_ind(
     args_end: usize,
 ) -> bool {
     let mut use_args = args_end > args_start;
+    let mut last_def_val: Option<ExprId> = None;
     for hop in 0..=4 {
         if Some(name) == env.well_known.nat_succ || env.well_known.nat_bin_op(name).is_some() {
             return false;
@@ -980,18 +983,29 @@ pub(super) fn def_reaches_rec_ind(
         };
         match env.arena.get_decl(did) {
             Decl::Recursor(rec) => {
-                return rec
+                let is_rec = rec
                     .all
                     .iter()
                     .any(|&ind| env.get_ind_meta(cutoff, ind).is_some_and(|m| m.is_rec));
+                if !is_rec {
+                    return false;
+                }
+                return match last_def_val {
+                    Some(prev_val) if !rec.k => {
+                        whnf::def_body_reaches_recursive_rec(env, pool, cutoff, prev_val)
+                    }
+                    _ => true,
+                };
             }
             Decl::Definition {
+                val,
                 safety: DefinitionSafety::Safe,
                 ..
             } => {
                 if hop == 4 {
                     return false;
                 }
+                last_def_val = Some(*val);
                 let mut next = env.arena.get_decl_meta(did).body_head;
                 if next == NameId::ANONYMOUS {
                     if let Some(tc_target) = if use_args {
@@ -1008,6 +1022,17 @@ pub(super) fn def_reaches_rec_ind(
                         unwrap_typeclass_proj_field(env, pool, cutoff, did, &[], args_buf)
                     } {
                         next = tc_target;
+                        last_def_val = env
+                            .get_registered(cutoff, next)
+                            .and_then(|td| match env.arena.get_decl(td) {
+                                Decl::Definition {
+                                    val: tval,
+                                    safety: DefinitionSafety::Safe,
+                                    ..
+                                } => Some(*tval),
+                                _ => None,
+                            })
+                            .or(last_def_val);
                     } else {
                         return false;
                     }
@@ -1021,228 +1046,6 @@ pub(super) fn def_reaches_rec_ind(
     false
 }
 
-/// Returns `true` for closed numeric/struct literal expressions (`LitNat`, `OfNat`, `HPow`/`Nat.pow`,
-/// `Int32.size`, `Int32.minValue`, `BitVec.toNat`, `1 + 0`, etc.) without free variables or
-/// recursive function applications (`g 19 0`), allowing DAG-shared terms and `Theorem` proof fields.
-pub(super) fn is_pure_nat_lit_expr(
-    env: &KernelEnv<'_>,
-    pool: &ExprPool<'_>,
-    cutoff: u32,
-    root: ExprId,
-    expr_buf: &mut Vec<ExprId>,
-) -> bool {
-    let clean_root = pool.strip_mdata(root);
-    let Some(rhot) = pool.get_expr(clean_root) else {
-        return false;
-    };
-    if matches!(rhot.tag, ExprTag::LitNat | ExprTag::Sort) {
-        return true;
-    }
-    if matches!(
-        rhot.tag,
-        ExprTag::FVar
-            | ExprTag::BVar
-            | ExprTag::Lam
-            | ExprTag::ForallE
-            | ExprTag::LetE
-            | ExprTag::LitStr
-            | ExprTag::MData
-    ) {
-        return false;
-    }
-
-    let expr_mark = expr_buf.len();
-    let res = is_pure_nat_lit_expr_inner(env, pool, cutoff, clean_root, expr_buf);
-    expr_buf.truncate(expr_mark);
-    res
-}
-
-pub(super) fn is_pure_nat_lit_expr_inner(
-    env: &KernelEnv<'_>,
-    pool: &ExprPool<'_>,
-    cutoff: u32,
-    clean_root: ExprId,
-    expr_buf: &mut Vec<ExprId>,
-) -> bool {
-    let mut stack = [ExprId::INVALID; 64];
-    let mut sp = 1usize;
-    stack[0] = clean_root;
-    let mut spill: Option<Vec<ExprId>> = None;
-    let mut visited_small = [ExprId::INVALID; 16];
-    let mut visited_small_len = 0usize;
-    let mut visited_set: Option<rustc_hash::FxHashSet<ExprId>> = None;
-    let mut budget = 256usize;
-    let mut def_hops = 0usize;
-
-    loop {
-        let id = if let Some(ref mut v) = spill {
-            match v.pop() {
-                Some(x) => x,
-                None => break,
-            }
-        } else if sp > 0 {
-            sp -= 1;
-            stack[sp]
-        } else {
-            break;
-        };
-
-        let clean = pool.strip_mdata(id);
-        if let Some(ref mut vs) = visited_set {
-            if !vs.insert(clean) {
-                continue;
-            }
-        } else if visited_small[..visited_small_len].contains(&clean) {
-            continue;
-        } else if visited_small_len < visited_small.len() {
-            visited_small[visited_small_len] = clean;
-            visited_small_len += 1;
-        } else {
-            let mut vs = rustc_hash::FxHashSet::default();
-            vs.reserve(32);
-            for &prev in &visited_small {
-                vs.insert(prev);
-            }
-            vs.insert(clean);
-            visited_set = Some(vs);
-        }
-
-        if budget == 0 {
-            return false;
-        }
-        budget -= 1;
-        let Some(hot) = pool.get_expr(clean) else {
-            return false;
-        };
-        match hot.tag {
-            ExprTag::LitNat | ExprTag::Sort => {}
-            ExprTag::Proj => {
-                let child = ExprId(hot.c);
-                if let Some(ref mut v) = spill {
-                    v.push(child);
-                } else if sp < stack.len() {
-                    stack[sp] = child;
-                    sp += 1;
-                } else {
-                    let mut v = stack.to_vec();
-                    v.push(child);
-                    spill = Some(v);
-                }
-            }
-            ExprTag::Const => {
-                let cname = NameId(hot.a);
-                if env.has_ctor(cutoff, cname)
-                    || Some(cname) == env.well_known.nat_succ
-                    || env.well_known.nat_bin_op(cname).is_some()
-                {
-                    continue;
-                }
-                let Some(did) = env.get_registered(cutoff, cname) else {
-                    return false;
-                };
-                match env.arena.get_decl(did) {
-                    Decl::Inductive(_)
-                    | Decl::Axiom { .. }
-                    | Decl::Theorem { .. }
-                    | Decl::Opaque { .. } => {}
-                    Decl::Definition {
-                        val,
-                        safety: DefinitionSafety::Safe,
-                        ..
-                    } => {
-                        if def_reaches_rec_ind(env, pool, cutoff, cname, expr_buf, 0, 0) {
-                            return false;
-                        }
-                        if env.arena.get_decl_meta(did).lam_arity == 0 {
-                            if def_hops >= 16 {
-                                return false;
-                            }
-                            def_hops += 1;
-                            let v = *val;
-                            if let Some(ref mut s) = spill {
-                                s.push(v);
-                            } else if sp < stack.len() {
-                                stack[sp] = v;
-                                sp += 1;
-                            } else {
-                                let mut s = stack.to_vec();
-                                s.push(v);
-                                spill = Some(s);
-                            }
-                        }
-                    }
-                    _ => return false,
-                }
-            }
-            ExprTag::App => {
-                let mark = expr_buf.len();
-                let Ok(head) = unwrap_app_spine_into(pool, clean, expr_buf) else {
-                    return false;
-                };
-                let end = expr_buf.len();
-                let Some(hh) = pool.get_expr(head) else {
-                    expr_buf.truncate(mark);
-                    return false;
-                };
-                if hh.tag != ExprTag::Const {
-                    expr_buf.truncate(mark);
-                    return false;
-                }
-                let cname = NameId(hh.a);
-                let is_native_nat = Some(cname) == env.well_known.nat_succ
-                    || env.well_known.nat_bin_op(cname).is_some();
-                if !is_native_nat && !env.has_ctor(cutoff, cname) {
-                    let Some(did) = env.get_registered(cutoff, cname) else {
-                        expr_buf.truncate(mark);
-                        return false;
-                    };
-                    match env.arena.get_decl(did) {
-                        Decl::Inductive(_) | Decl::Axiom { .. } | Decl::Opaque { .. } => {}
-                        Decl::Theorem { .. } => {
-                            expr_buf.truncate(mark);
-                            continue;
-                        }
-                        Decl::Definition {
-                            safety: DefinitionSafety::Safe,
-                            ..
-                        } => {
-                            if def_reaches_rec_ind(env, pool, cutoff, cname, expr_buf, mark, end) {
-                                expr_buf.truncate(mark);
-                                return false;
-                            }
-                        }
-                        _ => {
-                            expr_buf.truncate(mark);
-                            return false;
-                        }
-                    }
-                }
-                for i in (mark..end).rev() {
-                    let a = expr_buf[i];
-                    if let Some(ref mut s) = spill {
-                        s.push(a);
-                    } else if sp < stack.len() {
-                        stack[sp] = a;
-                        sp += 1;
-                    } else {
-                        let mut s = stack.to_vec();
-                        s.push(a);
-                        spill = Some(s);
-                    }
-                }
-                expr_buf.truncate(mark);
-            }
-            ExprTag::FVar
-            | ExprTag::BVar
-            | ExprTag::Lam
-            | ExprTag::ForallE
-            | ExprTag::LetE
-            | ExprTag::LitStr
-            | ExprTag::MData => return false,
-        }
-    }
-    true
-}
 
 /// Strictly cheap expressions for pre-unfold arg shortcuts:
 /// contains NO `Definition` (not even `Abbrev` or native `Nat` ops), NO `Theorem`,
@@ -1972,146 +1775,811 @@ pub(super) fn is_val_cheap_or_ctor_proj(env: &KernelEnv<'_>, tc: &mut TcState<'_
     }
 }
 
-/// Value-level analog of `is_pure_nat_lit_expr`: returns `true` for closed numeric/struct literal
-/// values without free variables or recursive function applications.
+#[derive(Copy, Clone, Eq, PartialEq, Hash)]
+enum PureNatWork {
+    Val {
+        vid: ValId,
+        allow_binder: bool,
+    },
+    Expr {
+        expr: ExprId,
+        env: EnvId,
+        env_len: u32,
+        lam_binders: u32,
+        allow_binder: bool,
+    },
+}
+
+fn def_reaches_rec_ind_val(
+    env: &KernelEnv<'_>,
+    tc: &mut TcState<'_>,
+    name: NameId,
+    did: crate::types::DeclId,
+    spine: SpineId,
+) -> bool {
+    let mut resolve_name = name;
+    if env.arena.get_decl_meta(did).body_head == NameId::ANONYMOUS && spine != EMPTY_SPINE {
+        if let Decl::Definition {
+            val,
+            safety: DefinitionSafety::Safe,
+            ..
+        } = env.arena.get_decl(did)
+        {
+            let spine_len = whnf::compute_spine_len(tc, spine) as usize;
+            if let Some((field_idx, arg_pos)) =
+                extract_proj_bvar_field(&tc.pool, *val, spine_len)
+            {
+                let mut cur = spine;
+                for _ in 0..arg_pos {
+                    cur = tc.nbe.get_spine(cur).prev;
+                }
+                let inst_val = tc.nbe.get_spine(cur).arg;
+                if let Some(inst_name) = unwrap_val_head_const(tc, inst_val) {
+                    if let Some(target) = resolve_inst_name_proj_field_head(
+                        env,
+                        &tc.pool,
+                        tc.decl_cutoff,
+                        inst_name,
+                        field_idx,
+                        &mut tc.scratch.expr_buf,
+                    ) {
+                        resolve_name = target;
+                    }
+                }
+            }
+        }
+    }
+    def_reaches_rec_ind(
+        env,
+        &tc.pool,
+        tc.decl_cutoff,
+        resolve_name,
+        &mut tc.scratch.expr_buf,
+        0,
+        0,
+    )
+}
+
+fn def_reaches_rec_ind_expr_with_env(
+    env: &KernelEnv<'_>,
+    tc: &mut TcState<'_>,
+    name: NameId,
+    did: crate::types::DeclId,
+    t_env: EnvId,
+    t_env_len: u32,
+    lam_binders: u32,
+    args_start: usize,
+    args_end: usize,
+) -> bool {
+    let mut resolve_name = name;
+    if env.arena.get_decl_meta(did).body_head == NameId::ANONYMOUS && args_end > args_start {
+        if let Decl::Definition {
+            val,
+            safety: DefinitionSafety::Safe,
+            ..
+        } = env.arena.get_decl(did)
+        {
+            let args_len = args_end - args_start;
+            if let Some((field_idx, arg_pos)) = extract_proj_bvar_field(&tc.pool, *val, args_len)
+            {
+                let arg_expr = tc.pool.strip_mdata(tc.scratch.expr_buf[args_start + arg_pos]);
+                let inst_name = if let Some(ah) = tc.pool.get_expr(arg_expr) {
+                    if ah.tag == ExprTag::BVar && ah.a >= lam_binders {
+                        let env_idx = ah.a - lam_binders;
+                        if env_idx < t_env_len {
+                            unwrap_val_head_const(tc, whnf::env_lookup(tc, t_env, env_idx))
+                        } else {
+                            None
+                        }
+                    } else {
+                        unwrap_spine_head_const(&tc.pool, arg_expr)
+                    }
+                } else {
+                    None
+                };
+                if let Some(iname) = inst_name {
+                    if let Some(target) = resolve_inst_name_proj_field_head(
+                        env,
+                        &tc.pool,
+                        tc.decl_cutoff,
+                        iname,
+                        field_idx,
+                        &mut tc.scratch.expr_buf,
+                    ) {
+                        resolve_name = target;
+                    }
+                }
+            }
+        }
+    }
+    def_reaches_rec_ind(
+        env,
+        &tc.pool,
+        tc.decl_cutoff,
+        resolve_name,
+        &mut tc.scratch.expr_buf,
+        0,
+        0,
+    )
+}
+
+#[inline]
+fn push_pure_nat_work(
+    stack: &mut [PureNatWork; 64],
+    sp: &mut usize,
+    spill: &mut Option<Vec<PureNatWork>>,
+    item: PureNatWork,
+) {
+    if let Some(ref mut v) = spill {
+        v.push(item);
+    } else if *sp < stack.len() {
+        stack[*sp] = item;
+        *sp += 1;
+    } else {
+        let mut v = stack.to_vec();
+        v.push(item);
+        *spill = Some(v);
+    }
+}
+
+/// Returns `true` for closed numeric/struct literal values (`LitNat`, `OfNat`, `Nat.pow`/
+/// arithmetic, `Int32.minValue`, `BitVec.toNat`, `let`-bindings, non-recursive matches, closure
+/// thunks) without unbound variables or recursive function applications (`Nat.rec`/`List.rec`),
+/// allowing DAG-shared terms and `Theorem` proof fields.
 pub(super) fn is_val_pure_nat_lit(env: &KernelEnv<'_>, tc: &mut TcState<'_>, root: ValId) -> bool {
     match *tc.nbe.get_val(root) {
         NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::Sort(_) => return true,
         NbeVal::Thunk {
             expr,
             env: EMPTY_ENV,
-            lsubst: EMPTY_LEVEL_SUBST,
             ..
         } => {
-            return is_pure_nat_lit_expr(
-                env,
-                &tc.pool,
-                tc.decl_cutoff,
-                expr,
-                &mut tc.scratch.expr_buf,
-            );
+            let clean = tc.pool.strip_mdata(expr);
+            let Some(hot) = tc.pool.get_expr(clean) else {
+                return false;
+            };
+            if matches!(hot.tag, ExprTag::LitNat | ExprTag::Sort) {
+                return true;
+            }
+            if matches!(
+                hot.tag,
+                ExprTag::BVar | ExprTag::Lam | ExprTag::ForallE | ExprTag::LitStr | ExprTag::MData
+            ) {
+                return false;
+            }
         }
-        NbeVal::NeutralFVar { .. }
-        | NbeVal::NeutralBVar { .. }
+        NbeVal::NeutralBVar { .. }
         | NbeVal::Lam { .. }
         | NbeVal::Pi { .. }
-        | NbeVal::LitStr(_)
-        | NbeVal::Thunk { .. }
-        | NbeVal::MemoConst { .. } => return false,
-        NbeVal::ConstLazy { .. } | NbeVal::NeutralProj { .. } => {}
+        | NbeVal::LitStr(_) => return false,
+        NbeVal::NeutralFVar { fvar, .. } => {
+            if !tc.local_ctx.get(fvar).is_some_and(|d| d.val.is_some()) {
+                return false;
+            }
+        }
+        NbeVal::Thunk { .. }
+        | NbeVal::ConstLazy { .. }
+        | NbeVal::MemoConst { .. }
+        | NbeVal::NeutralProj { .. } => {}
     }
 
-    let mut stack = [ValId(0); 64];
+    const MAX_DEF_HOPS: usize = 32;
+    let mut stack = [PureNatWork::Val {
+        vid: ValId(0),
+        allow_binder: false,
+    }; 64];
     let mut sp = 1usize;
-    stack[0] = root;
-    let mut budget = 128usize;
+    stack[0] = PureNatWork::Val {
+        vid: root,
+        allow_binder: false,
+    };
+    let mut spill: Option<Vec<PureNatWork>> = None;
+    let mut visited_small = [stack[0]; 16];
+    let mut visited_small_len = 0usize;
+    let mut visited_set: Option<rustc_hash::FxHashSet<PureNatWork>> = None;
+    let mut budget = 512usize;
     let mut def_hops = 0usize;
 
-    while sp > 0 {
+    loop {
+        let item = if let Some(ref mut v) = spill {
+            match v.pop() {
+                Some(x) => x,
+                None => break,
+            }
+        } else if sp > 0 {
+            sp -= 1;
+            stack[sp]
+        } else {
+            break;
+        };
+
+        let norm_item = match item {
+            PureNatWork::Val { .. } => item,
+            PureNatWork::Expr {
+                expr,
+                env: t_env,
+                env_len,
+                lam_binders,
+                allow_binder,
+            } => PureNatWork::Expr {
+                expr: tc.pool.strip_mdata(expr),
+                env: t_env,
+                env_len,
+                lam_binders,
+                allow_binder,
+            },
+        };
+
+        if let Some(ref mut vs) = visited_set {
+            if !vs.insert(norm_item) {
+                continue;
+            }
+        } else if visited_small[..visited_small_len].contains(&norm_item) {
+            continue;
+        } else if visited_small_len < visited_small.len() {
+            visited_small[visited_small_len] = norm_item;
+            visited_small_len += 1;
+        } else {
+            let mut vs = rustc_hash::FxHashSet::default();
+            vs.reserve(32);
+            for &prev in &visited_small {
+                vs.insert(prev);
+            }
+            vs.insert(norm_item);
+            visited_set = Some(vs);
+        }
+
         if budget == 0 {
             return false;
         }
         budget -= 1;
-        sp -= 1;
-        let vid = stack[sp];
-        match *tc.nbe.get_val(vid) {
-            NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::Sort(_) => {}
-            NbeVal::NeutralProj {
-                struct_val, spine, ..
-            } => {
-                if sp >= stack.len() {
-                    return false;
-                }
-                stack[sp] = struct_val;
-                sp += 1;
-                let mut c = spine;
-                while c != EMPTY_SPINE {
-                    if sp >= stack.len() {
+
+        match norm_item {
+            PureNatWork::Val { vid, allow_binder } => match *tc.nbe.get_val(vid) {
+                NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::Sort(_) => {}
+                NbeVal::NeutralBVar { .. } | NbeVal::LitStr(_) => return false,
+                NbeVal::Lam {
+                    body,
+                    env: l_env,
+                    ..
+                } => {
+                    if !allow_binder {
                         return false;
                     }
-                    let n = *tc.nbe.get_spine(c);
-                    stack[sp] = n.arg;
-                    sp += 1;
-                    c = n.prev;
+                    let l_env_len = if l_env == EMPTY_ENV {
+                        0
+                    } else {
+                        whnf::compute_env_len(tc, l_env)
+                    };
+                    push_pure_nat_work(
+                        &mut stack,
+                        &mut sp,
+                        &mut spill,
+                        PureNatWork::Expr {
+                            expr: body,
+                            env: l_env,
+                            env_len: l_env_len,
+                            lam_binders: 1,
+                            allow_binder: true,
+                        },
+                    );
                 }
-            }
-            NbeVal::Thunk {
-                expr,
-                env: EMPTY_ENV,
-                lsubst: EMPTY_LEVEL_SUBST,
-                ..
-            } => {
-                if !is_pure_nat_lit_expr(
-                    env,
-                    &tc.pool,
-                    tc.decl_cutoff,
+                NbeVal::Pi {
                     expr,
-                    &mut tc.scratch.expr_buf,
-                ) {
-                    return false;
+                    env: p_env,
+                    ..
+                } => {
+                    if !allow_binder {
+                        return false;
+                    }
+                    let p_env_len = if p_env == EMPTY_ENV {
+                        0
+                    } else {
+                        whnf::compute_env_len(tc, p_env)
+                    };
+                    push_pure_nat_work(
+                        &mut stack,
+                        &mut sp,
+                        &mut spill,
+                        PureNatWork::Expr {
+                            expr,
+                            env: p_env,
+                            env_len: p_env_len,
+                            lam_binders: 0,
+                            allow_binder: true,
+                        },
+                    );
                 }
-            }
-            NbeVal::ConstLazy { name, spine, .. } => {
-                let is_native_nat = Some(name) == env.well_known.nat_succ
-                    || env.well_known.nat_bin_op(name).is_some();
-                if !is_native_nat && !env.has_ctor(tc.decl_cutoff, name) {
-                    let Some(did) = env.get_registered(tc.decl_cutoff, name) else {
+                NbeVal::NeutralFVar { fvar, spine } => {
+                    let Some(let_expr) = tc.local_ctx.get(fvar).and_then(|d| d.val) else {
                         return false;
                     };
-                    match env.arena.get_decl(did) {
-                        Decl::Inductive(_) | Decl::Axiom { .. } | Decl::Opaque { .. } => {}
-                        Decl::Theorem { .. } => {
-                            if spine != EMPTY_SPINE {
-                                continue;
+                    push_pure_nat_work(
+                        &mut stack,
+                        &mut sp,
+                        &mut spill,
+                        PureNatWork::Expr {
+                            expr: let_expr,
+                            env: EMPTY_ENV,
+                            env_len: 0,
+                            lam_binders: 0,
+                            allow_binder,
+                        },
+                    );
+                    let mut c = spine;
+                    while c != EMPTY_SPINE {
+                        let n = *tc.nbe.get_spine(c);
+                        push_pure_nat_work(
+                            &mut stack,
+                            &mut sp,
+                            &mut spill,
+                            PureNatWork::Val {
+                                vid: n.arg,
+                                allow_binder: true,
+                            },
+                        );
+                        c = n.prev;
+                    }
+                }
+                NbeVal::NeutralProj {
+                    struct_val, spine, ..
+                } => {
+                    push_pure_nat_work(
+                        &mut stack,
+                        &mut sp,
+                        &mut spill,
+                        PureNatWork::Val {
+                            vid: struct_val,
+                            allow_binder: true,
+                        },
+                    );
+                    let mut c = spine;
+                    while c != EMPTY_SPINE {
+                        let n = *tc.nbe.get_spine(c);
+                        push_pure_nat_work(
+                            &mut stack,
+                            &mut sp,
+                            &mut spill,
+                            PureNatWork::Val {
+                                vid: n.arg,
+                                allow_binder: true,
+                            },
+                        );
+                        c = n.prev;
+                    }
+                }
+                NbeVal::Thunk {
+                    expr,
+                    env: t_env,
+                    ..
+                } => {
+                    let t_env_len = if t_env == EMPTY_ENV {
+                        0
+                    } else {
+                        whnf::compute_env_len(tc, t_env)
+                    };
+                    push_pure_nat_work(
+                        &mut stack,
+                        &mut sp,
+                        &mut spill,
+                        PureNatWork::Expr {
+                            expr,
+                            env: t_env,
+                            env_len: t_env_len,
+                            lam_binders: 0,
+                            allow_binder,
+                        },
+                    );
+                }
+                NbeVal::ConstLazy { name, spine, .. }
+                | NbeVal::MemoConst { name, spine, .. } => {
+                    let is_native_nat = Some(name) == env.well_known.nat_succ
+                        || env.well_known.nat_bin_op(name).is_some();
+                    if !is_native_nat && !env.has_ctor(tc.decl_cutoff, name) {
+                        let Some(did) = env.get_registered(tc.decl_cutoff, name) else {
+                            return false;
+                        };
+                        match env.arena.get_decl(did) {
+                            Decl::Inductive(_) | Decl::Axiom { .. } | Decl::Opaque { .. } => {}
+                            Decl::Theorem { .. } => {
+                                if spine != EMPTY_SPINE {
+                                    continue;
+                                }
                             }
-                        }
-                        Decl::Definition {
-                            val,
-                            safety: DefinitionSafety::Safe,
-                            ..
-                        } => {
-                            if def_reaches_rec_ind(
-                                env,
-                                &tc.pool,
-                                tc.decl_cutoff,
-                                name,
-                                &mut tc.scratch.expr_buf,
-                                0,
-                                0,
-                            ) {
-                                return false;
-                            }
-                            if spine == EMPTY_SPINE && env.arena.get_decl_meta(did).lam_arity == 0 {
-                                if def_hops >= 16 {
+                            Decl::Recursor(rec) => {
+                                if rec.all.iter().any(|&ind| {
+                                    env.get_ind_meta(tc.decl_cutoff, ind)
+                                        .is_some_and(|m| m.is_rec)
+                                }) && !whnf::rec_val_is_non_recursive(tc, rec, spine)
+                                {
                                     return false;
                                 }
-                                def_hops += 1;
-                                if !is_pure_nat_lit_expr(
+                            }
+                            Decl::Definition {
+                                val,
+                                safety: DefinitionSafety::Safe,
+                                ..
+                            } => {
+                                if def_reaches_rec_ind_val(env, tc, name, did, spine) {
+                                    return false;
+                                }
+                                if spine == EMPTY_SPINE
+                                    && env.arena.get_decl_meta(did).lam_arity == 0
+                                {
+                                    if def_hops >= MAX_DEF_HOPS {
+                                        return false;
+                                    }
+                                    def_hops += 1;
+                                    push_pure_nat_work(
+                                        &mut stack,
+                                        &mut sp,
+                                        &mut spill,
+                                        PureNatWork::Expr {
+                                            expr: *val,
+                                            env: EMPTY_ENV,
+                                            env_len: 0,
+                                            lam_binders: 0,
+                                            allow_binder: true,
+                                        },
+                                    );
+                                }
+                            }
+                            _ => return false,
+                        }
+                    }
+                    let mut c = spine;
+                    while c != EMPTY_SPINE {
+                        let n = *tc.nbe.get_spine(c);
+                        push_pure_nat_work(
+                            &mut stack,
+                            &mut sp,
+                            &mut spill,
+                            PureNatWork::Val {
+                                vid: n.arg,
+                                allow_binder: true,
+                            },
+                        );
+                        c = n.prev;
+                    }
+                }
+            },
+            PureNatWork::Expr {
+                expr: clean,
+                env: t_env,
+                env_len,
+                lam_binders,
+                allow_binder,
+            } => {
+                let Some(hot) = tc.pool.get_expr(clean) else {
+                    return false;
+                };
+                match hot.tag {
+                    ExprTag::LitNat | ExprTag::Sort => {}
+                    ExprTag::LitStr | ExprTag::MData => return false,
+                    ExprTag::BVar => {
+                        let idx = hot.a;
+                        if idx < lam_binders {
+                            continue;
+                        }
+                        let env_idx = idx - lam_binders;
+                        if env_idx < env_len {
+                            let val = whnf::env_lookup(tc, t_env, env_idx);
+                            push_pure_nat_work(
+                                &mut stack,
+                                &mut sp,
+                                &mut spill,
+                                PureNatWork::Val {
+                                    vid: val,
+                                    allow_binder,
+                                },
+                            );
+                        } else {
+                            return false;
+                        }
+                    }
+                    ExprTag::FVar => {
+                        let Some(let_expr) =
+                            tc.local_ctx.get(FVarId(hot.a)).and_then(|d| d.val)
+                        else {
+                            return false;
+                        };
+                        push_pure_nat_work(
+                            &mut stack,
+                            &mut sp,
+                            &mut spill,
+                            PureNatWork::Expr {
+                                expr: let_expr,
+                                env: EMPTY_ENV,
+                                env_len: 0,
+                                lam_binders: 0,
+                                allow_binder,
+                            },
+                        );
+                    }
+                    ExprTag::LetE => {
+                        let val_id = ExprId(hot.b);
+                        let body_id = ExprId(hot.c);
+                        push_pure_nat_work(
+                            &mut stack,
+                            &mut sp,
+                            &mut spill,
+                            PureNatWork::Expr {
+                                expr: body_id,
+                                env: t_env,
+                                env_len,
+                                lam_binders: lam_binders + 1,
+                                allow_binder,
+                            },
+                        );
+                        push_pure_nat_work(
+                            &mut stack,
+                            &mut sp,
+                            &mut spill,
+                            PureNatWork::Expr {
+                                expr: val_id,
+                                env: t_env,
+                                env_len,
+                                lam_binders,
+                                allow_binder: true,
+                            },
+                        );
+                    }
+                    ExprTag::Lam => {
+                        if !allow_binder {
+                            return false;
+                        }
+                        push_pure_nat_work(
+                            &mut stack,
+                            &mut sp,
+                            &mut spill,
+                            PureNatWork::Expr {
+                                expr: ExprId(hot.b),
+                                env: t_env,
+                                env_len,
+                                lam_binders: lam_binders + 1,
+                                allow_binder: true,
+                            },
+                        );
+                    }
+                    ExprTag::ForallE => {
+                        if !allow_binder {
+                            return false;
+                        }
+                        push_pure_nat_work(
+                            &mut stack,
+                            &mut sp,
+                            &mut spill,
+                            PureNatWork::Expr {
+                                expr: ExprId(hot.b),
+                                env: t_env,
+                                env_len,
+                                lam_binders: lam_binders + 1,
+                                allow_binder: true,
+                            },
+                        );
+                        push_pure_nat_work(
+                            &mut stack,
+                            &mut sp,
+                            &mut spill,
+                            PureNatWork::Expr {
+                                expr: ExprId(hot.a),
+                                env: t_env,
+                                env_len,
+                                lam_binders,
+                                allow_binder: true,
+                            },
+                        );
+                    }
+                    ExprTag::Proj => {
+                        push_pure_nat_work(
+                            &mut stack,
+                            &mut sp,
+                            &mut spill,
+                            PureNatWork::Expr {
+                                expr: ExprId(hot.c),
+                                env: t_env,
+                                env_len,
+                                lam_binders,
+                                allow_binder: true,
+                            },
+                        );
+                    }
+                    ExprTag::Const => {
+                        let cname = NameId(hot.a);
+                        if env.has_ctor(tc.decl_cutoff, cname)
+                            || Some(cname) == env.well_known.nat_succ
+                            || env.well_known.nat_bin_op(cname).is_some()
+                        {
+                            continue;
+                        }
+                        let Some(did) = env.get_registered(tc.decl_cutoff, cname) else {
+                            return false;
+                        };
+                        match env.arena.get_decl(did) {
+                            Decl::Inductive(_)
+                            | Decl::Axiom { .. }
+                            | Decl::Theorem { .. }
+                            | Decl::Opaque { .. } => {}
+                            Decl::Recursor(rec) => {
+                                if rec.all.iter().any(|&ind| {
+                                    env.get_ind_meta(tc.decl_cutoff, ind)
+                                        .is_some_and(|m| m.is_rec)
+                                }) {
+                                    return false;
+                                }
+                            }
+                            Decl::Definition {
+                                val,
+                                safety: DefinitionSafety::Safe,
+                                ..
+                            } => {
+                                if def_reaches_rec_ind(
                                     env,
                                     &tc.pool,
                                     tc.decl_cutoff,
-                                    *val,
+                                    cname,
                                     &mut tc.scratch.expr_buf,
+                                    0,
+                                    0,
                                 ) {
                                     return false;
                                 }
+                                if env.arena.get_decl_meta(did).lam_arity == 0 {
+                                    if def_hops >= MAX_DEF_HOPS {
+                                        return false;
+                                    }
+                                    def_hops += 1;
+                                    push_pure_nat_work(
+                                        &mut stack,
+                                        &mut sp,
+                                        &mut spill,
+                                        PureNatWork::Expr {
+                                            expr: *val,
+                                            env: EMPTY_ENV,
+                                            env_len: 0,
+                                            lam_binders: 0,
+                                            allow_binder: true,
+                                        },
+                                    );
+                                }
+                            }
+                            _ => return false,
+                        }
+                    }
+                    ExprTag::App => {
+                        let mark = tc.scratch.expr_buf.len();
+                        let Ok(head) =
+                            unwrap_app_spine_into(&tc.pool, clean, &mut tc.scratch.expr_buf)
+                        else {
+                            tc.scratch.expr_buf.truncate(mark);
+                            return false;
+                        };
+                        let end = tc.scratch.expr_buf.len();
+                        let head_clean = tc.pool.strip_mdata(head);
+                        let Some(hh) = tc.pool.get_expr(head_clean) else {
+                            tc.scratch.expr_buf.truncate(mark);
+                            return false;
+                        };
+                        match hh.tag {
+                            ExprTag::Const => {
+                                let cname = NameId(hh.a);
+                                let is_native_nat = Some(cname) == env.well_known.nat_succ
+                                    || env.well_known.nat_bin_op(cname).is_some();
+                                if !is_native_nat && !env.has_ctor(tc.decl_cutoff, cname) {
+                                    let Some(did) = env.get_registered(tc.decl_cutoff, cname)
+                                    else {
+                                        tc.scratch.expr_buf.truncate(mark);
+                                        return false;
+                                    };
+                                    match env.arena.get_decl(did) {
+                                        Decl::Inductive(_)
+                                        | Decl::Axiom { .. }
+                                        | Decl::Opaque { .. } => {}
+                                        Decl::Theorem { .. } => {
+                                            tc.scratch.expr_buf.truncate(mark);
+                                            continue;
+                                        }
+                                        Decl::Recursor(rec) => {
+                                            if rec.all.iter().any(|&ind| {
+                                                env.get_ind_meta(tc.decl_cutoff, ind)
+                                                    .is_some_and(|m| m.is_rec)
+                                            }) && !whnf::rec_expr_is_non_recursive(
+                                                &tc.pool,
+                                                rec,
+                                                &tc.scratch.expr_buf[mark..end],
+                                            ) {
+                                                tc.scratch.expr_buf.truncate(mark);
+                                                return false;
+                                            }
+                                        }
+                                        Decl::Definition {
+                                            safety: DefinitionSafety::Safe,
+                                            ..
+                                        } => {
+                                            if def_reaches_rec_ind_expr_with_env(
+                                                env,
+                                                tc,
+                                                cname,
+                                                did,
+                                                t_env,
+                                                env_len,
+                                                lam_binders,
+                                                mark,
+                                                end,
+                                            ) {
+                                                tc.scratch.expr_buf.truncate(mark);
+                                                return false;
+                                            }
+                                        }
+                                        _ => {
+                                            tc.scratch.expr_buf.truncate(mark);
+                                            return false;
+                                        }
+                                    }
+                                }
+                            }
+                            ExprTag::BVar => {
+                                let idx = hh.a;
+                                if idx >= lam_binders {
+                                    let env_idx = idx - lam_binders;
+                                    if env_idx >= env_len {
+                                        tc.scratch.expr_buf.truncate(mark);
+                                        return false;
+                                    }
+                                    let hv = whnf::env_lookup(tc, t_env, env_idx);
+                                    push_pure_nat_work(
+                                        &mut stack,
+                                        &mut sp,
+                                        &mut spill,
+                                        PureNatWork::Val {
+                                            vid: hv,
+                                            allow_binder: true,
+                                        },
+                                    );
+                                }
+                            }
+                            ExprTag::Lam
+                            | ExprTag::LetE
+                            | ExprTag::FVar
+                            | ExprTag::Proj
+                            | ExprTag::App => {
+                                push_pure_nat_work(
+                                    &mut stack,
+                                    &mut sp,
+                                    &mut spill,
+                                    PureNatWork::Expr {
+                                        expr: head_clean,
+                                        env: t_env,
+                                        env_len,
+                                        lam_binders,
+                                        allow_binder: true,
+                                    },
+                                );
+                            }
+                            _ => {
+                                tc.scratch.expr_buf.truncate(mark);
+                                return false;
                             }
                         }
-                        _ => return false,
+                        for i in (mark..end).rev() {
+                            let a = tc.scratch.expr_buf[i];
+                            push_pure_nat_work(
+                                &mut stack,
+                                &mut sp,
+                                &mut spill,
+                                PureNatWork::Expr {
+                                    expr: a,
+                                    env: t_env,
+                                    env_len,
+                                    lam_binders,
+                                    allow_binder: true,
+                                },
+                            );
+                        }
+                        tc.scratch.expr_buf.truncate(mark);
                     }
-                }
-                let mut c = spine;
-                while c != EMPTY_SPINE {
-                    if sp >= stack.len() {
-                        return false;
-                    }
-                    let n = *tc.nbe.get_spine(c);
-                    stack[sp] = n.arg;
-                    sp += 1;
-                    c = n.prev;
                 }
             }
-            _ => return false,
         }
     }
     true

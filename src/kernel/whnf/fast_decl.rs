@@ -425,6 +425,122 @@ pub(super) fn body_reaches_recursive_rec(
     false
 }
 
+/// Checks a definition's `val` expression (after peeling outer lambdas) to distinguish genuinely
+/// recursive recursor bodies (`ih_used == true`) from non-recursive `casesOn` wrappers.
+pub(crate) fn def_body_reaches_recursive_rec(
+    env: &KernelEnv<'_>,
+    pool: &ExprPool<'_>,
+    cutoff: u32,
+    val_expr: ExprId,
+) -> bool {
+    let mut cur = pool.strip_mdata(val_expr);
+    for _ in 0..16 {
+        let Some(h) = pool.get_expr(cur) else {
+            return false;
+        };
+        if h.tag == ExprTag::Lam {
+            cur = pool.strip_mdata(ExprId(h.b));
+        } else {
+            break;
+        }
+    }
+    body_reaches_recursive_rec(env, pool, cutoff, cur)
+}
+
+#[inline]
+fn minor_expr_ih_unused(pool: &ExprPool<'_>, minor: ExprId, need: usize) -> bool {
+    let mut cur = minor;
+    let mut peeled = 0usize;
+    while peeled < need {
+        cur = pool.strip_mdata(cur);
+        let Some(h) = pool.get_expr(cur) else {
+            return false;
+        };
+        if h.tag == ExprTag::Lam {
+            cur = ExprId(h.b);
+            peeled += 1;
+        } else {
+            return false;
+        }
+    }
+    let inner = pool.strip_mdata(cur);
+    compute_expr_used_bvars(pool, inner).is_some_and(|m| (m & 1) == 0)
+}
+
+/// Returns `true` when an applied recursor (`ConstLazy` / `MemoConst`) has non-recursive
+/// minor premises (`ih` unused across every recursive rule, e.g., `Nat.casesOn`).
+pub(crate) fn rec_val_is_non_recursive(
+    tc: &TcState<'_>,
+    rec: &crate::types::RecursorInfo,
+    spine: SpineId,
+) -> bool {
+    if rec.k || spine == EMPTY_SPINE {
+        return false;
+    }
+    let spine_len = super::compute_spine_len(tc, spine) as usize;
+    for rule in rec.rules.iter() {
+        match analyze_single_rec_rule(&tc.pool, rec, rule) {
+            FastRecRule::DirectMinor { .. } => {}
+            FastRecRule::SingleRecMinor {
+                minor_arg_idx,
+                field_count,
+                ..
+            } => {
+                let idx = minor_arg_idx as usize;
+                if idx >= spine_len {
+                    return false;
+                }
+                let mut cur_sp = spine;
+                for _ in 0..idx {
+                    cur_sp = tc.nbe.get_spine(cur_sp).prev;
+                }
+                let minor_val = tc.nbe.get_spine(cur_sp).arg;
+                let need = field_count as usize + 1;
+                let ok = match *tc.nbe.get_val(minor_val) {
+                    NbeVal::Lam { body, .. } => minor_expr_ih_unused(&tc.pool, body, need - 1),
+                    NbeVal::Thunk { expr, .. } => minor_expr_ih_unused(&tc.pool, expr, need),
+                    _ => false,
+                };
+                if !ok {
+                    return false;
+                }
+            }
+            FastRecRule::GeneralPeeled { .. } | FastRecRule::Plain { .. } => return false,
+        }
+    }
+    true
+}
+
+/// Expression-level companion to `rec_val_is_non_recursive` for `ExprTag::App`.
+pub(crate) fn rec_expr_is_non_recursive(
+    pool: &ExprPool<'_>,
+    rec: &crate::types::RecursorInfo,
+    args: &[ExprId],
+) -> bool {
+    if rec.k || args.is_empty() {
+        return false;
+    }
+    for rule in rec.rules.iter() {
+        match analyze_single_rec_rule(pool, rec, rule) {
+            FastRecRule::DirectMinor { .. } => {}
+            FastRecRule::SingleRecMinor {
+                minor_arg_idx,
+                field_count,
+                ..
+            } => {
+                let Some(&minor_expr) = args.get(minor_arg_idx as usize) else {
+                    return false;
+                };
+                if !minor_expr_ih_unused(pool, minor_expr, field_count as usize + 1) {
+                    return false;
+                }
+            }
+            FastRecRule::GeneralPeeled { .. } | FastRecRule::Plain { .. } => return false,
+        }
+    }
+    true
+}
+
 #[cold]
 pub(super) fn analyze_fast_decl(
     env: &KernelEnv<'_>,
