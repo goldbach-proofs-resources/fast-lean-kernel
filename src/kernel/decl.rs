@@ -3139,6 +3139,135 @@ fn cyclic_materialized_error(
     KernelOutcome::Rejected(err)
 }
 
+fn run_theorem_dag_workers<S, FInit, FStep>(
+    num_nodes: usize,
+    in_deg: &[usize],
+    succs: &[Vec<usize>],
+    worker_count: usize,
+    init_state: FInit,
+    step: FStep,
+) -> (Option<KernelOutcome>, usize, Vec<usize>)
+where
+    FInit: Fn() -> S + Sync,
+    FStep: Fn(&mut S, usize) -> Result<(), KernelOutcome> + Sync,
+{
+    struct DagQueueState {
+        ready: VecDeque<usize>,
+        remaining: usize,
+        active_workers: usize,
+    }
+
+    struct ActiveWorkerGuard<'a> {
+        state: &'a Mutex<DagQueueState>,
+        cv: &'a Condvar,
+        cancelled: &'a AtomicBool,
+        armed: bool,
+    }
+
+    impl Drop for ActiveWorkerGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.cancelled.store(true, Ordering::Release);
+                let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                guard.active_workers = guard.active_workers.saturating_sub(1);
+                self.cv.notify_all();
+            }
+        }
+    }
+
+    let initial_ready: VecDeque<usize> = (0..num_nodes).filter(|&i| in_deg[i] == 0).collect();
+    let rem_in_deg: Vec<AtomicUsize> = in_deg.iter().map(|&d| AtomicUsize::new(d)).collect();
+    let state = Mutex::new(DagQueueState {
+        ready: initial_ready,
+        remaining: num_nodes,
+        active_workers: 0,
+    });
+    let cv = Condvar::new();
+    let cancelled = AtomicBool::new(false);
+    let err_slot: Mutex<Option<KernelOutcome>> = Mutex::new(None);
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| {
+                let mut local = init_state();
+                let mut newly_ready = Vec::new();
+                loop {
+                    let (idx, mut active_guard) = {
+                        let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+                        while guard.ready.is_empty()
+                            && guard.active_workers > 0
+                            && !cancelled.load(Ordering::Acquire)
+                        {
+                            guard = cv.wait(guard).unwrap_or_else(|p| p.into_inner());
+                        }
+                        if cancelled.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let Some(next_idx) = guard.ready.pop_front() else {
+                            break;
+                        };
+                        guard.active_workers += 1;
+                        let active_guard = ActiveWorkerGuard {
+                            state: &state,
+                            cv: &cv,
+                            cancelled: &cancelled,
+                            armed: true,
+                        };
+                        (next_idx, active_guard)
+                    };
+
+                    match step(&mut local, idx) {
+                        Ok(()) => {
+                            newly_ready.clear();
+                            for &succ in &succs[idx] {
+                                if rem_in_deg[succ].fetch_sub(1, Ordering::AcqRel) == 1 {
+                                    newly_ready.push(succ);
+                                }
+                            }
+                            let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+                            guard.active_workers -= 1;
+                            active_guard.armed = false;
+                            guard.remaining -= 1;
+                            for succ in newly_ready.drain(..) {
+                                guard.ready.push_back(succ);
+                            }
+                            if !guard.ready.is_empty()
+                                || guard.remaining == 0
+                                || guard.active_workers == 0
+                            {
+                                cv.notify_all();
+                            }
+                        }
+                        Err(outcome) => {
+                            cancelled.store(true, Ordering::Release);
+                            {
+                                let mut err_guard =
+                                    err_slot.lock().unwrap_or_else(|p| p.into_inner());
+                                if err_guard.is_none() {
+                                    *err_guard = Some(outcome);
+                                }
+                            }
+                            let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+                            guard.active_workers -= 1;
+                            active_guard.armed = false;
+                            cv.notify_all();
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let outcome = err_slot.into_inner().unwrap_or_else(|p| p.into_inner());
+    let remaining = state.into_inner().unwrap_or_else(|p| p.into_inner()).remaining;
+    let unemitted_deg: Vec<usize> = rem_in_deg
+        .iter()
+        .map(|a| a.load(Ordering::Relaxed))
+        .collect();
+    (outcome, remaining, unemitted_deg)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_materialized_theorem_dag(
     arena: &GlobalArena,
@@ -3193,7 +3322,7 @@ fn execute_materialized_theorem_dag(
                             cache_decl_id,
                         ) {
                             cancelled.store(true, Ordering::Release);
-                            let mut guard = err_slot.lock().expect("theorem err lock");
+                            let mut guard = err_slot.lock().unwrap_or_else(|p| p.into_inner());
                             if guard.is_none() {
                                 *guard = Some(outcome);
                             }
@@ -3203,7 +3332,7 @@ fn execute_materialized_theorem_dag(
                 });
             }
         });
-        return err_slot.into_inner().expect("theorem err lock");
+        return err_slot.into_inner().unwrap_or_else(|p| p.into_inner());
     }
 
     // Dependency-ordered execution: a theorem `T2` referencing another materialized theorem `T1`
@@ -3245,108 +3374,18 @@ fn execute_materialized_theorem_dag(
         return None;
     }
 
-    struct DagQueueState {
-        ready: VecDeque<usize>,
-        remaining: usize,
-        active_workers: usize,
-    }
-    let initial_ready: VecDeque<usize> = (0..num_nodes)
-        .filter(|&i| thm_dag.in_deg[i] == 0)
-        .collect();
-    let rem_in_deg: Vec<AtomicUsize> = thm_dag
-        .in_deg
-        .iter()
-        .map(|&d| AtomicUsize::new(d))
-        .collect();
-    let state = Mutex::new(DagQueueState {
-        ready: initial_ready,
-        remaining: num_nodes,
-        active_workers: 0,
-    });
-    let cv = Condvar::new();
-    let cancelled = AtomicBool::new(false);
-    let err_slot: Mutex<Option<KernelOutcome>> = Mutex::new(None);
     let unique_slots = &thm_dag.unique_slots;
-    let succs = &thm_dag.succs;
-
-    std::thread::scope(|scope| {
-        for _ in 0..worker_count {
-            scope.spawn(|| {
-                let mut tc = TcState::new(arena);
-                let mut newly_ready = Vec::new();
-                loop {
-                    let idx = {
-                        let mut guard = state.lock().expect("theorem dag queue lock");
-                        while guard.ready.is_empty()
-                            && guard.active_workers > 0
-                            && !cancelled.load(Ordering::Acquire)
-                        {
-                            guard = cv.wait(guard).expect("theorem dag condvar wait");
-                        }
-                        if cancelled.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let Some(next_idx) = guard.ready.pop_front() else {
-                            break;
-                        };
-                        guard.active_workers += 1;
-                        next_idx
-                    };
-
-                    match check_materialized_theorem(
-                        arena,
-                        &env,
-                        &mut tc,
-                        unique_slots[idx],
-                        cutoff,
-                        cache_decl_id,
-                    ) {
-                        Ok(()) => {
-                            newly_ready.clear();
-                            for &succ in &succs[idx] {
-                                if rem_in_deg[succ].fetch_sub(1, Ordering::AcqRel) == 1 {
-                                    newly_ready.push(succ);
-                                }
-                            }
-                            let mut guard = state.lock().expect("theorem dag queue lock");
-                            guard.active_workers -= 1;
-                            guard.remaining -= 1;
-                            for succ in newly_ready.drain(..) {
-                                guard.ready.push_back(succ);
-                            }
-                            if !guard.ready.is_empty()
-                                || guard.remaining == 0
-                                || guard.active_workers == 0
-                            {
-                                cv.notify_all();
-                            }
-                        }
-                        Err(outcome) => {
-                            cancelled.store(true, Ordering::Release);
-                            {
-                                let mut err_guard = err_slot.lock().expect("theorem err lock");
-                                if err_guard.is_none() {
-                                    *err_guard = Some(outcome);
-                                }
-                            }
-                            let mut guard = state.lock().expect("theorem dag queue lock");
-                            guard.active_workers -= 1;
-                            cv.notify_all();
-                            break;
-                        }
-                    }
-                }
-            });
-        }
-    });
-
-    let mut outcome = err_slot.into_inner().expect("theorem err lock");
-    let remaining = state.into_inner().expect("theorem dag queue lock").remaining;
+    let (mut outcome, remaining, unemitted_deg) = run_theorem_dag_workers(
+        num_nodes,
+        &thm_dag.in_deg,
+        &thm_dag.succs,
+        worker_count,
+        || TcState::new(arena),
+        |tc, idx| {
+            check_materialized_theorem(arena, &env, tc, unique_slots[idx], cutoff, cache_decl_id)
+        },
+    );
     if outcome.is_none() && remaining != 0 {
-        let unemitted_deg: Vec<usize> = rem_in_deg
-            .iter()
-            .map(|a| a.load(Ordering::Relaxed))
-            .collect();
         outcome = Some(cyclic_materialized_error(arena, unique_slots, &unemitted_deg));
     }
     outcome
@@ -7325,5 +7364,38 @@ mod tests {
             evictions_after > evictions_before,
             "upgrading base slot {ax_slot} in verify_wave_with_extras_and_policy must evict stale session_cache entries (before={evictions_before}, after={evictions_after})"
         );
+    }
+
+    #[test]
+    fn issue267_theorem_dag_worker_panic_wakes_parked_peers_without_deadlock() {
+        // Verify `ActiveWorkerGuard` unwinds cleanly when a worker panics while sibling workers
+        // are parked on the Condvar waiting for dependent nodes: sibling threads MUST wake and
+        // exit instead of deadlocking inside `std::thread::scope`.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = std::panic::catch_unwind(|| {
+                let in_deg = vec![0usize, 1];
+                let succs = vec![vec![1usize], Vec::new()];
+                let _ = run_theorem_dag_workers(
+                    2,
+                    &in_deg,
+                    &succs,
+                    4,
+                    || (),
+                    |_, idx| {
+                        if idx == 0 {
+                            std::thread::sleep(Duration::from_millis(25));
+                            panic!("simulated theorem worker panic");
+                        }
+                        Ok(())
+                    },
+                );
+            });
+            let _ = tx.send(res.is_err());
+        });
+        let panicked = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker panic inside theorem DAG must wake parked peers without deadlocking");
+        assert!(panicked, "scoped worker panic must propagate cleanly");
     }
 }
