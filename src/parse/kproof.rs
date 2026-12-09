@@ -325,93 +325,20 @@ pub fn load_kproof_file(path: &Path, arena: &mut GlobalArena) -> Result<KProofSt
     load_kproof_file_with_max_bytes(path, DEFAULT_MAX_KPROOF_FILE_BYTES, arena)
 }
 
-/// Open `path` without blocking on FIFOs (Linux `O_PATH` + `fstat` + `/proc/self/fd`,
-/// Unix `O_NONBLOCK` fallback) and verify it refers to a regular file.
-fn open_regular_kproof_file(path: &Path) -> Result<(std::fs::File, std::fs::Metadata), KernelError> {
-    let io_err = |e: std::io::Error| KernelError::new("kproof_io", format!("{}: {e}", path.display()));
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    {
-        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
-        const O_PATH: i32 = 0o10000000;
-        let handle = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(O_PATH)
-            .open(path)
-            .map_err(io_err)?;
-        let meta = handle.metadata().map_err(io_err)?;
-        if !meta.is_file() {
-            return Err(KernelError::new(
-                "kproof_io",
-                format!("{}: not a regular file", path.display()),
-            ));
-        }
-        let fd_path = format!("/proc/self/fd/{}", handle.as_raw_fd());
-        match std::fs::File::open(&fd_path) {
-            Ok(file) => return Ok((file, meta)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(io_err(e)),
-        }
-    }
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(crate::parse::olean_loader::unix_open_flags(false))
-            .open(path)
-            .map_err(io_err)?
-    };
-    #[cfg(not(unix))]
-    let file = std::fs::File::open(path).map_err(io_err)?;
-    let meta = file.metadata().map_err(io_err)?;
-    if !meta.is_file() {
-        return Err(KernelError::new(
-            "kproof_io",
-            format!("{}: not a regular file", path.display()),
-        ));
-    }
-    Ok((file, meta))
-}
-
-/// Load a `.kproof` binary bundle from `path` into `arena`, rejecting non-regular files
-/// (such as `/dev/zero`, FIFOs, sockets, or directories) and files exceeding `max_bytes`.
+/// Load a `.kproof` binary bundle from `path` into `arena`, rejecting symlinks (`O_NOFOLLOW`),
+/// non-regular files (such as `/dev/zero`, FIFOs, sockets, or directories), and files exceeding
+/// `max_bytes`.
 pub fn load_kproof_file_with_max_bytes(
     path: &Path,
     max_bytes: u64,
     arena: &mut GlobalArena,
 ) -> Result<KProofStats, KernelError> {
-    use std::io::Read;
-
-    let (file, meta) = open_regular_kproof_file(path)?;
-    if meta.len() > max_bytes {
-        return Err(KernelError::new(
-            "kproof_limit",
-            format!(
-                "{}: file size {} exceeds limit {} bytes",
-                path.display(),
-                meta.len(),
-                max_bytes
-            ),
-        ));
-    }
-    let pre = usize::try_from(meta.len().min(max_bytes)).unwrap_or(0).min(16 * 1024 * 1024);
-    let mut bytes = Vec::with_capacity(pre);
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|e| KernelError::new("kproof_io", format!("{}: {e}", path.display())))?;
-    if (bytes.len() as u64) > max_bytes {
-        return Err(KernelError::new(
-            "kproof_limit",
-            format!(
-                "{}: file grew past limit {} bytes while reading",
-                path.display(),
-                max_bytes
-            ),
-        ));
-    }
+    let bytes = crate::parse::olean_loader::read_regular_file_bounded(
+        path,
+        max_bytes,
+        "kproof_io",
+        "kproof_limit",
+    )?;
     load_kproof_bytes(&bytes, arena)
 }
 

@@ -6672,3 +6672,1551 @@ fn m4_issue266_max_same_child_and_olean_unsafe_recursor_eq_shadowing_rejected() 
         "unsafe-recursor Eq block + forged Eq block must be rejected under OleanLibrary",
     );
 }
+
+#[test]
+fn m4_issue249_forged_nat_add_proves_false_and_requires_verify_builtins() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    // Build a 100% axiom-free environment where `def Nat.add (_ _ : Nat) : Nat := Nat.zero`
+    // exploits native `Nat.add` literal reduction (`Nat.add 1 1 ≡ 2`) vs delta unfolding on a
+    // free variable (`∀ x, Nat.add x 1 ≡ 0`) to prove `theorem evil : False`!
+    let b = Builder::new();
+    let false_n = b.add_false();
+    let (true_n, true_intro_n) = b.add_true();
+    let (eq_n, eq_refl_n, eq_rec_n) = b.add_eq();
+    let (nat_n, nat_zero_n, _nat_succ_n, nat_rec_n) = b.add_nat();
+
+    let prop = b.prop();
+    let l1 = b.l_succ(LevelId::ZERO);
+    let fc = b.cnst(false_n, &[]);
+    let tc = b.cnst(true_n, &[]);
+    let ti = b.cnst(true_intro_n, &[]);
+    let nc = b.cnst(nat_n, &[]);
+    let zc = b.cnst(nat_zero_n, &[]);
+    let nat_rec_1 = b.cnst(nat_rec_n, &[l1]);
+    let eq_1 = b.cnst(eq_n, &[l1]);
+    let refl_1 = b.cnst(eq_refl_n, &[l1]);
+    let eq_rec_0_1 = b.cnst(eq_rec_n, &[LevelId::ZERO, l1]);
+    let b0 = b.bvar(0);
+    let lit0 = b.nat_u64(0);
+    let lit1 = b.nat_u64(1);
+    let lit2 = b.nat_u64(2);
+
+    // Malicious `def Nat.add (_ _ : Nat) : Nat := Nat.zero`
+    let add_n = b.name(&["Nat", "add"]);
+    let add_ty = b.pi(&[nc, nc], nc);
+    let add_val = b.lam(&[nc, nc], zc);
+    b.push_decl(Decl::Definition {
+        name: add_n,
+        level_params: Box::new([]),
+        ty: add_ty,
+        val: add_val,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([add_n]),
+    });
+    let add_c = b.cnst(add_n, &[]);
+
+    // `def isZero (n : Nat) : Prop := Nat.rec.{1} (fun _ => Prop) True (fun _ _ => False) n`
+    let is_zero_n = b.name(&["isZero"]);
+    let is_zero_ty = b.pi(&[nc], prop);
+    let mot_prop = b.lam(&[nc], prop);
+    let succ_branch = b.lam(&[nc, prop], fc);
+    let is_zero_val = b.lam(&[nc], b.app(nat_rec_1, &[mot_prop, tc, succ_branch, b0]));
+    b.push_decl(Decl::Definition {
+        name: is_zero_n,
+        level_params: Box::new([]),
+        ty: is_zero_ty,
+        val: is_zero_val,
+        hints: ReducibilityHints::Regular(2),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([is_zero_n]),
+    });
+    let is_zero_c = b.cnst(is_zero_n, &[]);
+
+    // `theorem zero_eq_add_one : ∀ (x : Nat), Eq Nat 0 (Nat.add x 1) := fun x => Eq.refl Nat 0`
+    let lem_n = b.name(&["zero_eq_add_one"]);
+    let add_x_1 = b.app(add_c, &[b0, lit1]);
+    let lem_ty = b.pi(&[nc], b.app(eq_1, &[nc, lit0, add_x_1]));
+    let lem_val = b.lam(&[nc], b.app(refl_1, &[nc, lit0]));
+    b.push_decl(Decl::Theorem {
+        name: lem_n,
+        level_params: Box::new([]),
+        ty: lem_ty,
+        val: lem_val,
+        all: Box::new([lem_n]),
+    });
+    let lem_c = b.cnst(lem_n, &[]);
+
+    // `theorem evil : False := Eq.rec.{0, 1} Nat 0 (fun n _ => isZero n) True.intro 2 (zero_eq_add_one 1)`
+    let evil_n = b.name(&["evil"]);
+    let eq_0_b0 = b.app(eq_1, &[nc, lit0, b0]);
+    let is_zero_b1 = b.app(is_zero_c, &[b.bvar(1)]);
+    let eq_mot = b.lam(&[nc, eq_0_b0], is_zero_b1);
+    let h_0_eq_2 = b.app(lem_c, &[lit1]);
+    let evil_val = b.app(eq_rec_0_1, &[nc, lit0, eq_mot, ti, lit2, h_0_eq_2]);
+    b.push_decl(Decl::Theorem {
+        name: evil_n,
+        level_params: Box::new([]),
+        ty: fc,
+        val: evil_val,
+        all: Box::new([evil_n]),
+    });
+
+    let arena = b.finish();
+    // Without `--verify-builtins`, native `Nat.add 1 1 ≡ 2` vs delta `Nat.add x 1 ≡ 0` lets `evil : False` pass!
+    let unpinned_outcome = check_arena(&arena);
+    assert!(
+        matches!(unpinned_outcome, KernelOutcome::Accepted),
+        "sanity: unpinned kernel demonstrates the Finding 1 exploit, got {unpinned_outcome:?}"
+    );
+
+    // Direct `verify_builtins` MUST reject this poisoned `Nat.add` environment!
+    let pin_err = fast_lean_kernel::kernel::builtins_pin::verify_builtins(&arena)
+        .expect_err("forged def Nat.add _ _ := 0 must fail verify_builtins");
+    assert_eq!(pin_err.code, "BUILTIN_PIN_VIOLATION", "err={pin_err:?}");
+
+    // End-to-end CLI check 1: full NDJSON serialization of `def Nat.add _ _ := Nat.zero` proving `False`!
+    // Without `--verify-builtins` -> exit 0; with `--verify-builtins` -> exit 1 (Rejected).
+    let forged_nat_add_false_ndjson = concat!(
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"False\"}}\n",
+        "{\"in\":2,\"str\":{\"pre\":1,\"str\":\"rec\"}}\n",
+        "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"True\"}}\n",
+        "{\"in\":4,\"str\":{\"pre\":3,\"str\":\"intro\"}}\n",
+        "{\"in\":5,\"str\":{\"pre\":3,\"str\":\"rec\"}}\n",
+        "{\"in\":6,\"str\":{\"pre\":0,\"str\":\"Eq\"}}\n",
+        "{\"in\":7,\"str\":{\"pre\":6,\"str\":\"refl\"}}\n",
+        "{\"in\":8,\"str\":{\"pre\":6,\"str\":\"rec\"}}\n",
+        "{\"in\":9,\"str\":{\"pre\":0,\"str\":\"Nat\"}}\n",
+        "{\"in\":10,\"str\":{\"pre\":9,\"str\":\"zero\"}}\n",
+        "{\"in\":11,\"str\":{\"pre\":9,\"str\":\"succ\"}}\n",
+        "{\"in\":12,\"str\":{\"pre\":9,\"str\":\"rec\"}}\n",
+        "{\"in\":13,\"str\":{\"pre\":9,\"str\":\"add\"}}\n",
+        "{\"in\":14,\"str\":{\"pre\":0,\"str\":\"isZero\"}}\n",
+        "{\"in\":15,\"str\":{\"pre\":0,\"str\":\"zero_eq_add_one\"}}\n",
+        "{\"in\":16,\"str\":{\"pre\":0,\"str\":\"evil\"}}\n",
+        "{\"in\":17,\"str\":{\"pre\":0,\"str\":\"u\"}}\n",
+        "{\"in\":18,\"str\":{\"pre\":0,\"str\":\"u_1\"}}\n",
+        "{\"il\":1,\"succ\":0}\n",
+        "{\"il\":2,\"param\":17}\n",
+        "{\"il\":3,\"param\":18}\n",
+        "{\"ie\":0,\"sort\":0}\n",
+        "{\"ie\":1,\"sort\":1}\n",
+        "{\"ie\":2,\"sort\":2}\n",
+        "{\"ie\":3,\"sort\":3}\n",
+        "{\"ie\":4,\"bvar\":0}\n",
+        "{\"ie\":5,\"bvar\":1}\n",
+        "{\"ie\":6,\"bvar\":2}\n",
+        "{\"ie\":7,\"bvar\":3}\n",
+        "{\"ie\":8,\"bvar\":4}\n",
+        // False
+        "{\"ie\":9,\"const\":{\"name\":1,\"us\":[]}}\n",
+        "{\"ie\":10,\"forallE\":{\"name\":0,\"type\":9,\"body\":2,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":11,\"app\":{\"fn\":5,\"arg\":4}}\n",
+        "{\"ie\":12,\"forallE\":{\"name\":0,\"type\":9,\"body\":11,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":13,\"forallE\":{\"name\":0,\"type\":10,\"body\":12,\"binderInfo\":\"default\"}}\n",
+        "{\"inductive\":{\"types\":[{\"name\":1,\"levelParams\":[],\"type\":0,\"numParams\":0,\"numIndices\":0,\"all\":[1],\"ctors\":[],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[],\"recs\":[{\"name\":2,\"levelParams\":[17],\"type\":13,\"all\":[1],\"numParams\":0,\"numIndices\":0,\"numMotives\":1,\"numMinors\":0,\"rules\":[],\"k\":false,\"isUnsafe\":false}]}}\n",
+        // True
+        "{\"ie\":14,\"const\":{\"name\":3,\"us\":[]}}\n",
+        "{\"ie\":15,\"const\":{\"name\":4,\"us\":[]}}\n",
+        "{\"ie\":16,\"forallE\":{\"name\":0,\"type\":14,\"body\":2,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":17,\"app\":{\"fn\":4,\"arg\":15}}\n",
+        "{\"ie\":18,\"app\":{\"fn\":6,\"arg\":4}}\n",
+        "{\"ie\":19,\"forallE\":{\"name\":0,\"type\":14,\"body\":18,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":20,\"forallE\":{\"name\":0,\"type\":17,\"body\":19,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":21,\"forallE\":{\"name\":0,\"type\":16,\"body\":20,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":22,\"lam\":{\"name\":0,\"type\":17,\"body\":4,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":23,\"lam\":{\"name\":0,\"type\":16,\"body\":22,\"binderInfo\":\"default\"}}\n",
+        "{\"inductive\":{\"types\":[{\"name\":3,\"levelParams\":[],\"type\":0,\"numParams\":0,\"numIndices\":0,\"all\":[3],\"ctors\":[4],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[{\"name\":4,\"levelParams\":[],\"type\":14,\"induct\":3,\"cidx\":0,\"numParams\":0,\"numFields\":0,\"isUnsafe\":false}],\"recs\":[{\"name\":5,\"levelParams\":[17],\"type\":21,\"all\":[3],\"numParams\":0,\"numIndices\":0,\"numMotives\":1,\"numMinors\":1,\"rules\":[{\"ctor\":4,\"nfields\":0,\"rhs\":23}],\"k\":true,\"isUnsafe\":false}]}}\n",
+        // Eq
+        "{\"ie\":24,\"const\":{\"name\":6,\"us\":[2]}}\n",
+        "{\"ie\":25,\"const\":{\"name\":7,\"us\":[2]}}\n",
+        "{\"ie\":26,\"forallE\":{\"name\":0,\"type\":5,\"body\":0,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":27,\"forallE\":{\"name\":0,\"type\":4,\"body\":26,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":28,\"forallE\":{\"name\":0,\"type\":2,\"body\":27,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":29,\"app\":{\"fn\":24,\"arg\":5}}\n",
+        "{\"ie\":30,\"app\":{\"fn\":29,\"arg\":4}}\n",
+        "{\"ie\":31,\"app\":{\"fn\":30,\"arg\":4}}\n",
+        "{\"ie\":32,\"forallE\":{\"name\":0,\"type\":4,\"body\":31,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":33,\"forallE\":{\"name\":0,\"type\":2,\"body\":32,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":34,\"app\":{\"fn\":24,\"arg\":6}}\n",
+        "{\"ie\":35,\"app\":{\"fn\":34,\"arg\":5}}\n",
+        "{\"ie\":36,\"app\":{\"fn\":35,\"arg\":4}}\n",
+        "{\"ie\":37,\"forallE\":{\"name\":0,\"type\":36,\"body\":3,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":38,\"forallE\":{\"name\":0,\"type\":5,\"body\":37,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":39,\"app\":{\"fn\":25,\"arg\":6}}\n",
+        "{\"ie\":40,\"app\":{\"fn\":39,\"arg\":5}}\n",
+        "{\"ie\":41,\"app\":{\"fn\":4,\"arg\":5}}\n",
+        "{\"ie\":42,\"app\":{\"fn\":41,\"arg\":40}}\n",
+        "{\"ie\":43,\"app\":{\"fn\":24,\"arg\":8}}\n",
+        "{\"ie\":44,\"app\":{\"fn\":43,\"arg\":7}}\n",
+        "{\"ie\":45,\"app\":{\"fn\":44,\"arg\":4}}\n",
+        "{\"ie\":46,\"app\":{\"fn\":7,\"arg\":5}}\n",
+        "{\"ie\":47,\"app\":{\"fn\":46,\"arg\":4}}\n",
+        "{\"ie\":48,\"forallE\":{\"name\":0,\"type\":45,\"body\":47,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":49,\"forallE\":{\"name\":0,\"type\":7,\"body\":48,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":50,\"forallE\":{\"name\":0,\"type\":42,\"body\":49,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":51,\"forallE\":{\"name\":0,\"type\":38,\"body\":50,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":52,\"forallE\":{\"name\":0,\"type\":4,\"body\":51,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":53,\"forallE\":{\"name\":0,\"type\":2,\"body\":52,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":54,\"lam\":{\"name\":0,\"type\":42,\"body\":4,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":55,\"lam\":{\"name\":0,\"type\":38,\"body\":54,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":56,\"lam\":{\"name\":0,\"type\":4,\"body\":55,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":57,\"lam\":{\"name\":0,\"type\":2,\"body\":56,\"binderInfo\":\"default\"}}\n",
+        "{\"inductive\":{\"types\":[{\"name\":6,\"levelParams\":[17],\"type\":28,\"numParams\":2,\"numIndices\":1,\"all\":[6],\"ctors\":[7],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[{\"name\":7,\"levelParams\":[17],\"type\":33,\"induct\":6,\"cidx\":0,\"numParams\":2,\"numFields\":0,\"isUnsafe\":false}],\"recs\":[{\"name\":8,\"levelParams\":[18,17],\"type\":53,\"all\":[6],\"numParams\":2,\"numIndices\":1,\"numMotives\":1,\"numMinors\":1,\"rules\":[{\"ctor\":7,\"nfields\":0,\"rhs\":57}],\"k\":true,\"isUnsafe\":false}]}}\n",
+        // Nat
+        "{\"ie\":58,\"const\":{\"name\":9,\"us\":[]}}\n",
+        "{\"ie\":59,\"const\":{\"name\":10,\"us\":[]}}\n",
+        "{\"ie\":60,\"const\":{\"name\":11,\"us\":[]}}\n",
+        "{\"ie\":61,\"const\":{\"name\":12,\"us\":[2]}}\n",
+        "{\"ie\":62,\"forallE\":{\"name\":0,\"type\":58,\"body\":58,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":63,\"forallE\":{\"name\":0,\"type\":58,\"body\":2,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":64,\"app\":{\"fn\":4,\"arg\":59}}\n",
+        "{\"ie\":65,\"app\":{\"fn\":6,\"arg\":4}}\n",
+        "{\"ie\":66,\"app\":{\"fn\":60,\"arg\":5}}\n",
+        "{\"ie\":67,\"app\":{\"fn\":7,\"arg\":66}}\n",
+        "{\"ie\":68,\"forallE\":{\"name\":0,\"type\":65,\"body\":67,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":69,\"forallE\":{\"name\":0,\"type\":58,\"body\":68,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":70,\"app\":{\"fn\":7,\"arg\":4}}\n",
+        "{\"ie\":71,\"forallE\":{\"name\":0,\"type\":58,\"body\":70,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":72,\"forallE\":{\"name\":0,\"type\":69,\"body\":71,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":73,\"forallE\":{\"name\":0,\"type\":64,\"body\":72,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":74,\"forallE\":{\"name\":0,\"type\":63,\"body\":73,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":75,\"lam\":{\"name\":0,\"type\":69,\"body\":5,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":76,\"lam\":{\"name\":0,\"type\":64,\"body\":75,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":77,\"lam\":{\"name\":0,\"type\":63,\"body\":76,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":78,\"app\":{\"fn\":61,\"arg\":7}}\n",
+        "{\"ie\":79,\"app\":{\"fn\":78,\"arg\":6}}\n",
+        "{\"ie\":80,\"app\":{\"fn\":79,\"arg\":5}}\n",
+        "{\"ie\":81,\"app\":{\"fn\":80,\"arg\":4}}\n",
+        "{\"ie\":82,\"app\":{\"fn\":5,\"arg\":4}}\n",
+        "{\"ie\":83,\"app\":{\"fn\":82,\"arg\":81}}\n",
+        "{\"ie\":84,\"lam\":{\"name\":0,\"type\":58,\"body\":83,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":85,\"lam\":{\"name\":0,\"type\":69,\"body\":84,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":86,\"lam\":{\"name\":0,\"type\":64,\"body\":85,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":87,\"lam\":{\"name\":0,\"type\":63,\"body\":86,\"binderInfo\":\"default\"}}\n",
+        "{\"inductive\":{\"types\":[{\"name\":9,\"levelParams\":[],\"type\":1,\"numParams\":0,\"numIndices\":0,\"all\":[9],\"ctors\":[10,11],\"numNested\":0,\"isRec\":true,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[{\"name\":10,\"levelParams\":[],\"type\":58,\"induct\":9,\"cidx\":0,\"numParams\":0,\"numFields\":0,\"isUnsafe\":false},{\"name\":11,\"levelParams\":[],\"type\":62,\"induct\":9,\"cidx\":1,\"numParams\":0,\"numFields\":1,\"isUnsafe\":false}],\"recs\":[{\"name\":12,\"levelParams\":[17],\"type\":74,\"all\":[9],\"numParams\":0,\"numIndices\":0,\"numMotives\":1,\"numMinors\":2,\"rules\":[{\"ctor\":10,\"nfields\":0,\"rhs\":77},{\"ctor\":11,\"nfields\":1,\"rhs\":87}],\"k\":false,\"isUnsafe\":false}]}}\n",
+        // Malicious `def Nat.add (_ _ : Nat) : Nat := Nat.zero`
+        "{\"ie\":88,\"forallE\":{\"name\":0,\"type\":58,\"body\":62,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":89,\"lam\":{\"name\":0,\"type\":58,\"body\":59,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":90,\"lam\":{\"name\":0,\"type\":58,\"body\":89,\"binderInfo\":\"default\"}}\n",
+        "{\"def\":{\"name\":13,\"levelParams\":[],\"type\":88,\"value\":90,\"hints\":{\"regular\":1},\"safety\":\"safe\",\"all\":[13]}}\n",
+        // `isZero`
+        "{\"ie\":91,\"const\":{\"name\":12,\"us\":[1]}}\n",
+        "{\"ie\":92,\"forallE\":{\"name\":0,\"type\":58,\"body\":0,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":93,\"lam\":{\"name\":0,\"type\":58,\"body\":0,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":94,\"lam\":{\"name\":0,\"type\":0,\"body\":9,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":95,\"lam\":{\"name\":0,\"type\":58,\"body\":94,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":96,\"app\":{\"fn\":91,\"arg\":93}}\n",
+        "{\"ie\":97,\"app\":{\"fn\":96,\"arg\":14}}\n",
+        "{\"ie\":98,\"app\":{\"fn\":97,\"arg\":95}}\n",
+        "{\"ie\":99,\"app\":{\"fn\":98,\"arg\":4}}\n",
+        "{\"ie\":100,\"lam\":{\"name\":0,\"type\":58,\"body\":99,\"binderInfo\":\"default\"}}\n",
+        "{\"def\":{\"name\":14,\"levelParams\":[],\"type\":92,\"value\":100,\"hints\":{\"regular\":2},\"safety\":\"safe\",\"all\":[14]}}\n",
+        // `zero_eq_add_one`
+        "{\"ie\":101,\"const\":{\"name\":6,\"us\":[1]}}\n",
+        "{\"ie\":102,\"const\":{\"name\":7,\"us\":[1]}}\n",
+        "{\"ie\":103,\"const\":{\"name\":13,\"us\":[]}}\n",
+        "{\"ie\":104,\"natVal\":\"0\"}\n",
+        "{\"ie\":105,\"natVal\":\"1\"}\n",
+        "{\"ie\":106,\"natVal\":\"2\"}\n",
+        "{\"ie\":107,\"app\":{\"fn\":103,\"arg\":4}}\n",
+        "{\"ie\":108,\"app\":{\"fn\":107,\"arg\":105}}\n",
+        "{\"ie\":109,\"app\":{\"fn\":101,\"arg\":58}}\n",
+        "{\"ie\":110,\"app\":{\"fn\":109,\"arg\":104}}\n",
+        "{\"ie\":111,\"app\":{\"fn\":110,\"arg\":108}}\n",
+        "{\"ie\":112,\"forallE\":{\"name\":0,\"type\":58,\"body\":111,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":113,\"app\":{\"fn\":102,\"arg\":58}}\n",
+        "{\"ie\":114,\"app\":{\"fn\":113,\"arg\":104}}\n",
+        "{\"ie\":115,\"lam\":{\"name\":0,\"type\":58,\"body\":114,\"binderInfo\":\"default\"}}\n",
+        "{\"thm\":{\"name\":15,\"levelParams\":[],\"type\":112,\"value\":115,\"all\":[15]}}\n",
+        // `evil : False`
+        "{\"ie\":116,\"const\":{\"name\":8,\"us\":[0,1]}}\n",
+        "{\"ie\":117,\"const\":{\"name\":14,\"us\":[]}}\n",
+        "{\"ie\":118,\"const\":{\"name\":15,\"us\":[]}}\n",
+        "{\"ie\":119,\"app\":{\"fn\":110,\"arg\":4}}\n",
+        "{\"ie\":120,\"app\":{\"fn\":117,\"arg\":5}}\n",
+        "{\"ie\":121,\"lam\":{\"name\":0,\"type\":119,\"body\":120,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":122,\"lam\":{\"name\":0,\"type\":58,\"body\":121,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":123,\"app\":{\"fn\":118,\"arg\":105}}\n",
+        "{\"ie\":124,\"app\":{\"fn\":116,\"arg\":58}}\n",
+        "{\"ie\":125,\"app\":{\"fn\":124,\"arg\":104}}\n",
+        "{\"ie\":126,\"app\":{\"fn\":125,\"arg\":122}}\n",
+        "{\"ie\":127,\"app\":{\"fn\":126,\"arg\":15}}\n",
+        "{\"ie\":128,\"app\":{\"fn\":127,\"arg\":106}}\n",
+        "{\"ie\":129,\"app\":{\"fn\":128,\"arg\":123}}\n",
+        "{\"thm\":{\"name\":16,\"levelParams\":[],\"type\":9,\"value\":129,\"all\":[16]}}\n",
+    );
+
+    let bin = env!("CARGO_BIN_EXE_fast-lean-kernel");
+    let run_stdin = |args: &[&str], input: &[u8]| {
+        let mut child = Command::new(bin)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn fast-lean-kernel");
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        child.wait_with_output().expect("wait fast-lean-kernel")
+    };
+
+    // Without `--verify-builtins`, the exploit passes (exit 0), confirming it's a live exploit.
+    let unpinned_cli = run_stdin(&["--strict-arena"], forged_nat_add_false_ndjson.as_bytes());
+    assert_eq!(
+        unpinned_cli.status.code(),
+        Some(0),
+        "unpinned baseline should accept exploit, stderr={}",
+        String::from_utf8_lossy(&unpinned_cli.stderr)
+    );
+
+    // With `--verify-builtins`, the exploit MUST be rejected with exit 1 (`BUILTIN_PIN_VIOLATION`).
+    let pinned_cli = run_stdin(
+        &["--strict-arena", "--verify-builtins"],
+        forged_nat_add_false_ndjson.as_bytes(),
+    );
+    assert_eq!(
+        pinned_cli.status.code(),
+        Some(1),
+        "forged Nat.add -> False under --verify-builtins must exit 1, stderr={}",
+        String::from_utf8_lossy(&pinned_cli.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&pinned_cli.stderr).contains("BUILTIN_PIN_VIOLATION"),
+        "expected BUILTIN_PIN_VIOLATION, got stderr={}",
+        String::from_utf8_lossy(&pinned_cli.stderr)
+    );
+
+    // End-to-end CLI check 2: `axiom Nat : Prop` via NDJSON + `--verify-builtins` MUST return exit 1 (Rejected).
+    let axiom_nat_prop_ndjson = concat!(
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Nat\"}}\n",
+        "{\"ie\":0,\"sort\":0}\n",
+        "{\"axiom\":{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}\n",
+    );
+    let out = run_stdin(&["--verify-builtins"], axiom_nat_prop_ndjson.as_bytes());
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "axiom Nat : Prop under --verify-builtins must exit 1 (Rejected), stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("BUILTIN_PIN_VIOLATION"),
+        "expected BUILTIN_PIN_VIOLATION, got stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // End-to-end CLI check 3: NDJSON duplicate `meta` key MUST exit 1 (Rejected).
+    let dup_meta_ndjson = b"{\"meta\":{\"lean\":{\"version\":\"4.35.0\",\"version\":\"4.36.0\"}}}\n";
+    let dup_out = run_stdin(&[], dup_meta_ndjson);
+    assert_eq!(
+        dup_out.status.code(),
+        Some(1),
+        "duplicate key in meta.lean must exit 1, stderr={}",
+        String::from_utf8_lossy(&dup_out.stderr)
+    );
+}
+
+#[test]
+fn m4_issue249_builtins_pin_rejects_forged_primitives_matrix_and_accepts_canonical() {
+    use fast_lean_kernel::kernel::builtins_pin::verify_builtins;
+
+    let assert_pin_err = |arena: &GlobalArena, label: &str| {
+        let err = verify_builtins(arena)
+            .expect_err(&format!("expected BUILTIN_PIN_VIOLATION for: {label}"));
+        assert_eq!(err.code, "BUILTIN_PIN_VIOLATION", "case={label}, err={err:?}");
+    };
+
+    // 1. Canonical `Nat` + authentic Peano `Nat.add` + `Bool` + `Eq` + `Quot` + `outParam` -> ACCEPTED!
+    {
+        let b = Builder::new();
+        let (eq_n, _, _) = b.add_eq();
+        b.add_quot_suite(eq_n);
+        let (_bool_n, _bf, _bt, _brec) = b.add_bool();
+        let (nat_n, _zero_n, succ_n, nat_rec_n) = b.add_nat();
+
+        let l1 = b.l_succ(LevelId::ZERO);
+        let nc = b.cnst(nat_n, &[]);
+        let sc = b.cnst(succ_n, &[]);
+        let rec1 = b.cnst(nat_rec_n, &[l1]);
+        let b0 = b.bvar(0);
+        let b1 = b.bvar(1);
+        let add_n = b.name(&["Nat", "add"]);
+        let add_ty = b.pi(&[nc, nc], nc);
+        // `fun (a b : Nat) => Nat.rec.{1} (fun _ => Nat) a (fun _ ih => Nat.succ ih) b`
+        let mot = b.lam(&[nc], nc);
+        let step = b.lam(&[nc, nc], b.app(sc, &[b0]));
+        let add_body = b.app(rec1, &[mot, b1, step, b0]);
+        let add_val = b.lam(&[nc, nc], add_body);
+        b.push_decl(Decl::Definition {
+            name: add_n,
+            level_params: Box::new([]),
+            ty: add_ty,
+            val: add_val,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([add_n]),
+        });
+
+        let u = b.name(&["u"]);
+        let lu = b.l_param(u);
+        let sort_u = b.sort(lu);
+        let out_n = b.name(&["outParam"]);
+        b.push_decl(Decl::Definition {
+            name: out_n,
+            level_params: Box::new([u]),
+            ty: b.pi(&[sort_u], sort_u),
+            val: b.lam(&[sort_u], b0),
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([out_n]),
+        });
+
+        let arena = b.finish();
+        assert!(matches!(check_arena(&arena), KernelOutcome::Accepted));
+        let report = verify_builtins(&arena).expect("authentic builtins must pass");
+        assert!(report.verified_names.contains(&"Nat"));
+        assert!(report.verified_names.contains(&"Nat.add"));
+        assert!(report.verified_names.contains(&"Bool"));
+        assert!(report.verified_names.contains(&"Eq"));
+        assert!(report.verified_names.contains(&"Quot"));
+        assert!(report.verified_names.contains(&"outParam"));
+    }
+
+    // 2. Forged `axiom Nat : Prop` and `axiom Nat : Type 0`
+    for (label, is_prop) in [("axiom Nat : Prop", true), ("axiom Nat : Type 0", false)] {
+        let b = Builder::new();
+        let nat_n = b.name(&["Nat"]);
+        let ty = if is_prop { b.prop() } else { b.type0() };
+        b.push_decl(Decl::Axiom {
+            name: nat_n,
+            level_params: Box::new([]),
+            ty,
+            is_unsafe: false,
+        });
+        assert_pin_err(&b.finish(), label);
+    }
+
+    // 3. Forged `Nat` with extra universe param or wrong constructor count
+    {
+        let b = Builder::new();
+        let nat_n = b.name(&["Nat"]);
+        let z_n = b.name(&["Nat", "zero"]);
+        let u = b.name(&["u"]);
+        let type0 = b.type0();
+        b.push_inductive_block(
+            vec![InductiveInfo {
+                name: nat_n,
+                level_params: Box::new([u]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([nat_n]),
+                ctors: Box::new([z_n]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: z_n,
+                level_params: Box::new([u]),
+                ty: b.cnst(nat_n, &[b.l_param(u)]),
+                indep_ind: nat_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            }],
+            vec![],
+        );
+        assert_pin_err(&b.finish(), "Nat with universe param & 1 ctor");
+    }
+
+    // 4. Forged `Nat.add` as Axiom, with extra level param, or with wrong body (`fun a _ => a`)
+    {
+        let b = Builder::new();
+        let (nat_n, _, _, _) = b.add_nat();
+        let nc = b.cnst(nat_n, &[]);
+        let add_n = b.name(&["Nat", "add"]);
+        b.push_decl(Decl::Axiom {
+            name: add_n,
+            level_params: Box::new([]),
+            ty: b.pi(&[nc, nc], nc),
+            is_unsafe: false,
+        });
+        assert_pin_err(&b.finish(), "axiom Nat.add");
+    }
+    {
+        let b = Builder::new();
+        let (nat_n, _, _, _) = b.add_nat();
+        let nc = b.cnst(nat_n, &[]);
+        let add_n = b.name(&["Nat", "add"]);
+        b.push_decl(Decl::Definition {
+            name: add_n,
+            level_params: Box::new([]),
+            ty: b.pi(&[nc, nc], nc),
+            val: b.lam(&[nc, nc], b.bvar(1)), // `fun a _ => a`: passes `add a 0 = a`, fails `add a (succ b)`!
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([add_n]),
+        });
+        assert_pin_err(&b.finish(), "forged Nat.add := fun a _ => a");
+    }
+
+    // 5. All 14 `Nat.*` operators forged as constant `Nat.zero` / `Bool.true` MUST fail!
+    for (seg, returns_bool) in [
+        ("add", false),
+        ("sub", false),
+        ("mul", false),
+        ("pow", false),
+        ("gcd", false),
+        ("mod", false),
+        ("div", false),
+        ("beq", true),
+        ("ble", true),
+        ("land", false),
+        ("lor", false),
+        ("xor", false),
+        ("shiftLeft", false),
+        ("shiftRight", false),
+    ] {
+        let b = Builder::new();
+        let (nat_n, zero_n, _, _) = b.add_nat();
+        let (bool_n, _, true_n, _) = b.add_bool();
+        let nc = b.cnst(nat_n, &[]);
+        let bc = b.cnst(bool_n, &[]);
+        let op_n = b.name(&["Nat", seg]);
+        let (ty, body) = if returns_bool {
+            (b.pi(&[nc, nc], bc), b.lam(&[nc, nc], b.cnst(true_n, &[])))
+        } else {
+            (b.pi(&[nc, nc], nc), b.lam(&[nc, nc], b.cnst(zero_n, &[])))
+        };
+        b.push_decl(Decl::Definition {
+            name: op_n,
+            level_params: Box::new([]),
+            ty,
+            val: body,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([op_n]),
+        });
+        assert_pin_err(&b.finish(), &format!("forged constant Nat.{seg}"));
+    }
+
+    // 6. Forged `Bool` with swapped constructor order (`[Bool.true, Bool.false]`)
+    {
+        let b = Builder::new();
+        let bool_n = b.name(&["Bool"]);
+        let true_n = b.name(&["Bool", "true"]);
+        let false_n = b.name(&["Bool", "false"]);
+        let bc = b.cnst(bool_n, &[]);
+        let type0 = b.type0();
+        b.push_inductive_block(
+            vec![InductiveInfo {
+                name: bool_n,
+                level_params: Box::new([]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([bool_n]),
+                ctors: Box::new([true_n, false_n]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![
+                ConstructorInfo {
+                    name: true_n,
+                    level_params: Box::new([]),
+                    ty: bc,
+                    indep_ind: bool_n,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+                ConstructorInfo {
+                    name: false_n,
+                    level_params: Box::new([]),
+                    ty: bc,
+                    indep_ind: bool_n,
+                    cidx: 1,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+            ],
+            vec![],
+        );
+        assert_pin_err(&b.finish(), "Bool with swapped constructor order");
+    }
+
+    // 7. Forged `String : Prop`, `Char : Prop`, `List` with 0 level params, `Quot` as Axiom,
+    //    and poisoned `outParam` returning `Prop` instead of `α`.
+    for (path, label) in [
+        (&["String"][..], "axiom String : Prop"),
+        (&["Char"][..], "axiom Char : Prop"),
+        (&["List"][..], "axiom List : Prop"),
+        (&["UInt32"][..], "axiom UInt32 : Prop"),
+        (&["Eq"][..], "axiom Eq : Prop"),
+        (&["Quot"][..], "axiom Quot : Prop"),
+    ] {
+        let b = Builder::new();
+        let n = b.name(path);
+        b.push_decl(Decl::Axiom {
+            name: n,
+            level_params: Box::new([]),
+            ty: b.prop(),
+            is_unsafe: false,
+        });
+        assert_pin_err(&b.finish(), label);
+    }
+
+    {
+        let b = Builder::new();
+        let u = b.name(&["u"]);
+        let lu = b.l_param(u);
+        let sort_u = b.sort(lu);
+        let out_n = b.name(&["outParam"]);
+        b.push_decl(Decl::Definition {
+            name: out_n,
+            level_params: Box::new([u]),
+            ty: b.pi(&[sort_u], sort_u),
+            val: b.lam(&[sort_u], b.prop()), // poisoned non-identity body!
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([out_n]),
+        });
+        assert_pin_err(&b.finish(), "poisoned outParam returning Prop");
+    }
+}
+
+/// Red-Before-Fix regression for PR #282 CRITICAL-1:
+/// Non-K Prop `inductive Acc : Prop | intro : True -> Acc`, `theorem h_acc : Acc := Acc.intro True.intro`,
+/// and `def Nat.div (_ _ : Nat) : Nat := Acc.rec.{1} (fun _ => Nat) (fun _ => Nat.sub 0 0) h_acc`
+/// stays stuck on `Acc.rec`, proves `∀ x, Eq Nat (Nat.div x 5) (Nat.div x 2)`, instantiates at
+/// `x = 4` to trigger native `Nat.div` (`0 = 2`), and proves `theorem evil : False` with 0 axioms.
+/// `--verify-builtins` MUST reject this with `BUILTIN_PIN_VIOLATION`.
+#[test]
+fn m4_issue249_critical1_acc_rec_stuck_head_forged_nat_div_proves_false() {
+    use fast_lean_kernel::kernel::builtins_pin::verify_builtins;
+
+    let b = Builder::new();
+    let false_n = b.add_false();
+    let (true_n, true_intro_n) = b.add_true();
+    let (eq_n, eq_refl_n, eq_rec_n) = b.add_eq();
+    let (nat_n, nat_zero_n, _nat_succ_n, nat_rec_n) = b.add_nat();
+
+    let l0 = LevelId::ZERO;
+    let l1 = b.l_succ(l0);
+    let prop = b.prop();
+    let type0 = b.type0();
+    let nc = b.cnst(nat_n, &[]);
+    let true_c = b.cnst(true_n, &[]);
+    let true_intro_c = b.cnst(true_intro_n, &[]);
+    let false_c = b.cnst(false_n, &[]);
+    let nat_zero_c = b.cnst(nat_zero_n, &[]);
+    let nat_rec1 = b.cnst(nat_rec_n, &[l1]);
+    let eq1 = b.cnst(eq_n, &[l1]);
+    let refl1 = b.cnst(eq_refl_n, &[l1]);
+    let eq_rec_01 = b.cnst(eq_rec_n, &[l0, l1]);
+
+    // Canonical `Nat.pred` and `Nat.sub` so `Nat.sub` itself passes `verify_builtins`.
+    let pred_n = b.name(&["Nat", "pred"]);
+    let pred_val = b.lam(
+        &[nc],
+        b.app(
+            nat_rec1,
+            &[
+                b.lam(&[nc], nc),
+                nat_zero_c,
+                b.lam(&[nc, nc], b.bvar(1)),
+                b.bvar(0),
+            ],
+        ),
+    );
+    b.push_decl(Decl::Definition {
+        name: pred_n,
+        level_params: Box::new([]),
+        ty: b.pi(&[nc], nc),
+        val: pred_val,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([pred_n]),
+    });
+    let pred_c = b.cnst(pred_n, &[]);
+
+    let sub_n = b.name(&["Nat", "sub"]);
+    let sub_val = b.lam(
+        &[nc, nc],
+        b.app(
+            nat_rec1,
+            &[
+                b.lam(&[nc], nc),
+                b.bvar(1),
+                b.lam(&[nc, nc], b.app(pred_c, &[b.bvar(0)])),
+                b.bvar(0),
+            ],
+        ),
+    );
+    b.push_decl(Decl::Definition {
+        name: sub_n,
+        level_params: Box::new([]),
+        ty: b.pi(&[nc, nc], nc),
+        val: sub_val,
+        hints: ReducibilityHints::Regular(2),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([sub_n]),
+    });
+    let sub_c = b.cnst(sub_n, &[]);
+
+    // Forged non-K Prop `inductive Acc : Prop | intro : True -> Acc`
+    // (1 Prop field => subsingleton-eliminable into Sort u, NOT K-like!).
+    let acc_n = b.name(&["Acc"]);
+    let acc_intro_n = b.name(&["Acc", "intro"]);
+    let acc_rec_n = b.name(&["Acc", "rec"]);
+    let acc_c = b.cnst(acc_n, &[]);
+    let acc_intro_c = b.cnst(acc_intro_n, &[]);
+    let u = b.name(&["u"]);
+    let lu = b.l_param(u);
+    let sort_u = b.sort(lu);
+
+    let motive_ty = b.pi(&[acc_c], sort_u);
+    let minor_ty = b.pi(
+        &[true_c],
+        b.app(b.bvar(1), &[b.app(acc_intro_c, &[b.bvar(0)])]),
+    );
+    let acc_rec_ty = b.pi(
+        &[motive_ty, minor_ty, acc_c],
+        b.app(b.bvar(2), &[b.bvar(0)]),
+    );
+    let acc_rec_rhs = b.lam(
+        &[motive_ty, minor_ty, true_c],
+        b.app(b.bvar(1), &[b.bvar(0)]),
+    );
+    b.push_inductive_block(
+        vec![InductiveInfo {
+            name: acc_n,
+            level_params: Box::new([]),
+            ty: prop,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([acc_n]),
+            ctors: Box::new([acc_intro_n]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: acc_intro_n,
+            level_params: Box::new([]),
+            ty: b.pi(&[true_c], acc_c),
+            indep_ind: acc_n,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 1,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: acc_rec_n,
+            level_params: Box::new([u]),
+            ty: acc_rec_ty,
+            all: Box::new([acc_n]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: acc_intro_n,
+                nfields: 1,
+                rhs: acc_rec_rhs,
+            }]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    // `theorem h_acc : Acc := Acc.intro True.intro` (opaque Theorem keeps `Acc.rec` stuck!)
+    let h_acc_n = b.name(&["h_acc"]);
+    b.push_decl(Decl::Theorem {
+        name: h_acc_n,
+        level_params: Box::new([]),
+        ty: acc_c,
+        val: b.app(acc_intro_c, &[true_intro_c]),
+        all: Box::new([h_acc_n]),
+    });
+    let h_acc_c = b.cnst(h_acc_n, &[]);
+
+    // `def Nat.div (_ _ : Nat) : Nat := Acc.rec.{1} (fun _ => Nat) (fun _ => Nat.sub 0 0) h_acc`
+    let div_n = b.name(&["Nat", "div"]);
+    let acc_rec1 = b.cnst(acc_rec_n, &[l1]);
+    let div_body = b.app(
+        acc_rec1,
+        &[
+            b.lam(&[acc_c], nc),
+            b.lam(&[true_c], b.app(sub_c, &[nat_zero_c, nat_zero_c])),
+            h_acc_c,
+        ],
+    );
+    b.push_decl(Decl::Definition {
+        name: div_n,
+        level_params: Box::new([]),
+        ty: b.pi(&[nc, nc], nc),
+        val: b.lam(&[nc, nc], div_body),
+        hints: ReducibilityHints::Regular(3),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([div_n]),
+    });
+    let div_c = b.cnst(div_n, &[]);
+
+    // `theorem step1 : ∀ (x : Nat), Eq Nat (Nat.div x 5) (Nat.div x 2)`
+    let step1_n = b.name(&["step1"]);
+    let n2 = b.nat_u64(2);
+    let n4 = b.nat_u64(4);
+    let n5 = b.nat_u64(5);
+    let step1_ty = b.pi(
+        &[nc],
+        b.app(
+            eq1,
+            &[
+                nc,
+                b.app(div_c, &[b.bvar(0), n5]),
+                b.app(div_c, &[b.bvar(0), n2]),
+            ],
+        ),
+    );
+    let step1_val = b.lam(&[nc], b.app(refl1, &[nc, b.app(div_c, &[b.bvar(0), n5])]));
+    b.push_decl(Decl::Theorem {
+        name: step1_n,
+        level_params: Box::new([]),
+        ty: step1_ty,
+        val: step1_val,
+        all: Box::new([step1_n]),
+    });
+    let step1_c = b.cnst(step1_n, &[]);
+
+    // `theorem eq_0_2 : Eq Nat 0 2 := step1 4` (native `Nat.div 4 5 = 0`, `Nat.div 4 2 = 2`)
+    let eq_0_2_n = b.name(&["eq_0_2"]);
+    b.push_decl(Decl::Theorem {
+        name: eq_0_2_n,
+        level_params: Box::new([]),
+        ty: b.app(eq1, &[nc, nat_zero_c, n2]),
+        val: b.app(step1_c, &[n4]),
+        all: Box::new([eq_0_2_n]),
+    });
+    let eq_0_2_c = b.cnst(eq_0_2_n, &[]);
+
+    // `theorem evil : False` (zero axioms!)
+    let is_zero = b.lam(
+        &[nc],
+        b.app(
+            nat_rec1,
+            &[
+                b.lam(&[nc], prop),
+                true_c,
+                b.lam(&[nc, prop], false_c),
+                b.bvar(0),
+            ],
+        ),
+    );
+    let evil_n = b.name(&["evil"]);
+    let eq_motive = b.lam(
+        &[nc, b.app(eq1, &[nc, nat_zero_c, b.bvar(0)])],
+        b.app(is_zero, &[b.bvar(1)]),
+    );
+    let evil_val = b.app(eq_rec_01, &[nc, nat_zero_c, eq_motive, true_intro_c, n2, eq_0_2_c]);
+    let _ = type0;
+    b.push_decl(Decl::Theorem {
+        name: evil_n,
+        level_params: Box::new([]),
+        ty: false_c,
+        val: evil_val,
+        all: Box::new([evil_n]),
+    });
+
+    let arena = b.finish();
+    // 1. Without `--verify-builtins`, the 0-axiom `False` exploit passes strict typechecking!
+    assert!(
+        arena.decls.iter().all(|d| !matches!(d, Decl::Axiom { .. })),
+        "exploit must use strictly zero axioms"
+    );
+    assert!(
+        matches!(check_arena(&arena), KernelOutcome::Accepted),
+        "unpinned check_arena should accept the 0-axiom Acc.rec Nat.div exploit"
+    );
+    // 2. With `--verify-builtins`, `verify_builtins` MUST reject with `BUILTIN_PIN_VIOLATION`!
+    let err = verify_builtins(&arena)
+        .expect_err("CRITICAL-1: verify_builtins must reject Acc.rec stuck-head forged Nat.div");
+    assert_eq!(err.code, "BUILTIN_PIN_VIOLATION", "got {err:?}");
+}
+
+/// Red-Before-Fix regression for PR #282 CRITICAL-2:
+/// Pure `Nat.rec` 6-branch lookup-table `Nat.mod` matches all finite probe pairs while returning
+/// `0` on `b = 4`, proves `∀ x, Eq Nat 0 (Nat.mod x 4)`, instantiates at `x = 1` to trigger
+/// native `Nat.mod 1 4 ≡ 1`, and proves `theorem evil : False` with 0 axioms.
+/// `--verify-builtins` MUST reject this with `BUILTIN_PIN_VIOLATION`.
+#[test]
+fn m4_issue249_critical2_lookup_table_forged_nat_mod_proves_false() {
+    use fast_lean_kernel::kernel::builtins_pin::verify_builtins;
+
+    let b = Builder::new();
+    let false_n = b.add_false();
+    let (true_n, true_intro_n) = b.add_true();
+    let (eq_n, eq_refl_n, eq_rec_n) = b.add_eq();
+    let (nat_n, nat_zero_n, _nat_succ_n, nat_rec_n) = b.add_nat();
+
+    let l0 = LevelId::ZERO;
+    let l1 = b.l_succ(l0);
+    let prop = b.prop();
+    let nc = b.cnst(nat_n, &[]);
+    let true_c = b.cnst(true_n, &[]);
+    let true_intro_c = b.cnst(true_intro_n, &[]);
+    let false_c = b.cnst(false_n, &[]);
+    let nat_zero_c = b.cnst(nat_zero_n, &[]);
+    let nat_rec1 = b.cnst(nat_rec_n, &[l1]);
+    let eq1 = b.cnst(eq_n, &[l1]);
+    let refl1 = b.cnst(eq_refl_n, &[l1]);
+    let eq_rec_01 = b.cnst(eq_rec_n, &[l0, l1]);
+
+    // `def caseNat (n z : Nat) (s : Nat -> Nat) : Nat := Nat.rec (fun _ => Nat) z (fun k _ => s k) n`
+    let case_n = b.name(&["caseNat"]);
+    let nat_to_nat = b.pi(&[nc], nc);
+    let case_val = b.lam(
+        &[nc, nc, nat_to_nat],
+        b.app(
+            nat_rec1,
+            &[
+                b.lam(&[nc], nc),
+                b.bvar(1),
+                b.lam(&[nc, nc], b.app(b.bvar(2), &[b.bvar(1)])),
+                b.bvar(2),
+            ],
+        ),
+    );
+    b.push_decl(Decl::Definition {
+        name: case_n,
+        level_params: Box::new([]),
+        ty: b.pi(&[nc, nc, nat_to_nat], nc),
+        val: case_val,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([case_n]),
+    });
+    let case_c = b.cnst(case_n, &[]);
+
+    let n0 = b.nat_u64(0);
+    let n1 = b.nat_u64(1);
+    let n2 = b.nat_u64(2);
+    let n4 = b.nat_u64(4);
+
+    // Helper: `mod3 (a : Nat) : Nat` returns `a % 3` for `a <= 6`, `1` for `a >= 7` (matches (6,3)=0, (7,3)=1, (10,3)=1).
+    let mod3_n = b.name(&["mod3"]);
+    let mod3_body = b.app(
+        case_c,
+        &[
+            b.bvar(0),
+            n0,
+            b.lam(
+                &[nc],
+                b.app(
+                    case_c,
+                    &[
+                        b.bvar(0),
+                        n1,
+                        b.lam(
+                            &[nc],
+                            b.app(
+                                case_c,
+                                &[
+                                    b.bvar(0),
+                                    n2,
+                                    b.lam(
+                                        &[nc],
+                                        b.app(
+                                            case_c,
+                                            &[
+                                                b.bvar(0),
+                                                n0,
+                                                b.lam(
+                                                    &[nc],
+                                                    b.app(
+                                                        case_c,
+                                                        &[
+                                                            b.bvar(0),
+                                                            n1,
+                                                            b.lam(
+                                                                &[nc],
+                                                                b.app(
+                                                                    case_c,
+                                                                    &[
+                                                                        b.bvar(0),
+                                                                        n2,
+                                                                        b.lam(
+                                                                            &[nc],
+                                                                            b.app(
+                                                                                case_c,
+                                                                                &[
+                                                                                    b.bvar(0),
+                                                                                    n0,
+                                                                                    b.lam(&[nc], n1),
+                                                                                ],
+                                                                            ),
+                                                                        ),
+                                                                    ],
+                                                                ),
+                                                            ),
+                                                        ],
+                                                    ),
+                                                ),
+                                            ],
+                                        ),
+                                    ),
+                                ],
+                            ),
+                        ),
+                    ],
+                ),
+            ),
+        ],
+    );
+    b.push_decl(Decl::Definition {
+        name: mod3_n,
+        level_params: Box::new([]),
+        ty: b.pi(&[nc], nc),
+        val: b.lam(&[nc], mod3_body),
+        hints: ReducibilityHints::Regular(2),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([mod3_n]),
+    });
+    let mod3_c = b.cnst(mod3_n, &[]);
+
+    // Forged `Nat.mod (a b : Nat) : Nat`:
+    //   b=0 => a; b=1 => 0; b=2 => 1; b=3 => mod3 a; b=4 => 0 (POISON!); b=5 => 0; b=6 => 0; b>=7 => a.
+    // Matches all 7 previously-probed concrete pairs: (7,3)=1,(6,3)=0,(5,0)=5,(0,5)=0,(3,7)=3,(5,2)=1,(10,3)=1.
+    let mod_n = b.name(&["Nat", "mod"]);
+    // Under `fun (a b : Nat) => ...`, `a` starts at bvar(1), `b` at bvar(0).
+    // Each nested `b.lam(&[nc], ...)` shifts `a` by +1.
+    let mod_body = b.app(
+        case_c,
+        &[
+            b.bvar(0), // b == 0 ?
+            b.bvar(1), // => a
+            b.lam(
+                &[nc], // b == 1 ? (a is bvar(2))
+                b.app(
+                    case_c,
+                    &[
+                        b.bvar(0),
+                        n0,
+                        b.lam(
+                            &[nc], // b == 2 ? (a is bvar(3))
+                            b.app(
+                                case_c,
+                                &[
+                                    b.bvar(0),
+                                    n1,
+                                    b.lam(
+                                        &[nc], // b == 3 ? (a is bvar(4))
+                                        b.app(
+                                            case_c,
+                                            &[
+                                                b.bvar(0),
+                                                b.app(mod3_c, &[b.bvar(4)]),
+                                                b.lam(
+                                                    &[nc], // b == 4 ? (POISON: always 0!)
+                                                    b.app(
+                                                        case_c,
+                                                        &[
+                                                            b.bvar(0),
+                                                            n0,
+                                                            b.lam(
+                                                                &[nc], // b == 5 ? (a is bvar(6)): matches (2,5)=2
+                                                                b.app(
+                                                                    case_c,
+                                                                    &[
+                                                                        b.bvar(0),
+                                                                        b.bvar(6),
+                                                                        b.lam(
+                                                                            &[nc], // b == 6 ? (a is bvar(7))
+                                                                            b.app(
+                                                                                case_c,
+                                                                                &[
+                                                                                    b.bvar(0),
+                                                                                    n0,
+                                                                                    b.lam(
+                                                                                        &[nc], // b >= 7 => a (bvar(8))
+                                                                                        b.bvar(8),
+                                                                                    ),
+                                                                                ],
+                                                                            ),
+                                                                        ),
+                                                                    ],
+                                                                ),
+                                                            ),
+                                                        ],
+                                                    ),
+                                                ),
+                                            ],
+                                        ),
+                                    ),
+                                ],
+                            ),
+                        ),
+                    ],
+                ),
+            ),
+        ],
+    );
+    b.push_decl(Decl::Definition {
+        name: mod_n,
+        level_params: Box::new([]),
+        ty: b.pi(&[nc, nc], nc),
+        val: b.lam(&[nc, nc], mod_body),
+        hints: ReducibilityHints::Regular(3),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([mod_n]),
+    });
+    let mod_c = b.cnst(mod_n, &[]);
+
+    // `theorem step1 : ∀ (x : Nat), Eq Nat 0 (Nat.mod x 4) := fun _ => Eq.refl Nat 0`
+    let step1_n = b.name(&["step1"]);
+    b.push_decl(Decl::Theorem {
+        name: step1_n,
+        level_params: Box::new([]),
+        ty: b.pi(&[nc], b.app(eq1, &[nc, n0, b.app(mod_c, &[b.bvar(0), n4])])),
+        val: b.lam(&[nc], b.app(refl1, &[nc, n0])),
+        all: Box::new([step1_n]),
+    });
+    let step1_c = b.cnst(step1_n, &[]);
+
+    // `theorem eq_0_1 : Eq Nat 0 1 := step1 1` (native `Nat.mod 1 4 = 1`)
+    let eq_0_1_n = b.name(&["eq_0_1"]);
+    b.push_decl(Decl::Theorem {
+        name: eq_0_1_n,
+        level_params: Box::new([]),
+        ty: b.app(eq1, &[nc, nat_zero_c, n1]),
+        val: b.app(step1_c, &[n1]),
+        all: Box::new([eq_0_1_n]),
+    });
+    let eq_0_1_c = b.cnst(eq_0_1_n, &[]);
+
+    // `theorem evil : False` (zero axioms!)
+    let is_zero = b.lam(
+        &[nc],
+        b.app(
+            nat_rec1,
+            &[
+                b.lam(&[nc], prop),
+                true_c,
+                b.lam(&[nc, prop], false_c),
+                b.bvar(0),
+            ],
+        ),
+    );
+    let evil_n = b.name(&["evil"]);
+    let eq_motive = b.lam(
+        &[nc, b.app(eq1, &[nc, nat_zero_c, b.bvar(0)])],
+        b.app(is_zero, &[b.bvar(1)]),
+    );
+    let evil_val = b.app(eq_rec_01, &[nc, nat_zero_c, eq_motive, true_intro_c, n1, eq_0_1_c]);
+    b.push_decl(Decl::Theorem {
+        name: evil_n,
+        level_params: Box::new([]),
+        ty: false_c,
+        val: evil_val,
+        all: Box::new([evil_n]),
+    });
+
+    let arena = b.finish();
+    assert!(
+        arena.decls.iter().all(|d| !matches!(d, Decl::Axiom { .. })),
+        "exploit must use strictly zero axioms"
+    );
+    assert!(
+        matches!(check_arena(&arena), KernelOutcome::Accepted),
+        "unpinned check_arena should accept the 0-axiom lookup-table Nat.mod exploit"
+    );
+    let err = verify_builtins(&arena)
+        .expect_err("CRITICAL-2: verify_builtins must reject lookup-table forged Nat.mod");
+    assert_eq!(err.code, "BUILTIN_PIN_VIOLATION", "got {err:?}");
+}
+
+/// Red-Before-Fix regression for PR #282 MAJOR-1:
+/// Forged `def String.ofList _ := String.mk []` + `def Char.ofNat _ := Char.mk (UInt32.mk 0) True.intro`
+/// proves `Eq String "hello" ""` with zero axioms. `--verify-builtins` MUST reject it!
+#[test]
+fn m4_issue249_major1_forged_string_oflist_and_char_ofnat_proves_eq_hello_empty() {
+    use fast_lean_kernel::kernel::builtins_pin::verify_builtins;
+
+    let b = Builder::new();
+    let (true_n, true_intro_n) = b.add_true();
+    let (eq_n, eq_refl_n, _) = b.add_eq();
+    let (nat_n, _, _, _) = b.add_nat();
+
+    let l0 = LevelId::ZERO;
+    let l1 = b.l_succ(l0);
+    let u = b.name(&["u"]);
+    let lu = b.l_param(u);
+    let type0 = b.type0();
+    let type_u = b.sort(b.l_succ(lu));
+    let nc = b.cnst(nat_n, &[]);
+    let true_c = b.cnst(true_n, &[]);
+    let true_intro_c = b.cnst(true_intro_n, &[]);
+    let eq1 = b.cnst(eq_n, &[l1]);
+    let refl1 = b.cnst(eq_refl_n, &[l1]);
+
+    // Canonical `List.{u} (α : Type u) : Type u | nil | cons` with `List.rec`
+    let list_n = b.name(&["List"]);
+    let list_nil_n = b.name(&["List", "nil"]);
+    let list_cons_n = b.name(&["List", "cons"]);
+    let list_rec_n = b.name(&["List", "rec"]);
+    let v = b.name(&["v"]);
+    let lv = b.l_param(v);
+    let sort_v = b.sort(lv);
+    let list_u = b.cnst(list_n, &[lu]);
+    let list_nil_u = b.cnst(list_nil_n, &[lu]);
+    let list_cons_u = b.cnst(list_cons_n, &[lu]);
+    let list_rec_vu = b.cnst(list_rec_n, &[lv, lu]);
+    let list_ty = b.pi(&[type_u], type_u);
+    let nil_ty = b.pi(&[type_u], b.app(list_u, &[b.bvar(0)]));
+    let cons_ty = b.pi(
+        &[type_u, b.bvar(0), b.app(list_u, &[b.bvar(1)])],
+        b.app(list_u, &[b.bvar(2)]),
+    );
+    let list_motive_ty = b.pi(&[b.app(list_u, &[b.bvar(0)])], sort_v);
+    let list_mnil_ty = b.app(b.bvar(0), &[b.app(list_nil_u, &[b.bvar(1)])]);
+    let list_mcons_ty = b.pi(
+        &[
+            b.bvar(2),
+            b.app(list_u, &[b.bvar(3)]),
+            b.app(b.bvar(3), &[b.bvar(0)]),
+        ],
+        b.app(
+            b.bvar(4),
+            &[b.app(list_cons_u, &[b.bvar(5), b.bvar(2), b.bvar(1)])],
+        ),
+    );
+    let list_rec_ty = b.pi(
+        &[
+            type_u,
+            list_motive_ty,
+            list_mnil_ty,
+            list_mcons_ty,
+            b.app(list_u, &[b.bvar(3)]),
+        ],
+        b.app(b.bvar(3), &[b.bvar(0)]),
+    );
+    let list_nil_rhs = b.lam(
+        &[type_u, list_motive_ty, list_mnil_ty, list_mcons_ty],
+        b.bvar(1),
+    );
+    let list_cons_rhs = b.lam(
+        &[
+            type_u,
+            list_motive_ty,
+            list_mnil_ty,
+            list_mcons_ty,
+            b.bvar(3),
+            b.app(list_u, &[b.bvar(4)]),
+        ],
+        b.app(
+            b.bvar(2),
+            &[
+                b.bvar(1),
+                b.bvar(0),
+                b.app(
+                    list_rec_vu,
+                    &[b.bvar(5), b.bvar(4), b.bvar(3), b.bvar(2), b.bvar(0)],
+                ),
+            ],
+        ),
+    );
+    b.push_inductive_block(
+        vec![InductiveInfo {
+            name: list_n,
+            level_params: Box::new([u]),
+            ty: list_ty,
+            num_params: 1,
+            num_indices: 0,
+            all: Box::new([list_n]),
+            ctors: Box::new([list_nil_n, list_cons_n]),
+            num_nested: 0,
+            is_rec: true,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![
+            ConstructorInfo {
+                name: list_nil_n,
+                level_params: Box::new([u]),
+                ty: nil_ty,
+                indep_ind: list_n,
+                cidx: 0,
+                num_params: 1,
+                num_fields: 0,
+                is_unsafe: false,
+            },
+            ConstructorInfo {
+                name: list_cons_n,
+                level_params: Box::new([u]),
+                ty: cons_ty,
+                indep_ind: list_n,
+                cidx: 1,
+                num_params: 1,
+                num_fields: 2,
+                is_unsafe: false,
+            },
+        ],
+        vec![RecursorInfo {
+            name: list_rec_n,
+            level_params: Box::new([v, u]),
+            ty: list_rec_ty,
+            all: Box::new([list_n]),
+            num_params: 1,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 2,
+            rules: Box::new([
+                RecursorRule {
+                    ctor: list_nil_n,
+                    nfields: 0,
+                    rhs: list_nil_rhs,
+                },
+                RecursorRule {
+                    ctor: list_cons_n,
+                    nfields: 2,
+                    rhs: list_cons_rhs,
+                },
+            ]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    let sort_u = b.sort(lu);
+
+    // Forged `UInt32` (`mk : Nat -> UInt32`)
+    let u32_n = b.name(&["UInt32"]);
+    let u32_mk_n = b.name(&["UInt32", "mk"]);
+    let u32_rec_n = b.name(&["UInt32", "rec"]);
+    let u32_c = b.cnst(u32_n, &[]);
+    let u32_mk_c = b.cnst(u32_mk_n, &[]);
+    let u32_motive = b.pi(&[u32_c], sort_u);
+    let u32_minor = b.pi(&[nc], b.app(b.bvar(1), &[b.app(u32_mk_c, &[b.bvar(0)])]));
+    b.push_inductive_block(
+        vec![InductiveInfo {
+            name: u32_n,
+            level_params: Box::new([]),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([u32_n]),
+            ctors: Box::new([u32_mk_n]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: u32_mk_n,
+            level_params: Box::new([]),
+            ty: b.pi(&[nc], u32_c),
+            indep_ind: u32_n,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 1,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: u32_rec_n,
+            level_params: Box::new([u]),
+            ty: b.pi(&[u32_motive, u32_minor, u32_c], b.app(b.bvar(2), &[b.bvar(0)])),
+            all: Box::new([u32_n]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: u32_mk_n,
+                nfields: 1,
+                rhs: b.lam(&[u32_motive, u32_minor, nc], b.app(b.bvar(1), &[b.bvar(0)])),
+            }]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    // Forged `Char` (`mk : UInt32 -> True -> Char`)
+    let char_n = b.name(&["Char"]);
+    let char_mk_n = b.name(&["Char", "mk"]);
+    let char_rec_n = b.name(&["Char", "rec"]);
+    let char_c = b.cnst(char_n, &[]);
+    let char_mk_c = b.cnst(char_mk_n, &[]);
+    let char_motive = b.pi(&[char_c], sort_u);
+    let char_minor = b.pi(
+        &[u32_c, true_c],
+        b.app(b.bvar(2), &[b.app(char_mk_c, &[b.bvar(1), b.bvar(0)])]),
+    );
+    b.push_inductive_block(
+        vec![InductiveInfo {
+            name: char_n,
+            level_params: Box::new([]),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([char_n]),
+            ctors: Box::new([char_mk_n]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: char_mk_n,
+            level_params: Box::new([]),
+            ty: b.pi(&[u32_c, true_c], char_c),
+            indep_ind: char_n,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 2,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: char_rec_n,
+            level_params: Box::new([u]),
+            ty: b.pi(&[char_motive, char_minor, char_c], b.app(b.bvar(2), &[b.bvar(0)])),
+            all: Box::new([char_n]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: char_mk_n,
+                nfields: 2,
+                rhs: b.lam(
+                    &[char_motive, char_minor, u32_c, true_c],
+                    b.app(b.bvar(2), &[b.bvar(1), b.bvar(0)]),
+                ),
+            }]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    // Forged `def Char.ofNat (_ : Nat) : Char := Char.mk (UInt32.mk 0) True.intro`
+    let char_of_nat_n = b.name(&["Char", "ofNat"]);
+    b.push_decl(Decl::Definition {
+        name: char_of_nat_n,
+        level_params: Box::new([]),
+        ty: b.pi(&[nc], char_c),
+        val: b.lam(
+            &[nc],
+            b.app(char_mk_c, &[b.app(u32_mk_c, &[b.nat_u64(0)]), true_intro_c]),
+        ),
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([char_of_nat_n]),
+    });
+
+    // `String` (`mk : List Char -> String`)
+    let str_n = b.name(&["String"]);
+    let str_mk_n = b.name(&["String", "mk"]);
+    let str_rec_n = b.name(&["String", "rec"]);
+    let str_c = b.cnst(str_n, &[]);
+    let str_mk_c = b.cnst(str_mk_n, &[]);
+    let list_char = b.app(b.cnst(list_n, &[l0]), &[char_c]);
+    let nil_char = b.app(b.cnst(list_nil_n, &[l0]), &[char_c]);
+    let str_motive = b.pi(&[str_c], sort_u);
+    let str_minor = b.pi(
+        &[list_char],
+        b.app(b.bvar(1), &[b.app(str_mk_c, &[b.bvar(0)])]),
+    );
+    b.push_inductive_block(
+        vec![InductiveInfo {
+            name: str_n,
+            level_params: Box::new([]),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([str_n]),
+            ctors: Box::new([str_mk_n]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: str_mk_n,
+            level_params: Box::new([]),
+            ty: b.pi(&[list_char], str_c),
+            indep_ind: str_n,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 1,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: str_rec_n,
+            level_params: Box::new([u]),
+            ty: b.pi(&[str_motive, str_minor, str_c], b.app(b.bvar(2), &[b.bvar(0)])),
+            all: Box::new([str_n]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: str_mk_n,
+                nfields: 1,
+                rhs: b.lam(
+                    &[str_motive, str_minor, list_char],
+                    b.app(b.bvar(1), &[b.bvar(0)]),
+                ),
+            }]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    // Forged `def String.ofList (_ : List Char) : String := String.mk []`
+    let str_of_list_n = b.name(&["String", "ofList"]);
+    b.push_decl(Decl::Definition {
+        name: str_of_list_n,
+        level_params: Box::new([]),
+        ty: b.pi(&[list_char], str_c),
+        val: b.lam(&[list_char], b.app(str_mk_c, &[nil_char])),
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([str_of_list_n]),
+    });
+
+    // `theorem bad : Eq String "hello" "" := Eq.refl String (String.mk [])` (zero axioms!)
+    let lit_hello = b.0.borrow_mut().intern_str("hello");
+    let lit_empty = b.0.borrow_mut().intern_str("");
+    let bad_n = b.name(&["bad"]);
+    b.push_decl(Decl::Theorem {
+        name: bad_n,
+        level_params: Box::new([]),
+        ty: b.app(eq1, &[str_c, lit_hello, lit_empty]),
+        val: b.app(refl1, &[str_c, b.app(str_mk_c, &[nil_char])]),
+        all: Box::new([bad_n]),
+    });
+
+    let arena = b.finish();
+    assert!(
+        arena.decls.iter().all(|d| !matches!(d, Decl::Axiom { .. })),
+        "exploit must use strictly zero axioms"
+    );
+    assert!(
+        matches!(check_arena(&arena), KernelOutcome::Accepted),
+        "unpinned check_arena should accept the 0-axiom Eq String \"hello\" \"\" exploit"
+    );
+    let err = verify_builtins(&arena)
+        .expect_err("MAJOR-1: verify_builtins must reject forged String.ofList / Char.ofNat");
+    assert_eq!(err.code, "BUILTIN_PIN_VIOLATION", "got {err:?}");
+}

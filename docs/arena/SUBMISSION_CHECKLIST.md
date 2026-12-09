@@ -354,10 +354,10 @@ python3 scripts/verify_arena_yaml.py docs/arena/fast-lean-kernel.yaml
 python3 scripts/validate_baselines_schema.py --root bench_data --strict
 python3 scripts/run_scripts_selftest.py --strict
 python3 scripts/check_release_readiness.py \
-  --arena bench_data/baselines/m5_head_48c_arena238.json \
-  --profile bench_data/baselines/m5_head_48c_profile238_4t.json \
+  --arena bench_data/baselines/m5_head_32c_arena238.json \
+  --profile bench_data/baselines/m5_head_32c_profile238_4t.json \
   --yaml docs/arena/fast-lean-kernel.yaml \
-  --lazy-rss bench_data/baselines/m5_cp08_olean_lazy_rss.json
+  --lazy-rss bench_data/baselines/m5_head_32c_olean_lazy_rss.json
 ```
 
 ### 通过标准
@@ -461,3 +461,15 @@ Add `fast-lean-kernel` (`checkers/fast-lean-kernel.yaml`), an independent Lean 4
   - On `48c-xeon-5118-linux-x86_64` (Skylake-SP), adding `-Ctarget-cpu=native` alone **regresses** 6 of 7 workloads (`+1.47%` to `+17.70%`), consistent with AVX-512 frequency downclocking / larger code footprint on branch-heavy kernel code.
   - Adding LLVM 23.1.1 PGO consistently accelerates `native-release` on 7 of 8 rows (`-0.58%` to `-8.38%`, `-5.34%` on full Arena 238 wall), yielding a net win over generic `default-release` on the two heaviest cases (`magma-list-deep-n36` `-5.07%`, `magma-list-pair-n21` `-3.46%`) and full Arena 238 wall (`-2.68%`), while still trailing generic `default-release` on the four medium/small workloads (`+1.72%` to `+8.85%`).
   - Therefore, keeping `docs/arena/fast-lean-kernel.yaml` on portable `cargo build --release --locked` (`opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`) is both required for Arena container reproducibility and empirically competitive across the mixed workload distribution.
+
+### 11.3 Post-PR #289 (`2292476`) 32C AMD EPYC 9754 Re-Pin & 10/10 GO Verification
+
+- **Verified Merged Code Commit (`docs/arena/fast-lean-kernel.yaml` `rev`)**: `229247660feeab4550027768c1c9eeb8547fe02f` (merged to `origin/main` via PR #289).
+- **Host & Toolchain**: `32c-sa5-8xlarge64-linux-x86_64` (`AMD EPYC 9754`, 16C/32T, 61 GiB RAM, `rustc 1.100.1`, `perf_event_paranoid = 1`, 100% hardware `instructions:u` coverage).
+- **Re-verified Gate Highlights**:
+  - **Arena 238 Parallel (`-j 4 --jobs 8`)**: **`7.866 s`** (`98/98 bad`, `140/140 good`, `0 unsound` — `4.71×` faster than pre-PR#289 `75558fd` `37.088 s` and `1.26×` faster than CP08 `d394fd4` `9.909 s`).
+  - **Arena 238 4T Profile & Budgets**: **`19.859 s`** total wall (`p50 = 2.37 ms`, `p90 = 9.93 ms`, `p99 = 1351.64 ms`, `max = 7281.31 ms`, max peak RSS `628.7 MiB` = `12.7×` lower than CP08); **PASS (0 violations)** against both `bench_data/budgets/m4_48c_default.json` and tightened `bench_data/budgets/m5_32c_default.json`.
+  - **10-Checker Leaderboard (`compare_arena_leaderboard.py --strict`)**: **`45 / 45` (`100.0%` win rate)** against `official` (`24.21×` local-wall geomean / `20.20×` same-metric `instructions:u / 6e9` virtual geomean) and **`45 / 45`** against `con-ron`.
+  - **Lean 4.36.0 `.olean` Lazy RSS (`m5_head_32c_olean_lazy_rss.json`, 4T, 24 MiB waves)**: `Init` `-51.8%` (`191.3 MiB`), `Std` `-46.7%` (`276.8 MiB`), `Lean` `-61.4%` (`420.9 MiB`), all `ACCEPTED` with `safe_checked_lazy >= safe_checked_eager`.
+  - **Guard-Mutation CI**: **`57 / 57 KILLED, 0 SURVIVED, 0 ERROR`** on `2292476`.
+  - **Release Readiness (`check_release_readiness.py`)**: **10 / 10 PASS (`GO`)** with `arena_yaml_rev_matches_head` verified against `229247660feeab4550027768c1c9eeb8547fe02f`.

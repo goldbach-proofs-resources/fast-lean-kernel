@@ -1,0 +1,3 @@
+# Keep POSIX shell scripts LF-only across Windows/WSL/Linux checkouts so `bash -n`
+# and container execution never fail on `\r` line endings.
+*.sh text eol=lf

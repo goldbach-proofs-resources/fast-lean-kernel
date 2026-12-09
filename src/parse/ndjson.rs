@@ -132,6 +132,13 @@ impl<'a> StrRef<'a> {
             StrRef::Escaped => scratch,
         }
     }
+    #[inline]
+    fn into_cow(self, scratch: &str) -> std::borrow::Cow<'a, str> {
+        match self {
+            StrRef::Borrowed(s) => std::borrow::Cow::Borrowed(s),
+            StrRef::Escaped => std::borrow::Cow::Owned(scratch.to_owned()),
+        }
+    }
 }
 
 /// Byte-slice cursor for a single NDJSON line.
@@ -424,17 +431,19 @@ impl<'a> JsonCursor<'a> {
         }
     }
 
-    /// Validate and skip any arbitrary JSON value iteratively (stack-safe).
+    /// Validate and skip any arbitrary JSON value iteratively (stack-safe), strictly
+    /// rejecting duplicate object keys at every nesting depth (including `\uXXXX` escape aliases).
     fn skip_value(&mut self, scratch: &mut String) -> Result<(), KernelError> {
-        #[derive(Copy, Clone, Eq, PartialEq)]
-        enum Frame {
-            ObjStart,
-            ObjNext,
+        enum Frame<'a> {
+            Obj {
+                first: bool,
+                seen: std::collections::HashSet<std::borrow::Cow<'a, str>>,
+            },
             ArrStart,
             ArrNext,
         }
 
-        let mut stack: Vec<Frame> = Vec::new();
+        let mut stack: Vec<Frame<'a>> = Vec::new();
         loop {
             // Parse one value at current position.
             self.skip_ws();
@@ -451,7 +460,10 @@ impl<'a> JsonCursor<'a> {
                         if stack.len() >= MAX_SKIP_DEPTH {
                             return Err(self.err("JSON nesting depth exceeded"));
                         }
-                        stack.push(Frame::ObjStart);
+                        stack.push(Frame::Obj {
+                            first: true,
+                            seen: std::collections::HashSet::new(),
+                        });
                     }
                 }
                 b'[' => {
@@ -500,19 +512,27 @@ impl<'a> JsonCursor<'a> {
                 let Some(top) = stack.last_mut() else {
                     return Ok(());
                 };
-                match *top {
-                    Frame::ObjStart => {
-                        *top = Frame::ObjNext;
-                        self.parse_str_into(scratch)?;
+                match top {
+                    Frame::Obj { first, seen } if *first => {
+                        *first = false;
+                        let key_ref = self.parse_key_into(scratch)?;
+                        seen.insert(key_ref.into_cow(scratch));
                         self.expect_byte(b':')?;
                         break; // Parse the field's value next.
                     }
-                    Frame::ObjNext => {
+                    Frame::Obj { seen, .. } => {
                         self.skip_ws();
                         match self.peek() {
                             Some(b',') => {
                                 self.pos += 1;
-                                self.parse_str_into(scratch)?;
+                                let key_ref = self.parse_key_into(scratch)?;
+                                let key_cow = key_ref.into_cow(scratch);
+                                if !seen.insert(key_cow) {
+                                    let dup = key_ref.as_str(scratch);
+                                    return Err(self.err(format!(
+                                        "duplicate field '{dup}' in JSON object"
+                                    )));
+                                }
                                 self.expect_byte(b':')?;
                                 break;
                             }
@@ -2094,6 +2114,30 @@ impl NdjsonParser {
     }
 }
 
+/// Read an NDJSON file safely without following leaf symlinks (`O_NOFOLLOW`), without blocking
+/// on FIFOs (`O_NONBLOCK` / Linux `O_PATH | O_NOFOLLOW`), without `Mmap` concurrent-truncation
+/// `SIGBUS`, and strictly enforcing `max_bytes`.
+pub fn read_ndjson_file_bounded(
+    path: &std::path::Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>, KernelError> {
+    crate::parse::olean_loader::read_regular_file_bounded(
+        path,
+        max_bytes,
+        "NDJSON_IO",
+        "NDJSON_LIMIT",
+    )
+}
+
+/// Read and parse a regular NDJSON file within `DEFAULT_MAX_NDJSON_FILE_BYTES`.
+pub fn parse_ndjson_file(path: &std::path::Path) -> Result<GlobalArena, KernelError> {
+    let bytes = read_ndjson_file_bounded(
+        path,
+        crate::parse::olean_loader::DEFAULT_MAX_NDJSON_FILE_BYTES,
+    )?;
+    parse_ndjson(&bytes)
+}
+
 /// Parse raw `lean4export` v3.1.0 NDJSON bytes into a globally hash-consed `GlobalArena`.
 pub fn parse_ndjson(bytes: &[u8]) -> Result<GlobalArena, KernelError> {
     let mut parser = NdjsonParser::with_input_len(bytes.len());
@@ -2441,5 +2485,54 @@ mod tests {
         let thm_name = arena.lookup_name_path(&["BigThm"]).expect("BigThm name");
         let did = arena.get_decl_id(thm_name).expect("BigThm decl");
         assert!(matches!(arena.get_decl(did), Decl::Theorem { .. }));
+    }
+
+    #[test]
+    fn issue249_rejects_duplicate_json_keys_in_skip_value_and_escaped_aliases() {
+        // 1. Duplicate keys inside skipped `meta.*` sub-objects (`meta.lean`, `meta.exporter`, `meta.format.extra`).
+        for (label, doc) in [
+            (
+                "meta.lean duplicate version",
+                r#"{"meta":{"lean":{"version":"4.35.0","version":"4.36.0"}}}"#,
+            ),
+            (
+                "meta.exporter duplicate key via unicode escape alias",
+                r#"{"meta":{"exporter":{"name":"a","\u006eame":"b"}}}"#,
+            ),
+            (
+                "meta.format nested extra object duplicate key",
+                r#"{"meta":{"format":{"version":"3.1.0","extra":{"k":1,"k":2}}}}"#,
+            ),
+            (
+                "meta duplicate key via unicode escape alias",
+                r#"{"meta":{"format":{"version":"3.1.0"},"for\u006dat":{"version":"3.1.0"}}}"#,
+            ),
+        ] {
+            let mut bytes = doc.as_bytes().to_vec();
+            bytes.push(b'\n');
+            let err = parse_ndjson(&bytes)
+                .unwrap_err();
+            assert_eq!(err.code, "PARSE_ERROR", "case={label}: {err:?}");
+        }
+
+        // 2. Duplicate keys inside `mdata.data` objects and nested arrays of objects.
+        for (label, mdata_line) in [
+            (
+                "mdata.data top-level duplicate key",
+                r#"{"ie":1,"mdata":{"data":{"a":1,"a":2},"expr":0}}"#,
+            ),
+            (
+                "mdata.data nested array object escaped duplicate key",
+                r#"{"ie":1,"mdata":{"data":[{"x":1,"\u0078":2}],"expr":0}}"#,
+            ),
+            (
+                "mdata.data deeply nested object duplicate key",
+                r#"{"ie":1,"mdata":{"data":{"outer":{"inner":{"dup":true,"dup":false}}},"expr":0}}"#,
+            ),
+        ] {
+            let doc = format!("{{\"ie\":0,\"sort\":0}}\n{mdata_line}\n");
+            let err = parse_ndjson(doc.as_bytes()).unwrap_err();
+            assert_eq!(err.code, "PARSE_ERROR", "case={label}: {err:?}");
+        }
     }
 }

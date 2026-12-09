@@ -49,6 +49,12 @@ impl<'a> OleanHeader<'a> {
                 Some(text_field(&b[7..40])?),
                 text_field(&b[40..80])?,
             ),
+            Some(2) if b.len() >= 88 => return Err(invalid("unsupported header flags")),
+            Some(3) => {
+                return Err(invalid(
+                    "unsupported olean v3 format (closure relocation headers are rejected)",
+                ));
+            }
             _ => return Err(invalid("unsupported or truncated header")),
         };
         if !git_hash.is_empty()
