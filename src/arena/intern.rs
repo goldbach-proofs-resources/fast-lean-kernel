@@ -54,7 +54,9 @@ impl InternTable {
         let min_slots = (expected_items.saturating_mul(10) / 7)
             .saturating_add(1)
             .max(64);
-        let cap = min_slots.next_power_of_two();
+        let cap = min_slots
+            .checked_next_power_of_two()
+            .expect("InternTable capacity overflow");
         Self {
             slots: vec![EMPTY_SLOT; cap],
             len: 0,

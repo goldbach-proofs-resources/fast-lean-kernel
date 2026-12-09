@@ -742,13 +742,14 @@ impl LocalCtx {
     }
 
     pub fn shrink_if_bloated(&mut self) {
-        if self.decls.capacity() > 16_384 {
-            self.decls.clear();
-            self.decls.shrink_to(4_096);
-        }
-        if self.index_by_fvar.capacity() > 16_384 {
-            self.index_by_fvar.clear();
-            self.index_by_fvar.shrink_to(4_096);
+        if self.decls.capacity() > 16_384 || self.index_by_fvar.capacity() > 16_384 {
+            self.clear_scope();
+            if self.decls.capacity() > 16_384 {
+                self.decls.shrink_to(4_096);
+            }
+            if self.index_by_fvar.capacity() > 16_384 {
+                self.index_by_fvar.shrink_to(4_096);
+            }
         }
     }
 

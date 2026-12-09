@@ -3240,9 +3240,25 @@ fn redteam_cat6_partial_interning_failure_leaves_arena_checkpoint_intact() {
 
     let err = load_kproof_bytes(&hostile, &mut arena).expect_err("must fail on oob expr");
     assert_eq!(err.code, "kproof_format");
+    // Since #269, `load_kproof_bytes` atomically rolls back partial interning on parse failure,
+    // so the arena checkpoint is ALREADY untouched immediately after `Err`.
+    assert_eq!(
+        arena.checkpoint(),
+        ckpt,
+        "load_kproof_bytes must atomically roll back partial interning on error"
+    );
+    assert_eq!(arena.lookup_name_path(&["PartialIntern"]), None);
+    assert_eq!(arena.lookup_name_path(&["PartialIntern", "sym_0"]), None);
+    assert_eq!(arena.lookup_str("payload_str_0"), None);
+    assert_eq!(arena.lookup_name_path(&["BaseProp"]), Some(n_base));
+
+    // Also explicitly verify manual `GlobalArena::rollback(ckpt)` after partial direct interning.
+    let n_manual = arena.intern_name_str(fast_lean_kernel::types::NameId::ANONYMOUS, "PartialIntern");
+    let _ = arena.intern_name_str(n_manual, "sym_0");
+    let _ = arena.intern_str("payload_str_0");
     assert!(
         arena.num_names() > ckpt.names_len && arena.num_exprs() > ckpt.exprs_len,
-        "partial interning must have happened before failure"
+        "manual partial interning must advance watermarks before rollback"
     );
 
     arena.rollback(ckpt);

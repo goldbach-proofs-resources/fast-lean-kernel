@@ -848,12 +848,15 @@ impl NdjsonParser {
                 let name = c.number()?;
                 c.take(br#","us":["#)?;
                 self.levels_scratch.clear();
+                let mut first_err: Option<KernelError> = None;
                 if !c.0.starts_with(b"]") {
                     loop {
                         let u = c.number()?;
-                        match self.get_level(u, line) {
-                            Ok(level) => self.levels_scratch.push(level),
-                            Err(e) => return Some(Err(e)),
+                        if first_err.is_none() {
+                            match self.get_level(u, line) {
+                                Ok(level) => self.levels_scratch.push(level),
+                                Err(e) => first_err = Some(e),
+                            }
                         }
                         if c.take(b",").is_none() {
                             break;
@@ -863,6 +866,9 @@ impl NdjsonParser {
                 c.take(br#"]},"ie":"#)?;
                 let id = c.number()?;
                 c.end()?;
+                if let Some(e) = first_err {
+                    return Some(Err(e));
+                }
                 (
                     id,
                     self.get_name(name, line)
@@ -874,12 +880,15 @@ impl NdjsonParser {
                 let name = c.number()?;
                 c.take(br#","levelParams":["#)?;
                 self.names_scratch.clear();
+                let mut first_err: Option<KernelError> = None;
                 if !c.0.starts_with(b"]") {
                     loop {
                         let external = c.number()?;
-                        match self.get_name(external, line) {
-                            Ok(name) => self.names_scratch.push(name),
-                            Err(error) => return Some(Err(error)),
+                        if first_err.is_none() {
+                            match self.get_name(external, line) {
+                                Ok(name) => self.names_scratch.push(name),
+                                Err(error) => first_err = Some(error),
+                            }
                         }
                         if c.take(b",").is_none() {
                             break;
@@ -895,9 +904,11 @@ impl NdjsonParser {
                 if !c.0.starts_with(b"]") {
                     loop {
                         let external = c.number()?;
-                        match self.get_name(external, line) {
-                            Ok(name) => self.names_scratch.push(name),
-                            Err(error) => return Some(Err(error)),
+                        if first_err.is_none() {
+                            match self.get_name(external, line) {
+                                Ok(name) => self.names_scratch.push(name),
+                                Err(error) => first_err = Some(error),
+                            }
                         }
                         if c.take(b",").is_none() {
                             break;
@@ -906,6 +917,9 @@ impl NdjsonParser {
                 }
                 c.take(b"]}")?;
                 c.end()?;
+                if let Some(error) = first_err {
+                    return Some(Err(error));
+                }
                 return Some((|| {
                     let decl = Decl::Theorem {
                         name: self.get_name(name, line)?,

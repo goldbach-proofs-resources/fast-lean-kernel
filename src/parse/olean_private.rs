@@ -116,10 +116,48 @@ pub(crate) fn open_sibling(public: &Path, extension: &str) -> Result<Option<(Fil
     Ok(Some((file, meta.len())))
 }
 
-pub(crate) fn read_sibling_bytes(public: &Path, extension: &str) -> Result<Option<Vec<u8>>> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileIdentity {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl FileIdentity {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            #[cfg(unix)]
+            ctime: meta.ctime(),
+            #[cfg(unix)]
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
+fn read_sibling_bytes_with_identity(
+    public: &Path,
+    extension: &str,
+) -> Result<Option<(Vec<u8>, FileIdentity)>> {
     let Some((mut file, raw_len)) = open_sibling(public, extension)? else {
         return Ok(None);
     };
+    let meta = file.metadata().map_err(io_error)?;
+    let ident = FileIdentity::from_metadata(&meta);
     let len = usize::try_from(raw_len).map_err(|_| invalid("sidecar length overflow"))?;
     let mut bytes = Vec::new();
     bytes
@@ -130,7 +168,11 @@ pub(crate) fn read_sibling_bytes(public: &Path, extension: &str) -> Result<Optio
     if file.read(&mut [0]).map_err(io_error)? != 0 {
         return Err(KernelError::new("olean_io", "sidecar grew during read"));
     }
-    Ok(Some(bytes))
+    Ok(Some((bytes, ident)))
+}
+
+pub(crate) fn read_sibling_bytes(public: &Path, extension: &str) -> Result<Option<Vec<u8>>> {
+    Ok(read_sibling_bytes_with_identity(public, extension)?.map(|(bytes, _)| bytes))
 }
 
 pub(super) fn stub_signature(d: &Decl) -> Option<(ExprId, &[NameId], bool)> {
@@ -237,6 +279,8 @@ struct SidecarExpectation {
     has_server: bool,
     private_bytes: u64,
     server_bytes: u64,
+    private_id: Option<FileIdentity>,
+    server_id: Option<FileIdentity>,
 }
 
 impl SidecarExpectation {
@@ -246,19 +290,25 @@ impl SidecarExpectation {
 }
 
 fn load_parts(file: Buffered, expected: SidecarExpectation) -> Result<DecodedShard> {
-    let private = read_sibling_bytes(&file.path, "olean.private")?;
-    let server = read_sibling_bytes(&file.path, "olean.server")?;
+    let private_loaded = read_sibling_bytes_with_identity(&file.path, "olean.private")?;
+    let server_loaded = read_sibling_bytes_with_identity(&file.path, "olean.server")?;
+    let private_id = private_loaded.as_ref().map(|(_, id)| *id);
+    let server_id = server_loaded.as_ref().map(|(_, id)| *id);
+    let private = private_loaded.map(|(b, _)| b);
+    let server = server_loaded.map(|(b, _)| b);
     // Discovery and sidecar loading are separated in time. Fail closed on any
-    // sidecar disappearance, appearance, size change, or metadata drift instead
+    // sidecar disappearance, appearance, size/inode/ctime change, or metadata drift instead
     // of silently downgrading to public `.olean`.
     if private.is_some() != expected.has_private
         || server.is_some() != expected.has_server
         || private.as_ref().map_or(0, |b| b.len() as u64) != expected.private_bytes
         || server.as_ref().map_or(0, |b| b.len() as u64) != expected.server_bytes
+        || private_id != expected.private_id
+        || server_id != expected.server_id
     {
         return Err(KernelError::new(
             "olean_changed_since_discovery",
-            "module sidecar set or size changed between discovery and decode",
+            "module sidecar set, size, or file identity changed between discovery and decode",
         ));
     }
     let current = if let Some(priv_bytes) = private.as_deref() {
@@ -270,16 +320,22 @@ fn load_parts(file: Buffered, expected: SidecarExpectation) -> Result<DecodedSha
                     .as_deref()
                     .map(|b| (io::Cursor::new(b), b.len() as u64)))
             },
-        )?
+        )
     } else if let Some(srv_bytes) = server.as_deref() {
         metadata_with_private(
             &file.bytes,
             Some((io::Cursor::new(srv_bytes), srv_bytes.len() as u64)),
             || Ok(None),
-        )?
+        )
     } else {
-        metadata_with_private::<io::Cursor<&[u8]>>(&file.bytes, None, || Ok(None))?
-    };
+        metadata_with_private::<io::Cursor<&[u8]>>(&file.bytes, None, || Ok(None))
+    }
+    .map_err(|_| {
+        KernelError::new(
+            "olean_changed_since_discovery",
+            "module sidecar header became unreadable or drifted between discovery and decode",
+        )
+    })?;
     if current != file.meta {
         return Err(KernelError::new(
             "olean_changed_since_discovery",
@@ -447,9 +503,19 @@ pub fn load_module_closure_with_private_with_after_discovery_hook<F: FnOnce()>(
         let priv_sidecar = open_sibling(&path, "olean.private")?;
         let has_private = priv_sidecar.is_some();
         let private_bytes = priv_sidecar.as_ref().map_or(0, |&(_, len)| len);
+        let private_id = priv_sidecar
+            .as_ref()
+            .map(|(f, _)| f.metadata().map(|m| FileIdentity::from_metadata(&m)))
+            .transpose()
+            .map_err(io_error)?;
         let srv_sidecar = open_sibling(&path, "olean.server")?;
         let has_server = srv_sidecar.is_some();
         let server_bytes = srv_sidecar.as_ref().map_or(0, |&(_, len)| len);
+        let server_id = srv_sidecar
+            .as_ref()
+            .map(|(f, _)| f.metadata().map(|m| FileIdentity::from_metadata(&m)))
+            .transpose()
+            .map_err(io_error)?;
         let meta = if let Some((priv_f, priv_len)) = priv_sidecar {
             let mut srv_slot = srv_sidecar.map(|(f, len)| (BufReader::new(f), len));
             metadata_with_private(
@@ -469,6 +535,8 @@ pub fn load_module_closure_with_private_with_after_discovery_hook<F: FnOnce()>(
                 has_server,
                 private_bytes,
                 server_bytes,
+                private_id,
+                server_id,
             },
         );
         Ok(Buffered { path, bytes, meta })

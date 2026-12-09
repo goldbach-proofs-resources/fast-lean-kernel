@@ -56,20 +56,23 @@ pub(super) struct Collector {
     mutation_start: usize,
     last_big_bytes: u64,
     big_budget: u64,
+    last_level_len: usize,
     level_budget: usize,
 }
 
 impl Collector {
     pub(super) fn new(tc: &TcState<'_>) -> Self {
+        let level_len = tc.scratch.level_buf.len();
         Self {
             floor: tc.nbe.mark(),
             big_floor: tc.scratch.big_nats.len(),
-            level_floor: tc.scratch.level_buf.len(),
+            level_floor: level_len,
             last: tc.nbe.allocations(),
             budget: 65_536,
             mutation_start: tc.nbe.mutation_mark(),
             last_big_bytes: tc.scratch.big_nat_allocated_bytes,
             big_budget: MIN_BIG_BUDGET,
+            last_level_len: level_len,
             level_budget: MIN_LEVEL_BUDGET,
         }
     }
@@ -78,7 +81,7 @@ impl Collector {
     pub(super) fn due(&self, tc: &TcState<'_>) -> bool {
         let nodes_due = tc.nbe.allocations().wrapping_sub(self.last) >= self.budget;
         let bytes_due = tc.scratch.big_nat_allocated_bytes.wrapping_sub(self.last_big_bytes) >= self.big_budget;
-        let levels_due = tc.scratch.level_buf.len().saturating_sub(self.level_floor) >= self.level_budget;
+        let levels_due = tc.scratch.level_buf.len().saturating_sub(self.last_level_len) >= self.level_budget;
         #[cfg(test)]
         let bytes_due = bytes_due && !NODE_ONLY_REFERENCE.with(|v| v.get());
         #[cfg(test)]
@@ -216,12 +219,10 @@ impl Collector {
                 tc.scratch.big_nat_free.push(i as u32);
             }
         }
-        // Compact invocation-local `level_buf[self.level_floor..]` slices while keeping
-        // the suspended caller's `0..self.level_floor` prefix completely untouched.
+        // Compact and content-deduplicate invocation-local `level_buf[self.level_floor..]` slices
+        // while keeping the suspended caller's `0..self.level_floor` prefix completely untouched.
         if tc.scratch.level_buf.len() > self.level_floor {
             let level_floor = self.level_floor;
-            let mut compacted: Vec<LevelId> = Vec::new();
-            let mut remap: FxHashMap<(u32, u32), u32> = FxHashMap::default();
             // Deduplicate mutated prefix ValIds so no prefix value is remapped twice.
             let mut mutated_prefix: Vec<ValId> = tc
                 .nbe
@@ -233,11 +234,13 @@ impl Collector {
             mutated_prefix.sort_unstable_by_key(|id| id.0);
             mutated_prefix.dedup();
 
-            {
+            let compacted = {
                 let level_buf = &tc.scratch.level_buf;
-                remap_state_levels(state, level_floor, level_buf, &mut compacted, &mut remap);
+                let mut compacted: Vec<LevelId> = Vec::new();
+                let mut dedup: FxHashMap<&[LevelId], LevelSliceRef> = FxHashMap::default();
+                remap_state_levels(state, level_floor, level_buf, &mut compacted, &mut dedup);
                 for frame in frames.iter_mut() {
-                    remap_frame_levels(frame, level_floor, level_buf, &mut compacted, &mut remap);
+                    remap_frame_levels(frame, level_floor, level_buf, &mut compacted, &mut dedup);
                 }
                 for id in mutated_prefix {
                     // Use `vals.get_mut` directly to avoid re-recording GC compaction in `prefix_writes`.
@@ -246,7 +249,7 @@ impl Collector {
                         level_floor,
                         level_buf,
                         &mut compacted,
-                        &mut remap,
+                        &mut dedup,
                     );
                 }
                 for (i, &live) in vals.iter().enumerate() {
@@ -257,17 +260,19 @@ impl Collector {
                             level_floor,
                             level_buf,
                             &mut compacted,
-                            &mut remap,
+                            &mut dedup,
                         );
                     }
                 }
-            }
+                compacted
+            };
             tc.scratch.level_buf.truncate(level_floor);
             tc.scratch.level_buf.extend_from_slice(&compacted);
             self.level_budget = MIN_LEVEL_BUDGET.max(compacted.len().saturating_mul(2));
         } else {
             self.level_budget = MIN_LEVEL_BUDGET;
         }
+        self.last_level_len = tc.scratch.level_buf.len();
         let live = vals.iter().filter(|&&x| x).count()
             + envs.iter().filter(|&&x| x).count()
             + spines.iter().filter(|&&x| x).count();
@@ -296,36 +301,39 @@ fn mark_big(bigs: &mut [bool], floor: usize, id: u32) {
     if (id as usize) >= floor { bigs[id as usize - floor] = true; }
 }
 
-fn remap_level_slice(
+fn remap_level_slice<'a>(
     slice: &mut LevelSliceRef,
     level_floor: usize,
-    level_buf: &[LevelId],
+    level_buf: &'a [LevelId],
     compacted: &mut Vec<LevelId>,
-    remap: &mut FxHashMap<(u32, u32), u32>,
+    dedup: &mut FxHashMap<&'a [LevelId], LevelSliceRef>,
 ) {
     if slice.len == 0 || (slice.start as usize) < level_floor {
         return;
     }
-    let key = (slice.start, slice.len);
-    if let Some(&new_start) = remap.get(&key) {
-        slice.start = new_start;
+    let s = slice.start as usize;
+    let content = &level_buf[s..s + slice.len as usize];
+    if let Some(&existing) = dedup.get(content) {
+        *slice = existing;
         return;
     }
-    let s = slice.start as usize;
-    let e = s + slice.len as usize;
     let new_start = u32::try_from(level_floor + compacted.len())
         .expect("ScratchArena::level_buf overflow during GC compaction");
-    compacted.extend_from_slice(&level_buf[s..e]);
-    remap.insert(key, new_start);
-    slice.start = new_start;
+    let new_ref = LevelSliceRef {
+        start: new_start,
+        len: slice.len,
+    };
+    compacted.extend_from_slice(content);
+    dedup.insert(content, new_ref);
+    *slice = new_ref;
 }
 
-fn remap_val_levels(
+fn remap_val_levels<'a>(
     value: &mut NbeVal,
     level_floor: usize,
-    level_buf: &[LevelId],
+    level_buf: &'a [LevelId],
     compacted: &mut Vec<LevelId>,
-    remap: &mut FxHashMap<(u32, u32), u32>,
+    dedup: &mut FxHashMap<&'a [LevelId], LevelSliceRef>,
 ) {
     match value {
         NbeVal::Lam {
@@ -343,11 +351,11 @@ fn remap_val_levels(
             level_args,
             ..
         } => {
-            remap_level_slice(level_params, level_floor, level_buf, compacted, remap);
-            remap_level_slice(level_args, level_floor, level_buf, compacted, remap);
+            remap_level_slice(level_params, level_floor, level_buf, compacted, dedup);
+            remap_level_slice(level_args, level_floor, level_buf, compacted, dedup);
         }
         NbeVal::ConstLazy { levels, .. } => {
-            remap_level_slice(levels, level_floor, level_buf, compacted, remap);
+            remap_level_slice(levels, level_floor, level_buf, compacted, dedup);
         }
         NbeVal::Sort(_)
         | NbeVal::NeutralFVar { .. }
@@ -359,31 +367,31 @@ fn remap_val_levels(
     }
 }
 
-fn remap_state_levels(
+fn remap_state_levels<'a>(
     state: &mut EvalState,
     level_floor: usize,
-    level_buf: &[LevelId],
+    level_buf: &'a [LevelId],
     compacted: &mut Vec<LevelId>,
-    remap: &mut FxHashMap<(u32, u32), u32>,
+    dedup: &mut FxHashMap<&'a [LevelId], LevelSliceRef>,
 ) {
     match state {
         EvalState::EvalExpr { lp, la, .. } => {
-            remap_level_slice(lp, level_floor, level_buf, compacted, remap);
-            remap_level_slice(la, level_floor, level_buf, compacted, remap);
+            remap_level_slice(lp, level_floor, level_buf, compacted, dedup);
+            remap_level_slice(la, level_floor, level_buf, compacted, dedup);
         }
         EvalState::ApplyConst { const_ls, .. } | EvalState::DeltaUnfold { const_ls, .. } => {
-            remap_level_slice(const_ls, level_floor, level_buf, compacted, remap);
+            remap_level_slice(const_ls, level_floor, level_buf, compacted, dedup);
         }
         EvalState::ApplySpine { .. } | EvalState::ReturnVal(_) => {}
     }
 }
 
-fn remap_frame_levels(
+fn remap_frame_levels<'a>(
     frame: &mut WhnfFrame,
     level_floor: usize,
-    level_buf: &[LevelId],
+    level_buf: &'a [LevelId],
     compacted: &mut Vec<LevelId>,
-    remap: &mut FxHashMap<(u32, u32), u32>,
+    dedup: &mut FxHashMap<&'a [LevelId], LevelSliceRef>,
 ) {
     match frame {
         WhnfFrame::NatSucc { const_ls, .. }
@@ -392,7 +400,7 @@ fn remap_frame_levels(
         | WhnfFrame::QuotReduce { const_ls, .. }
         | WhnfFrame::RecursorMajor { const_ls, .. }
         | WhnfFrame::StringExpandRec { const_ls, .. } => {
-            remap_level_slice(const_ls, level_floor, level_buf, compacted, remap);
+            remap_level_slice(const_ls, level_floor, level_buf, compacted, dedup);
         }
         WhnfFrame::MemoThunk { .. }
         | WhnfFrame::MemoFVar { .. }

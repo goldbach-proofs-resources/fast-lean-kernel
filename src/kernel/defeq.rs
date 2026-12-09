@@ -5743,6 +5743,8 @@ mod tests {
 
     #[test]
     fn issue270_lit_nat_vs_expr_checks_level_arity_and_registration() {
+        use crate::types::{ConstructorInfo, InductiveInfo};
+
         let mut arena = GlobalArena::new();
         let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
         let n_zero = arena.intern_name_str(n_nat, "zero");
@@ -5754,15 +5756,22 @@ mod tests {
         let nat_c = arena.intern_const(n_nat, &[]);
         let succ_ty = arena.intern_forall(NameId::ANONYMOUS, nat_c, nat_c, BinderInfo::Default);
 
-        // 1. Register `Nat` so `infer_type(LitNat)` succeeds, while leaving `Nat.zero` / `Nat.succ`
-        //    UNREGISTERED (names exist in arena so `well_known` finds them, but NOT registered in `env`!).
-        //    `try_lit_nat_vs_expr` must NOT equate unregistered `Nat.zero` / `Nat.succ` with `LitNat`!
-        let d_nat = arena.push_decl(Decl::Axiom {
+        // 1. Register genuine `Inductive Nat` while leaving `Nat.zero` / `Nat.succ` UNREGISTERED.
+        //    With #266's `validate_nat_lit_prereq`, `LitNat` rejects unregistered `Nat.zero`/`Nat.succ`
+        //    with `INVALID_NAT_DECL` (and never equates them with `LitNat`).
+        let d_nat = arena.push_decl(Decl::Inductive(InductiveInfo {
             name: n_nat,
             level_params: Box::new([]),
             ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([n_nat]),
+            ctors: Box::new([n_zero, n_succ]),
+            num_nested: 0,
+            is_rec: true,
             is_unsafe: false,
-        });
+            is_reflexive: false,
+        }));
         let mut env_unreg = KernelEnv::new(&arena);
         env_unreg.registered.insert(n_nat, d_nat);
         let mut tc_unreg = TcState::new(&arena);
@@ -5773,28 +5782,38 @@ mod tests {
             let sc = tc_unreg.pool.mk_const(n_succ, &[]);
             tc_unreg.pool.mk_app(sc, lit0)
         };
-        assert!(
-            !is_def_eq(&env_unreg, &mut tc_unreg, lit0, zero_c).unwrap(),
-            "unregistered Nat.zero must not equate with LitNat(0)"
+        assert_eq!(
+            is_def_eq(&env_unreg, &mut tc_unreg, lit0, zero_c).unwrap_err().code,
+            "INVALID_NAT_DECL",
+            "unregistered Nat.zero must fail Nat literal validation"
         );
-        assert!(
-            !is_def_eq(&env_unreg, &mut tc_unreg, lit1, succ_0).unwrap(),
-            "unregistered Nat.succ 0 must not equate with LitNat(1)"
+        assert_eq!(
+            is_def_eq(&env_unreg, &mut tc_unreg, lit1, succ_0).unwrap_err().code,
+            "INVALID_NAT_DECL",
+            "unregistered Nat.succ 0 must fail Nat literal validation"
         );
 
-        // 2. Registered `Nat.zero` / `Nat.succ`, but applied to spurious universe levels (`hot.c != 0`):
-        let d_zero = arena.push_decl(Decl::Axiom {
+        // 2. Registered genuine `Nat.zero` / `Nat.succ`, applied to spurious universe levels (`hot.c != 0`):
+        let d_zero = arena.push_decl(Decl::Constructor(ConstructorInfo {
             name: n_zero,
             level_params: Box::new([]),
             ty: nat_c,
+            indep_ind: n_nat,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 0,
             is_unsafe: false,
-        });
-        let d_succ = arena.push_decl(Decl::Axiom {
+        }));
+        let d_succ = arena.push_decl(Decl::Constructor(ConstructorInfo {
             name: n_succ,
             level_params: Box::new([]),
             ty: succ_ty,
+            indep_ind: n_nat,
+            cidx: 1,
+            num_params: 0,
+            num_fields: 1,
             is_unsafe: false,
-        });
+        }));
         let mut env_reg = KernelEnv::new(&arena);
         env_reg.registered.insert(n_nat, d_nat);
         env_reg.registered.insert(n_zero, d_zero);

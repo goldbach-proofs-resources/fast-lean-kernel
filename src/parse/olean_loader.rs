@@ -139,9 +139,21 @@ fn resolve_candidate_fallback(root: &Path, relative: &Path) -> Result<Option<Pat
 
 #[cfg(unix)]
 pub(super) fn unix_open_flags(nofollow: bool) -> i32 {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "riscv32",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
+    ))]
     let (nonblock, nf) = (0o4000, 0o400000);
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    let (nonblock, nf) = (0o4000, 0o100000);
+    #[cfg(all(target_os = "linux", any(target_arch = "powerpc64", target_arch = "powerpc")))]
     let (nonblock, nf) = (0o4000, 0o100000);
     #[cfg(any(
         target_vendor = "apple",
@@ -152,7 +164,21 @@ pub(super) fn unix_open_flags(nofollow: bool) -> i32 {
     ))]
     let (nonblock, nf) = (0x0004, 0x0100);
     #[cfg(not(any(
-        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "riscv64",
+                target_arch = "riscv32",
+                target_arch = "powerpc64",
+                target_arch = "powerpc",
+                target_arch = "s390x",
+                target_arch = "loongarch64"
+            )
+        ),
         target_vendor = "apple",
         target_os = "freebsd",
         target_os = "dragonfly",
@@ -1382,10 +1408,10 @@ impl ReexportMergeDelta {
 }
 
 /// Like `merge_reexports`, but preserves `a.decls[..start]` for daemon rollback safety:
+/// - Validates all suffix decisions in a pure read-only pass before mutating `a` (100% atomic on Err).
 /// - Identical base theorems/axioms are dropped without mutating `a.decls[..start]`.
 /// - Re-exported theorems with a different proof term are collected in `extra_theorems`.
-/// - Base `Axiom` -> `Theorem` upgrades are recorded in `upgraded_base_undo` and rolled back
-///   automatically if merging fails later in the same overlay.
+/// - Base `Axiom` -> `Theorem` upgrades are recorded in `upgraded_base_undo`.
 pub(crate) fn merge_reexports_daemon(
     a: &mut GlobalArena,
     start: usize,
@@ -1395,57 +1421,98 @@ pub(crate) fn merge_reexports_daemon(
     if (start..end).all(|i| a.get_decl_id(a.decls[i].name()) == Some(DeclId(i as u32))) {
         return Ok(ReexportMergeDelta::default());
     }
-    let mut delta = ReexportMergeDelta::default();
-    let mut upgraded_seen = FxHashSet::default();
+    enum Step {
+        Keep,
+        Upgrade { orig_first: usize },
+        ExtraThm,
+        Drop,
+    }
+    // Phase 1: Pure read-only validation so any conflict leaves `a` completely untouched.
+    let mut winner: FxHashMap<usize, usize> = FxHashMap::default();
+    let mut steps = Vec::with_capacity(end - start);
     let mut boundaries = Vec::with_capacity(end - start + 1);
     let mut write = start;
     for read in start..end {
         boundaries.push(write as u32);
         let name = a.decls[read].name();
         let Some(first_id) = a.get_decl_id(name) else {
-            delta.restore_base(a);
             return Err(format_error("missing declaration index"));
         };
         let first = first_id.0 as usize;
         if first == read {
-            a.decls.swap(read, write);
-            a.decl_meta.swap(read, write);
-            a.decl_by_name.insert(name, DeclId(write as u32));
+            steps.push(Step::Keep);
             write += 1;
-        } else if first >= start {
-            if subsumes(a, &a.decls[read], &a.decls[first], read) {
-                a.decls.swap(first, read);
-                a.decl_meta.swap(first, read);
-            } else if !subsumes(a, &a.decls[first], &a.decls[read], read) {
-                delta.restore_base(a);
+        } else {
+            let cur = winner.get(&first).copied().unwrap_or(first);
+            if first >= start {
+                if subsumes(a, &a.decls[read], &a.decls[cur], read) {
+                    winner.insert(first, read);
+                    steps.push(Step::Upgrade { orig_first: first });
+                } else if subsumes(a, &a.decls[cur], &a.decls[read], read) {
+                    steps.push(Step::Drop);
+                } else {
+                    return Err(KernelError::new(
+                        "olean_duplicate_constant",
+                        a.format_name(name),
+                    ));
+                }
+            } else if subsumes(a, &a.decls[cur], &a.decls[read], read) {
+                // Identical base theorem/axiom (or base theorem subsuming overlay axiom): drop without mutating base.
+                steps.push(Step::Drop);
+            } else if same_theorem_signature(&a.decls[cur], &a.decls[read]) {
+                // Re-exported overlay theorem matching a base theorem's signature with a distinct proof body:
+                // keep it in `extra_theorems` so the kernel type-checks and axiom-audits it without mutating base.
+                steps.push(Step::ExtraThm);
+            } else if subsumes(a, &a.decls[read], &a.decls[cur], read) {
+                winner.insert(first, read);
+                steps.push(Step::Upgrade { orig_first: first });
+            } else {
                 return Err(KernelError::new(
                     "olean_duplicate_constant",
                     a.format_name(name),
                 ));
             }
-        } else if subsumes(a, &a.decls[first], &a.decls[read], read) {
-            // Identical base theorem/axiom (or base theorem subsuming overlay axiom): drop without mutating base.
-        } else if same_theorem_signature(&a.decls[first], &a.decls[read]) {
-            // Re-exported overlay theorem matching a base theorem's signature with a distinct proof body:
-            // keep it in `extra_theorems` so the kernel type-checks and axiom-audits it without mutating base.
-            delta.extra_theorems.push(a.decls[read].clone());
-        } else if subsumes(a, &a.decls[read], &a.decls[first], read) {
-            if upgraded_seen.insert(first) {
-                delta
-                    .upgraded_base_undo
-                    .push((first, a.decls[first].clone(), a.decl_meta[first]));
-            }
-            a.decls.swap(first, read);
-            a.decl_meta.swap(first, read);
-        } else {
-            delta.restore_base(a);
-            return Err(KernelError::new(
-                "olean_duplicate_constant",
-                a.format_name(name),
-            ));
         }
     }
     boundaries.push(write as u32);
+
+    // Phase 2: Infallible in-place commit.
+    let mut delta = ReexportMergeDelta::default();
+    let mut upgraded_seen = FxHashSet::default();
+    let mut commit_write = start;
+    for (offset, step) in steps.into_iter().enumerate() {
+        let read = start + offset;
+        match step {
+            Step::Keep => {
+                let name = a.decls[read].name();
+                a.decls.swap(read, commit_write);
+                a.decl_meta.swap(read, commit_write);
+                a.decl_by_name.insert(name, DeclId(commit_write as u32));
+                commit_write += 1;
+            }
+            Step::Upgrade { orig_first } => {
+                let slot = if orig_first < start {
+                    if upgraded_seen.insert(orig_first) {
+                        delta.upgraded_base_undo.push((
+                            orig_first,
+                            a.decls[orig_first].clone(),
+                            a.decl_meta[orig_first],
+                        ));
+                    }
+                    orig_first
+                } else {
+                    boundaries[orig_first - start] as usize
+                };
+                a.decls.swap(slot, read);
+                a.decl_meta.swap(slot, read);
+            }
+            Step::ExtraThm => {
+                delta.extra_theorems.push(a.decls[read].clone());
+            }
+            Step::Drop => {}
+        }
+    }
+    debug_assert_eq!(commit_write, write);
     a.decls.truncate(write);
     a.decl_meta.truncate(write);
     for span in &mut a.inductive_blocks[first_block..] {
@@ -1465,64 +1532,85 @@ pub(crate) fn merge_reexports_daemon(
 
 // Compact only the newly appended suffix. Moving a canonical theorem into the
 // previous slot preserves DeclIds already referenced by earlier modules.
-// On error, restore any mutated base slots (< start) and extra_theorems so callers
-// performing checkpoint/rollback observe an atomically untouched base arena.
+// Uses a two-phase validate-then-commit pass so any error leaves `a` untouched.
 pub(crate) fn merge_reexports(a: &mut GlobalArena, start: usize, first_block: usize) -> Result<()> {
     let end = a.num_decls();
     if (start..end).all(|i| a.get_decl_id(a.decls[i].name()) == Some(DeclId(i as u32))) {
         return Ok(());
     }
-    let extra_before = a.extra_theorems.len();
-    let mut upgraded_base_undo: Vec<(usize, Decl, crate::arena::intern::DeclMeta)> = Vec::new();
-    let mut upgraded_seen = FxHashSet::default();
-    let restore = |a: &mut GlobalArena,
-                   undo: &mut Vec<(usize, Decl, crate::arena::intern::DeclMeta)>| {
-        for (idx, decl, meta) in undo.drain(..).rev() {
-            if idx < a.decls.len() {
-                a.decls[idx] = decl;
-            }
-            if idx < a.decl_meta.len() {
-                a.decl_meta[idx] = meta;
-            }
-        }
-        a.extra_theorems.truncate(extra_before);
-    };
+    enum Step {
+        Keep,
+        Upgrade { orig_first: usize },
+        ExtraThm,
+        Drop,
+    }
+    // Phase 1: Pure read-only validation so any conflict leaves `a` completely untouched.
+    let mut winner: FxHashMap<usize, usize> = FxHashMap::default();
+    let mut steps = Vec::with_capacity(end - start);
     let mut boundaries = Vec::with_capacity(end - start + 1);
     let mut write = start;
     for read in start..end {
         boundaries.push(write as u32);
         let name = a.decls[read].name();
-        let Some(first_id) = a.get_decl_id(name) else {
-            restore(a, &mut upgraded_base_undo);
-            return Err(format_error("missing declaration index"));
-        };
-        let first = first_id.0 as usize;
+        let first = a
+            .get_decl_id(name)
+            .ok_or_else(|| format_error("missing declaration index"))?
+            .0 as usize;
         if first == read {
-            a.decls.swap(read, write);
-            a.decl_meta.swap(read, write);
-            a.decl_by_name.insert(name, DeclId(write as u32));
+            steps.push(Step::Keep);
             write += 1;
-        } else if subsumes(a, &a.decls[read], &a.decls[first], read) {
-            if first < start && upgraded_seen.insert(first) {
-                upgraded_base_undo.push((first, a.decls[first].clone(), a.decl_meta[first]));
-            }
-            a.decls.swap(first, read);
-            a.decl_meta.swap(first, read);
-        } else if subsumes(a, &a.decls[first], &a.decls[read], read) {
-            // Subsumed (identical proof body, theorem subsuming axiom, or matching Prop axiom).
-        } else if same_theorem_signature(&a.decls[first], &a.decls[read]) {
-            // Re-exported theorem with distinct proof body: NEVER silently drop either proof!
-            // Keep `first` in `a.decls` and queue `read` in `a.extra_theorems` so the kernel
-            // type-checks and axiom-audits BOTH proof bodies.
-            let extra = a.decls[read].clone();
-            push_extra_theorem_dedup(&mut a.extra_theorems, &extra);
         } else {
-            let err_name = a.format_name(name);
-            restore(a, &mut upgraded_base_undo);
-            return Err(KernelError::new("olean_duplicate_constant", err_name));
+            let cur = winner.get(&first).copied().unwrap_or(first);
+            if subsumes(a, &a.decls[read], &a.decls[cur], read) {
+                winner.insert(first, read);
+                steps.push(Step::Upgrade { orig_first: first });
+            } else if subsumes(a, &a.decls[cur], &a.decls[read], read) {
+                // Subsumed (identical proof body, theorem subsuming axiom, or matching Prop axiom).
+                steps.push(Step::Drop);
+            } else if same_theorem_signature(&a.decls[cur], &a.decls[read]) {
+                // Re-exported theorem with distinct proof body: NEVER silently drop either proof!
+                // Keep `cur` in `a.decls` and queue `read` in `a.extra_theorems` so the kernel
+                // type-checks and axiom-audits BOTH proof bodies.
+                steps.push(Step::ExtraThm);
+            } else {
+                return Err(KernelError::new(
+                    "olean_duplicate_constant",
+                    a.format_name(name),
+                ));
+            }
         }
     }
     boundaries.push(write as u32);
+
+    // Phase 2: Infallible in-place commit.
+    let mut commit_write = start;
+    for (offset, step) in steps.into_iter().enumerate() {
+        let read = start + offset;
+        match step {
+            Step::Keep => {
+                let name = a.decls[read].name();
+                a.decls.swap(read, commit_write);
+                a.decl_meta.swap(read, commit_write);
+                a.decl_by_name.insert(name, DeclId(commit_write as u32));
+                commit_write += 1;
+            }
+            Step::Upgrade { orig_first } => {
+                let slot = if orig_first < start {
+                    orig_first
+                } else {
+                    boundaries[orig_first - start] as usize
+                };
+                a.decls.swap(slot, read);
+                a.decl_meta.swap(slot, read);
+            }
+            Step::ExtraThm => {
+                let extra = a.decls[read].clone();
+                push_extra_theorem_dedup(&mut a.extra_theorems, &extra);
+            }
+            Step::Drop => {}
+        }
+    }
+    debug_assert_eq!(commit_write, write);
     a.decls.truncate(write);
     a.decl_meta.truncate(write);
     for span in &mut a.inductive_blocks[first_block..] {

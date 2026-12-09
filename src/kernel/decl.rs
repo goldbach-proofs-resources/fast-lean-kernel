@@ -1636,7 +1636,13 @@ fn check_arena_dag_parallel(
         return (KernelOutcome::Rejected(e), stats, Vec::new());
     }
 
-    let dag = DeclDag::from_arena_checked(arena);
+    let dag = match DeclDag::from_arena_range(arena, 0) {
+        Ok(dag) => dag,
+        Err(e) => {
+            stats.dag_time = dag_start.elapsed();
+            return (KernelOutcome::Rejected(e), stats, Vec::new());
+        }
+    };
     stats.dag_nodes = dag.stats().nodes;
     stats.dag_edges = dag.stats().edges;
 
@@ -1716,7 +1722,13 @@ impl IncrementalCheckSession {
             return (Err(KernelOutcome::Rejected(e)), stats);
         }
 
-        let dag = DeclDag::from_arena_checked(arena);
+        let dag = match DeclDag::from_arena_range(arena, 0) {
+            Ok(dag) => dag,
+            Err(e) => {
+                stats.dag_time = dag_start.elapsed();
+                return (Err(KernelOutcome::Rejected(e)), stats);
+            }
+        };
         stats.dag_nodes = dag.stats().nodes;
         stats.dag_edges = dag.stats().edges;
 
@@ -1926,6 +1938,18 @@ impl IncrementalCheckSession {
             // Pre-validate headers of temporarily upgraded base theorems before delta execution
             // so no upgraded slot can hold a non-Theorem or ill-scoped expression.
             for &base_idx in upgraded_base_indices {
+                if decl_unit_span(arena, base_idx).2 {
+                    let name = quot::name_to_string(arena, arena.decls[base_idx].name());
+                    let mut err = KernelError::new(
+                        "INVALID_UPGRADED_BASE",
+                        format!(
+                            "upgraded base slot {base_idx} ({name}) cannot be inside an inductive block"
+                        ),
+                    );
+                    prefix_decl_name(&mut err, &name);
+                    stats.dag_time = dag_start.elapsed();
+                    return (KernelOutcome::Rejected(err), stats);
+                }
                 match &arena.decls[base_idx] {
                     Decl::Theorem {
                         name,
@@ -2552,6 +2576,19 @@ impl StreamingOleanSession {
             if slot < wave_decl_start {
                 has_upgraded_base = true;
             }
+            if decl_unit_span(arena, slot).2 {
+                let name = quot::name_to_string(arena, arena.decls[slot].name());
+                let mut err = KernelError::new(
+                    "INVALID_MATERIALIZED_THEOREM",
+                    format!(
+                        "materialized slot {slot} ({name}) cannot be inside an inductive block"
+                    ),
+                );
+                prefix_decl_name(&mut err, &name);
+                self.stats.dag_time += dag_start.elapsed();
+                self.failed = true;
+                return KernelOutcome::Rejected(err);
+            }
             match &arena.decls[slot] {
                 Decl::Theorem {
                     name,
@@ -2757,6 +2794,18 @@ impl StreamingOleanSession {
                         arena.decls.len()
                     ),
                 ));
+            }
+            if decl_unit_span(arena, slot).2 {
+                let name = quot::name_to_string(arena, arena.decls[slot].name());
+                let mut err = KernelError::new(
+                    "INVALID_MATERIALIZED_THEOREM",
+                    format!(
+                        "materialized slot {slot} ({name}) cannot be inside an inductive block"
+                    ),
+                );
+                prefix_decl_name(&mut err, &name);
+                self.failed = true;
+                return KernelOutcome::Rejected(err);
             }
             if !matches!(arena.decls[slot], Decl::Theorem { .. }) {
                 let name = quot::name_to_string(arena, arena.decls[slot].name());
@@ -3958,9 +4007,17 @@ fn execute_dag_with_upgrades(
                     &mut memo,
                     &mut visiting,
                 ) {
-                    if target != j {
-                        preds.insert(target);
+                    if target == j {
+                        let name = quot::name_to_string(arena, arena.decls[unit_start].name());
+                        let mut err = KernelError::new(
+                            "CYCLIC_DECL",
+                            format!("cyclic dependency involving {name}"),
+                        );
+                        prefix_decl_name(&mut err, &name);
+                        stats.check_time = check_start.elapsed();
+                        return Err(KernelOutcome::Rejected(err));
                     }
+                    preds.insert(target);
                 }
             }
         }
@@ -3986,10 +4043,18 @@ fn execute_dag_with_upgrades(
         );
         let mut count = 0usize;
         for pred in preds {
-            if pred != node_id {
-                succs[pred].push(node_id);
-                count += 1;
+            if pred == node_id {
+                let name = quot::name_to_string(arena, arena.decls[base_idx].name());
+                let mut err = KernelError::new(
+                    "CYCLIC_DECL",
+                    format!("cyclic dependency involving {name}"),
+                );
+                prefix_decl_name(&mut err, &name);
+                stats.check_time = check_start.elapsed();
+                return Err(KernelOutcome::Rejected(err));
             }
+            succs[pred].push(node_id);
+            count += 1;
         }
         in_deg[node_id] = count;
     }
@@ -4290,6 +4355,15 @@ fn validate_extra_theorems_against_arena(
                 format!(
                     "re-exported theorem {nm} slot {idx} is outside verified range (< {slot_bound})"
                 ),
+            );
+            prefix_decl_name(&mut err, &nm);
+            return Err(KernelOutcome::Rejected(err));
+        }
+        if decl_unit_span(arena, idx).2 {
+            let nm = quot::name_to_string(arena, *name);
+            let mut err = KernelError::new(
+                "INVALID_EXTRA_THEOREM",
+                format!("re-exported theorem {nm} target slot {idx} cannot be inside an inductive block"),
             );
             prefix_decl_name(&mut err, &nm);
             return Err(KernelOutcome::Rejected(err));

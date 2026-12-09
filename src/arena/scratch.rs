@@ -487,7 +487,7 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
     pub(crate) fn end_reuse_scope(&mut self, previous: ReuseSlots) {
         // Preserve inner writes to an outer prefix, compacting only the child
         // tail so enclosing collectors' journal marks remain valid.
-        let start = self.reuse.write_start;
+        let start = self.reuse.write_start.min(self.prefix_writes.len());
         let mut out = start;
         for i in start..self.prefix_writes.len() {
             let id = self.prefix_writes[i];
@@ -503,6 +503,7 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
     pub(crate) fn mutation_mark(&self) -> usize { self.prefix_writes.len() }
 
     pub(crate) fn prefix_writes_since(&self, mark: usize) -> &[ValId] {
+        let mark = mark.min(self.prefix_writes.len());
         &self.prefix_writes[mark..]
     }
 
@@ -562,35 +563,28 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
     }
 
     pub fn shrink_if_bloated(&mut self) {
-        // Each backing arena may clear its slots below. No free handle may
-        // survive that clear, even when the caller did not call clear() first.
-        self.reuse.vals.clear();
-        self.reuse.envs.clear();
-        self.reuse.spines.clear();
-        self.reuse.write_floor = 0;
-        self.reuse.write_start = 0;
-        self.prefix_writes.clear();
-        if self.prefix_writes.capacity() > 65_536 {
-            self.prefix_writes.shrink_to(16_384);
-        }
-        for free in [&mut self.reuse.vals, &mut self.reuse.envs, &mut self.reuse.spines] {
-            if free.capacity() > 65_536 {
-                free.shrink_to(16_384);
-            }
-        }
         // If any backing pool exceeds the threshold and will be cleared/shrunk,
-        // clear all three pools together so no surviving Env/Spine/Val holds
-        // dangling cross-pool handles (`ValId` / `EnvId` / `SpineId`).
+        // clear all three pools and reuse/journal metadata together so no surviving
+        // Env/Spine/Val holds dangling cross-pool handles (`ValId`/`EnvId`/`SpineId`).
         if self.vals.capacity() > 65_536
             || self.envs.capacity() > 65_536
             || self.spines.capacity() > 65_536
         {
-            self.vals.clear();
-            self.envs.clear();
-            self.spines.clear();
+            self.clear();
             self.vals.shrink_to_if_gt(65_536, 16_384);
             self.envs.shrink_to_if_gt(65_536, 16_384);
             self.spines.shrink_to_if_gt(65_536, 16_384);
+        }
+        if self.prefix_writes.capacity() > 65_536 {
+            self.prefix_writes.clear();
+            self.reuse.write_start = 0;
+            self.prefix_writes.shrink_to(16_384);
+        }
+        for free in [&mut self.reuse.vals, &mut self.reuse.envs, &mut self.reuse.spines] {
+            if free.capacity() > 65_536 {
+                free.clear();
+                free.shrink_to(16_384);
+            }
         }
     }
 }

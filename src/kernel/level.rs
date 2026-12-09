@@ -1258,6 +1258,9 @@ impl<'a> LevelPool<'a> {
                     if proved.is_none() {
                         proved = Some(FxHashSet::default());
                     }
+                    if let Some(ref mut pset) = proved {
+                        pset.insert((a, b));
+                    }
                     let a_zero = self.subst_param(a, p, LevelId::ZERO);
                     let b_zero = self.subst_param(b, p, LevelId::ZERO);
 
