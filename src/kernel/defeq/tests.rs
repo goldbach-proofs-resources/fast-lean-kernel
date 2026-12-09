@@ -5917,4 +5917,376 @@ fn issue270_session_cache_reads_bypassed_while_temp_inds_non_empty() {
     );
 }
 
+#[test]
+fn issue294_reducible_recursor_major_defers_reintern_shared_subterm() {
+    use crate::types::{ConstructorInfo, InductiveInfo, RecursorInfo, RecursorRule};
+
+    let mut arena = GlobalArena::new();
+    let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = arena.intern_sort(l1);
+    let n_a = arena.intern_name_str(NameId::ANONYMOUS, "a");
+    let n_b = arena.intern_name_str(NameId::ANONYMOUS, "b");
+    let n_m = arena.intern_name_str(NameId::ANONYMOUS, "m");
+    let n_z = arena.intern_name_str(NameId::ANONYMOUS, "z");
+    let n_s = arena.intern_name_str(NameId::ANONYMOUS, "s");
+    let n_ih = arena.intern_name_str(NameId::ANONYMOUS, "ih");
+    let n_ih2 = arena.intern_name_str(NameId::ANONYMOUS, "ih2");
+    let n_t = arena.intern_name_str(NameId::ANONYMOUS, "t");
+
+    // Inductive N := | O | S (n : N)
+    let n_n = arena.intern_name_str(NameId::ANONYMOUS, "PeanoN");
+    let n_o = arena.intern_name_str(n_n, "O");
+    let n_succ = arena.intern_name_str(n_n, "S");
+    let n_n_rec = arena.intern_name_str(n_n, "rec");
+    let n_c = arena.intern_const(n_n, &[]);
+    let o_c = arena.intern_const(n_o, &[]);
+    let s_c = arena.intern_const(n_succ, &[]);
+    let n_rec_c = arena.intern_const(n_n_rec, &[]);
+    let n_to_n = arena.intern_forall(n_a, n_c, n_c, BinderInfo::Default);
+
+    let b0 = arena.intern_bvar(0);
+    let b1 = arena.intern_bvar(1);
+    let b2 = arena.intern_bvar(2);
+    let b3 = arena.intern_bvar(3);
+    let b4 = arena.intern_bvar(4);
+
+    // N.rec rules:
+    // O => fun m z s => z
+    let n_o_rhs = {
+        let e = arena.intern_lam(n_s, type0, b1, BinderInfo::Default);
+        let e = arena.intern_lam(n_z, type0, e, BinderInfo::Default);
+        arena.intern_lam(n_m, type0, e, BinderInfo::Default)
+    };
+    // S => fun m z s k => s k (N.rec m z s k)
+    let n_s_rhs = {
+        let rec_k = arena.intern_app(n_rec_c, b3);
+        let rec_k = arena.intern_app(rec_k, b2);
+        let rec_k = arena.intern_app(rec_k, b1);
+        let rec_k = arena.intern_app(rec_k, b0);
+        let body = arena.intern_app(b1, b0);
+        let body = arena.intern_app(body, rec_k);
+        let e = arena.intern_lam(n_a, n_c, body, BinderInfo::Default);
+        let e = arena.intern_lam(n_s, type0, e, BinderInfo::Default);
+        let e = arena.intern_lam(n_z, type0, e, BinderInfo::Default);
+        arena.intern_lam(n_m, type0, e, BinderInfo::Default)
+    };
+
+    // Inductive Tr := | leaf | node (l r : Tr)
+    let n_tr = arena.intern_name_str(NameId::ANONYMOUS, "PeanoTr");
+    let n_leaf = arena.intern_name_str(n_tr, "leaf");
+    let n_node = arena.intern_name_str(n_tr, "node");
+    let n_tr_rec = arena.intern_name_str(n_tr, "rec");
+    let tr_c = arena.intern_const(n_tr, &[]);
+    let leaf_c = arena.intern_const(n_leaf, &[]);
+    let node_c = arena.intern_const(n_node, &[]);
+    let tr_rec_c = arena.intern_const(n_tr_rec, &[]);
+    let tr_to_tr = arena.intern_forall(n_t, tr_c, tr_c, BinderInfo::Default);
+    let tr_node_ty = arena.intern_forall(n_a, tr_c, tr_to_tr, BinderInfo::Default);
+
+    // Tr.rec rules:
+    // leaf => fun m fl fn => fl
+    let tr_leaf_rhs = {
+        let e = arena.intern_lam(n_s, type0, b1, BinderInfo::Default);
+        let e = arena.intern_lam(n_z, type0, e, BinderInfo::Default);
+        arena.intern_lam(n_m, type0, e, BinderInfo::Default)
+    };
+    // node => fun m fl fn l r => fn l r (Tr.rec m fl fn l) (Tr.rec m fl fn r)
+    let tr_node_rhs = {
+        let rec_l = arena.intern_app(tr_rec_c, b4);
+        let rec_l = arena.intern_app(rec_l, b3);
+        let rec_l = arena.intern_app(rec_l, b2);
+        let rec_l = arena.intern_app(rec_l, b1);
+        let rec_r = arena.intern_app(tr_rec_c, b4);
+        let rec_r = arena.intern_app(rec_r, b3);
+        let rec_r = arena.intern_app(rec_r, b2);
+        let rec_r = arena.intern_app(rec_r, b0);
+        let body = arena.intern_app(b2, b1);
+        let body = arena.intern_app(body, b0);
+        let body = arena.intern_app(body, rec_l);
+        let body = arena.intern_app(body, rec_r);
+        let e = arena.intern_lam(n_b, tr_c, body, BinderInfo::Default);
+        let e = arena.intern_lam(n_a, tr_c, e, BinderInfo::Default);
+        let e = arena.intern_lam(n_s, type0, e, BinderInfo::Default);
+        let e = arena.intern_lam(n_z, type0, e, BinderInfo::Default);
+        arena.intern_lam(n_m, type0, e, BinderInfo::Default)
+    };
+
+    // def N.add (a b : N) : N := N.rec (fun _ => N) b (fun _ ih => N.S ih) a
+    let n_add = arena.intern_name_str(n_n, "add");
+    let add_c = arena.intern_const(n_add, &[]);
+    let add_ty = arena.intern_forall(n_a, n_c, n_to_n, BinderInfo::Default);
+    let add_val = {
+        let motive = arena.intern_lam(n_a, n_c, n_c, BinderInfo::Default);
+        let s_ih = arena.intern_app(s_c, b0);
+        let step = arena.intern_lam(n_ih, n_c, s_ih, BinderInfo::Default);
+        let step = arena.intern_lam(n_a, n_c, step, BinderInfo::Default);
+        let r = arena.intern_app(n_rec_c, motive);
+        let r = arena.intern_app(r, b0);
+        let r = arena.intern_app(r, step);
+        let r = arena.intern_app(r, b1);
+        let e = arena.intern_lam(n_b, n_c, r, BinderInfo::Default);
+        arena.intern_lam(n_a, n_c, e, BinderInfo::Default)
+    };
+
+    // def perfect (k : N) (t : Tr) : Tr :=
+    //   N.rec (fun _ => Tr -> Tr) (fun t => t) (fun _ ih t => ih (Tr.node t t)) k t
+    let n_perfect = arena.intern_name_str(NameId::ANONYMOUS, "perfect");
+    let perfect_c = arena.intern_const(n_perfect, &[]);
+    let perfect_ty = arena.intern_forall(n_a, n_c, tr_to_tr, BinderInfo::Default);
+    let perfect_val = {
+        let motive = arena.intern_lam(n_a, n_c, tr_to_tr, BinderInfo::Default);
+        let base = arena.intern_lam(n_t, tr_c, b0, BinderInfo::Default);
+        let node_tt = arena.intern_app(node_c, b0);
+        let node_tt = arena.intern_app(node_tt, b0);
+        let ih_node = arena.intern_app(b1, node_tt);
+        let step = arena.intern_lam(n_t, tr_c, ih_node, BinderInfo::Default);
+        let step = arena.intern_lam(n_ih, tr_to_tr, step, BinderInfo::Default);
+        let step = arena.intern_lam(n_a, n_c, step, BinderInfo::Default);
+        let r = arena.intern_app(n_rec_c, motive);
+        let r = arena.intern_app(r, base);
+        let r = arena.intern_app(r, step);
+        let r = arena.intern_app(r, b1);
+        let r = arena.intern_app(r, b0);
+        let e = arena.intern_lam(n_t, tr_c, r, BinderInfo::Default);
+        arena.intern_lam(n_a, n_c, e, BinderInfo::Default)
+    };
+
+    // def ldepth (t : Tr) : N := Tr.rec (fun _ => N) N.O (fun _ _ ih _ => N.S ih) t
+    let n_ldepth = arena.intern_name_str(NameId::ANONYMOUS, "ldepth");
+    let ldepth_c = arena.intern_const(n_ldepth, &[]);
+    let tr_to_n = arena.intern_forall(n_t, tr_c, n_c, BinderInfo::Default);
+    let ldepth_val = {
+        let motive = arena.intern_lam(n_t, tr_c, n_c, BinderInfo::Default);
+        let s_ih = arena.intern_app(s_c, b1);
+        let step = arena.intern_lam(n_ih2, n_c, s_ih, BinderInfo::Default);
+        let step = arena.intern_lam(n_ih, n_c, step, BinderInfo::Default);
+        let step = arena.intern_lam(n_b, tr_c, step, BinderInfo::Default);
+        let step = arena.intern_lam(n_a, tr_c, step, BinderInfo::Default);
+        let r = arena.intern_app(tr_rec_c, motive);
+        let r = arena.intern_app(r, o_c);
+        let r = arena.intern_app(r, step);
+        let r = arena.intern_app(r, b0);
+        arena.intern_lam(n_t, tr_c, r, BinderInfo::Default)
+    };
+
+    // def ldepth2 (t : Tr) : N := Tr.rec (fun _ => N) N.O (fun _ _ ih _ => N.add ih (N.S N.O)) t
+    let n_ldepth2 = arena.intern_name_str(NameId::ANONYMOUS, "ldepth2");
+    let ldepth2_c = arena.intern_const(n_ldepth2, &[]);
+    let one_n = arena.intern_app(s_c, o_c);
+    let ldepth2_val = {
+        let motive = arena.intern_lam(n_t, tr_c, n_c, BinderInfo::Default);
+        let add_ih = arena.intern_app(add_c, b1);
+        let add_ih = arena.intern_app(add_ih, one_n);
+        let step = arena.intern_lam(n_ih2, n_c, add_ih, BinderInfo::Default);
+        let step = arena.intern_lam(n_ih, n_c, step, BinderInfo::Default);
+        let step = arena.intern_lam(n_b, tr_c, step, BinderInfo::Default);
+        let step = arena.intern_lam(n_a, tr_c, step, BinderInfo::Default);
+        let r = arena.intern_app(tr_rec_c, motive);
+        let r = arena.intern_app(r, o_c);
+        let r = arena.intern_app(r, step);
+        let r = arena.intern_app(r, b0);
+        arena.intern_lam(n_t, tr_c, r, BinderInfo::Default)
+    };
+
+    let arena = finalize_arena(
+        arena,
+        vec![
+            Decl::Inductive(InductiveInfo {
+                name: n_n,
+                level_params: Box::new([]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([n_n]),
+                ctors: Box::new([n_o, n_succ]),
+                num_nested: 0,
+                is_rec: true,
+                is_unsafe: false,
+                is_reflexive: false,
+            }),
+            Decl::Constructor(ConstructorInfo {
+                name: n_o,
+                level_params: Box::new([]),
+                ty: n_c,
+                indep_ind: n_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            }),
+            Decl::Constructor(ConstructorInfo {
+                name: n_succ,
+                level_params: Box::new([]),
+                ty: n_to_n,
+                indep_ind: n_n,
+                cidx: 1,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            }),
+            Decl::Recursor(RecursorInfo {
+                name: n_n_rec,
+                level_params: Box::new([]),
+                ty: type0,
+                all: Box::new([n_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
+                rules: Box::new([
+                    RecursorRule {
+                        ctor: n_o,
+                        nfields: 0,
+                        rhs: n_o_rhs,
+                    },
+                    RecursorRule {
+                        ctor: n_succ,
+                        nfields: 1,
+                        rhs: n_s_rhs,
+                    },
+                ]),
+                k: false,
+                is_unsafe: false,
+            }),
+            Decl::Inductive(InductiveInfo {
+                name: n_tr,
+                level_params: Box::new([]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([n_tr]),
+                ctors: Box::new([n_leaf, n_node]),
+                num_nested: 0,
+                is_rec: true,
+                is_unsafe: false,
+                is_reflexive: false,
+            }),
+            Decl::Constructor(ConstructorInfo {
+                name: n_leaf,
+                level_params: Box::new([]),
+                ty: tr_c,
+                indep_ind: n_tr,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            }),
+            Decl::Constructor(ConstructorInfo {
+                name: n_node,
+                level_params: Box::new([]),
+                ty: tr_node_ty,
+                indep_ind: n_tr,
+                cidx: 1,
+                num_params: 0,
+                num_fields: 2,
+                is_unsafe: false,
+            }),
+            Decl::Recursor(RecursorInfo {
+                name: n_tr_rec,
+                level_params: Box::new([]),
+                ty: type0,
+                all: Box::new([n_tr]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
+                rules: Box::new([
+                    RecursorRule {
+                        ctor: n_leaf,
+                        nfields: 0,
+                        rhs: tr_leaf_rhs,
+                    },
+                    RecursorRule {
+                        ctor: n_node,
+                        nfields: 2,
+                        rhs: tr_node_rhs,
+                    },
+                ]),
+                k: false,
+                is_unsafe: false,
+            }),
+            Decl::Definition {
+                name: n_add,
+                level_params: Box::new([]),
+                ty: add_ty,
+                val: add_val,
+                hints: ReducibilityHints::Regular(1),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_add]),
+            },
+            Decl::Definition {
+                name: n_perfect,
+                level_params: Box::new([]),
+                ty: perfect_ty,
+                val: perfect_val,
+                hints: ReducibilityHints::Regular(2),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_perfect]),
+            },
+            Decl::Definition {
+                name: n_ldepth,
+                level_params: Box::new([]),
+                ty: tr_to_n,
+                val: ldepth_val,
+                hints: ReducibilityHints::Regular(3),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_ldepth]),
+            },
+            Decl::Definition {
+                name: n_ldepth2,
+                level_params: Box::new([]),
+                ty: tr_to_n,
+                val: ldepth2_val,
+                hints: ReducibilityHints::Regular(4),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_ldepth2]),
+            },
+        ],
+    );
+
+    let (env, mut tc) = setup_env(&arena);
+    let mk_num = |tc: &mut TcState<'_>, k: usize| {
+        let mut e = o_c;
+        for _ in 0..k {
+            e = tc.pool.mk_app(s_c, e);
+        }
+        e
+    };
+
+    let n = 120usize;
+    let num_n = mk_num(&mut tc, n);
+    let tree_n = tc.pool.mk_app(perfect_c, num_n);
+    let tree_n = tc.pool.mk_app(tree_n, leaf_c);
+    let lhs = tc.pool.mk_app(ldepth_c, tree_n);
+    let rhs = tc.pool.mk_app(ldepth2_c, tree_n);
+
+    // Positive: `ldepth (perfect n leaf) == ldepth2 (perfect n leaf)` without quadratic interning.
+    let t0 = std::time::Instant::now();
+    assert!(
+        is_def_eq(&env, &mut tc, lhs, rhs).unwrap(),
+        "ldepth and ldepth2 must be defeq on shared perfect tree"
+    );
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(2),
+        "shared-subterm reducible recursor major must finish quickly without quadratic reinterning, took {:?}",
+        t0.elapsed()
+    );
+
+    // Negative redteam falsification: mismatched depths must be strictly rejected.
+    let num_n_plus_1 = mk_num(&mut tc, n + 1);
+    let tree_n_plus_1 = tc.pool.mk_app(perfect_c, num_n_plus_1);
+    let tree_n_plus_1 = tc.pool.mk_app(tree_n_plus_1, leaf_c);
+    let rhs_plus_1 = tc.pool.mk_app(ldepth2_c, tree_n_plus_1);
+    assert!(
+        !is_def_eq(&env, &mut tc, lhs, rhs_plus_1).unwrap(),
+        "ldepth (perfect n leaf) must NOT be defeq to ldepth2 (perfect (n+1) leaf)"
+    );
+    let rhs_succ = tc.pool.mk_app(s_c, rhs);
+    assert!(
+        !is_def_eq(&env, &mut tc, lhs, rhs_succ).unwrap(),
+        "ldepth (perfect n leaf) must NOT be defeq to N.S (ldepth2 (perfect n leaf))"
+    );
+}
+
+
 

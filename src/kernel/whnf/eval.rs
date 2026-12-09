@@ -2170,15 +2170,9 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                         prev_delta,
                     } => {
                         delta = prev_delta;
-                        let ret_val = if INTERN && delta == DeltaMode::Off {
-                            tc.scratch.nbe_intern.enabled = true;
-                            reintern_val_dag(tc, ret_val)
-                        } else {
-                            if INTERN {
-                                tc.scratch.nbe_intern.enabled = false;
-                            }
-                            ret_val
-                        };
+                        if INTERN {
+                            tc.scratch.nbe_intern.enabled = delta == DeltaMode::Off;
+                        }
                         match *tc.nbe.get_val(ret_val) {
                             NbeVal::ConstLazy {
                                 name: c_name,
@@ -2237,6 +2231,11 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                             }
                             NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) | NbeVal::Thunk { .. } => {}
                         }
+                        let ret_val = if INTERN && delta == DeltaMode::Off {
+                            reintern_val_dag(tc, ret_val)
+                        } else {
+                            ret_val
+                        };
                         let stuck = alloc_val_mode::<INTERN>(
                             tc,
                             NbeVal::NeutralProj {
@@ -2289,6 +2288,11 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                 }
                             }
                         }
+                        let ret_val = if INTERN && delta == DeltaMode::Off {
+                            reintern_val_dag(tc, ret_val)
+                        } else {
+                            ret_val
+                        };
                         let stuck = alloc_val_mode::<INTERN>(
                             tc,
                             NbeVal::NeutralProj {
@@ -2660,15 +2664,9 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                         prev_delta,
                     } => {
                         delta = prev_delta;
-                        let ret_val = if INTERN && delta == DeltaMode::Off {
-                            tc.scratch.nbe_intern.enabled = true;
-                            reintern_val_dag(tc, ret_val)
-                        } else {
-                            if INTERN {
-                                tc.scratch.nbe_intern.enabled = false;
-                            }
-                            ret_val
-                        };
+                        if INTERN {
+                            tc.scratch.nbe_intern.enabled = delta == DeltaMode::Off;
+                        }
                         tc.scratch.val_buf[args.start as usize + major_idx] = ret_val;
                         let rec = env
                             .get_rec(tc.decl_cutoff, name)
@@ -2752,6 +2750,11 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                 };
                             }
                             RecStep::Stuck => {
+                                if INTERN && delta == DeltaMode::Off {
+                                    let reinterned = reintern_val_dag(tc, ret_val);
+                                    tc.scratch.val_buf[args.start as usize + major_idx] =
+                                        reinterned;
+                                }
                                 let a_start = args.start as usize;
                                 let a_end = a_start + args.len as usize;
                                 let sp = push_spine_from_val_slice_mode::<INTERN>(
