@@ -4406,6 +4406,8 @@ mod tests {
         let sort1 = arena.intern_sort(l1);
 
         let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let n_nat_zero = arena.intern_name_str(n_nat, "zero");
+        let n_nat_succ = arena.intern_name_str(n_nat, "succ");
         let n_pair = arena.intern_name_str(NameId::ANONYMOUS, "Pair");
         let n_pair_mk = arena.intern_name_str(n_pair, "mk");
         let n_pair_fn = arena.intern_name_str(NameId::ANONYMOUS, "PairFn");
@@ -4458,7 +4460,39 @@ mod tests {
         let pair_fn_2 = arena.intern_app(pair_fn_lam, lit2);
 
         let decls = vec![
-            Decl::Axiom { name: n_nat, level_params: Box::new([]), ty: sort1, is_unsafe: false },
+            Decl::Inductive(InductiveInfo {
+                name: n_nat,
+                level_params: Box::new([]),
+                ty: sort1,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([n_nat]),
+                ctors: Box::new([n_nat_zero, n_nat_succ]),
+                num_nested: 0,
+                is_rec: true,
+                is_unsafe: false,
+                is_reflexive: false,
+            }),
+            Decl::Constructor(ConstructorInfo {
+                name: n_nat_zero,
+                level_params: Box::new([]),
+                ty: nat_c,
+                indep_ind: n_nat,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            }),
+            Decl::Constructor(ConstructorInfo {
+                name: n_nat_succ,
+                level_params: Box::new([]),
+                ty: nat_to_nat,
+                indep_ind: n_nat,
+                cidx: 1,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            }),
             Decl::Inductive(InductiveInfo {
                 name: n_pair,
                 level_params: Box::new([]),

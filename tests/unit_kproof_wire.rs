@@ -525,7 +525,11 @@ fn build_rich_valid_kproof_bytes() -> Vec<u8> {
     let n_mut_b_mk1 = b.name_str(n_mut_b, "mk1");
     let n_mut_b_rec = b.name_str(n_mut_b, "rec");
 
+    let n_byte_array = b.name_path(&["ByteArray"]);
+    let n_ba_valid = b.name_path(&["ByteArray", "IsValidUTF8"]);
     let n_string = b.name_path(&["String"]);
+    let n_string_ctor = b.name_path(&["String", "ofByteArray"]);
+    let n_string_rec = b.name_path(&["String", "rec"]);
     let n_ax_poly = b.name_str(n_mod, "axPoly");
     let n_def_poly = b.name_str(n_mod, "idPoly");
     let n_def_box = b.name_str(n_mod, "wrapNat");
@@ -629,8 +633,24 @@ fn build_rich_valid_kproof_bytes() -> Vec<u8> {
     let rhs_b_mk1_body = b.expr_app_many(b1, &[b0, rhs_b_mk1_call]);
     let rhs_b_mk1 = b.expr_lam_many(n_x, &[mot_a, mot_b, m_a_mk, m_b_mk0, m_b_mk1, a_c], rhs_b_mk1_body);
 
-    // Definitions, Opaque, Axiom, Literals, Proj, LetE, BinderInfo variants
+    // Canonical Lean 4.36 String inductive (`String.ofByteArray`)
+    let ba_c = b.expr_const(n_byte_array, &[]);
+    let ba_valid_c = b.expr_const(n_ba_valid, &[]);
+    let ba_valid_ty = b.expr_pi_many(n_x, &[ba_c], prop);
     let str_c = b.expr_const(n_string, &[]);
+    let str_ctor_c = b.expr_const(n_string_ctor, &[]);
+    let valid_b0 = b.expr_app(ba_valid_c, b0);
+    let str_ctor_ty = b.expr_pi_many(n_x, &[ba_c, valid_b0], str_c);
+    let str_mot = b.expr_pi_many(n_x, &[str_c], sort_u);
+    let str_ctor_app = b.expr_app_many(str_ctor_c, &[b1, b0]);
+    let str_minor_ret = b.expr_app(b2, str_ctor_app);
+    let str_minor = b.expr_pi_many(n_x, &[ba_c, valid_b0], str_minor_ret);
+    let str_rec_ret = b.expr_app(b2, b0);
+    let str_rec_ty = b.expr_pi_many(n_x, &[str_mot, str_minor, str_c], str_rec_ret);
+    let str_rhs_body = b.expr_app_many(b2, &[b1, b0]);
+    let str_rhs = b.expr_lam_many(n_x, &[str_mot, str_minor, ba_c, valid_b0], str_rhs_body);
+
+    // Definitions, Opaque, Axiom, Literals, Proj, LetE, BinderInfo variants
     let e_str = b.expr_str("kproof-α-🚀");
     let e_nat_small = b.expr_nat_u64(42);
     let e_nat_big = b.expr_nat_limbs(&[1, 1]); // 2^64 + 1
@@ -752,7 +772,35 @@ fn build_rich_valid_kproof_bytes() -> Vec<u8> {
     );
     b.decl_defn(n_def_poly, &[n_u], id_poly_ty, id_poly_val, 2, 4, 1, &[n_def_poly]);
     b.decl_ctor(n_nat_zero, &[], nat_c, n_nat, 0, 0, 0, false);
-    b.decl_axiom(n_string, &[], type0, false);
+    b.decl_axiom(n_byte_array, &[], type0, false);
+    b.decl_axiom(n_ba_valid, &[], ba_valid_ty, false);
+    b.decl_induct(
+        n_string,
+        &[],
+        type0,
+        0,
+        0,
+        &[n_string],
+        &[n_string_ctor],
+        0,
+        false,
+        false,
+        false,
+    );
+    b.decl_ctor(n_string_ctor, &[], str_ctor_ty, n_string, 0, 0, 2, false);
+    b.decl_rec(
+        n_string_rec,
+        &[n_u],
+        str_rec_ty,
+        &[n_string],
+        0,
+        0,
+        1,
+        1,
+        &[(n_string_ctor, 2, str_rhs)],
+        false,
+        false,
+    );
     b.decl_ctor(n_mut_a_mk, &[], a_mk_ty, n_mut_a, 0, 0, 1, false);
     b.decl_rec(
         n_nat_rec,
@@ -1885,10 +1933,10 @@ fn e2e_rich_scrambled_kproof_loads_sorts_and_passes_kernel_single_and_parallel()
     assert_eq!(stats.header.version, 1);
     assert_eq!(stats.header.module_name, "WireSuite");
     assert_eq!(stats.header.extras.len(), 3);
-    assert_eq!(stats.constants, 25);
-    assert_eq!(stats.inductive_blocks, 3);
-    assert_eq!(arena.num_decls(), 25);
-    assert_eq!(arena.inductive_blocks.len(), 3);
+    assert_eq!(stats.constants, 29);
+    assert_eq!(stats.inductive_blocks, 4);
+    assert_eq!(arena.num_decls(), 29);
+    assert_eq!(arena.inductive_blocks.len(), 4);
 
     // Verify mutual inductive block was grouped and ctors sorted by (ind_rank, cidx).
     let mut_block = arena
@@ -1938,9 +1986,9 @@ fn e2e_rich_scrambled_kproof_loads_sorts_and_passes_kernel_single_and_parallel()
             matches!(outcome, KernelOutcome::Accepted),
             "threads={threads} policy={policy:?} failed: {outcome:?}"
         );
-        assert_eq!(cstats.total_decls, 25);
-        assert_eq!(cstats.safe_checked, 25);
-        assert_eq!(cstats.inductive_blocks, 3);
+        assert_eq!(cstats.total_decls, 29);
+        assert_eq!(cstats.safe_checked, 29);
+        assert_eq!(cstats.inductive_blocks, 4);
     }
 }
 

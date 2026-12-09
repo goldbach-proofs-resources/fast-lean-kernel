@@ -6849,7 +6849,19 @@ mod tests {
         let ax_wrap_ty = arena.intern_app(wrap_c, lit1);
 
         let decls = vec![
-            Decl::Axiom { name: n_nat, level_params: Box::new([]), ty: sort1, is_unsafe: false },
+            Decl::Inductive(crate::types::InductiveInfo {
+                name: n_nat,
+                level_params: Box::new([]),
+                ty: sort1,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([n_nat]),
+                ctors: Box::new([n_zero, n_succ]),
+                num_nested: 0,
+                is_rec: true,
+                is_unsafe: false,
+                is_reflexive: false,
+            }),
             Decl::Constructor(ConstructorInfo {
                 name: n_zero,
                 level_params: Box::new([]),
