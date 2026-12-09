@@ -609,6 +609,14 @@ impl KProofBuilder {
         idx
     }
 
+    fn expr_lit_nat(&mut self, n: u64) -> u64 {
+        let idx = self.expr_count;
+        self.expr_count += 1;
+        self.expr_buf.push(7);
+        put_var_u64(&mut self.expr_buf, n);
+        idx
+    }
+
     fn expr_lit_str(&mut self, s: &str) -> u64 {
         let idx = self.expr_count;
         self.expr_count += 1;
@@ -3232,9 +3240,25 @@ fn redteam_cat6_partial_interning_failure_leaves_arena_checkpoint_intact() {
 
     let err = load_kproof_bytes(&hostile, &mut arena).expect_err("must fail on oob expr");
     assert_eq!(err.code, "kproof_format");
+    // Since #269, `load_kproof_bytes` atomically rolls back partial interning on parse failure,
+    // so the arena checkpoint is ALREADY untouched immediately after `Err`.
+    assert_eq!(
+        arena.checkpoint(),
+        ckpt,
+        "load_kproof_bytes must atomically roll back partial interning on error"
+    );
+    assert_eq!(arena.lookup_name_path(&["PartialIntern"]), None);
+    assert_eq!(arena.lookup_name_path(&["PartialIntern", "sym_0"]), None);
+    assert_eq!(arena.lookup_str("payload_str_0"), None);
+    assert_eq!(arena.lookup_name_path(&["BaseProp"]), Some(n_base));
+
+    // Also explicitly verify manual `GlobalArena::rollback(ckpt)` after partial direct interning.
+    let n_manual = arena.intern_name_str(fast_lean_kernel::types::NameId::ANONYMOUS, "PartialIntern");
+    let _ = arena.intern_name_str(n_manual, "sym_0");
+    let _ = arena.intern_str("payload_str_0");
     assert!(
         arena.num_names() > ckpt.names_len && arena.num_exprs() > ckpt.exprs_len,
-        "partial interning must have happened before failure"
+        "manual partial interning must advance watermarks before rollback"
     );
 
     arena.rollback(ckpt);
@@ -3493,12 +3517,15 @@ fn redteam_cat7_olean_library_policy_blocks_unsafe_leak_and_disallows_compiler_a
     let lines = parse_jsonl(&out);
     assert_eq!(lines.len(), 6);
 
-    assert_rejected(&lines[0], "Lean.trustCompiler must be disallowed");
+    // Harmonized precedence (Issue #268): untrusted `.kproof` delta using compiler-trust axioms
+    // (`Lean.trustCompiler` / `Lean.ofReduceBool`) is consistently `Declined` (exit 2) under the
+    // StrictArena `.kproof` gate, while still reporting `disallowed_axioms` against `--allowed-axioms`.
+    assert_declined(&lines[0], "Lean.trustCompiler must be declined under StrictArena kproof gate");
     assert_eq!(
         lines[0].get("disallowed_axioms").and_then(JsonVal::as_str_vec),
         Some(vec!["Lean.trustCompiler"])
     );
-    assert_rejected(&lines[1], "Lean.ofReduceBool must be disallowed");
+    assert_declined(&lines[1], "Lean.ofReduceBool must be declined under StrictArena kproof gate");
     assert_eq!(
         lines[1].get("disallowed_axioms").and_then(JsonVal::as_str_vec),
         Some(vec!["Lean.ofReduceBool"])
@@ -4890,4 +4917,941 @@ fn redteam_issue241_global_arena_rollback_shrinks_peak_capacity() {
         "GlobalArena::rollback leaked decl_by_name capacity: {} (peak {peak_map_cap})",
         arena.decl_by_name.capacity()
     );
+}
+
+// =============================================================================
+// CATEGORY 11 (Issue #268): Daemon `roots: ["True"]` Bypass, `--kproof-root`
+// Sandbox + I/O Sanitization, Implicit Literal/Nat Axiom Closure, Protocol &
+// Incremental Compiler-Axiom Gate
+// =============================================================================
+
+#[test]
+fn redteam_issue268_daemon_roots_true_cannot_bypass_server_allowed_axioms() {
+    let dir = TempDir::new("issue268-roots-true-bypass");
+    let lib = dir.path().join("lib");
+
+    // Base .olean defines:
+    //   - `True : Prop` (clean axiom-free theorem `∀ P : Prop, P -> P`)
+    //   - `propext : Prop` (allowed by server CLI)
+    //   - `sorryAx : ∀ P : Prop, P` (FORBIDDEN by server CLI)
+    let mut ob = OleanBuilder::new();
+    let n_true = ob.name(["True"]);
+    let n_propext = ob.name(["propext"]);
+    let n_sorry = ob.name(["sorryAx"]);
+    let n_p = ob.name(["P"]);
+    let n_x = ob.name(["x"]);
+    let e_prop = ob.expr_sort_prop();
+    let eb0 = ob.expr_bvar(0);
+    let eb1 = ob.expr_bvar(1);
+    let e_p_to_p = ob.expr_forall0(n_x, eb0, eb1);
+    let e_poly_id_ty = ob.expr_forall0(n_p, e_prop, e_p_to_p);
+    let e_lam_x = ob.expr_lam0(n_x, eb0, eb0);
+    let e_poly_id_val = ob.expr_lam0(n_p, e_prop, e_lam_x);
+    let e_sorry_ty = ob.expr_forall0(n_p, e_prop, eb0);
+
+    let d_true = ob.thm_decl(n_true, e_poly_id_ty, e_poly_id_val);
+    let d_propext = ob.axiom_decl(n_propext, e_prop);
+    let d_sorry = ob.axiom_decl(n_sorry, e_sorry_ty);
+    write_olean_bytes(
+        &lib,
+        "Issue268Bypass.Base",
+        &ob.finish_module(&[(n_true, d_true), (n_propext, d_propext), (n_sorry, d_sorry)]),
+    );
+
+    // Malicious `.kproof`: proves `Evil.Cheat : propext` using `sorryAx propext`.
+    let cheat_kp = {
+        let mut b = KProofBuilder::new();
+        let m = b.name_path(&["Issue268", "Cheat"]);
+        let k_propext = b.name_path(&["propext"]);
+        let k_sorry = b.name_path(&["sorryAx"]);
+        let k_cheat = b.name_path(&["Evil", "Cheat"]);
+        let e_p = b.expr_const(k_propext, &[]);
+        let e_s = b.expr_const(k_sorry, &[]);
+        let e_val = b.expr_app(e_s, e_p);
+        b.decl_thm(k_cheat, &[], e_p, e_val, &[k_cheat]);
+        dir.write_file("cheat_sorry.kproof", &b.finish(m, &[k_cheat]))
+    };
+
+    // Clean `.kproof`: proves `Good.Ok : propext -> propext` using only `propext`.
+    let clean_kp = dir.write_file(
+        "clean_ok.kproof",
+        &build_base_ax_dep_kproof("Issue268Clean", "Ok", &["propext"], false),
+    );
+
+    let q_cheat = json_quote_path(&cheat_kp);
+    let q_clean = json_quote_path(&clean_kp);
+    let script = format!(
+        "{{\"id\":\"bypass-true\",\"kproof\":{q_cheat},\"roots\":[\"True\"]}}\n\
+         {{\"id\":\"bypass-true-widen\",\"kproof\":{q_cheat},\"roots\":[\"True\"],\"allowed_axioms\":[\"propext\",\"sorryAx\"]}}\n\
+         {{\"id\":\"clean-with-true\",\"kproof\":{q_clean},\"roots\":[\"True\"]}}\n\
+         {{\"id\":\"clean-missing-root\",\"kproof\":{q_clean},\"roots\":[\"No.Such.Decl\"]}}\n\
+         {{\"cmd\":\"shutdown\"}}\n"
+    );
+
+    // Server passes `--allowed-axioms propext` WITHOUT `--check-axioms-of`!
+    let out = run_bin(
+        &[
+            "--serve-kproof",
+            "--olean",
+            "Issue268Bypass.Base",
+            "--lean-path",
+            lib.to_str().unwrap(),
+            "--allowed-axioms",
+            "propext",
+        ],
+        Some(script.as_bytes()),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines = parse_jsonl(&out);
+    assert_eq!(lines.len(), 5, "lines={lines:?}");
+
+    assert_rejected(
+        &lines[0],
+        "roots: [\"True\"] MUST NOT bypass server --allowed-axioms propext",
+    );
+    assert_eq!(
+        lines[0].get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["sorryAx"]),
+        "resp={:?}",
+        lines[0]
+    );
+    assert!(
+        lines[0]
+            .get("error")
+            .and_then(JsonVal::as_str)
+            .unwrap_or("")
+            .contains("DISALLOWED_AXIOM"),
+        "resp={:?}",
+        lines[0]
+    );
+
+    assert_rejected(
+        &lines[1],
+        "roots: [\"True\"] + widened allowed_axioms MUST NOT bypass server --allowed-axioms",
+    );
+    assert_eq!(
+        lines[1].get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["sorryAx"]),
+        "resp={:?}",
+        lines[1]
+    );
+
+    assert_accepted(&lines[2], "clean .kproof with extra root True should accept");
+    assert_eq!(
+        lines[2].get("used_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["propext"])
+    );
+    assert_eq!(
+        lines[2].get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec![])
+    );
+
+    assert_rejected(
+        &lines[3],
+        "missing explicit client root must still reject with UNKNOWN_DECL",
+    );
+    assert!(
+        lines[3]
+            .get("error")
+            .and_then(JsonVal::as_str)
+            .unwrap_or("")
+            .contains("No.Such.Decl"),
+        "resp={:?}",
+        lines[3]
+    );
+}
+
+#[test]
+fn redteam_issue268_kproof_root_sandbox_blocks_traversal_symlink_and_sanitizes_io() {
+    let dir = TempDir::new("issue268-kproof-sandbox");
+    let sandbox_a = dir.path().join("sandbox_a");
+    let sandbox_b = dir.path().join("sandbox_b");
+    let sibling_evil = dir.path().join("sandbox_a_evil");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(sandbox_a.join("sub")).unwrap();
+    fs::create_dir_all(&sandbox_b).unwrap();
+    fs::create_dir_all(&sibling_evil).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    let pure_bytes = build_pure_kproof("SandboxMod", "ok");
+    let ok_a = sandbox_a.join("ok.kproof");
+    let ok_nested = sandbox_a.join("sub").join("nested.kproof");
+    let ok_b = sandbox_b.join("b.kproof");
+    let secret_outside = outside.join("secret.kproof");
+    let sibling_file = sibling_evil.join("sibling.kproof");
+    fs::write(&ok_a, &pure_bytes).unwrap();
+    fs::write(&ok_nested, &pure_bytes).unwrap();
+    fs::write(&ok_b, &pure_bytes).unwrap();
+    fs::write(&secret_outside, &pure_bytes).unwrap();
+    fs::write(&sibling_file, &pure_bytes).unwrap();
+
+    // Create an out-of-root link inside `sandbox_a` pointing to `outside` WITHOUT silent skip!
+    let escape_dir_link = sandbox_a.join("escape_dir");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, &escape_dir_link)
+            .expect("create unix symlink dir escape");
+        let escape_file_link = sandbox_a.join("escape_file.kproof");
+        std::os::unix::fs::symlink(&secret_outside, &escape_file_link)
+            .expect("create unix symlink file escape");
+    }
+    #[cfg(windows)]
+    {
+        // NTFS directory junctions (`mklink /J`) work without Admin/Developer privileges on Windows
+        // and are resolved by `std::fs::canonicalize`, exercising real out-of-root link escape!
+        let status = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                escape_dir_link.to_str().unwrap(),
+                outside.to_str().unwrap(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("spawn cmd mklink /J");
+        assert!(status.success(), "failed to create NTFS junction for sandbox escape test");
+    }
+
+    let abs_traversal = format!("{}/../outside/secret.kproof", sandbox_a.display());
+    let missing_outside = outside.join("definitely_nonexistent_secret.kproof");
+    let escape_via_dir_abs = escape_dir_link.join("secret.kproof");
+
+    let mut script = format!(
+        "{{\"id\":\"ok-abs-a\",\"kproof\":{}}}\n\
+         {{\"id\":\"ok-rel-a\",\"kproof\":\"sub/nested.kproof\"}}\n\
+         {{\"id\":\"ok-abs-b\",\"kproof\":{}}}\n\
+         {{\"id\":\"ok-rel-b\",\"kproof\":\"b.kproof\"}}\n\
+         {{\"id\":\"trav-rel-1\",\"kproof\":\"../outside/secret.kproof\"}}\n\
+         {{\"id\":\"trav-rel-2\",\"kproof\":\"sub/../../outside/secret.kproof\"}}\n\
+         {{\"id\":\"trav-abs\",\"kproof\":{}}}\n\
+         {{\"id\":\"abs-outside\",\"kproof\":{}}}\n\
+         {{\"id\":\"sibling-prefix\",\"kproof\":{}}}\n\
+         {{\"id\":\"link-dir-abs\",\"kproof\":{}}}\n\
+         {{\"id\":\"link-dir-rel\",\"kproof\":\"escape_dir/secret.kproof\"}}\n\
+         {{\"id\":\"missing-outside\",\"kproof\":{}}}\n\
+         {{\"id\":\"dir-self\",\"kproof\":{}}}\n",
+        json_quote_path(&ok_a),
+        json_quote_path(&ok_b),
+        json_quote(&abs_traversal),
+        json_quote_path(&secret_outside),
+        json_quote_path(&sibling_file),
+        json_quote_path(&escape_via_dir_abs),
+        json_quote_path(&missing_outside),
+        json_quote_path(&sandbox_a),
+    );
+    #[cfg(unix)]
+    {
+        script.push_str(&format!(
+            "{{\"id\":\"link-file-abs\",\"kproof\":{}}}\n\
+             {{\"id\":\"link-file-rel\",\"kproof\":\"escape_file.kproof\"}}\n",
+            json_quote_path(&sandbox_a.join("escape_file.kproof")),
+        ));
+    }
+    script.push_str("{\"cmd\":\"shutdown\"}\n");
+
+    let kroot_b_flag = format!("--kproof-root={}", sandbox_b.display());
+    let out = run_bin(
+        &[
+            "--serve-kproof",
+            "--kproof-root",
+            sandbox_a.to_str().unwrap(),
+            &kroot_b_flag,
+        ],
+        Some(script.as_bytes()),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines = parse_jsonl(&out);
+    let expected_total = if cfg!(unix) { 16 } else { 14 };
+    assert_eq!(lines.len(), expected_total, "lines={lines:?}");
+
+    assert_accepted(&lines[0], "absolute path inside sandbox_a");
+    assert_accepted(&lines[1], "relative path inside sandbox_a");
+    assert_accepted(&lines[2], "absolute path inside sandbox_b");
+    assert_accepted(&lines[3], "relative path inside sandbox_b");
+
+    let denied_end = expected_total - 1;
+    let mut denied_errors = Vec::new();
+    for (idx, resp) in lines[4..denied_end].iter().enumerate() {
+        assert_error(resp, &format!("sandbox violation #{}", idx + 4));
+        let err = resp.get("error").and_then(JsonVal::as_str).unwrap();
+        for forbidden in [
+            "secret.kproof",
+            "outside",
+            "sandbox_a_evil",
+            "definitely_nonexistent",
+            "os error",
+            "No such file",
+            "cannot find",
+            "Permission denied",
+            "Access is denied",
+        ] {
+            assert!(
+                !err.contains(forbidden),
+                "sanitized kproof_io leaked `{forbidden}` in response {resp:?}"
+            );
+        }
+        denied_errors.push(err.to_string());
+    }
+    // Existing out-of-root file (lines[7]) and nonexistent out-of-root file (lines[11]) must
+    // produce the exact same sanitized error string (no host file-existence oracle!).
+    assert_eq!(
+        denied_errors[3], denied_errors[7],
+        "existence oracle leak: existing vs missing out-of-root errors differ"
+    );
+
+    // CLI validation: `--kproof-root` without `--serve-kproof`, empty root, and nonexistent root
+    // must fail cleanly with exit code 2.
+    let no_serve = run_bin(&["--kproof-root", sandbox_a.to_str().unwrap()], None);
+    assert_eq!(no_serve.status.code(), Some(2));
+    let empty_root = run_bin(&["--serve-kproof", "--kproof-root="], None);
+    assert_eq!(empty_root.status.code(), Some(2));
+    let missing_root = run_bin(
+        &[
+            "--serve-kproof",
+            "--kproof-root",
+            dir.path().join("no_such_root_dir").to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(missing_root.status.code(), Some(2));
+    let file_as_root = run_bin(&["--serve-kproof", "--kproof-root", ok_a.to_str().unwrap()], None);
+    assert_eq!(file_as_root.status.code(), Some(2));
+}
+
+#[test]
+fn redteam_issue268_implicit_literal_and_nat_cmp_axioms_in_daemon_and_cli() {
+    let dir = TempDir::new("issue268-implicit-lit-axioms");
+
+    // Build a single well-typed standalone `.kproof` with:
+    // - Genuine inductive `Nat : Type 0 | zero : Nat | succ : Nat -> Nat` (plus `Nat.rec`)
+    // - `Bool : Type 0`, `Bool.true : Bool`, `Bool.false : Bool` (axioms)
+    // - `Nat.beq : Nat -> Nat -> Bool`, `Nat.ble : Nat -> Nat -> Bool` (axioms)
+    // - `Char : Type 0`, `List.{u} : Type u -> Type u`, `sorryAx : Prop`,
+    //   `Char.ofNat : Nat -> Char`, `String.raw : List.{0} Char -> String` (axioms),
+    //   genuine inductive `String : Type 0 | mk : List.{0} Char -> String` (plus `String.rec`),
+    //   and `String.ofList : List.{0} Char -> String` (def referencing `sorryAx`!)
+    // And 4 theorems that NEVER explicitly reference `Bool.true`/`Bool.false`/
+    // `String.ofList`/`Char`/`sorryAx`:
+    //   1. `ThmLitNat : ∀ P : Prop, P -> P := let _n : Nat := 42 in fun P h => h` (clean inductive Nat!)
+    //   2. `ThmLitStr : ∀ P : Prop, P -> P := let _s : String := "hi" in fun P h => h`
+    //   3. `ThmNatBeq : Nat -> Nat -> Bool := fun a b => Nat.beq a b`
+    //   4. `ThmNatBle : Nat -> Nat -> Bool := fun a b => Nat.ble a b`
+    let kp_path = {
+        let mut b = KProofBuilder::new();
+        let m = b.name_path(&["Issue268", "ImplicitLit"]);
+        let n_u = b.name_path(&["u"]);
+        let n_motive = b.name_path(&["motive"]);
+        let n_zero_case = b.name_path(&["zero"]);
+        let n_succ_case = b.name_path(&["succ"]);
+        let n_mk_case = b.name_path(&["mk"]);
+        let n_t = b.name_path(&["t"]);
+        let n_nat = b.name_path(&["Nat"]);
+        let n_nat_zero = b.name_path(&["Nat", "zero"]);
+        let n_nat_succ = b.name_path(&["Nat", "succ"]);
+        let n_nat_rec = b.name_path(&["Nat", "rec"]);
+        let n_bool = b.name_path(&["Bool"]);
+        let n_bool_true = b.name_path(&["Bool", "true"]);
+        let n_bool_false = b.name_path(&["Bool", "false"]);
+        let n_nat_beq = b.name_path(&["Nat", "beq"]);
+        let n_nat_ble = b.name_path(&["Nat", "ble"]);
+        let n_string = b.name_path(&["String"]);
+        let n_string_mk = b.name_path(&["String", "mk"]);
+        let n_string_rec = b.name_path(&["String", "rec"]);
+        let n_char = b.name_path(&["Char"]);
+        let n_list = b.name_path(&["List"]);
+        let n_char_of_nat = b.name_path(&["Char", "ofNat"]);
+        let n_sorry = b.name_path(&["sorryAx"]);
+        let n_str_raw = b.name_path(&["String", "raw"]);
+        let n_str_of_list = b.name_path(&["String", "ofList"]);
+        let n_thm_nat = b.name_path(&["ThmLitNat"]);
+        let n_thm_str = b.name_path(&["ThmLitStr"]);
+        let n_thm_beq = b.name_path(&["ThmNatBeq"]);
+        let n_thm_ble = b.name_path(&["ThmNatBle"]);
+        let n_p = b.name_path(&["P"]);
+        let n_h = b.name_path(&["h"]);
+        let n_a = b.name_path(&["a"]);
+        let n_b = b.name_path(&["b"]);
+        let n_xs = b.name_path(&["xs"]);
+        let n_tmp = b.name_path(&["tmp"]);
+
+        let l_one = b.level_succ(0);
+        let l_u = b.level_param(n_u);
+        let l_u_succ = b.level_succ(l_u);
+        let e_prop = b.expr_sort(0);
+        let e_type0 = b.expr_sort(l_one);
+        let e_sort_u = b.expr_sort(l_u);
+        let e_type_u = b.expr_sort(l_u_succ);
+        let eb0 = b.expr_bvar(0);
+        let eb1 = b.expr_bvar(1);
+        let eb2 = b.expr_bvar(2);
+        let eb3 = b.expr_bvar(3);
+        let eb4 = b.expr_bvar(4);
+
+        let e_nat = b.expr_const(n_nat, &[]);
+        let e_nat_zero = b.expr_const(n_nat_zero, &[]);
+        let e_nat_succ = b.expr_const(n_nat_succ, &[]);
+        let e_nat_rec_u = b.expr_const(n_nat_rec, &[l_u]);
+        let e_bool = b.expr_const(n_bool, &[]);
+        let e_string = b.expr_const(n_string, &[]);
+        let e_string_mk = b.expr_const(n_string_mk, &[]);
+        let e_char = b.expr_const(n_char, &[]);
+        let e_list0 = b.expr_const(n_list, &[0]);
+        let e_sorry = b.expr_const(n_sorry, &[]);
+        let e_str_raw = b.expr_const(n_str_raw, &[]);
+        let e_nat_beq = b.expr_const(n_nat_beq, &[]);
+        let e_nat_ble = b.expr_const(n_nat_ble, &[]);
+
+        let e_nat_to_nat = b.expr_forall(n_a, e_nat, e_nat, 0);
+        let e_nat_to_bool = b.expr_forall(n_b, e_nat, e_bool, 0);
+        let e_nat_nat_to_bool = b.expr_forall(n_a, e_nat, e_nat_to_bool, 0);
+        let e_typeu_to_typeu = b.expr_forall(n_a, e_type_u, e_type_u, 0);
+        let e_nat_to_char = b.expr_forall(n_a, e_nat, e_char, 0);
+        let e_list_char = b.expr_app(e_list0, e_char);
+        let e_list_char_to_str = b.expr_forall(n_xs, e_list_char, e_string, 0);
+
+        // Genuine `Nat.rec.{u}`
+        let nat_motive_ty = b.expr_forall(n_t, e_nat, e_sort_u, 0);
+        let nat_zero_minor = b.expr_app(eb0, e_nat_zero);
+        let nat_m_a = b.expr_app(eb2, eb0);
+        let nat_succ_a = b.expr_app(e_nat_succ, eb1);
+        let nat_m_succ_a = b.expr_app(eb3, nat_succ_a);
+        let nat_succ_minor_inner = b.expr_forall(n_h, nat_m_a, nat_m_succ_a, 0);
+        let nat_succ_minor = b.expr_forall(n_a, e_nat, nat_succ_minor_inner, 0);
+        let nat_rec_ret = b.expr_app(eb3, eb0);
+        let nat_rec_t3 = b.expr_forall(n_t, e_nat, nat_rec_ret, 0);
+        let nat_rec_t2 = b.expr_forall(n_succ_case, nat_succ_minor, nat_rec_t3, 0);
+        let nat_rec_t1 = b.expr_forall(n_zero_case, nat_zero_minor, nat_rec_t2, 0);
+        let nat_rec_ty = b.expr_forall(n_motive, nat_motive_ty, nat_rec_t1, 0);
+        let nat_zero_rhs_2 = b.expr_lam(n_succ_case, nat_succ_minor, eb1, 0);
+        let nat_zero_rhs_1 = b.expr_lam(n_zero_case, nat_zero_minor, nat_zero_rhs_2, 0);
+        let nat_zero_rhs = b.expr_lam(n_motive, nat_motive_ty, nat_zero_rhs_1, 0);
+        let rec_call_0 = b.expr_app(e_nat_rec_u, eb3);
+        let rec_call_1 = b.expr_app(rec_call_0, eb2);
+        let rec_call_2 = b.expr_app(rec_call_1, eb1);
+        let rec_call = b.expr_app(rec_call_2, eb0);
+        let succ_app_0 = b.expr_app(eb1, eb0);
+        let succ_app = b.expr_app(succ_app_0, rec_call);
+        let nat_succ_rhs_3 = b.expr_lam(n_a, e_nat, succ_app, 0);
+        let nat_succ_rhs_2 = b.expr_lam(n_succ_case, nat_succ_minor, nat_succ_rhs_3, 0);
+        let nat_succ_rhs_1 = b.expr_lam(n_zero_case, nat_zero_minor, nat_succ_rhs_2, 0);
+        let nat_succ_rhs = b.expr_lam(n_motive, nat_motive_ty, nat_succ_rhs_1, 0);
+
+        // Genuine `String.rec.{u}` for `inductive String : Type 0 | mk (xs : List.{0} Char) : String`
+        let str_motive_ty = b.expr_forall(n_t, e_string, e_sort_u, 0);
+        let str_mk_xs = b.expr_app(e_string_mk, eb0);
+        let str_m_mk_xs = b.expr_app(eb1, str_mk_xs);
+        let str_mk_minor = b.expr_forall(n_xs, e_list_char, str_m_mk_xs, 0);
+        let str_rec_ret = b.expr_app(eb2, eb0);
+        let str_rec_t2 = b.expr_forall(n_t, e_string, str_rec_ret, 0);
+        let str_rec_t1 = b.expr_forall(n_mk_case, str_mk_minor, str_rec_t2, 0);
+        let str_rec_ty = b.expr_forall(n_motive, str_motive_ty, str_rec_t1, 0);
+        let str_mk_body = b.expr_app(eb1, eb0);
+        let str_mk_rhs_2 = b.expr_lam(n_xs, e_list_char, str_mk_body, 0);
+        let str_mk_rhs_1 = b.expr_lam(n_mk_case, str_mk_minor, str_mk_rhs_2, 0);
+        let str_mk_rhs = b.expr_lam(n_motive, str_motive_ty, str_mk_rhs_1, 0);
+        let _ = eb4;
+
+        // `def String.ofList : List.{0} Char -> String := fun xs => let _ : Prop := sorryAx in String.raw xs`
+        let e_raw_xs = b.expr_app(e_str_raw, eb1);
+        let e_let_sorry = b.expr_let(n_tmp, e_prop, e_sorry, e_raw_xs, true);
+        let e_str_of_list_val = b.expr_lam(n_xs, e_list_char, e_let_sorry, 0);
+
+        // `∀ P : Prop, P -> P` and `fun P h => h`
+        let e_p_to_p = b.expr_forall(n_h, eb0, eb1, 0);
+        let e_poly_id_ty = b.expr_forall(n_p, e_prop, e_p_to_p, 0);
+        let e_lam_h = b.expr_lam(n_h, eb0, eb0, 0);
+        let e_poly_id_val = b.expr_lam(n_p, e_prop, e_lam_h, 0);
+
+        let e_lit42 = b.expr_lit_nat(42);
+        let e_lithi = b.expr_lit_str("hi");
+        let e_thm_nat_val = b.expr_let(n_tmp, e_nat, e_lit42, e_poly_id_val, true);
+        let e_thm_str_val = b.expr_let(n_tmp, e_string, e_lithi, e_poly_id_val, true);
+
+        // `fun (a b : Nat) => Nat.beq a b` (NO LitNat!)
+        let e_beq_a = b.expr_app(e_nat_beq, eb1);
+        let e_beq_ab = b.expr_app(e_beq_a, eb0);
+        let e_beq_lam_b = b.expr_lam(n_b, e_nat, e_beq_ab, 0);
+        let e_beq_val = b.expr_lam(n_a, e_nat, e_beq_lam_b, 0);
+
+        let e_ble_a = b.expr_app(e_nat_ble, eb1);
+        let e_ble_ab = b.expr_app(e_ble_a, eb0);
+        let e_ble_lam_b = b.expr_lam(n_b, e_nat, e_ble_ab, 0);
+        let e_ble_val = b.expr_lam(n_a, e_nat, e_ble_lam_b, 0);
+
+        // Genuine `Nat` inductive block
+        b.decl_induct(
+            n_nat,
+            &[],
+            e_type0,
+            0,
+            0,
+            &[n_nat],
+            &[n_nat_zero, n_nat_succ],
+            0,
+            true,
+            false,
+            false,
+        );
+        b.decl_ctor(n_nat_zero, &[], e_nat, n_nat, 0, 0, 0, false);
+        b.decl_ctor(n_nat_succ, &[], e_nat_to_nat, n_nat, 1, 0, 1, false);
+        b.decl_rec(
+            n_nat_rec,
+            &[n_u],
+            nat_rec_ty,
+            &[n_nat],
+            0,
+            0,
+            1,
+            2,
+            &[(n_nat_zero, 0, nat_zero_rhs), (n_nat_succ, 1, nat_succ_rhs)],
+            false,
+            false,
+        );
+        b.decl_axiom(n_bool, &[], e_type0, false);
+        b.decl_axiom(n_bool_true, &[], e_bool, false);
+        b.decl_axiom(n_bool_false, &[], e_bool, false);
+        b.decl_axiom(n_nat_beq, &[], e_nat_nat_to_bool, false);
+        b.decl_axiom(n_nat_ble, &[], e_nat_nat_to_bool, false);
+        b.decl_axiom(n_char, &[], e_type0, false);
+        b.decl_axiom(n_list, &[n_u], e_typeu_to_typeu, false);
+        b.decl_axiom(n_char_of_nat, &[], e_nat_to_char, false);
+        b.decl_axiom(n_sorry, &[], e_prop, false);
+        // Genuine `String` inductive block (`String.mk : List.{0} Char -> String`)
+        b.decl_induct(
+            n_string,
+            &[],
+            e_type0,
+            0,
+            0,
+            &[n_string],
+            &[n_string_mk],
+            0,
+            false,
+            false,
+            false,
+        );
+        b.decl_ctor(n_string_mk, &[], e_list_char_to_str, n_string, 0, 0, 1, false);
+        b.decl_rec(
+            n_string_rec,
+            &[n_u],
+            str_rec_ty,
+            &[n_string],
+            0,
+            0,
+            1,
+            1,
+            &[(n_string_mk, 1, str_mk_rhs)],
+            false,
+            false,
+        );
+        b.decl_axiom(n_str_raw, &[], e_list_char_to_str, false);
+        b.decl_defn_abbrev(n_str_of_list, &[], e_list_char_to_str, e_str_of_list_val);
+        b.decl_thm(n_thm_nat, &[], e_poly_id_ty, e_thm_nat_val, &[n_thm_nat]);
+        b.decl_thm(n_thm_str, &[], e_poly_id_ty, e_thm_str_val, &[n_thm_str]);
+        b.decl_defn_abbrev(n_thm_beq, &[], e_nat_nat_to_bool, e_beq_val);
+        b.decl_defn_abbrev(n_thm_ble, &[], e_nat_nat_to_bool, e_ble_val);
+
+        dir.write_file(
+            "implicit_lits.kproof",
+            &b.finish(m, &[n_thm_nat, n_thm_str, n_thm_beq, n_thm_ble]),
+        )
+    };
+    let kp_s = kp_path.to_str().unwrap();
+
+    // 0. Genuine inductive `Nat` gives `ThmLitNat` zero axiom dependencies in both CLI and daemon!
+    let out_nat = run_bin(
+        &[
+            "--kproof",
+            kp_s,
+            "--check-axioms-of",
+            "ThmLitNat",
+            "--allowed-axioms",
+            "",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(
+        out_nat.status.code(),
+        Some(0),
+        "CLI ThmLitNat with genuine inductive Nat must be accepted with 0 axioms, stdout={} stderr={}",
+        String::from_utf8_lossy(&out_nat.stdout),
+        String::from_utf8_lossy(&out_nat.stderr),
+    );
+
+    // 1. One-shot CLI `--kproof --check-axioms-of ... --allowed-axioms ...`
+    for (root, allowed, must_contain) in [
+        (
+            "ThmLitStr",
+            "String",
+            vec!["Char", "Char.ofNat", "List", "String.raw", "sorryAx"],
+        ),
+        (
+            "ThmNatBeq",
+            "Bool,Nat.beq",
+            vec!["Bool.false", "Bool.true"],
+        ),
+        (
+            "ThmNatBle",
+            "Bool,Nat.ble",
+            vec!["Bool.false", "Bool.true"],
+        ),
+    ] {
+        let out = run_bin(
+            &[
+                "--kproof",
+                kp_s,
+                "--check-axioms-of",
+                root,
+                "--allowed-axioms",
+                allowed,
+                "--json",
+            ],
+            None,
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "CLI {root}: expected REJECTED (exit 1), stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        let run = parse_oneshot_run(&out);
+        let disallowed = run
+            .get("disallowed_axioms")
+            .and_then(JsonVal::as_str_vec)
+            .expect("disallowed_axioms");
+        for expected in must_contain {
+            assert!(
+                disallowed.contains(&expected),
+                "CLI {root}: missing implicit axiom `{expected}` in {disallowed:?}"
+            );
+        }
+    }
+
+    // 2. Daemon `--serve-kproof` MUST catch the exact same implicit axioms!
+    let q_kp = json_quote_path(&kp_path);
+    let script = format!(
+        "{{\"id\":\"lit-nat\",\"kproof\":{q_kp},\"roots\":[\"ThmLitNat\"],\"allowed_axioms\":[]}}\n\
+         {{\"id\":\"lit-str\",\"kproof\":{q_kp},\"roots\":[\"ThmLitStr\"],\"allowed_axioms\":[\"String\"]}}\n\
+         {{\"id\":\"nat-beq\",\"kproof\":{q_kp},\"roots\":[\"ThmNatBeq\"],\"allowed_axioms\":[\"Bool\",\"Nat.beq\"]}}\n\
+         {{\"id\":\"nat-ble\",\"kproof\":{q_kp},\"roots\":[\"ThmNatBle\"],\"allowed_axioms\":[\"Bool\",\"Nat.ble\"]}}\n\
+         {{\"cmd\":\"shutdown\"}}\n"
+    );
+    let out = run_bin(&["--serve-kproof"], Some(script.as_bytes()));
+    assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    let lines = parse_jsonl(&out);
+    assert_eq!(lines.len(), 5);
+    assert_accepted(&lines[0], "daemon lit-nat with genuine inductive Nat");
+
+    for (idx, expected_axioms) in [
+        (1, vec!["Char", "Char.ofNat", "List", "String.raw", "sorryAx"]),
+        (2, vec!["Bool.false", "Bool.true"]),
+        (3, vec!["Bool.false", "Bool.true"]),
+    ] {
+        assert_rejected(&lines[idx], &format!("daemon implicit case #{idx}"));
+        let disallowed = lines[idx]
+            .get("disallowed_axioms")
+            .and_then(JsonVal::as_str_vec)
+            .unwrap();
+        for ax in expected_axioms {
+            assert!(
+                disallowed.contains(&ax),
+                "daemon case #{idx}: missing implicit axiom `{ax}` in {disallowed:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn redteam_issue268_daemon_protocol_hardening_null_control_fields_and_unbounded_stream() {
+    let dir = TempDir::new("issue268-protocol");
+    let valid_kp = dir.write_file("ok.kproof", &build_pure_kproof("Proto268", "ok"));
+    let q_kp = json_quote_path(&valid_kp);
+
+    // 1. Extraneous fields on `ping`, `stats`, `shutdown` must be rejected (with `id` preserved),
+    //    and `shutdown` with extraneous fields must NOT terminate the daemon!
+    // 2. Explicit JSON `null` on optional `allowed_axioms`, `roots`, `threads` must be accepted!
+    let script = format!(
+        "{{\"cmd\":\"ping\",\"id\":\"p-bad\",\"kproof\":{q_kp}}}\n\
+         {{\"cmd\":\"stats\",\"id\":\"s-bad\",\"threads\":2}}\n\
+         {{\"cmd\":\"shutdown\",\"id\":\"q-bad\",\"roots\":[\"True\"]}}\n\
+         {{\"id\":\"null-opts\",\"kproof\":{q_kp},\"allowed_axioms\":null,\"roots\":null,\"threads\":null}}\n\
+         {{\"cmd\":\"ping\",\"id\":\"still-alive\"}}\n\
+         {{\"cmd\":\"shutdown\",\"id\":\"bye\"}}\n"
+    );
+    let out = run_bin(&["--serve-kproof"], Some(script.as_bytes()));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines = parse_jsonl(&out);
+    assert_eq!(lines.len(), 6, "lines={lines:?}");
+
+    for (idx, expected_id) in [(0, "p-bad"), (1, "s-bad"), (2, "q-bad")] {
+        assert_error(&lines[idx], &format!("control cmd extraneous field #{idx}"));
+        assert_eq!(
+            lines[idx].get("id").and_then(JsonVal::as_str),
+            Some(expected_id),
+            "resp={:?}",
+            lines[idx]
+        );
+    }
+    assert_accepted(&lines[3], "explicit null optional fields on check");
+    assert_eq!(lines[3].get("id").and_then(JsonVal::as_str), Some("null-opts"));
+    assert_eq!(lines[4].get("cmd").and_then(JsonVal::as_str), Some("ping"));
+    assert_eq!(lines[4].get("id").and_then(JsonVal::as_str), Some("still-alive"));
+    assert_eq!(lines[5].get("cmd").and_then(JsonVal::as_str), Some("shutdown"));
+
+    // 3. Unbounded no-newline stream (> 8 MiB without LF) must terminate cleanly with I/O error
+    //    (exit code 2) instead of spinning forever discarding unbounded bytes.
+    let huge_no_nl = vec![b'x'; MAX_REQUEST_LINE_BYTES * 9];
+    let out_huge = run_bin(&["--serve-kproof"], Some(&huge_no_nl));
+    assert_eq!(
+        out_huge.status.code(),
+        Some(2),
+        "unbounded no-newline stream must exit cleanly with code 2, stdout={} stderr={}",
+        String::from_utf8_lossy(&out_huge.stdout),
+        String::from_utf8_lossy(&out_huge.stderr),
+    );
+    assert!(
+        !String::from_utf8_lossy(&out_huge.stderr).contains("panicked"),
+        "stderr={}",
+        String::from_utf8_lossy(&out_huge.stderr)
+    );
+}
+
+#[test]
+fn redteam_issue268_daemon_roots_incremental_compiler_gate_on_large_base() {
+    let dir = TempDir::new("issue268-inc-roots");
+    let lib = dir.path().join("lib");
+
+    // Large preloaded base `.olean` with 2,000 axioms + `True` (clean) + `Lean.trustCompiler`.
+    let mut ob = OleanBuilder::new();
+    let e_prop = ob.expr_sort_prop();
+    let n_p = ob.name(["P"]);
+    let n_x = ob.name(["x"]);
+    let eb0 = ob.expr_bvar(0);
+    let eb1 = ob.expr_bvar(1);
+    let e_p_to_p = ob.expr_forall0(n_x, eb0, eb1);
+    let e_poly_id_ty = ob.expr_forall0(n_p, e_prop, e_p_to_p);
+    let e_lam_x = ob.expr_lam0(n_x, eb0, eb0);
+    let e_poly_id_val = ob.expr_lam0(n_p, e_prop, e_lam_x);
+
+    let n_true = ob.name(["True"]);
+    let n_tc = ob.name(["Lean", "trustCompiler"]);
+    let mut entries = Vec::with_capacity(2002);
+    entries.push((n_true, ob.thm_decl(n_true, e_poly_id_ty, e_poly_id_val)));
+    entries.push((n_tc, ob.axiom_decl(n_tc, e_prop)));
+    for i in 0..2000usize {
+        let nm = ob.name(["LargeBase", &format!("ax{i}")]);
+        let d = ob.axiom_decl(nm, e_prop);
+        entries.push((nm, d));
+    }
+    write_olean_bytes(&lib, "LargeBase268", &ob.finish_module(&entries));
+
+    // Malicious `.kproof` using base `Lean.trustCompiler` while client sends `"roots": ["True"]`.
+    let tc_kp = dir.write_file(
+        "smuggle_tc.kproof",
+        &build_base_ax_dep_kproof("SmugTc268", "goal", &["Lean", "trustCompiler"], false),
+    );
+    let q_tc = json_quote_path(&tc_kp);
+    let mut script = String::new();
+    for i in 0..20usize {
+        script.push_str(&format!(
+            "{{\"id\":\"tc-{i}\",\"kproof\":{q_tc},\"roots\":[\"True\"]}}\n"
+        ));
+    }
+    script.push_str("{\"cmd\":\"shutdown\"}\n");
+
+    let out = run_bin(
+        &[
+            "--serve-kproof",
+            "--olean",
+            "LargeBase268",
+            "--lean-path",
+            lib.to_str().unwrap(),
+        ],
+        Some(script.as_bytes()),
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    let lines = parse_jsonl(&out);
+    assert_eq!(lines.len(), 21);
+    for (i, line) in lines.iter().enumerate().take(20) {
+        assert_declined(line, &format!("round {i}: incremental compiler gate must decline"));
+    }
+}
+
+#[test]
+fn redteam_issue268_non_kproof_compiler_axiom_root_does_not_preempt_unknown_or_disallowed() {
+    let dir = TempDir::new("issue268-compiler-precedence-edge");
+    let lib = dir.path().join("lib");
+
+    // Base `.olean` contains:
+    //   - `propext : Prop` (allowed by server CLI)
+    //   - `Lean.trustCompiler : Prop` (compiler axiom in base library)
+    //   - `Base.UsesTrust : Lean.trustCompiler -> Lean.trustCompiler := fun x => x`
+    let mut ob = OleanBuilder::new();
+    let e_prop = ob.expr_sort_prop();
+    let eb0 = ob.expr_bvar(0);
+    let n_p = ob.name(["propext"]);
+    let n_tc = ob.name(["Lean", "trustCompiler"]);
+    let n_uses_tc = ob.name(["Base", "UsesTrust"]);
+    let n_x = ob.name(["x"]);
+    let e_tc = ob.expr_const0(n_tc);
+    let e_tc_imp = ob.expr_forall0(n_x, e_tc, e_tc);
+    let e_tc_id = ob.expr_lam0(n_x, e_tc, eb0);
+    let d_p = ob.axiom_decl(n_p, e_prop);
+    let d_tc = ob.axiom_decl(n_tc, e_prop);
+    let d_uses_tc = ob.thm_decl(n_uses_tc, e_tc_imp, e_tc_id);
+    write_olean_bytes(
+        &lib,
+        "PrecEdge268.Base",
+        &ob.finish_module(&[(n_p, d_p), (n_tc, d_tc), (n_uses_tc, d_uses_tc)]),
+    );
+
+    // Clean `.kproof` using ONLY `propext` (NO compiler axioms!).
+    let clean_kp = dir.write_file(
+        "clean.kproof",
+        &build_base_ax_dep_kproof("PrecEdge268Clean", "Ok", &["propext"], false),
+    );
+    let q_clean = json_quote_path(&clean_kp);
+    let lib_s = lib.to_str().unwrap();
+
+    // Verify one-shot CLI parity first: `--check-axioms-of Base.UsesTrust --allowed-axioms propext`
+    // on a CLEAN `.kproof` rejects with `DISALLOWED_AXIOM` (exit 1), NOT `Declined` (exit 2).
+    let cli_disallowed = run_bin(
+        &[
+            "--olean",
+            "PrecEdge268.Base",
+            "--lean-path",
+            lib_s,
+            "--kproof",
+            clean_kp.to_str().unwrap(),
+            "--check-axioms-of",
+            "Base.UsesTrust",
+            "--allowed-axioms",
+            "propext",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(
+        cli_disallowed.status.code(),
+        Some(1),
+        "oneshot CLI parity: stdout={} stderr={}",
+        String::from_utf8_lossy(&cli_disallowed.stdout),
+        String::from_utf8_lossy(&cli_disallowed.stderr),
+    );
+
+    // Daemon under `--allowed-axioms propext`:
+    // 1. Clean `.kproof` + `roots: ["Base.UsesTrust", "No.Such.Decl"]` -> MUST reject `UNKNOWN_DECL`
+    //    (not `Declined` from non-kproof base root!).
+    // 2. Clean `.kproof` + `roots: ["Base.UsesTrust"]` -> MUST reject `DISALLOWED_AXIOM`
+    //    (not `Declined` from non-kproof base root!), matching one-shot CLI!
+    let script = format!(
+        "{{\"id\":\"unk-over-base-tc\",\"kproof\":{q_clean},\"roots\":[\"Base.UsesTrust\",\"No.Such.Decl\"]}}\n\
+         {{\"id\":\"disallowed-over-base-tc\",\"kproof\":{q_clean},\"roots\":[\"Base.UsesTrust\"]}}\n\
+         {{\"cmd\":\"shutdown\"}}\n"
+    );
+    let out = run_bin(
+        &[
+            "--serve-kproof",
+            "--olean",
+            "PrecEdge268.Base",
+            "--lean-path",
+            lib_s,
+            "--allowed-axioms",
+            "propext",
+        ],
+        Some(script.as_bytes()),
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    let lines = parse_jsonl(&out);
+    assert_eq!(lines.len(), 3, "lines={lines:?}");
+
+    assert_rejected(
+        &lines[0],
+        "non-kproof base compiler axiom must not preempt UNKNOWN_DECL",
+    );
+    assert!(
+        lines[0]
+            .get("error")
+            .and_then(JsonVal::as_str)
+            .unwrap_or("")
+            .contains("UNKNOWN_DECL"),
+        "expected UNKNOWN_DECL, got {:?}",
+        lines[0]
+    );
+
+    assert_rejected(
+        &lines[1],
+        "non-kproof base compiler axiom must not preempt DISALLOWED_AXIOM",
+    );
+    assert!(
+        lines[1]
+            .get("error")
+            .and_then(JsonVal::as_str)
+            .unwrap_or("")
+            .contains("DISALLOWED_AXIOM"),
+        "expected DISALLOWED_AXIOM, got {:?}",
+        lines[1]
+    );
+    assert_eq!(
+        lines[1].get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["Lean.trustCompiler"]),
+    );
+}
+
+#[test]
+fn redteam_issue268_kproof_root_preserves_leading_whitespace_in_dir_path() {
+    let dir = TempDir::new("issue268-kproof-root-space");
+    let spaced_root = dir.path().join(" lead_root");
+    fs::create_dir_all(&spaced_root).expect("create leading-space dir");
+    let ok_kp = spaced_root.join("ok.kproof");
+    fs::write(&ok_kp, build_pure_kproof("LeadSpaceMod", "ok")).expect("write kproof");
+
+    // Pass relative `" lead_root"` from `dir.path()` so the CLI arg string itself begins with
+    // whitespace; trimming would look for nonexistent `"lead_root"` and fail startup!
+    let script = "{\"id\":\"ok\",\"kproof\":\"ok.kproof\"}\n{\"cmd\":\"shutdown\"}\n";
+    let mut cmd = Command::new(BIN);
+    cmd.current_dir(dir.path())
+        .args(["--serve-kproof", "--kproof-root", " lead_root"])
+        .env_remove("IN")
+        .env_remove("LEAN_PATH")
+        .env_remove("LEAN_INIT_LIB")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn daemon");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .expect("write stdin");
+    let out = child.wait_with_output().expect("wait daemon");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "leading-space --kproof-root must not be trimmed; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines = parse_jsonl(&out);
+    assert_eq!(lines.len(), 2);
+    assert_accepted(&lines[0], "kproof inside leading-space --kproof-root");
 }

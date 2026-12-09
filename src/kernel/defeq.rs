@@ -10,7 +10,7 @@ use crate::kernel::whnf::{
     self, unwrap_app_spine_into, DeltaMode, LevelSliceId, LevelSubstId, NbeVal, EMPTY_ENV,
     EMPTY_LEVEL_SUBST, EMPTY_SPINE,
 };
-use crate::kernel::{infer, ExprStore, KernelEnv, LocalCtx, TcState};
+use crate::kernel::{infer, ExprStore, KernelEnv, LocalCtx, ReentryGuard, TcState};
 use crate::sched::ClosedExprId;
 use crate::types::{
     expr_flags, BinderInfo, ColdBinder, Decl, DefinitionSafety, EnvId, ExprId, ExprTag, FVarId,
@@ -177,7 +177,7 @@ impl DefEqValScratch {
 /// 3. Value-level `whnf_core` (`DeltaMode::Off`) on both sides
 /// 4. Structural fast-paths (`==`, `Sort`, `LitNat`, `LitStr`, `Pi` telescope)
 /// 5. Proof Irrelevance BEFORE comparing `Prop` ctor args or `Lam` bodies (Defense #2)
-/// 6. Lazy Delta + Same-Head Spine loop (`Lam`, cheap-first `Constructor`, positive-only `Definition`/`Theorem`)
+/// 6. Lazy Delta + Same-Head Spine loop (`Lam`, cheap-first `Constructor`, positive-only `Definition`)
 /// 7. Post-delta normal-form checks (`LitNat`, `LitStr`, `Lam`-Eta, Structure-Eta, stuck neutrals)
 #[inline]
 fn closed_no_level_param(
@@ -199,6 +199,7 @@ pub fn is_def_eq<'a>(
     t1: ExprId,
     t2: ExprId,
 ) -> Result<bool, KernelError> {
+    let mut tc = ReentryGuard::enter(tc, "is_def_eq")?;
     let t1 = tc.pool.strip_mdata(t1);
     let t2 = tc.pool.strip_mdata(t2);
     if t1 == t2 {
@@ -233,15 +234,15 @@ pub fn is_def_eq<'a>(
     let expr_mark = tc.scratch.expr_buf.len();
     let prev_reuse = tc.nbe.begin_reuse_scope();
     let prev_big_free = std::mem::take(&mut tc.scratch.big_nat_free);
-    let mut collector = whnf::NbeCollector::new(tc);
+    let mut collector = whnf::NbeCollector::new(&tc);
     let prev_intern_enabled = tc.scratch.nbe_intern.enabled;
     tc.scratch.nbe_intern.clear_o1();
     tc.scratch.nbe_intern.enabled = true;
 
-    let v1 = whnf::intern_expr_to_val(env, tc, t1);
-    let v2 = whnf::intern_expr_to_val(env, tc, t2);
+    let v1 = whnf::intern_expr_to_val(env, &mut tc, t1)?;
+    let v2 = whnf::intern_expr_to_val(env, &mut tc, t2)?;
     let mut ds = tc.scratch.take_defeq_val_scratch();
-    let res = is_def_eq_val_loop(env, tc, v1, v2, &mut collector, &mut ds);
+    let res = is_def_eq_val_loop(env, &mut tc, v1, v2, &mut collector, &mut ds);
 
     if res.is_err() {
         tc.local_ctx.pop_to(entry_ctx_len);
@@ -263,7 +264,7 @@ pub fn is_def_eq<'a>(
 
     if let Ok(eq) = res {
         tc.scratch.defeq_cache.insert(cache_key, eq);
-        if eq {
+        if eq && tc.temp_inds.is_empty() {
             if let Some(sc) = env.session_cache {
                 if let (Some(c1), Some(c2)) = (
                     closed_no_level_param(env.arena, t1),
@@ -1327,16 +1328,16 @@ fn is_def_eq_val_loop<'a>(
                     return Err(KernelError::new("INVALID_EXPR", "ForallE out of bounds"));
                 };
                 if h1.tag != ExprTag::ForallE || h2.tag != ExprTag::ForallE {
-                    let v1 = whnf::intern_thunk_with_env(env, tc, e1, env1, env1_len, ls1);
-                    let v2 = whnf::intern_thunk_with_env(env, tc, e2, env2, env2_len, ls2);
+                    let v1 = whnf::intern_thunk_with_env(env, tc, e1, env1, env1_len, ls1)?;
+                    let v2 = whnf::intern_thunk_with_env(env, tc, e2, env2, env2_len, ls2)?;
                     ds.stack.push(DefEqValFrame::RestoreCtx { saved_len });
                     state = DefEqValState::CheckPair { v1, v2 };
                     break;
                 }
                 let dom1_raw = ExprId(h1.a);
                 let dom2_raw = ExprId(h2.a);
-                let d1_val = whnf::intern_thunk_with_env(env, tc, dom1_raw, env1, env1_len, ls1);
-                let d2_val = whnf::intern_thunk_with_env(env, tc, dom2_raw, env2, env2_len, ls2);
+                let d1_val = whnf::intern_thunk_with_env(env, tc, dom1_raw, env1, env1_len, ls1)?;
+                let d2_val = whnf::intern_thunk_with_env(env, tc, dom2_raw, env2, env2_len, ls2)?;
                 let info = tc
                     .pool
                     .get_binder(e1)
@@ -1408,16 +1409,16 @@ fn is_def_eq_val_loop<'a>(
                     return Err(KernelError::new("INVALID_EXPR", "Lam out of bounds"));
                 };
                 if h1.tag != ExprTag::Lam || h2.tag != ExprTag::Lam {
-                    let v1 = whnf::intern_thunk_with_env(env, tc, e1, env1, env1_len, ls1);
-                    let v2 = whnf::intern_thunk_with_env(env, tc, e2, env2, env2_len, ls2);
+                    let v1 = whnf::intern_thunk_with_env(env, tc, e1, env1, env1_len, ls1)?;
+                    let v2 = whnf::intern_thunk_with_env(env, tc, e2, env2, env2_len, ls2)?;
                     ds.stack.push(DefEqValFrame::RestoreCtx { saved_len });
                     state = DefEqValState::CheckPair { v1, v2 };
                     break;
                 }
                 let dom1_raw = ExprId(h1.a);
                 let dom2_raw = ExprId(h2.a);
-                let d1_val = whnf::intern_thunk_with_env(env, tc, dom1_raw, env1, env1_len, ls1);
-                let d2_val = whnf::intern_thunk_with_env(env, tc, dom2_raw, env2, env2_len, ls2);
+                let d1_val = whnf::intern_thunk_with_env(env, tc, dom1_raw, env1, env1_len, ls1)?;
+                let d2_val = whnf::intern_thunk_with_env(env, tc, dom2_raw, env2, env2_len, ls2)?;
                 let info = tc
                     .pool
                     .get_binder(e1)
@@ -1524,7 +1525,7 @@ fn is_def_eq_val_loop<'a>(
                 if let (NbeVal::LitStr(s1), _) = (v1_copy, v2_copy) {
                     if !matches!(v2_copy, NbeVal::LitStr(_)) {
                         if let Some(exp1) = whnf::expand_lit_str(env, tc, s1) {
-                            let exp1_val = whnf::intern_expr_to_val(env, tc, exp1);
+                            let exp1_val = whnf::intern_expr_to_val(env, tc, exp1)?;
                             state = DefEqValState::CheckPair {
                                 v1: exp1_val,
                                 v2: cur2,
@@ -1534,7 +1535,7 @@ fn is_def_eq_val_loop<'a>(
                     }
                 } else if let NbeVal::LitStr(s2) = v2_copy {
                     if let Some(exp2) = whnf::expand_lit_str(env, tc, s2) {
-                        let exp2_val = whnf::intern_expr_to_val(env, tc, exp2);
+                        let exp2_val = whnf::intern_expr_to_val(env, tc, exp2)?;
                         state = DefEqValState::CheckPair {
                             v1: cur1,
                             v2: exp2_val,
@@ -1724,7 +1725,7 @@ fn is_def_eq_val_loop<'a>(
                         }
                         if let Some(ekey) = expr_key {
                             tc.scratch.defeq_cache.insert(ekey, res);
-                            if res {
+                            if res && tc.temp_inds.is_empty() {
                                 if let Some(sc) = env.session_cache {
                                     if let (Some(c1), Some(c2)) = (
                                         closed_no_level_param(env.arena, ExprId(ekey.0)),
@@ -2030,21 +2031,39 @@ fn is_def_eq_val_loop<'a>(
                                 },
                             );
                             let next_env = whnf::intern_env(tc, fv_val, env1, env1_len + 1);
-                            let lhs = whnf::intern_thunk_with_env(
+                            let lhs = match whnf::intern_thunk_with_env(
                                 env,
                                 tc,
                                 body1,
                                 next_env,
                                 env1_len + 1,
                                 ls1,
-                            );
+                            ) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    tc.local_ctx.pop_to(saved_len);
+                                    return Err(e);
+                                }
+                            };
                             let rhs = match whnf::apply_val_to_arg_intern(tc, other_val, fv_val) {
                                 Some(v) => v,
                                 None => {
-                                    let other_e = whnf::readback_val_public(env, tc, other_val)?;
+                                    let other_e = match whnf::readback_val_public(env, tc, other_val) {
+                                        Ok(e) => e,
+                                        Err(e) => {
+                                            tc.local_ctx.pop_to(saved_len);
+                                            return Err(e);
+                                        }
+                                    };
                                     let fv_e = tc.pool.mk_fvar(fv);
                                     let app = tc.pool.mk_app(other_e, fv_e);
-                                    whnf::intern_expr_to_val(env, tc, app)
+                                    match whnf::intern_expr_to_val(env, tc, app) {
+                                        Ok(v) => v,
+                                        Err(e) => {
+                                            tc.local_ctx.pop_to(saved_len);
+                                            return Err(e);
+                                        }
+                                    }
                                 }
                             };
                             ds.stack.push(DefEqValFrame::RestoreCtx { saved_len });

@@ -5796,3 +5796,879 @@ fn m4_genuine_out_and_opt_param_accepted() {
         "genuine identity optParam accepted",
     );
 }
+
+// ============================================================================
+// Issue #266: LitNat/LitStr zero-axiom False exploits, Eq.refl forgery,
+// check_level_allowed OOB panic, is_prop Sort universe check, & quot level DAG
+// ============================================================================
+
+#[test]
+fn m4_issue266_lit_nat_zero_axiom_false_and_forged_nat_rejected() {
+    // 1. PoC: `inductive False : Prop; def Nat : Prop := False; theorem boom : False := 0`
+    {
+        let b = Builder::new();
+        let false_n = b.add_false();
+        let prop = b.prop();
+        let false_c = b.cnst(false_n, &[]);
+        let nat_n = b.name(&["Nat"]);
+        let boom_n = b.name(&["boom"]);
+        let lit0 = b.nat_u64(0);
+        b.push_decl(Decl::Definition {
+            name: nat_n,
+            level_params: Box::new([]),
+            ty: prop,
+            val: false_c,
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([nat_n]),
+        });
+        b.push_decl(Decl::Theorem {
+            name: boom_n,
+            level_params: Box::new([]),
+            ty: false_c,
+            val: lit0,
+            all: Box::new([boom_n]),
+        });
+        let arena = b.finish();
+        assert_rejected_all_threads(
+            &arena,
+            CheckPolicy::StrictArena,
+            Some("INVALID_NAT_DECL"),
+            "def Nat : Prop := False; theorem boom : False := 0 must reject",
+        );
+        assert_rejected_all_threads(
+            &arena,
+            CheckPolicy::OleanLibrary,
+            Some("INVALID_NAT_DECL"),
+            "def Nat : Prop := False; theorem boom : False := 0 must reject in OleanLibrary",
+        );
+    }
+
+    // 2. Universe-polymorphic axiom `axiom Nat.{u} : Sort u` must reject LitNat (prevents malformed Const(Nat, [])).
+    {
+        let b = Builder::new();
+        let u = b.name(&["u"]);
+        let lu = b.l_param(u);
+        let sort_u = b.sort(lu);
+        let nat_n = b.name(&["Nat"]);
+        let bad_n = b.name(&["bad_nat"]);
+        let nat_0 = b.cnst(nat_n, &[LevelId::ZERO]);
+        let lit0 = b.nat_u64(0);
+        b.push_decl(Decl::Axiom {
+            name: nat_n,
+            level_params: Box::new([u]),
+            ty: sort_u,
+            is_unsafe: false,
+        });
+        b.push_decl(Decl::Definition {
+            name: bad_n,
+            level_params: Box::new([]),
+            ty: nat_0,
+            val: lit0,
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([bad_n]),
+        });
+        assert_rejected_all_threads(
+            &b.finish(),
+            CheckPolicy::StrictArena,
+            Some("INVALID_NAT_DECL"),
+            "axiom Nat.{u} : Sort u with LitNat must reject",
+        );
+    }
+
+    // 3. Empty `inductive Nat : Type 0` (0 ctors) allows zero-axiom `Nat.rec (fun _ => False) 0 : False`!
+    {
+        let b = Builder::new();
+        let false_n = b.add_false();
+        let false_c = b.cnst(false_n, &[]);
+        let type0 = b.type0();
+        let u = b.name(&["u"]);
+        let lu = b.l_param(u);
+        let sort_u = b.sort(lu);
+        let nat_n = b.name(&["Nat"]);
+        let nat_rec = b.name(&["Nat", "rec"]);
+        let nat_c = b.cnst(nat_n, &[]);
+        let b0 = b.bvar(0);
+        let b1 = b.bvar(1);
+        let mot = b.pi(&[nat_c], sort_u);
+        let rec_ty = b.pi(&[mot, nat_c], b.app(b1, &[b0]));
+        b.push_inductive_block(
+            vec![InductiveInfo {
+                name: nat_n,
+                level_params: Box::new([]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([nat_n]),
+                ctors: Box::new([]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![],
+            vec![RecursorInfo {
+                name: nat_rec,
+                level_params: Box::new([u]),
+                ty: rec_ty,
+                all: Box::new([nat_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 0,
+                rules: Box::new([]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+        let boom_n = b.name(&["boom"]);
+        let rec0 = b.cnst(nat_rec, &[LevelId::ZERO]);
+        let mot_false = b.lam(&[nat_c], false_c);
+        let lit0 = b.nat_u64(0);
+        let proof = b.app(rec0, &[mot_false, lit0]);
+        b.push_decl(Decl::Theorem {
+            name: boom_n,
+            level_params: Box::new([]),
+            ty: false_c,
+            val: proof,
+            all: Box::new([boom_n]),
+        });
+        assert_rejected_all_threads(
+            &b.finish(),
+            CheckPolicy::StrictArena,
+            Some("INVALID_NAT_DECL"),
+            "empty inductive Nat : Type 0 with LitNat must reject",
+        );
+    }
+}
+
+#[test]
+fn m4_issue266_lit_str_zero_axiom_false_forged_and_canonical_string() {
+    // 1. PoC: `inductive False : Prop; def String : Prop := False; theorem boom : False := ""`
+    {
+        let b = Builder::new();
+        let false_n = b.add_false();
+        let prop = b.prop();
+        let false_c = b.cnst(false_n, &[]);
+        let str_n = b.name(&["String"]);
+        let boom_n = b.name(&["boom"]);
+        let lit_empty = b.0.borrow_mut().intern_str("");
+        b.push_decl(Decl::Definition {
+            name: str_n,
+            level_params: Box::new([]),
+            ty: prop,
+            val: false_c,
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([str_n]),
+        });
+        b.push_decl(Decl::Theorem {
+            name: boom_n,
+            level_params: Box::new([]),
+            ty: false_c,
+            val: lit_empty,
+            all: Box::new([boom_n]),
+        });
+        let arena = b.finish();
+        assert_rejected_all_threads(
+            &arena,
+            CheckPolicy::StrictArena,
+            Some("INVALID_STRING_DECL"),
+            "def String : Prop := False; theorem boom : False := \"\" must reject",
+        );
+        assert_rejected_all_threads(
+            &arena,
+            CheckPolicy::OleanLibrary,
+            Some("INVALID_STRING_DECL"),
+            "def String : Prop := False; theorem boom : False := \"\" must reject in OleanLibrary",
+        );
+    }
+
+    // 2. Forged `inductive String : Type 0 | mk (e : Empty) : String` proves False via `String.rec` + `""`.
+    {
+        let b = Builder::new();
+        let false_n = b.add_false();
+        let false_c = b.cnst(false_n, &[]);
+        let type0 = b.type0();
+        let u = b.name(&["u"]);
+        let lu = b.l_param(u);
+        let sort_u = b.sort(lu);
+        let b0 = b.bvar(0);
+        let b1 = b.bvar(1);
+        let b2 = b.bvar(2);
+
+        let empty_n = b.name(&["Empty"]);
+        let empty_rec = b.name(&["Empty", "rec"]);
+        let empty_c = b.cnst(empty_n, &[]);
+        let empty_mot = b.pi(&[empty_c], sort_u);
+        let empty_rec_ty = b.pi(&[empty_mot, empty_c], b.app(b1, &[b0]));
+        b.push_inductive_block(
+            vec![InductiveInfo {
+                name: empty_n,
+                level_params: Box::new([]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([empty_n]),
+                ctors: Box::new([]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![],
+            vec![RecursorInfo {
+                name: empty_rec,
+                level_params: Box::new([u]),
+                ty: empty_rec_ty,
+                all: Box::new([empty_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 0,
+                rules: Box::new([]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        let str_n = b.name(&["String"]);
+        let str_mk = b.name(&["String", "mk"]);
+        let str_rec = b.name(&["String", "rec"]);
+        let str_c = b.cnst(str_n, &[]);
+        let str_mk_c = b.cnst(str_mk, &[]);
+        let mk_ty = b.pi(&[empty_c], str_c);
+        let mot = b.pi(&[str_c], sort_u);
+        let minor = b.pi(&[empty_c], b.app(b1, &[b.app(str_mk_c, &[b0])]));
+        let rec_ty = b.pi(&[mot, minor, str_c], b.app(b2, &[b0]));
+        let rhs = b.lam(&[mot, minor, empty_c], b.app(b1, &[b0]));
+        b.push_inductive_block(
+            vec![InductiveInfo {
+                name: str_n,
+                level_params: Box::new([]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([str_n]),
+                ctors: Box::new([str_mk]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: str_mk,
+                level_params: Box::new([]),
+                ty: mk_ty,
+                indep_ind: str_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: str_rec,
+                level_params: Box::new([u]),
+                ty: rec_ty,
+                all: Box::new([str_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: str_mk,
+                    nfields: 1,
+                    rhs,
+                }]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        let boom_n = b.name(&["boom"]);
+        let str_rec0 = b.cnst(str_rec, &[LevelId::ZERO]);
+        let empty_rec0 = b.cnst(empty_rec, &[LevelId::ZERO]);
+        let mot_str = b.lam(&[str_c], false_c);
+        let mot_empty = b.lam(&[empty_c], false_c);
+        let elim_empty = b.lam(&[empty_c], b.app(empty_rec0, &[mot_empty, b0]));
+        let lit_empty = b.0.borrow_mut().intern_str("");
+        let proof = b.app(str_rec0, &[mot_str, elim_empty, lit_empty]);
+        b.push_decl(Decl::Theorem {
+            name: boom_n,
+            level_params: Box::new([]),
+            ty: false_c,
+            val: proof,
+            all: Box::new([boom_n]),
+        });
+        assert_rejected_all_threads(
+            &b.finish(),
+            CheckPolicy::StrictArena,
+            Some("INVALID_STRING_DECL"),
+            "forged String.mk : Empty -> String with LitStr must reject",
+        );
+    }
+
+    // 3. Positive: canonical Lean 4.36 `String` (`String.ofByteArray : (b : ByteArray) -> ByteArray.IsValidUTF8 b -> String`)
+    //    must be accepted across 1/2/4/8 threads.
+    {
+        let b = Builder::new();
+        let type0 = b.type0();
+        let prop = b.prop();
+        let u = b.name(&["u"]);
+        let lu = b.l_param(u);
+        let sort_u = b.sort(lu);
+        let b0 = b.bvar(0);
+        let b1 = b.bvar(1);
+        let b2 = b.bvar(2);
+        let b3 = b.bvar(3);
+
+        let ba_n = b.name(&["ByteArray"]);
+        let valid_n = b.name(&["ByteArray", "IsValidUTF8"]);
+        let ba_c = b.cnst(ba_n, &[]);
+        let valid_c = b.cnst(valid_n, &[]);
+        b.push_decl(Decl::Axiom {
+            name: ba_n,
+            level_params: Box::new([]),
+            ty: type0,
+            is_unsafe: false,
+        });
+        b.push_decl(Decl::Axiom {
+            name: valid_n,
+            level_params: Box::new([]),
+            ty: b.pi(&[ba_c], prop),
+            is_unsafe: false,
+        });
+
+        let str_n = b.name(&["String"]);
+        let ctor_n = b.name(&["String", "ofByteArray"]);
+        let rec_n = b.name(&["String", "rec"]);
+        let str_c = b.cnst(str_n, &[]);
+        let ctor_c = b.cnst(ctor_n, &[]);
+        let valid_b0 = b.app(valid_c, &[b0]);
+        let ctor_ty = b.pi(&[ba_c, valid_b0], str_c);
+        let mot = b.pi(&[str_c], sort_u);
+        let minor_ret = b.app(b2, &[b.app(ctor_c, &[b1, b0])]);
+        let minor = b.pi(&[ba_c, valid_b0], minor_ret);
+        let rec_ty = b.pi(&[mot, minor, str_c], b.app(b2, &[b0]));
+        let rhs = b.lam(&[mot, minor, ba_c, valid_b0], b.app(b2, &[b1, b0]));
+        let _ = b3;
+        b.push_inductive_block(
+            vec![InductiveInfo {
+                name: str_n,
+                level_params: Box::new([]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([str_n]),
+                ctors: Box::new([ctor_n]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: ctor_n,
+                level_params: Box::new([]),
+                ty: ctor_ty,
+                indep_ind: str_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 2,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: rec_n,
+                level_params: Box::new([u]),
+                ty: rec_ty,
+                all: Box::new([str_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: ctor_n,
+                    nfields: 2,
+                    rhs,
+                }]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        let ok_n = b.name(&["greeting"]);
+        let lit_hi = b.0.borrow_mut().intern_str("hello-λ");
+        b.push_decl(Decl::Definition {
+            name: ok_n,
+            level_params: Box::new([]),
+            ty: str_c,
+            val: lit_hi,
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([ok_n]),
+        });
+        assert_accepted_all_threads(
+            &b.finish(),
+            CheckPolicy::StrictArena,
+            "canonical Lean 4.36 String.ofByteArray inductive with LitStr accepted",
+        );
+    }
+}
+
+#[test]
+fn m4_issue266_forged_eq_bad_ctor_rejected_before_quot() {
+    // Attack: register a type-correct inductive `Eq.{u} (α : Sort u) (a : α) : α → Prop`
+    // whose constructor is `Eq.bad : (b : α) → Eq α a b` (making every two values equal!),
+    // or a same-named `Eq.refl : (b : α) → Eq α a b` (1 extra field), followed by `Quot` + `Quot.lift`.
+    for ctor_seg in ["bad", "refl"] {
+        let b = Builder::new();
+        let eq_n = b.name(&["Eq"]);
+        let ctor_n = b.name(&["Eq", ctor_seg]);
+        let rec_n = b.name(&["Eq", "rec"]);
+        let u = b.name(&["u"]);
+        let u1 = b.name(&["u_1"]);
+        let lu = b.l_param(u);
+        let lu1 = b.l_param(u1);
+        let sort_u = b.sort(lu);
+        let sort_u1 = b.sort(lu1);
+        let prop = b.prop();
+        let b0 = b.bvar(0);
+        let b1 = b.bvar(1);
+        let b2 = b.bvar(2);
+        let b3 = b.bvar(3);
+        let b4 = b.bvar(4);
+
+        let eq_u = b.cnst(eq_n, &[lu]);
+        let ctor_u = b.cnst(ctor_n, &[lu]);
+
+        // `Eq.{u} : ∀ (α : Sort u) (a : #0) (b : #1), Prop`
+        let eq_ty = b.pi(&[sort_u, b0, b1], prop);
+        // Forged constructor: `∀ (α : Sort u) (a : #0) (b : #1), Eq.{u} #2 #1 #0` (num_params=2, num_fields=1)
+        let ctor_ret = b.app(eq_u, &[b2, b1, b0]);
+        let ctor_ty = b.pi(&[sort_u, b0, b1], ctor_ret);
+
+        // Legitimate recursor matching the forged `Eq` (`k = false` since 1 field, `can_elim_to_type = true` since bare index `b`)
+        let eq_in_mot = b.app(eq_u, &[b2, b1, b0]);
+        let mot_ty = b.pi(&[b1, eq_in_mot], sort_u1);
+        let ctor_in_minor = b.app(ctor_u, &[b3, b2, b0]);
+        let minor_ret = b.app(b1, &[b0, ctor_in_minor]);
+        let minor_ty = b.pi(&[b2], minor_ret);
+        let eq_major = b.app(eq_u, &[b4, b3, b0]);
+        let rec_ret = b.app(b3, &[b1, b0]);
+        let rec_ty = b.pi(&[sort_u, b0, mot_ty, minor_ty, b3, eq_major], rec_ret);
+        let rhs = b.lam(&[sort_u, b0, mot_ty, minor_ty, b3], b.app(b1, &[b0]));
+
+        b.push_inductive_block(
+            vec![InductiveInfo {
+                name: eq_n,
+                level_params: Box::new([u]),
+                ty: eq_ty,
+                num_params: 2,
+                num_indices: 1,
+                all: Box::new([eq_n]),
+                ctors: Box::new([ctor_n]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: ctor_n,
+                level_params: Box::new([u]),
+                ty: ctor_ty,
+                indep_ind: eq_n,
+                cidx: 0,
+                num_params: 2,
+                num_fields: 1,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: rec_n,
+                level_params: Box::new([u1, u]),
+                ty: rec_ty,
+                all: Box::new([eq_n]),
+                num_params: 2,
+                num_indices: 1,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: ctor_n,
+                    nfields: 1,
+                    rhs,
+                }]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+        b.add_quot_suite(eq_n);
+
+        assert_rejected_all_threads(
+            &b.finish(),
+            CheckPolicy::StrictArena,
+            Some("QUOT_BAD_EQ_PREREQ"),
+            &format!("forged Eq.{ctor_seg} : (b : α) -> Eq α a b must be rejected"),
+        );
+    }
+}
+
+#[test]
+fn m4_issue266_oob_level_id_and_is_prop_sort_universe_check() {
+    use fast_lean_kernel::kernel::{infer, KernelEnv, TcState};
+    use fast_lean_kernel::types::{ExprHot, ExprTag};
+
+    let mut arena = GlobalArena::new();
+    let u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+    let lu = arena.intern_level(LevelNode::Param(u));
+    let sort_u = arena.intern_sort(lu);
+    let md_sort_u = arena.intern_mdata(sort_u);
+
+    // Push a raw Sort pointing to an out-of-bounds LevelId(999_999) and a Max node with an OOB child.
+    let oob_lvl = LevelId(999_999);
+    let sort_oob = ExprId(arena.expr_hot.len() as u32);
+    arena.expr_hot.push(ExprHot {
+        tag: ExprTag::Sort,
+        flags: 0,
+        loose_bvar_range: 0,
+        a: oob_lvl.0,
+        b: 0,
+        c: 0,
+    });
+    let nested_oob_lvl = LevelId(arena.levels.len() as u32);
+    arena.levels.push(LevelNode::Max(LevelId::ZERO, oob_lvl));
+    arena.level_has_param.push(false);
+    let sort_nested_oob = ExprId(arena.expr_hot.len() as u32);
+    arena.expr_hot.push(ExprHot {
+        tag: ExprTag::Sort,
+        flags: 0,
+        loose_bvar_range: 0,
+        a: nested_oob_lvl.0,
+        b: 0,
+        c: 0,
+    });
+
+    let env = KernelEnv::new(&arena);
+    let mut tc = TcState::new(&arena);
+
+    // 1. Direct `check_level_allowed` on OOB root and OOB child returns Err("INVALID_LEVEL"), never panics.
+    let err_root = infer::check_level_allowed(&tc.pool.levels, oob_lvl, &[])
+        .expect_err("OOB root LevelId must fail");
+    assert_eq!(err_root.code, "INVALID_LEVEL");
+
+    let err_child = infer::check_level_allowed(&tc.pool.levels, nested_oob_lvl, &[])
+        .expect_err("OOB child LevelId must fail");
+    assert_eq!(err_child.code, "INVALID_LEVEL");
+
+    // 2. `infer_type` and `is_prop` on Sort(OOB) both return Err("INVALID_LEVEL") cleanly.
+    assert_eq!(
+        infer::infer_type(&env, &mut tc, sort_oob).unwrap_err().code,
+        "INVALID_LEVEL"
+    );
+    assert_eq!(
+        infer::infer_type(&env, &mut tc, sort_nested_oob).unwrap_err().code,
+        "INVALID_LEVEL"
+    );
+    assert_eq!(
+        infer::is_prop(&env, &mut tc, sort_oob).unwrap_err().code,
+        "INVALID_LEVEL"
+    );
+
+    // 3. `is_prop` fast path on `Sort(Param(u))` and `MData(Sort(Param(u)))` MUST reject undeclared `u`!
+    assert_eq!(
+        infer::is_prop(&env, &mut tc, sort_u).unwrap_err().code,
+        "UNDECLARED_LEVEL_PARAM"
+    );
+    assert_eq!(
+        infer::is_prop(&env, &mut tc, md_sort_u).unwrap_err().code,
+        "UNDECLARED_LEVEL_PARAM"
+    );
+
+    // 4. Once `u` is in `allowed_level_params`, `is_prop(Sort(u))` returns `Ok(false)`.
+    tc.allowed_level_params.push(u);
+    assert!(!infer::is_prop(&env, &mut tc, sort_u).unwrap());
+    assert!(!infer::is_prop(&env, &mut tc, md_sort_u).unwrap());
+}
+
+#[test]
+fn m4_issue266_quot_20_layer_shared_max_zero_dag_accepted() {
+    use fast_lean_kernel::kernel::quot::{validate_eq_prereq, validate_quot_decl, QuotEnvState};
+
+    let b = Builder::new();
+    // Build a 20-layer shared diamond DAG of `Max(0, 0)` where every layer has distinct left/right children
+    // (`a_k != b_k`), so tree traversal takes 2^20 steps while DAG-dedup takes <= 42 steps!
+    let mut left = b.0.borrow_mut().intern_level(LevelNode::Max(LevelId::ZERO, LevelId::ZERO));
+    let mut right = b.0.borrow_mut().intern_level(LevelNode::IMax(LevelId::ZERO, LevelId::ZERO));
+    for _ in 0..20 {
+        let next_l = b.0.borrow_mut().intern_level(LevelNode::Max(left, right));
+        let next_r = b.0.borrow_mut().intern_level(LevelNode::Max(right, left));
+        left = next_l;
+        right = next_r;
+    }
+    let sort_dag_zero = b.sort(left);
+
+    // Construct `Eq` using `sort_dag_zero` as its result Prop and verify both `validate_eq_prereq`
+    // and full `check_arena` + `Quot` accept it without hitting the step cap.
+    let eq_n = b.name(&["Eq"]);
+    let refl_n = b.name(&["Eq", "refl"]);
+    let rec_n = b.name(&["Eq", "rec"]);
+    let u = b.name(&["u"]);
+    let u1 = b.name(&["u_1"]);
+    let lu = b.l_param(u);
+    let lu1 = b.l_param(u1);
+    let sort_u = b.sort(lu);
+    let sort_u1 = b.sort(lu1);
+    let b0 = b.bvar(0);
+    let b1 = b.bvar(1);
+    let b2 = b.bvar(2);
+    let b3 = b.bvar(3);
+    let b4 = b.bvar(4);
+
+    let eq_u = b.cnst(eq_n, &[lu]);
+    let refl_u = b.cnst(refl_n, &[lu]);
+    let eq_ty = b.pi(&[sort_u, b0, b1], sort_dag_zero);
+    let refl_ty = b.pi(&[sort_u, b0], b.app(eq_u, &[b1, b0, b0]));
+    let mot_ty = b.pi(&[b1, b.app(eq_u, &[b2, b1, b0])], sort_u1);
+    let minor_ty = b.app(b0, &[b1, b.app(refl_u, &[b2, b1])]);
+    let eq_major = b.app(eq_u, &[b4, b3, b0]);
+    let rec_ty = b.pi(&[sort_u, b0, mot_ty, minor_ty, b3, eq_major], b.app(b3, &[b1, b0]));
+    let rhs = b.lam(&[sort_u, b0, mot_ty, minor_ty], b0);
+
+    let eq_info = InductiveInfo {
+        name: eq_n,
+        level_params: Box::new([u]),
+        ty: eq_ty,
+        num_params: 2,
+        num_indices: 1,
+        all: Box::new([eq_n]),
+        ctors: Box::new([refl_n]),
+        num_nested: 0,
+        is_rec: false,
+        is_unsafe: false,
+        is_reflexive: false,
+    };
+    b.push_inductive_block(
+        vec![eq_info.clone()],
+        vec![ConstructorInfo {
+            name: refl_n,
+            level_params: Box::new([u]),
+            ty: refl_ty,
+            indep_ind: eq_n,
+            cidx: 0,
+            num_params: 2,
+            num_fields: 0,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: rec_n,
+            level_params: Box::new([u1, u]),
+            ty: rec_ty,
+            all: Box::new([eq_n]),
+            num_params: 2,
+            num_indices: 1,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: refl_n,
+                nfields: 0,
+                rhs,
+            }]),
+            k: true,
+            is_unsafe: false,
+        }],
+    );
+
+    // Also build `Quot` with `r : α → α → Sort(dag_zero)`!
+    let q_n = b.name(&["Quot"]);
+    let rel_dag = b.pi(&[b0, b1], sort_dag_zero);
+    let quot_ty = b.pi(&[sort_u, rel_dag], sort_u);
+    b.push_decl(Decl::Quot {
+        name: q_n,
+        level_params: Box::new([u]),
+        ty: quot_ty,
+        kind: QuotKind::Type,
+    });
+
+    let arena = b.finish();
+    validate_eq_prereq(&arena, &eq_info).expect("20-layer shared Max(0,0) DAG in Eq must pass");
+    let mut qstate = QuotEnvState {
+        eq_name: Some(eq_n),
+        ..Default::default()
+    };
+    validate_quot_decl(&arena, q_n, &[u], quot_ty, QuotKind::Type, &mut qstate)
+        .expect("20-layer shared Max(0,0) DAG in Quot must pass");
+    assert_accepted_all_threads(
+        &arena,
+        CheckPolicy::StrictArena,
+        "20-layer shared Max(0,0) DAG in Eq + Quot must be accepted across all thread counts",
+    );
+}
+
+#[test]
+fn m4_issue266_max_same_child_and_olean_unsafe_recursor_eq_shadowing_rejected() {
+    use fast_lean_kernel::kernel::{infer, KernelEnv, TcState};
+
+    // 1. `Max(u, u)` / `IMax(u, u)` with undeclared `u` and `Max(OOB, OOB)` must NOT skip both children!
+    let mut arena = GlobalArena::new();
+    let u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+    let lu = arena.intern_level(LevelNode::Param(u));
+    let oob = LevelId(999_999);
+    let max_uu = LevelId(arena.levels.len() as u32);
+    arena.levels.push(LevelNode::Max(lu, lu));
+    arena.level_has_param.push(true);
+    let imax_uu = LevelId(arena.levels.len() as u32);
+    arena.levels.push(LevelNode::IMax(lu, lu));
+    arena.level_has_param.push(true);
+    let max_oob = LevelId(arena.levels.len() as u32);
+    arena.levels.push(LevelNode::Max(oob, oob));
+    arena.level_has_param.push(false);
+    let sort_max_uu = arena.intern_sort(max_uu);
+    let sort_imax_uu = arena.intern_sort(imax_uu);
+    let sort_max_oob = arena.intern_sort(max_oob);
+    let env = KernelEnv::new(&arena);
+    let mut tc = TcState::new(&arena);
+
+    assert_eq!(
+        infer::infer_type(&env, &mut tc, sort_max_uu).unwrap_err().code,
+        "UNDECLARED_LEVEL_PARAM"
+    );
+    assert_eq!(
+        infer::infer_type(&env, &mut tc, sort_imax_uu).unwrap_err().code,
+        "UNDECLARED_LEVEL_PARAM"
+    );
+    assert_eq!(
+        infer::is_prop(&env, &mut tc, sort_max_uu).unwrap_err().code,
+        "UNDECLARED_LEVEL_PARAM"
+    );
+    assert_eq!(
+        infer::is_prop(&env, &mut tc, sort_imax_uu).unwrap_err().code,
+        "UNDECLARED_LEVEL_PARAM"
+    );
+    assert_eq!(
+        infer::infer_type(&env, &mut tc, sort_max_oob).unwrap_err().code,
+        "INVALID_LEVEL"
+    );
+
+    // 2. `OleanLibrary` unsafe-recursor `Eq` block shadowing:
+    //    Block 1: `Eq` (is_unsafe: false) + authentic `Eq.refl` (is_unsafe: false) + UNSAFE `Eq.rec` (skipped!)
+    //    Block 2: `Eq` (is_unsafe: false) + FORGED `Eq.refl : ∀ α a b, Eq α a b` (safe) + safe `Eq.rec`
+    //    `Quot` must NOT let Block 1's skipped authentic `Eq.refl` vouch for Block 2's forged `Eq`!
+    let b = Builder::new();
+    let eq_n = b.name(&["Eq"]);
+    let refl_n = b.name(&["Eq", "refl"]);
+    let rec_n = b.name(&["Eq", "rec"]);
+    let u = b.name(&["u"]);
+    let u1 = b.name(&["u_1"]);
+    let lu = b.l_param(u);
+    let lu1 = b.l_param(u1);
+    let sort_u = b.sort(lu);
+    let sort_u1 = b.sort(lu1);
+    let prop = b.prop();
+    let b0 = b.bvar(0);
+    let b1 = b.bvar(1);
+    let b2 = b.bvar(2);
+    let b3 = b.bvar(3);
+    let b4 = b.bvar(4);
+    let eq_u = b.cnst(eq_n, &[lu]);
+    let refl_u = b.cnst(refl_n, &[lu]);
+    let eq_ty = b.pi(&[sort_u, b0, b1], prop);
+    let authentic_refl_ty = b.pi(&[sort_u, b0], b.app(eq_u, &[b1, b0, b0]));
+    let forged_refl_ty = b.pi(&[sort_u, b0, b1], b.app(eq_u, &[b2, b1, b0]));
+    let mot_ty = b.pi(&[b1, b.app(eq_u, &[b2, b1, b0])], sort_u1);
+    let minor_auth = b.app(b0, &[b1, b.app(refl_u, &[b2, b1])]);
+    let minor_forged = b.pi(&[b2], b.app(b1, &[b0, b.app(refl_u, &[b3, b2, b0])]));
+    let eq_major = b.app(eq_u, &[b4, b3, b0]);
+    let rec_auth_ty = b.pi(&[sort_u, b0, mot_ty, minor_auth, b3, eq_major], b.app(b3, &[b1, b0]));
+    let rec_forged_ty = b.pi(&[sort_u, b0, mot_ty, minor_forged, b3, eq_major], b.app(b3, &[b1, b0]));
+    let rhs_auth = b.lam(&[sort_u, b0, mot_ty, minor_auth], b0);
+    let rhs_forged = b.lam(&[sort_u, b0, mot_ty, minor_forged, b3], b.app(b1, &[b0]));
+
+    let eq_ind = InductiveInfo {
+        name: eq_n,
+        level_params: Box::new([u]),
+        ty: eq_ty,
+        num_params: 2,
+        num_indices: 1,
+        all: Box::new([eq_n]),
+        ctors: Box::new([refl_n]),
+        num_nested: 0,
+        is_rec: false,
+        is_unsafe: false,
+        is_reflexive: false,
+    };
+    // Block 1: skipped because Recursor is unsafe
+    b.push_inductive_block(
+        vec![eq_ind.clone()],
+        vec![ConstructorInfo {
+            name: refl_n,
+            level_params: Box::new([u]),
+            ty: authentic_refl_ty,
+            indep_ind: eq_n,
+            cidx: 0,
+            num_params: 2,
+            num_fields: 0,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: rec_n,
+            level_params: Box::new([u1, u]),
+            ty: rec_auth_ty,
+            all: Box::new([eq_n]),
+            num_params: 2,
+            num_indices: 1,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: refl_n,
+                nfields: 0,
+                rhs: rhs_auth,
+            }]),
+            k: true,
+            is_unsafe: true,
+        }],
+    );
+    let eq_ind_for_check = eq_ind.clone();
+    // Block 2: safe block with forged `Eq.refl`
+    b.push_inductive_block(
+        vec![eq_ind],
+        vec![ConstructorInfo {
+            name: refl_n,
+            level_params: Box::new([u]),
+            ty: forged_refl_ty,
+            indep_ind: eq_n,
+            cidx: 0,
+            num_params: 2,
+            num_fields: 1,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: rec_n,
+            level_params: Box::new([u1, u]),
+            ty: rec_forged_ty,
+            all: Box::new([eq_n]),
+            num_params: 2,
+            num_indices: 1,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: refl_n,
+                nfields: 1,
+                rhs: rhs_forged,
+            }]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+    b.add_quot_suite(eq_n);
+    let arena_shadow = b.finish();
+    // Direct unit check on `validate_eq_prereq`: Block 1 has an unsafe `Eq.rec`, so
+    // `find_eq_refl_ctor` MUST skip Block 1 and validate Block 2's forged `Eq.refl` -> QUOT_BAD_EQ_PREREQ!
+    let err = fast_lean_kernel::kernel::quot::validate_eq_prereq(&arena_shadow, &eq_ind_for_check)
+        .expect_err("skipped unsafe-recursor Eq block must NOT shadow a later safe forged Eq.refl");
+    assert_eq!(err.code, "QUOT_BAD_EQ_PREREQ");
+    // End-to-end check: full kernel also rejects across all thread counts under OleanLibrary.
+    assert_rejected_all_threads(
+        &arena_shadow,
+        CheckPolicy::OleanLibrary,
+        None,
+        "unsafe-recursor Eq block + forged Eq block must be rejected under OleanLibrary",
+    );
+}

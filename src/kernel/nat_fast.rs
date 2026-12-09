@@ -1760,7 +1760,12 @@ pub fn mul_big_small_ref(b: &BigUint, a: u64) -> BigUint {
 /// Left-to-right (MSB-first) ensures every `1`-bit multiplies by the single-limb `base_u64`
 /// (`O(n)` scalar mul) instead of a full `Big × Big` multiply, while squarings automatically
 /// dispatch through schoolbook -> Karatsuba -> Radix-4 NTT.
-fn pow_odd_u64_shifted(base_u64: u64, exp: u32, shift: usize) -> BigUint {
+fn pow_odd_u64_shifted(base_u64: u64, exp: u32, shift: usize) -> Option<BigUint> {
+    let shift_u64 = shift as u64;
+    if shift_u64 >= MAX_NAT_RESULT_BITS {
+        return None;
+    }
+    let max_unshifted_bits = MAX_NAT_RESULT_BITS - shift_u64;
     let top_bit = 31 - exp.leading_zeros();
     let mut acc128: u128 = base_u64 as u128;
     let mut bit = top_bit;
@@ -1783,13 +1788,17 @@ fn pow_odd_u64_shifted(base_u64: u64, exp: u32, shift: usize) -> BigUint {
         }
     }
 
-    if shift == 0 {
+    let acc_bits = (128 - acc128.leading_zeros()) as u64;
+    if acc_bits > max_unshifted_bits {
+        return None;
+    }
+    Some(if shift == 0 {
         BigUint::from(acc128)
     } else if shift < 128 && (acc128.leading_zeros() as usize) >= shift {
         BigUint::from(acc128 << shift)
     } else {
         BigUint::from(acc128) << shift
-    }
+    })
 }
 
 /// Inline 2-limb squaring `out[..4] = a[..2]^2`, returning normalized limb length (3 or 4).
@@ -1823,7 +1832,13 @@ fn pow_odd_u64_finish_limbs(
     mut rem_bits: u32,
     mul_first: bool,
     shift: usize,
-) -> BigUint {
+) -> Option<BigUint> {
+    let shift_u64 = shift as u64;
+    if shift_u64 >= MAX_NAT_RESULT_BITS {
+        return None;
+    }
+    let max_unshifted_bits = MAX_NAT_RESULT_BITS - shift_u64;
+    let max_limbs = (max_unshifted_bits as usize).div_ceil(64);
     let base_bits = (64 - base_u64.leading_zeros()) as u64;
     let est_bits = base_bits.saturating_mul(exp as u64);
 
@@ -1852,7 +1867,10 @@ fn pow_odd_u64_finish_limbs(
             std::mem::swap(&mut a, &mut b);
         }
         let res = limbs_to_biguint_small::<16>(&a[..len]);
-        return if shift == 0 { res } else { res << shift };
+        if res.bits() > max_unshifted_bits {
+            return None;
+        }
+        return Some(if shift == 0 { res } else { res << shift });
     }
 
     // Zero-allocation stack path for `385..=1024`-bit results (<= 16 u64 limbs).
@@ -1880,10 +1898,13 @@ fn pow_odd_u64_finish_limbs(
             std::mem::swap(&mut a, &mut b);
         }
         let res = limbs_to_biguint_small::<36>(&a[..len]);
-        return if shift == 0 { res } else { res << shift };
+        if res.bits() > max_unshifted_bits {
+            return None;
+        }
+        return Some(if shift == 0 { res } else { res << shift });
     }
 
-    let res = with_mul_scratch(|sc| {
+    let res = with_mul_scratch(|sc| -> Option<BigUint> {
         let mut acc = if (seed >> 64) != 0 {
             vec![seed as u64, (seed >> 64) as u64]
         } else {
@@ -1892,22 +1913,51 @@ fn pow_odd_u64_finish_limbs(
         if mul_first {
             mul_u64_vec_in_place(&mut acc, base_u64);
         }
+        if acc.len() > max_limbs || limbs_bit_len(&acc) > max_unshifted_bits {
+            return None;
+        }
         let mut tmp = Vec::new();
         while rem_bits > 0 {
+            let cur_bits = limbs_bit_len(&acc);
+            // Exact mathematical lower bound: after `rem_bits` remaining squarings,
+            // `acc^(2^rem_bits) >= 2^((cur_bits - 1) * 2^rem_bits)` has at least
+            // `(cur_bits - 1) * 2^rem_bits + 1` bits, so `lb >= max_unshifted_bits`
+            // guarantees exceeding `MAX_NAT_RESULT_BITS`.
+            if acc.len().saturating_mul(2).saturating_sub(1) > max_limbs
+                || rem_bits >= 64
+                || cur_bits
+                    .saturating_sub(1)
+                    .checked_mul(1u64 << rem_bits)
+                    .is_none_or(|lb| lb >= max_unshifted_bits)
+            {
+                return None;
+            }
             rem_bits -= 1;
             sqr_limbs_into(sc, &acc, &mut tmp);
             std::mem::swap(&mut acc, &mut tmp);
+            if acc.len() > max_limbs || limbs_bit_len(&acc) > max_unshifted_bits {
+                return None;
+            }
             if (exp >> rem_bits) & 1 == 1 {
+                if limbs_bit_len(&acc)
+                    .saturating_add(base_bits)
+                    .saturating_sub(1)
+                    > max_unshifted_bits
+                {
+                    return None;
+                }
                 mul_u64_vec_in_place(&mut acc, base_u64);
+                if acc.len() > max_limbs || limbs_bit_len(&acc) > max_unshifted_bits {
+                    return None;
+                }
             }
         }
-        limbs_to_biguint_with_pack(&acc, &mut sc.u32_pack)
-    });
-    if shift == 0 {
-        res
-    } else {
-        res << shift
+        Some(limbs_to_biguint_with_pack(&acc, &mut sc.u32_pack))
+    })?;
+    if res.bits() > max_unshifted_bits {
+        return None;
     }
+    Some(if shift == 0 { res } else { res << shift })
 }
 
 /// Fast `Big ^ e` (`e: u32`) using squaring fast path, power-of-two shift extraction,
@@ -1954,8 +2004,7 @@ pub fn pow_big_u32_ref(a: &BigUint, e: u32) -> Option<BigUint> {
         &odd_owned
     };
     if let Some(u) = base_ref.to_u64() {
-        let res = pow_odd_u64_shifted(u, e, total_shift);
-        return (res.bits() <= MAX_NAT_RESULT_BITS).then_some(res);
+        return pow_odd_u64_shifted(u, e, total_shift);
     }
 
     let max_limbs = (MAX_NAT_RESULT_BITS as usize).div_ceil(64);
@@ -2580,10 +2629,8 @@ fn pow_u64_overflow(a: u64, e: u32) -> Option<NatVal> {
         }
         usize::try_from(s).ok()?
     };
-    let big = pow_odd_u64_shifted(odd, e, shift);
-    if big.bits() > MAX_NAT_RESULT_BITS {
-        return None;
-    }
+    let big = pow_odd_u64_shifted(odd, e, shift)?;
+    debug_assert!(big.bits() <= MAX_NAT_RESULT_BITS);
     debug_assert!(big.to_u64().is_none());
     Some(NatVal::Big(big))
 }
@@ -3820,5 +3867,37 @@ mod tests {
         assert_eq!(v.to_string(), s);
         // Verify arithmetic on 100-digit value: (v + 1) - 1 == v
         assert_eq!(v.succ().pred(), v);
+    }
+
+    #[test]
+    fn issue270_pow_odd_u64_early_stops_on_bit_cap() {
+        // `7^8_000_000`: `base_bits = 3`, `(3 - 1) * 8_000_000 = 16_000_000 < 16_777_216`,
+        // so it bypasses `pow_result_exceeds_bit_cap`, while actual bit-width is ~22.46M bits
+        // (> MAX_NAT_RESULT_BITS). With loop early-stop, this must return `None` in < 50ms
+        // instead of computing a full 22.5M-bit FFT square!
+        let start = std::time::Instant::now();
+        assert_eq!(NatVal::Small(7).checked_pow(&NatVal::Small(8_000_000)), None);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(100),
+            "pow(7, 8_000_000) should early-stop rapidly, took {elapsed:?}"
+        );
+
+        // Also test shifted odd base `(7 << 10) ^ 1_500_000`: shift = 15_000_000,
+        // `7^1_500_000` has ~4.21M bits => total ~19.21M > 16.77M bits.
+        let start2 = std::time::Instant::now();
+        assert_eq!(
+            NatVal::Small(7 << 10).checked_pow(&NatVal::Small(1_500_000)),
+            None
+        );
+        let elapsed2 = start2.elapsed();
+        assert!(
+            elapsed2 < std::time::Duration::from_millis(100),
+            "pow(7<<10, 1_500_000) should early-stop rapidly, took {elapsed2:?}"
+        );
+
+        // Exact boundary sanity: values under `MAX_NAT_RESULT_BITS` still succeed accurately.
+        let ok = NatVal::Small(7).checked_pow(&NatVal::Small(500)).unwrap();
+        assert_eq!(ok.to_biguint(), BigUint::from(7u64).pow(500));
     }
 }

@@ -413,3 +413,106 @@ fn issue235_duplicate_theorem_with_distinct_proof_body_must_be_rejected_in_both_
         }
     }
 }
+
+#[test]
+fn issue269_load_olean_into_arena_preserves_arena_id_and_rolls_back() {
+    use fast_lean_kernel::arena::intern::GlobalArena;
+    use fast_lean_kernel::parse::olean::load_olean_into_arena;
+
+    let mod_a = FileBuilder::build(&[], "ModA.c");
+    let mut arena = GlobalArena::new();
+    let id_before = arena.arena_id();
+    load_olean_into_arena(&mod_a, &mut arena).unwrap();
+    assert_eq!(
+        arena.arena_id(),
+        id_before,
+        "load_olean_into_arena on empty arena must preserve arena_id"
+    );
+
+    // Non-empty arena: a second module whose constant table fails during append_table
+    // (e.g., duplicate constant name inside the same module) must roll back atomically.
+    let mut dup_mod = FileBuilder::new();
+    let n_dup = dup_mod.name(["DupOnlyInFailedMod"]);
+    let sort = dup_mod.ctor(3, &[1], &[0; 8]);
+    let common = dup_mod.ctor(0, &[n_dup, 1, sort], &[]);
+    let val = dup_mod.ctor(0, &[common], &[0]);
+    let wrap = dup_mod.ctor(0, &[val], &[]);
+    let empty = dup_mod.array(&[]);
+    let names = dup_mod.array(&[n_dup, n_dup]);
+    let consts = dup_mod.array(&[wrap, wrap]);
+    let root = dup_mod.ctor(0, &[empty, names, consts, empty, empty], &[1]);
+    dup_mod.0[88..96].copy_from_slice(&root.to_le_bytes());
+
+    let snap_names = arena.names.clone();
+    let snap_exprs = arena.expr_hot.clone();
+    let snap_decls = format!("{:?}", arena.decls);
+    let err = load_olean_into_arena(&dup_mod.0, &mut arena).unwrap_err();
+    assert_eq!(err.code, "olean_format", "{err:?}");
+    assert_eq!(arena.names, snap_names, "failed load_olean_into_arena leaked names");
+    assert_eq!(arena.expr_hot, snap_exprs, "failed load_olean_into_arena leaked exprs");
+    assert_eq!(
+        format!("{:?}", arena.decls),
+        snap_decls,
+        "failed load_olean_into_arena leaked decls"
+    );
+}
+
+#[test]
+fn issue269_deep_module_component_name_no_stack_overflow() {
+    let dir = Directory::new();
+    let deep = vec!["A"; 8_000].join(".");
+    let root = dir.0.clone();
+    // Run on a constrained 512 KiB stack so recursive cached_parent would overflow immediately,
+    // while iterative top-down cached_parent returns olean_missing_module cleanly.
+    let handle = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            load_module_closure(
+                &OleanSearchPath::new([&root]),
+                &[deep.as_str()],
+                LoadOptions::default(),
+            )
+        })
+        .expect("spawn thread");
+    let err = handle.join().expect("thread must not overflow stack").unwrap_err();
+    assert_eq!(err.code, "olean_missing_module", "{err:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn issue269_serial_discover_rejects_fifo_without_blocking() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = Directory::new();
+    let fifo = dir.0.join("FifoMod.olean");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success(), "mkfifo failed");
+
+    let root = dir.0.clone();
+    let (tx, rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let res = load_module_closure(
+            &OleanSearchPath::new([&root]),
+            &["FifoMod"],
+            LoadOptions::default(),
+        );
+        let _ = tx.send(res);
+    });
+
+    match rx.recv_timeout(Duration::from_secs(2)) {
+        Ok(res) => {
+            handle.join().expect("worker joined");
+            let err = res.expect_err("FIFO .olean must be rejected");
+            assert_eq!(err.code, "olean_io", "{err:?}");
+        }
+        Err(_) => {
+            let _ = std::fs::OpenOptions::new().write(true).open(&fifo);
+            let _ = handle.join();
+            panic!("serial discover blocked on FIFO .olean");
+        }
+    }
+}

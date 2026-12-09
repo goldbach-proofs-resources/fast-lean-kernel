@@ -339,28 +339,32 @@ pub(super) fn try_const_known_prop_type_val(
     name: NameId,
     levels: LevelSliceId,
     spine: SpineId,
-) -> Option<ValId> {
+) -> Result<Option<ValId>, KernelError> {
     let spine_len = whnf::compute_spine_len(tc, spine);
     let (decl_ty, decl_lparams): (ExprId, &[NameId]) =
         if let Some(ctor) = env.get_ctor(tc.decl_cutoff, name) {
-            let ind_meta = env.get_ind_meta(tc.decl_cutoff, ctor.indep_ind)?;
+            let Some(ind_meta) = env.get_ind_meta(tc.decl_cutoff, ctor.indep_ind) else {
+                return Ok(None);
+            };
             let res_l = env.resolve_persisted_level(&mut tc.pool.levels, ind_meta.result_level);
             if !tc.pool.levels.is_zero(res_l)
                 || levels.len(&tc.scratch.nbe_levels) != ctor.level_params.len()
                 || spine_len > ctor.num_params + ctor.num_fields
             {
-                return None;
+                return Ok(None);
             }
             (ctor.ty, ctor.level_params.as_ref())
         } else {
-            let did = env.get_registered(tc.decl_cutoff, name)?;
+            let Some(did) = env.get_registered(tc.decl_cutoff, name) else {
+                return Ok(None);
+            };
             let whnf::DeclPropInfo::AlwaysPropInd { max_arity } =
                 whnf::get_or_analyze_decl_prop_info(env, tc, did)
             else {
-                return None;
+                return Ok(None);
             };
             if spine_len > max_arity as u32 {
-                return None;
+                return Ok(None);
             }
             let (ty, lps): (ExprId, &[NameId]) = match env.arena.get_decl(did) {
                 Decl::Definition {
@@ -375,23 +379,27 @@ pub(super) fn try_const_known_prop_type_val(
                 | Decl::Theorem {
                     ty, level_params, ..
                 } => (*ty, level_params.as_ref()),
-                _ => return None,
+                _ => return Ok(None),
             };
             if levels.len(&tc.scratch.nbe_levels) != lps.len() {
-                return None;
+                return Ok(None);
             }
             (ty, lps)
         };
 
     let mut cur_ty = tc.pool.strip_mdata(decl_ty);
     for _ in 0..spine_len {
-        let hot = tc.pool.get_expr(cur_ty)?;
+        let Some(hot) = tc.pool.get_expr(cur_ty) else {
+            return Ok(None);
+        };
         if hot.tag != ExprTag::ForallE {
-            return None;
+            return Ok(None);
         }
         cur_ty = tc.pool.strip_mdata(ExprId(hot.b));
     }
-    let ret_hot = tc.pool.get_expr(cur_ty)?;
+    let Some(ret_hot) = tc.pool.get_expr(cur_ty) else {
+        return Ok(None);
+    };
     let (args_env, env_len) = if ret_hot.loose_bvar_range == 0 || spine_len == 0 {
         (EMPTY_ENV, 0u32)
     } else {
@@ -412,9 +420,9 @@ pub(super) fn try_const_known_prop_type_val(
     } else {
         EMPTY_LEVEL_SUBST
     };
-    Some(whnf::intern_thunk_with_env(
+    Ok(Some(whnf::intern_thunk_with_env(
         env, tc, cur_ty, args_env, env_len, lsubst,
-    ))
+    )?))
 }
 
 /// Peels a `ForallE` telescope in `NbeVal` along `spine`, evaluating non-`ForallE` type aliases
@@ -443,7 +451,7 @@ pub(super) fn peel_pi_spine_val<'a>(
         };
         if hot.tag != ExprTag::ForallE {
             let ty_thunk =
-                whnf::intern_thunk_with_env(env, tc, cur_ty, cur_env, cur_env_len, cur_lsubst);
+                whnf::intern_thunk_with_env(env, tc, cur_ty, cur_env, cur_env_len, cur_lsubst)?;
             let ty_w = whnf::eval_val_to_whnf(env, tc, ty_thunk, DeltaMode::Full, None, None)?;
             match *tc.nbe.get_val(ty_w) {
                 NbeVal::Pi {
@@ -488,7 +496,7 @@ pub(super) fn peel_pi_spine_val<'a>(
         cur_env,
         cur_env_len,
         cur_lsubst,
-    )))
+    )?))
 }
 
 /// Pure value-level unchecked type inference (`infer_only`) for `ConstLazy`, `NeutralFVar`,
@@ -787,7 +795,7 @@ pub(super) fn expr_in_env_known_sort<'a>(
             let Some(decl) = tc.local_ctx.get(FVarId(hot.a)) else {
                 return Ok(None);
             };
-            let dty = whnf::intern_expr_to_val(env, tc, decl.ty);
+            let dty = whnf::intern_expr_to_val(env, tc, decl.ty)?;
             let dw = whnf::eval_val_to_whnf(env, tc, dty, DeltaMode::Full, None, None)?;
             match *tc.nbe.get_val(dw) {
                 NbeVal::Sort(lvl) => Ok(Some(lvl)),
@@ -871,7 +879,7 @@ pub(super) fn check_sort_domain_or_fallback<'a>(
         return Ok(dom_clean);
     }
     let dom_fast_ok = dom_val_is_sort_fast(env, tc, dom_clean, cur_env, cur_env_len, lsubst)?;
-    let d_val = whnf::intern_thunk_with_env(env, tc, dom_clean, cur_env, cur_env_len, lsubst);
+    let d_val = whnf::intern_thunk_with_env(env, tc, dom_clean, cur_env, cur_env_len, lsubst)?;
     let d_expr = materialize_dom_expr(env, tc, dom_clean, cur_env, lsubst, d_val)?;
     if !dom_fast_ok {
         let dom_ty = infer::infer_type_only(env, tc, d_expr)?;
@@ -999,7 +1007,7 @@ fn val_type_is_prop_inner<'a>(
                                     cur_env,
                                     cur_env_len,
                                     lsubst,
-                                );
+                                )?;
                                 materialize_dom_expr(env, tc, dom_clean, cur_env, lsubst, d_val)?
                             };
                             let info = tc
@@ -1236,15 +1244,21 @@ pub(super) fn check_lam_val_is_prop_fast<'a>(
                     cur_lsubst,
                 )?;
                 let val_raw = ExprId(hot.b);
-                let val_v =
-                    whnf::intern_thunk_with_env(env, tc, val_raw, cur_env, cur_env_len, cur_lsubst);
+                let val_v = whnf::intern_thunk_with_env(
+                    env,
+                    tc,
+                    val_raw,
+                    cur_env,
+                    cur_env_len,
+                    cur_lsubst,
+                )?;
                 cur_env_len += 1;
                 cur_env = whnf::intern_env(tc, val_v, cur_env, cur_env_len);
                 cur = tc.pool.strip_mdata(ExprId(hot.c));
                 let_peeled += 1;
             }
             let body_val =
-                whnf::intern_thunk_with_env(env, tc, cur, cur_env, cur_env_len, cur_lsubst);
+                whnf::intern_thunk_with_env(env, tc, cur, cur_env, cur_env_len, cur_lsubst)?;
             let body_w = whnf::eval_val_to_whnf(env, tc, body_val, DeltaMode::Off, None, None)?;
             if let NbeVal::Lam {
                 expr: next_expr,
@@ -1268,7 +1282,7 @@ pub(super) fn check_lam_val_is_prop_fast<'a>(
                 spine,
             } = *tc.nbe.get_val(body_w)
             {
-                if let Some(ty_v) = try_const_known_prop_type_val(env, tc, name, levels, spine) {
+                if let Some(ty_v) = try_const_known_prop_type_val(env, tc, name, levels, spine)? {
                     Some((ty_v, true))
                 } else if let Some(ty_v) = infer_val_type_fast(env, tc, body_w, 0)? {
                     let is_p = val_type_is_prop(env, tc, ty_v, ds)?;
@@ -1303,7 +1317,7 @@ pub(super) fn check_lam_val_is_prop_fast<'a>(
                     // across the enclosing `ForallE`, binding each earlier `FVar` in `bdom` at exact depth `i - 1 - j`.
                     acc = tc.pool.mk_forall(bname, bdom, abs, binfo);
                 }
-                return Ok(Some(Some(whnf::intern_expr_to_val(env, tc, acc))));
+                return Ok(Some(Some(whnf::intern_expr_to_val(env, tc, acc)?)));
             }
             return Ok(None);
         }
@@ -1334,7 +1348,7 @@ pub(super) fn check_val_is_prop<'a>(
             levels,
             spine,
         } => {
-            if let Some(ty_val) = try_const_known_prop_type_val(env, tc, name, levels, spine) {
+            if let Some(ty_val) = try_const_known_prop_type_val(env, tc, name, levels, spine)? {
                 let out = Some(ty_val);
                 ds.val_prop_cache.insert(val, out);
                 return Ok(out);
@@ -1406,7 +1420,7 @@ pub(super) fn check_val_is_prop<'a>(
     };
     let is_p = is_prop_cached(env, tc, ty, &mut ds.expr_prop_cache)?;
     let out = if is_p {
-        Some(whnf::intern_expr_to_val(env, tc, ty))
+        Some(whnf::intern_expr_to_val(env, tc, ty)?)
     } else {
         None
     };

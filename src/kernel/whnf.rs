@@ -12,7 +12,7 @@ use crate::kernel::nat_fast::{
     big_rem_u64, big_shr_to_u128, big_shr_to_u64, big_to_u128, gcd_big_ref, gcd_u64, mul_big_ref,
     mul_big_small_ref, pow_big_u32_ref, rem_big_ref, shift_left_big_u32_checked, NatVal,
 };
-use crate::kernel::{defeq, infer, ExprStore, KernelEnv, TcState};
+use crate::kernel::{defeq, infer, ExprStore, KernelEnv, ReentryGuard, TcState};
 use crate::sched::ClosedExprId;
 use crate::types::{
     expr_flags, BinderInfo, ColdBinder, Decl, DefinitionSafety, EnvId, ExprId, ExprTag, FVarId,
@@ -828,7 +828,8 @@ fn eval_and_readback_with_rollback_impl<'a>(
         None,
     ) {
         Ok(val_id) => {
-            if ws.closed_memo.len() >= 16
+            if mode == DeltaMode::Full
+                && ws.closed_memo.len() >= 16
                 && ws.closed_memo.len().saturating_mul(16) >= ws.closed_memo.capacity()
                 && !is_trivial_readback_atom(tc.nbe.get_val(val_id))
             {
@@ -896,13 +897,15 @@ fn is_already_whnf_fast<'a>(
             ExprTag::Const => {
                 tc.pool.get_const_levels(cur)?;
                 let name = NameId(hot.a);
-                if Some(name) == env.well_known.nat_succ
+                if hot.c == 0
+                    && Some(name) == env.well_known.nat_succ
                     && spine_len >= 1
                     && env.is_registered(tc.decl_cutoff, name)
                 {
                     return None;
                 }
-                if env.well_known.nat_bin_op(name).is_some()
+                if hot.c == 0
+                    && env.well_known.nat_bin_op(name).is_some()
                     && spine_len >= 2
                     && env.is_registered(tc.decl_cutoff, name)
                 {
@@ -933,9 +936,6 @@ fn is_already_whnf_fast<'a>(
                             } if mode == DeltaMode::Full
                                 || matches!(hints, ReducibilityHints::Abbrev) =>
                             {
-                                return None;
-                            }
-                            Decl::Theorem { .. } if mode == DeltaMode::Full => {
                                 return None;
                             }
                             _ => {}
@@ -1002,6 +1002,13 @@ fn try_fast_beta_whnf_inner<'a>(
                 }
             }
             let rem_len = args_len - peeled;
+            if tc.pool.get_expr(body).is_none()
+                || tc.scratch.expr_buf[expr_mark..expr_mark + args_len]
+                    .iter()
+                    .any(|&arg| tc.pool.get_expr(arg).is_none())
+            {
+                return None;
+            }
             if !is_body_head_guaranteed_whnf(env, tc, mode, body, rem_len) {
                 return if did_step {
                     is_already_whnf_fast(env, tc, mode, *cur)
@@ -1011,7 +1018,7 @@ fn try_fast_beta_whnf_inner<'a>(
             }
             let inst = if peeled == 1 {
                 let a0 = tc.scratch.expr_buf[expr_mark];
-                tc.pool.instantiate_bvar0(body, a0)
+                tc.pool.try_instantiate_bvar0(body, a0)?
             } else if peeled <= 16 {
                 let mut rev = [ExprId::INVALID; 16];
                 for (dst, &src) in rev[..peeled]
@@ -1020,7 +1027,7 @@ fn try_fast_beta_whnf_inner<'a>(
                 {
                     *dst = src;
                 }
-                tc.pool.instantiate_bvars(body, &rev[..peeled])
+                tc.pool.try_instantiate_bvars(body, &rev[..peeled])?
             } else {
                 let rev_mark = tc.scratch.expr_buf.len();
                 for i in (expr_mark..expr_mark + peeled).rev() {
@@ -1029,9 +1036,9 @@ fn try_fast_beta_whnf_inner<'a>(
                 }
                 let inst_res = tc
                     .pool
-                    .instantiate_bvars(body, &tc.scratch.expr_buf[rev_mark..]);
+                    .try_instantiate_bvars(body, &tc.scratch.expr_buf[rev_mark..]);
                 tc.scratch.expr_buf.truncate(rev_mark);
-                inst_res
+                inst_res?
             };
             let mut next = inst;
             for &a in &tc.scratch.expr_buf[expr_mark + peeled..expr_mark + args_len] {
@@ -1042,6 +1049,9 @@ fn try_fast_beta_whnf_inner<'a>(
         } else if hot.tag == ExprTag::LetE {
             let val = ExprId(hot.b);
             let body = ExprId(hot.c);
+            if tc.pool.get_expr(val).is_none() || tc.pool.get_expr(body).is_none() {
+                return None;
+            }
             if !is_body_head_guaranteed_whnf(env, tc, mode, body, 0) {
                 return if did_step {
                     is_already_whnf_fast(env, tc, mode, *cur)
@@ -1049,7 +1059,7 @@ fn try_fast_beta_whnf_inner<'a>(
                     None
                 };
             }
-            *cur = tc.pool.instantiate_bvar0(body, val);
+            *cur = tc.pool.try_instantiate_bvar0(body, val)?;
             did_step = true;
         } else {
             return if did_step {
@@ -1106,13 +1116,15 @@ fn is_body_head_guaranteed_whnf(
                     return false;
                 }
                 let name = NameId(hot.a);
-                if Some(name) == env.well_known.nat_succ
+                if hot.c == 0
+                    && Some(name) == env.well_known.nat_succ
                     && spine_len >= 1
                     && env.is_registered(tc.decl_cutoff, name)
                 {
                     return false;
                 }
-                if env.well_known.nat_bin_op(name).is_some()
+                if hot.c == 0
+                    && env.well_known.nat_bin_op(name).is_some()
                     && spine_len >= 2
                     && env.is_registered(tc.decl_cutoff, name)
                 {
@@ -1145,9 +1157,6 @@ fn is_body_head_guaranteed_whnf(
                             {
                                 return false;
                             }
-                            Decl::Theorem { .. } if mode == DeltaMode::Full => {
-                                return false;
-                            }
                             _ => {}
                         }
                     }
@@ -1160,7 +1169,8 @@ fn is_body_head_guaranteed_whnf(
 }
 
 /// Full Weak Head Normal Form reduction:
-/// beta, zeta (including let-`FVar`s), delta (`Definition`/`Theorem` with dead-arg skipping),
+/// beta, zeta (including let-`FVar`s), delta (safe `Definition` with dead-arg skipping;
+/// never unfolds `Theorem`, matching official Lean 4 kernel),
 /// iota (including K-like), `Quot`, `Proj` (including `LitStr`), 1+14 native `Nat`, `Nat.succ(LitNat)`.
 ///
 /// Results are memoized in `tc.scratch.whnf_cache` (which MUST ONLY hold full `whnf` results).
@@ -1169,7 +1179,8 @@ pub fn whnf<'a>(
     tc: &mut TcState<'a>,
     e: ExprId,
 ) -> Result<ExprId, KernelError> {
-    if let Some(fast) = is_already_whnf_fast(env, tc, DeltaMode::Full, e) {
+    let mut tc = ReentryGuard::enter(tc, "whnf")?;
+    if let Some(fast) = is_already_whnf_fast(env, &tc, DeltaMode::Full, e) {
         return Ok(fast);
     }
     if let Some(&cached) = tc.scratch.whnf_cache.get(&e.0) {
@@ -1191,23 +1202,25 @@ pub fn whnf<'a>(
             return Ok(hit_id);
         }
     }
-    if let Some(beta_fast) = try_fast_beta_whnf(env, tc, DeltaMode::Full, e) {
+    if let Some(beta_fast) = try_fast_beta_whnf(env, &mut tc, DeltaMode::Full, e) {
         tc.scratch.whnf_cache.insert(e.0, beta_fast.0);
         return Ok(beta_fast);
     }
-    let res = eval_and_readback_with_rollback(env, tc, DeltaMode::Full, e)?;
+    let res = eval_and_readback_with_rollback(env, &mut tc, DeltaMode::Full, e)?;
     tc.scratch.whnf_cache.insert(e.0, res.0);
-    if let Some((sc, ce)) = session_key {
-        if res != e {
-            if let Some(cres) = ClosedExprId::try_from_arena(env.arena, res) {
-                sc.insert_whnf(ce, cres, tc.current_decl_id);
+    if tc.temp_inds.is_empty() {
+        if let Some((sc, ce)) = session_key {
+            if res != e {
+                if let Some(cres) = ClosedExprId::try_from_arena(env.arena, res) {
+                    sc.insert_whnf(ce, cres, tc.current_decl_id);
+                }
             }
         }
     }
     Ok(res)
 }
 
-/// Core Weak Head Normal Form reduction (NO head delta unfolding of `Definition`/`Theorem`):
+/// Core Weak Head Normal Form reduction (NO head delta unfolding of `Definition`):
 /// performs beta, zeta (including let-`FVar`s), iota (including K-like), `Quot`, `Proj`,
 /// 1+14 native `Nat`, and `Nat.succ(LitNat)`.
 ///
@@ -1217,13 +1230,14 @@ pub fn whnf_core<'a>(
     tc: &mut TcState<'a>,
     e: ExprId,
 ) -> Result<ExprId, KernelError> {
-    if let Some(fast) = is_already_whnf_fast(env, tc, DeltaMode::Off, e) {
+    let mut tc = ReentryGuard::enter(tc, "whnf_core")?;
+    if let Some(fast) = is_already_whnf_fast(env, &tc, DeltaMode::Off, e) {
         return Ok(fast);
     }
-    if let Some(beta_fast) = try_fast_beta_whnf(env, tc, DeltaMode::Off, e) {
+    if let Some(beta_fast) = try_fast_beta_whnf(env, &mut tc, DeltaMode::Off, e) {
         return Ok(beta_fast);
     }
-    eval_and_readback_with_rollback(env, tc, DeltaMode::Off, e)
+    eval_and_readback_with_rollback(env, &mut tc, DeltaMode::Off, e)
 }
 
 /// Abbrev-only Weak Head Normal Form reduction:
@@ -1236,10 +1250,11 @@ pub fn whnf_abbrev<'a>(
     tc: &mut TcState<'a>,
     e: ExprId,
 ) -> Result<ExprId, KernelError> {
-    if let Some(fast) = is_already_whnf_fast(env, tc, DeltaMode::AbbrevStrict, e) {
+    let mut tc = ReentryGuard::enter(tc, "whnf_abbrev")?;
+    if let Some(fast) = is_already_whnf_fast(env, &tc, DeltaMode::AbbrevStrict, e) {
         return Ok(fast);
     }
-    eval_and_readback_with_rollback(env, tc, DeltaMode::AbbrevStrict, e)
+    eval_and_readback_with_rollback(env, &mut tc, DeltaMode::AbbrevStrict, e)
 }
 
 /// Reduce a root `Proj` head one projection step: evaluates the projected struct
@@ -1251,14 +1266,16 @@ pub(crate) fn whnf_proj_one_step<'a>(
     tc: &mut TcState<'a>,
     e: ExprId,
 ) -> Result<ExprId, KernelError> {
-    if let Some(fast) = is_already_whnf_fast(env, tc, DeltaMode::Off, e) {
+    let mut tc = ReentryGuard::enter(tc, "whnf_proj_one_step")?;
+    if let Some(fast) = is_already_whnf_fast(env, &tc, DeltaMode::Off, e) {
         return Ok(fast);
     }
-    eval_and_readback_with_rollback_impl(env, tc, DeltaMode::Off, e, true)
+    eval_and_readback_with_rollback_impl(env, &mut tc, DeltaMode::Off, e, true)
 }
 
-/// Single delta-unfolding step for `Decl::Definition` or `Decl::Theorem` heads.
-/// Never unfolds `Decl::Opaque`, `Decl::Axiom`, `Constructor`, `Inductive`, `Recursor`, or `Quot`.
+/// Single delta-unfolding step for safe `Decl::Definition` heads.
+/// Never unfolds `Decl::Theorem`, `Decl::Opaque`, `Decl::Axiom`, `Constructor`, `Inductive`,
+/// `Recursor`, or `Quot` (matches official Lean 4 kernel).
 /// Uses `DeclMeta::used_args` / `lam_arity` to peel leading lambdas and skip dead arguments.
 pub fn unfold_definition_step<'a>(
     env: &KernelEnv<'a>,
@@ -1303,9 +1320,6 @@ fn unfold_definition_step_inner<'a>(
             val,
             safety: DefinitionSafety::Safe,
             ..
-        } => (level_params.as_ref(), *val),
-        Decl::Theorem {
-            level_params, val, ..
         } => (level_params.as_ref(), *val),
         _ => return Ok(None),
     };
@@ -1729,7 +1743,11 @@ pub(crate) fn intern_spine(tc: &mut TcState<'_>, arg: ValId, prev: SpineId) -> S
 }
 
 #[inline]
-pub(crate) fn intern_expr_to_val(env: &KernelEnv<'_>, tc: &mut TcState<'_>, expr: ExprId) -> ValId {
+pub(crate) fn intern_expr_to_val(
+    env: &KernelEnv<'_>,
+    tc: &mut TcState<'_>,
+    expr: ExprId,
+) -> Result<ValId, KernelError> {
     let clean = tc.pool.strip_mdata(expr);
     alloc_lazy_arg::<true>(
         env,
@@ -1750,7 +1768,7 @@ pub(crate) fn intern_thunk_with_env(
     env_id: EnvId,
     env_len: u32,
     lsubst: LevelSubstId,
-) -> ValId {
+) -> Result<ValId, KernelError> {
     let clean = tc.pool.strip_mdata(expr);
     alloc_lazy_arg::<true>(env, tc, clean, env_id, env_len, lsubst, DeltaMode::Off)
 }
@@ -2281,8 +2299,11 @@ fn val_as_nat_arg(tc: &TcState<'_>, env: &KernelEnv<'_>, val: ValId) -> Option<N
     match *tc.nbe.get_val(val) {
         NbeVal::LitNatSmall(n) => Some(NatArg::Small(n)),
         NbeVal::LitNatBig(idx) => Some(NatArg::Big(idx)),
-        NbeVal::ConstLazy { name, spine, .. }
-            if spine == EMPTY_SPINE && Some(name) == env.well_known.nat_zero =>
+        NbeVal::ConstLazy { name, levels, spine }
+            if levels.is_empty()
+                && spine == EMPTY_SPINE
+                && Some(name) == env.well_known.nat_zero
+                && env.is_registered(tc.decl_cutoff, name) =>
         {
             Some(NatArg::Small(0))
         }
@@ -2413,134 +2434,129 @@ fn alloc_lazy_arg<const INTERN: bool>(
     env_len: u32,
     lsubst: LevelSubstId,
     alloc_delta: DeltaMode,
-) -> ValId {
-    if let Some(ah) = tc.pool.get_expr(arg_id) {
-        match ah.tag {
-            ExprTag::BVar if ah.a < env_len => env_lookup(tc, env_id, ah.a),
-            ExprTag::LitNat if ah.c == 0 => {
-                let n = ((ah.b as u64) << 32) | (ah.a as u64);
-                alloc_val_mode::<INTERN>(tc, NbeVal::LitNatSmall(n))
-            }
-            ExprTag::LitStr => alloc_val_mode::<INTERN>(tc, NbeVal::LitStr(arg_id)),
-            ExprTag::Sort if (ah.flags & expr_flags::HAS_LEVEL_PARAM) == 0 => {
-                alloc_val_mode::<INTERN>(tc, NbeVal::Sort(LevelId(ah.a)))
-            }
-            ExprTag::Lam => {
-                let arg_env = if ah.loose_bvar_range == 0 {
-                    EMPTY_ENV
-                } else {
-                    env_id
-                };
-                let arg_lsubst = if (ah.flags & expr_flags::HAS_LEVEL_PARAM) == 0 {
-                    EMPTY_LEVEL_SUBST
-                } else {
-                    lsubst
-                };
-                alloc_val_mode::<INTERN>(
-                    tc,
-                    NbeVal::Lam {
-                        expr: arg_id,
-                        body: ExprId(ah.b),
-                        env: arg_env,
-                        lsubst: arg_lsubst,
-                    },
-                )
-            }
-            ExprTag::ForallE => {
-                let arg_env = if ah.loose_bvar_range == 0 {
-                    EMPTY_ENV
-                } else {
-                    env_id
-                };
-                let arg_lsubst = if (ah.flags & expr_flags::HAS_LEVEL_PARAM) == 0 {
-                    EMPTY_LEVEL_SUBST
-                } else {
-                    lsubst
-                };
-                alloc_val_mode::<INTERN>(
-                    tc,
-                    NbeVal::Pi {
-                        expr: arg_id,
-                        env: arg_env,
-                        lsubst: arg_lsubst,
-                    },
-                )
-            }
-            ExprTag::FVar
-                if tc
-                    .local_ctx
-                    .get(FVarId(ah.a))
-                    .is_none_or(|d| d.val.is_none()) =>
-            {
-                alloc_val_mode::<INTERN>(
-                    tc,
-                    NbeVal::NeutralFVar {
-                        fvar: FVarId(ah.a),
-                        spine: EMPTY_SPINE,
-                    },
-                )
-            }
-            ExprTag::Const
-                if (ah.flags & expr_flags::HAS_LEVEL_PARAM) == 0
-                    && env.get_ctor(tc.decl_cutoff, NameId(ah.a)).is_some() =>
-            {
-                let ls = if ah.c == 0 {
-                    EMPTY_LEVEL_SLICE
-                } else if let Some(raw_ls) = tc.pool.get_const_levels(arg_id) {
-                    tc.scratch.nbe_levels.intern_levels(raw_ls)
-                } else {
-                    return alloc_val_mode::<INTERN>(
-                        tc,
-                        NbeVal::Thunk {
-                            expr: arg_id,
-                            env: EMPTY_ENV,
-                            lsubst: EMPTY_LEVEL_SUBST,
-                            alloc_delta,
-                        },
-                    );
-                };
-                alloc_val_mode::<INTERN>(
-                    tc,
-                    NbeVal::ConstLazy {
-                        name: NameId(ah.a),
-                        levels: ls,
-                        spine: EMPTY_SPINE,
-                    },
-                )
-            }
-            _ => {
-                let arg_env = if ah.loose_bvar_range == 0 {
-                    EMPTY_ENV
-                } else {
-                    env_id
-                };
-                let arg_lsubst = if (ah.flags & expr_flags::HAS_LEVEL_PARAM) == 0 {
-                    EMPTY_LEVEL_SUBST
-                } else {
-                    lsubst
-                };
-                alloc_val_mode::<INTERN>(
+) -> Result<ValId, KernelError> {
+    let Some(ah) = tc.pool.get_expr(arg_id) else {
+        return Err(KernelError::new(
+            "INVALID_EXPR",
+            format!("ExprId({}) out of bounds", arg_id.0),
+        ));
+    };
+    let val = match ah.tag {
+        ExprTag::BVar if ah.a < env_len => env_lookup(tc, env_id, ah.a),
+        ExprTag::LitNat if ah.c == 0 => {
+            let n = ((ah.b as u64) << 32) | (ah.a as u64);
+            alloc_val_mode::<INTERN>(tc, NbeVal::LitNatSmall(n))
+        }
+        ExprTag::LitStr => alloc_val_mode::<INTERN>(tc, NbeVal::LitStr(arg_id)),
+        ExprTag::Sort if (ah.flags & expr_flags::HAS_LEVEL_PARAM) == 0 => {
+            alloc_val_mode::<INTERN>(tc, NbeVal::Sort(LevelId(ah.a)))
+        }
+        ExprTag::Lam => {
+            let arg_env = if ah.loose_bvar_range == 0 {
+                EMPTY_ENV
+            } else {
+                env_id
+            };
+            let arg_lsubst = if (ah.flags & expr_flags::HAS_LEVEL_PARAM) == 0 {
+                EMPTY_LEVEL_SUBST
+            } else {
+                lsubst
+            };
+            alloc_val_mode::<INTERN>(
+                tc,
+                NbeVal::Lam {
+                    expr: arg_id,
+                    body: ExprId(ah.b),
+                    env: arg_env,
+                    lsubst: arg_lsubst,
+                },
+            )
+        }
+        ExprTag::ForallE => {
+            let arg_env = if ah.loose_bvar_range == 0 {
+                EMPTY_ENV
+            } else {
+                env_id
+            };
+            let arg_lsubst = if (ah.flags & expr_flags::HAS_LEVEL_PARAM) == 0 {
+                EMPTY_LEVEL_SUBST
+            } else {
+                lsubst
+            };
+            alloc_val_mode::<INTERN>(
+                tc,
+                NbeVal::Pi {
+                    expr: arg_id,
+                    env: arg_env,
+                    lsubst: arg_lsubst,
+                },
+            )
+        }
+        ExprTag::FVar
+            if tc
+                .local_ctx
+                .get(FVarId(ah.a))
+                .is_none_or(|d| d.val.is_none()) =>
+        {
+            alloc_val_mode::<INTERN>(
+                tc,
+                NbeVal::NeutralFVar {
+                    fvar: FVarId(ah.a),
+                    spine: EMPTY_SPINE,
+                },
+            )
+        }
+        ExprTag::Const
+            if (ah.flags & expr_flags::HAS_LEVEL_PARAM) == 0
+                && env.get_ctor(tc.decl_cutoff, NameId(ah.a)).is_some() =>
+        {
+            let ls = if ah.c == 0 {
+                EMPTY_LEVEL_SLICE
+            } else if let Some(raw_ls) = tc.pool.get_const_levels(arg_id) {
+                tc.scratch.nbe_levels.intern_levels(raw_ls)
+            } else {
+                return Ok(alloc_val_mode::<INTERN>(
                     tc,
                     NbeVal::Thunk {
                         expr: arg_id,
-                        env: arg_env,
-                        lsubst: arg_lsubst,
+                        env: EMPTY_ENV,
+                        lsubst: EMPTY_LEVEL_SUBST,
                         alloc_delta,
                     },
-                )
-            }
+                ));
+            };
+            alloc_val_mode::<INTERN>(
+                tc,
+                NbeVal::ConstLazy {
+                    name: NameId(ah.a),
+                    levels: ls,
+                    spine: EMPTY_SPINE,
+                },
+            )
         }
-    } else {
-        alloc_val_mode::<INTERN>(
-            tc,
-            NbeVal::Thunk {
-                expr: arg_id,
-                env: env_id,
-                lsubst,
-                alloc_delta,
-            },
-        )
-    }
+        _ => {
+            let arg_env = if ah.loose_bvar_range == 0 {
+                EMPTY_ENV
+            } else {
+                env_id
+            };
+            let arg_lsubst = if (ah.flags & expr_flags::HAS_LEVEL_PARAM) == 0 {
+                EMPTY_LEVEL_SUBST
+            } else {
+                lsubst
+            };
+            alloc_val_mode::<INTERN>(
+                tc,
+                NbeVal::Thunk {
+                    expr: arg_id,
+                    env: arg_env,
+                    lsubst: arg_lsubst,
+                    alloc_delta,
+                },
+            )
+        }
+    };
+    Ok(val)
 }
 
 #[cfg(test)]
@@ -2614,6 +2630,7 @@ fn is_proj_struct_irreducible(
                     env.arena.get_decl(did),
                     Decl::Axiom { .. }
                         | Decl::Opaque { .. }
+                        | Decl::Theorem { .. }
                         | Decl::Inductive(_)
                         | Decl::Quot { .. }
                 );

@@ -19,10 +19,10 @@ use crate::types::{
 use memmap2::Mmap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, VecDeque};
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Configuration for `check_arena_with_config`, `check_file_with_config`, and
@@ -1211,13 +1211,11 @@ pub fn topo_sort_arena_range_with_upgrades(
         arena.decl_meta.drain(base_decl_len..).map(Some).collect();
     arena.inductive_blocks.truncate(first_block);
 
-    for slot in &decl_slots {
-        if let Some(decl) = slot {
-            let name = decl.name();
-            if let Some(&existing) = arena.decl_by_name.get(&name) {
-                if (existing.0 as usize) >= base_decl_len {
-                    arena.decl_by_name.remove(&name);
-                }
+    for decl in decl_slots.iter().flatten() {
+        let name = decl.name();
+        if let Some(&existing) = arena.decl_by_name.get(&name) {
+            if (existing.0 as usize) >= base_decl_len {
+                arena.decl_by_name.remove(&name);
             }
         }
     }
@@ -1638,7 +1636,13 @@ fn check_arena_dag_parallel(
         return (KernelOutcome::Rejected(e), stats, Vec::new());
     }
 
-    let dag = DeclDag::from_arena_checked(arena);
+    let dag = match DeclDag::from_arena_range(arena, 0) {
+        Ok(dag) => dag,
+        Err(e) => {
+            stats.dag_time = dag_start.elapsed();
+            return (KernelOutcome::Rejected(e), stats, Vec::new());
+        }
+    };
     stats.dag_nodes = dag.stats().nodes;
     stats.dag_edges = dag.stats().edges;
 
@@ -1718,7 +1722,13 @@ impl IncrementalCheckSession {
             return (Err(KernelOutcome::Rejected(e)), stats);
         }
 
-        let dag = DeclDag::from_arena_checked(arena);
+        let dag = match DeclDag::from_arena_range(arena, 0) {
+            Ok(dag) => dag,
+            Err(e) => {
+                stats.dag_time = dag_start.elapsed();
+                return (Err(KernelOutcome::Rejected(e)), stats);
+            }
+        };
         stats.dag_nodes = dag.stats().nodes;
         stats.dag_edges = dag.stats().edges;
 
@@ -1928,6 +1938,18 @@ impl IncrementalCheckSession {
             // Pre-validate headers of temporarily upgraded base theorems before delta execution
             // so no upgraded slot can hold a non-Theorem or ill-scoped expression.
             for &base_idx in upgraded_base_indices {
+                if decl_unit_span(arena, base_idx).2 {
+                    let name = quot::name_to_string(arena, arena.decls[base_idx].name());
+                    let mut err = KernelError::new(
+                        "INVALID_UPGRADED_BASE",
+                        format!(
+                            "upgraded base slot {base_idx} ({name}) cannot be inside an inductive block"
+                        ),
+                    );
+                    prefix_decl_name(&mut err, &name);
+                    stats.dag_time = dag_start.elapsed();
+                    return (KernelOutcome::Rejected(err), stats);
+                }
                 match &arena.decls[base_idx] {
                     Decl::Theorem {
                         name,
@@ -1956,6 +1978,12 @@ impl IncrementalCheckSession {
                         return (KernelOutcome::Rejected(err), stats);
                     }
                 }
+            }
+            if let Err(err_outcome) =
+                validate_extra_theorems_against_arena(arena, extra_theorems, arena.decls.len())
+            {
+                stats.dag_time = dag_start.elapsed();
+                return (err_outcome, stats);
             }
             if let Err(err_outcome) =
                 check_reexport_and_upgrade_cycles(arena, upgraded_base_indices, extra_theorems)
@@ -2548,6 +2576,19 @@ impl StreamingOleanSession {
             if slot < wave_decl_start {
                 has_upgraded_base = true;
             }
+            if decl_unit_span(arena, slot).2 {
+                let name = quot::name_to_string(arena, arena.decls[slot].name());
+                let mut err = KernelError::new(
+                    "INVALID_MATERIALIZED_THEOREM",
+                    format!(
+                        "materialized slot {slot} ({name}) cannot be inside an inductive block"
+                    ),
+                );
+                prefix_decl_name(&mut err, &name);
+                self.stats.dag_time += dag_start.elapsed();
+                self.failed = true;
+                return KernelOutcome::Rejected(err);
+            }
             match &arena.decls[slot] {
                 Decl::Theorem {
                     name,
@@ -2580,51 +2621,12 @@ impl StreamingOleanSession {
             }
         }
 
-        for extra in extra_theorems {
-            match extra {
-                Decl::Theorem {
-                    name,
-                    level_params,
-                    ty,
-                    val,
-                    ..
-                } => {
-                    let known_slot = arena
-                        .get_decl_id(*name)
-                        .is_some_and(|did| (did.0 as usize) < durable_end);
-                    if !known_slot {
-                        let nm = quot::name_to_string(arena, *name);
-                        let mut err = KernelError::new(
-                            "INVALID_EXTRA_THEOREM",
-                            format!("re-exported theorem {nm} has no verified declaration slot"),
-                        );
-                        prefix_decl_name(&mut err, &nm);
-                        self.stats.dag_time += dag_start.elapsed();
-                        self.failed = true;
-                        return KernelOutcome::Rejected(err);
-                    }
-                    if let Err(err_outcome) = map_kernel_outcome(
-                        arena,
-                        *name,
-                        check_header_without_dup(arena, *name, level_params, &[*ty, *val]),
-                    ) {
-                        self.stats.dag_time += dag_start.elapsed();
-                        self.failed = true;
-                        return err_outcome;
-                    }
-                }
-                other => {
-                    let name = quot::name_to_string(arena, other.name());
-                    let mut err = KernelError::new(
-                        "INVALID_EXTRA_THEOREM",
-                        format!("re-exported declaration {name} must be a Theorem"),
-                    );
-                    prefix_decl_name(&mut err, &name);
-                    self.stats.dag_time += dag_start.elapsed();
-                    self.failed = true;
-                    return KernelOutcome::Rejected(err);
-                }
-            }
+        if let Err(err_outcome) =
+            validate_extra_theorems_against_arena(arena, extra_theorems, durable_end)
+        {
+            self.stats.dag_time += dag_start.elapsed();
+            self.failed = true;
+            return err_outcome;
         }
 
         if let Err(err_outcome) = check_wave_theorem_cycles(
@@ -2638,6 +2640,20 @@ impl StreamingOleanSession {
             self.failed = true;
             return err_outcome;
         }
+
+        let search_min_unit = if has_upgraded_base { 0 } else { wave_decl_start };
+        let thm_dag = match build_materialized_theorem_dag(
+            arena,
+            materialized_theorem_slots,
+            search_min_unit,
+        ) {
+            Ok(dag) => dag,
+            Err(err_outcome) => {
+                self.stats.dag_time += dag_start.elapsed();
+                self.failed = true;
+                return err_outcome;
+            }
+        };
         self.stats.dag_time += dag_start.elapsed();
 
         let check_start = Instant::now();
@@ -2653,70 +2669,31 @@ impl StreamingOleanSession {
         };
         let cutoff = durable_end as u32;
         let cache_decl_id = DeclId(cutoff);
-        let mut first_err: Option<KernelOutcome> = if materialized_theorem_slots.is_empty() {
-            None
-        } else {
-            let worker_count = effective_threads.max(1).min(materialized_theorem_slots.len());
-            let env =
-                KernelEnv::new_parallel(arena, &self.parallel_env, cache_ref, self.config.policy);
-            let next_idx = AtomicUsize::new(0);
-            let cancelled = AtomicBool::new(false);
-            let err_slot: Mutex<Option<KernelOutcome>> = Mutex::new(None);
-
-            if worker_count <= 1 {
-                let mut tc = TcState::new(arena);
-                for &slot in materialized_theorem_slots {
-                    if let Err(outcome) =
-                        check_materialized_theorem(arena, &env, &mut tc, slot, cutoff, cache_decl_id)
-                    {
-                        *err_slot.lock().expect("theorem err lock") = Some(outcome);
-                        break;
-                    }
-                }
-            } else {
-                std::thread::scope(|scope| {
-                    for _ in 0..worker_count {
-                        scope.spawn(|| {
-                            let mut tc = TcState::new(arena);
-                            while !cancelled.load(Ordering::Acquire) {
-                                let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                                let Some(&slot) = materialized_theorem_slots.get(i) else {
-                                    break;
-                                };
-                                if let Err(outcome) = check_materialized_theorem(
-                                    arena,
-                                    &env,
-                                    &mut tc,
-                                    slot,
-                                    cutoff,
-                                    cache_decl_id,
-                                ) {
-                                    cancelled.store(true, Ordering::Release);
-                                    let mut guard = err_slot.lock().expect("theorem err lock");
-                                    if guard.is_none() {
-                                        *guard = Some(outcome);
-                                    }
-                                    break;
-                                }
-                            }
-                        });
-                    }
-                });
-            }
-            err_slot.into_inner().expect("theorem err lock")
-        };
+        let mut first_err: Option<KernelOutcome> = execute_materialized_theorem_dag(
+            arena,
+            &self.parallel_env,
+            cache_ref,
+            self.config.policy,
+            effective_threads,
+            cutoff,
+            cache_decl_id,
+            thm_dag,
+        );
 
         if first_err.is_none() && !extra_theorems.is_empty() {
             let env_extra =
                 KernelEnv::new_parallel(arena, &self.parallel_env, None, self.config.policy);
             let mut tc = TcState::new(arena);
+            let mut extra_checked = 0usize;
             tc.set_decl_context(cutoff, cache_decl_id);
             for extra in extra_theorems {
                 if let Err(outcome) = check_reexported_theorem(arena, &env_extra, &mut tc, extra) {
                     first_err = Some(outcome);
                     break;
                 }
+                extra_checked += 1;
             }
+            self.stats.safe_checked += extra_checked;
         }
 
         // Unconditionally purge all ephemeral theorem-phase cache entries (`valid_from >= durable_end`)
@@ -2818,6 +2795,18 @@ impl StreamingOleanSession {
                     ),
                 ));
             }
+            if decl_unit_span(arena, slot).2 {
+                let name = quot::name_to_string(arena, arena.decls[slot].name());
+                let mut err = KernelError::new(
+                    "INVALID_MATERIALIZED_THEOREM",
+                    format!(
+                        "materialized slot {slot} ({name}) cannot be inside an inductive block"
+                    ),
+                );
+                prefix_decl_name(&mut err, &name);
+                self.failed = true;
+                return KernelOutcome::Rejected(err);
+            }
             if !matches!(arena.decls[slot], Decl::Theorem { .. }) {
                 let name = quot::name_to_string(arena, arena.decls[slot].name());
                 let mut err = KernelError::new(
@@ -2903,6 +2892,14 @@ impl StreamingOleanSession {
                     }
                 }
             }
+            if let Err(err_outcome) =
+                validate_extra_theorems_against_arena(arena, extra_theorems, arena.decls.len())
+            {
+                wave_stats.dag_time = dag_start.elapsed();
+                self.accumulate_wave_stats(&wave_stats);
+                self.failed = true;
+                return err_outcome;
+            }
             if let Err(err_outcome) = check_wave_theorem_cycles(
                 arena,
                 wave_decl_start,
@@ -2953,7 +2950,7 @@ impl StreamingOleanSession {
             }
             res
         } else {
-            execute_dag_with_upgrades(
+            let res = execute_dag_with_upgrades(
                 arena,
                 &dag,
                 &mut self.parallel_env,
@@ -2962,7 +2959,18 @@ impl StreamingOleanSession {
                 &self.base_compiler_partials,
                 &upgraded_base_indices,
                 &mut wave_stats,
-            )
+            );
+            // Evict any cached entries with `valid_from >= min_upgraded` because upgraded base
+            // axiom slots mutated below `wave_decl_start`, invalidating prior session cache results.
+            if let Some(cache) = &mut self.session_cache {
+                let min_upgraded = upgraded_base_indices
+                    .iter()
+                    .copied()
+                    .min()
+                    .unwrap_or(wave_decl_start);
+                cache.retain_below(min_upgraded as u32);
+            }
+            res
         };
 
         if exec_res.is_ok() && !extra_theorems.is_empty() {
@@ -3014,6 +3022,422 @@ impl StreamingOleanSession {
             }
         }
     }
+}
+
+struct MaterializedTheoremDag {
+    unique_slots: Vec<usize>,
+    in_deg: Vec<usize>,
+    succs: Vec<Vec<usize>>,
+    has_edges: bool,
+}
+
+fn build_materialized_theorem_dag(
+    arena: &GlobalArena,
+    materialized_theorem_slots: &[usize],
+    search_min_unit: usize,
+) -> Result<MaterializedTheoremDag, KernelOutcome> {
+    let mut unique_slots: Vec<usize> = Vec::with_capacity(materialized_theorem_slots.len());
+    let mut mat_idx_by_unit: FxHashMap<usize, usize> =
+        FxHashMap::with_capacity_and_hasher(materialized_theorem_slots.len(), Default::default());
+    for &slot in materialized_theorem_slots {
+        let (unit_start, _, _) = decl_unit_span(arena, slot);
+        if let std::collections::hash_map::Entry::Vacant(e) = mat_idx_by_unit.entry(unit_start) {
+            let idx = unique_slots.len();
+            e.insert(idx);
+            unique_slots.push(slot);
+        }
+    }
+    let num_nodes = unique_slots.len();
+    if num_nodes <= 1 {
+        return Ok(MaterializedTheoremDag {
+            unique_slots,
+            in_deg: vec![0; num_nodes],
+            succs: vec![Vec::new(); num_nodes],
+            has_edges: false,
+        });
+    }
+
+    let mut in_deg: Vec<usize> = vec![0; num_nodes];
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); num_nodes];
+    let mut has_edges = false;
+    let mut memo: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+    let mut visiting: FxHashSet<usize> = FxHashSet::default();
+
+    for (i, &slot) in unique_slots.iter().enumerate() {
+        let (unit_start, _, _) = decl_unit_span(arena, slot);
+        let preds = collect_mat_theorem_preds(
+            arena,
+            search_min_unit,
+            &mat_idx_by_unit,
+            unit_start,
+            &mut memo,
+            &mut visiting,
+        );
+        for pred_idx in preds {
+            if pred_idx == i {
+                let name = quot::name_to_string(arena, arena.decls[slot].name());
+                let mut err = KernelError::new(
+                    "CYCLIC_DECL",
+                    format!("cyclic dependency involving {name}"),
+                );
+                prefix_decl_name(&mut err, &name);
+                return Err(KernelOutcome::Rejected(err));
+            }
+            succs[pred_idx].push(i);
+            in_deg[i] += 1;
+            has_edges = true;
+        }
+    }
+
+    Ok(MaterializedTheoremDag {
+        unique_slots,
+        in_deg,
+        succs,
+        has_edges,
+    })
+}
+
+fn collect_mat_theorem_preds(
+    arena: &GlobalArena,
+    search_min_unit: usize,
+    mat_idx_by_unit: &FxHashMap<usize, usize>,
+    root_unit: usize,
+    memo: &mut FxHashMap<usize, Vec<usize>>,
+    visiting: &mut FxHashSet<usize>,
+) -> Vec<usize> {
+    let direct_deps = collect_unit_direct_deps(arena, root_unit, search_min_unit);
+    if direct_deps.is_empty() {
+        return Vec::new();
+    }
+    if !visiting.insert(root_unit) {
+        return Vec::new();
+    }
+
+    struct Frame {
+        unit: usize,
+        cache_result: bool,
+        deps: Vec<usize>,
+        next_idx: usize,
+        acc: FxHashSet<usize>,
+    }
+
+    let mut stack: Vec<Frame> = vec![Frame {
+        unit: root_unit,
+        cache_result: false,
+        deps: direct_deps,
+        next_idx: 0,
+        acc: FxHashSet::default(),
+    }];
+
+    while let Some(frame) = stack.last_mut() {
+        if frame.next_idx < frame.deps.len() {
+            let dep_unit = frame.deps[frame.next_idx];
+            frame.next_idx += 1;
+            if let Some(&pred_idx) = mat_idx_by_unit.get(&dep_unit) {
+                frame.acc.insert(pred_idx);
+            } else if dep_unit >= search_min_unit {
+                if let Some(cached) = memo.get(&dep_unit) {
+                    frame.acc.extend(cached.iter().copied());
+                } else if visiting.insert(dep_unit) {
+                    let child_deps = collect_unit_direct_deps(arena, dep_unit, search_min_unit);
+                    stack.push(Frame {
+                        unit: dep_unit,
+                        cache_result: true,
+                        deps: child_deps,
+                        next_idx: 0,
+                        acc: FxHashSet::default(),
+                    });
+                }
+            }
+        } else {
+            let finished = stack.pop().expect("non-empty frame stack");
+            visiting.remove(&finished.unit);
+            let mut out: Vec<usize> = finished.acc.into_iter().collect();
+            out.sort_unstable();
+            if finished.cache_result {
+                memo.insert(finished.unit, out.clone());
+            }
+            if let Some(parent) = stack.last_mut() {
+                parent.acc.extend(out);
+            } else {
+                return out;
+            }
+        }
+    }
+
+    Vec::new()
+}
+
+fn cyclic_materialized_error(
+    arena: &GlobalArena,
+    unique_slots: &[usize],
+    rem_in_deg: &[usize],
+) -> KernelOutcome {
+    let slot = rem_in_deg
+        .iter()
+        .enumerate()
+        .find(|&(_, &deg)| deg > 0)
+        .map(|(i, _)| unique_slots[i])
+        .unwrap_or_else(|| unique_slots[0]);
+    let name = quot::name_to_string(arena, arena.decls[slot].name());
+    let mut err = KernelError::new(
+        "CYCLIC_DECL",
+        format!("cyclic dependency involving {name}"),
+    );
+    prefix_decl_name(&mut err, &name);
+    KernelOutcome::Rejected(err)
+}
+
+fn run_theorem_dag_workers<S, FInit, FStep>(
+    num_nodes: usize,
+    in_deg: &[usize],
+    succs: &[Vec<usize>],
+    worker_count: usize,
+    init_state: FInit,
+    step: FStep,
+) -> (Option<KernelOutcome>, usize, Vec<usize>)
+where
+    FInit: Fn() -> S + Sync,
+    FStep: Fn(&mut S, usize) -> Result<(), KernelOutcome> + Sync,
+{
+    struct DagQueueState {
+        ready: VecDeque<usize>,
+        remaining: usize,
+        active_workers: usize,
+    }
+
+    struct ActiveWorkerGuard<'a> {
+        state: &'a Mutex<DagQueueState>,
+        cv: &'a Condvar,
+        cancelled: &'a AtomicBool,
+        armed: bool,
+    }
+
+    impl Drop for ActiveWorkerGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.cancelled.store(true, Ordering::Release);
+                let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                guard.active_workers = guard.active_workers.saturating_sub(1);
+                self.cv.notify_all();
+            }
+        }
+    }
+
+    let initial_ready: VecDeque<usize> = (0..num_nodes).filter(|&i| in_deg[i] == 0).collect();
+    let rem_in_deg: Vec<AtomicUsize> = in_deg.iter().map(|&d| AtomicUsize::new(d)).collect();
+    let state = Mutex::new(DagQueueState {
+        ready: initial_ready,
+        remaining: num_nodes,
+        active_workers: 0,
+    });
+    let cv = Condvar::new();
+    let cancelled = AtomicBool::new(false);
+    let err_slot: Mutex<Option<KernelOutcome>> = Mutex::new(None);
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| {
+                let mut local = init_state();
+                let mut newly_ready = Vec::new();
+                loop {
+                    let (idx, mut active_guard) = {
+                        let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+                        while guard.ready.is_empty()
+                            && guard.active_workers > 0
+                            && !cancelled.load(Ordering::Acquire)
+                        {
+                            guard = cv.wait(guard).unwrap_or_else(|p| p.into_inner());
+                        }
+                        if cancelled.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let Some(next_idx) = guard.ready.pop_front() else {
+                            break;
+                        };
+                        guard.active_workers += 1;
+                        let active_guard = ActiveWorkerGuard {
+                            state: &state,
+                            cv: &cv,
+                            cancelled: &cancelled,
+                            armed: true,
+                        };
+                        (next_idx, active_guard)
+                    };
+
+                    match step(&mut local, idx) {
+                        Ok(()) => {
+                            newly_ready.clear();
+                            for &succ in &succs[idx] {
+                                if rem_in_deg[succ].fetch_sub(1, Ordering::AcqRel) == 1 {
+                                    newly_ready.push(succ);
+                                }
+                            }
+                            let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+                            guard.active_workers -= 1;
+                            active_guard.armed = false;
+                            guard.remaining -= 1;
+                            for succ in newly_ready.drain(..) {
+                                guard.ready.push_back(succ);
+                            }
+                            if !guard.ready.is_empty()
+                                || guard.remaining == 0
+                                || guard.active_workers == 0
+                            {
+                                cv.notify_all();
+                            }
+                        }
+                        Err(outcome) => {
+                            cancelled.store(true, Ordering::Release);
+                            {
+                                let mut err_guard =
+                                    err_slot.lock().unwrap_or_else(|p| p.into_inner());
+                                if err_guard.is_none() {
+                                    *err_guard = Some(outcome);
+                                }
+                            }
+                            let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+                            guard.active_workers -= 1;
+                            active_guard.armed = false;
+                            cv.notify_all();
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let outcome = err_slot.into_inner().unwrap_or_else(|p| p.into_inner());
+    let remaining = state.into_inner().unwrap_or_else(|p| p.into_inner()).remaining;
+    let unemitted_deg: Vec<usize> = rem_in_deg
+        .iter()
+        .map(|a| a.load(Ordering::Relaxed))
+        .collect();
+    (outcome, remaining, unemitted_deg)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_materialized_theorem_dag(
+    arena: &GlobalArena,
+    parallel_env: &ParallelEnv,
+    cache_ref: Option<&MonotonicSessionCache>,
+    policy: CheckPolicy,
+    effective_threads: usize,
+    cutoff: u32,
+    cache_decl_id: DeclId,
+    thm_dag: MaterializedTheoremDag,
+) -> Option<KernelOutcome> {
+    let num_nodes = thm_dag.unique_slots.len();
+    if num_nodes == 0 {
+        return None;
+    }
+    let worker_count = effective_threads.max(1).min(num_nodes);
+    let env = KernelEnv::new_parallel(arena, parallel_env, cache_ref, policy);
+
+    if !thm_dag.has_edges {
+        // Fast path: all materialized wave theorems are mutually independent (layer 0), so run
+        // with zero synchronization overhead.
+        if worker_count <= 1 {
+            let mut tc = TcState::new(arena);
+            for &slot in &thm_dag.unique_slots {
+                if let Err(outcome) =
+                    check_materialized_theorem(arena, &env, &mut tc, slot, cutoff, cache_decl_id)
+                {
+                    return Some(outcome);
+                }
+            }
+            return None;
+        }
+        let next_idx = AtomicUsize::new(0);
+        let cancelled = AtomicBool::new(false);
+        let err_slot: Mutex<Option<KernelOutcome>> = Mutex::new(None);
+        let unique_slots = &thm_dag.unique_slots;
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| {
+                    let mut tc = TcState::new(arena);
+                    while !cancelled.load(Ordering::Acquire) {
+                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                        let Some(&slot) = unique_slots.get(i) else {
+                            break;
+                        };
+                        if let Err(outcome) = check_materialized_theorem(
+                            arena,
+                            &env,
+                            &mut tc,
+                            slot,
+                            cutoff,
+                            cache_decl_id,
+                        ) {
+                            cancelled.store(true, Ordering::Release);
+                            let mut guard = err_slot.lock().unwrap_or_else(|p| p.into_inner());
+                            if guard.is_none() {
+                                *guard = Some(outcome);
+                            }
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        return err_slot.into_inner().unwrap_or_else(|p| p.into_inner());
+    }
+
+    // Dependency-ordered execution: a theorem `T2` referencing another materialized theorem `T1`
+    // (directly or transitively through durable declarations) NEVER runs until `T1` has passed
+    // typechecking. Any failure in `T1` sets `cancelled` and aborts before `T2` is dispatched.
+    if worker_count <= 1 {
+        let mut ready: VecDeque<usize> = (0..num_nodes)
+            .filter(|&i| thm_dag.in_deg[i] == 0)
+            .collect();
+        let mut rem_in_deg = thm_dag.in_deg;
+        let mut completed = 0usize;
+        let mut tc = TcState::new(arena);
+        while let Some(idx) = ready.pop_front() {
+            if let Err(outcome) = check_materialized_theorem(
+                arena,
+                &env,
+                &mut tc,
+                thm_dag.unique_slots[idx],
+                cutoff,
+                cache_decl_id,
+            ) {
+                return Some(outcome);
+            }
+            completed += 1;
+            for &succ in &thm_dag.succs[idx] {
+                rem_in_deg[succ] -= 1;
+                if rem_in_deg[succ] == 0 {
+                    ready.push_back(succ);
+                }
+            }
+        }
+        if completed != num_nodes {
+            return Some(cyclic_materialized_error(
+                arena,
+                &thm_dag.unique_slots,
+                &rem_in_deg,
+            ));
+        }
+        return None;
+    }
+
+    let unique_slots = &thm_dag.unique_slots;
+    let (mut outcome, remaining, unemitted_deg) = run_theorem_dag_workers(
+        num_nodes,
+        &thm_dag.in_deg,
+        &thm_dag.succs,
+        worker_count,
+        || TcState::new(arena),
+        |tc, idx| {
+            check_materialized_theorem(arena, &env, tc, unique_slots[idx], cutoff, cache_decl_id)
+        },
+    );
+    if outcome.is_none() && remaining != 0 {
+        outcome = Some(cyclic_materialized_error(arena, unique_slots, &unemitted_deg));
+    }
+    outcome
 }
 
 fn check_materialized_theorem<'a>(
@@ -3116,21 +3540,21 @@ fn run_wave_cycle_dfs(
 ) -> Result<(), KernelOutcome> {
     let collect_merged_unit_deps = |unit_start: usize| -> Vec<usize> {
         let (u_start, u_end, is_ind_block) = decl_unit_span(arena, unit_start);
-        if unit_is_unsafe_block(arena, u_start, u_end, is_ind_block) {
-            return Vec::new();
-        }
+        let skip_main_unit = unit_is_unsafe_block(arena, u_start, u_end, is_ind_block);
         let mut seen_units = FxHashSet::default();
         let mut deps = Vec::new();
         for idx in u_start..u_end {
-            collect_decl_unit_deps(
-                arena,
-                &arena.decls[idx],
-                u_start,
-                is_ind_block,
-                min_unit_start,
-                &mut seen_units,
-                &mut deps,
-            );
+            if !skip_main_unit {
+                collect_decl_unit_deps(
+                    arena,
+                    &arena.decls[idx],
+                    u_start,
+                    is_ind_block,
+                    min_unit_start,
+                    &mut seen_units,
+                    &mut deps,
+                );
+            }
             elided_proof_deps.extend_deps_for_decl(idx, min_unit_start, &mut seen_units, &mut deps);
             if let Some(extras) = extra_by_idx.get(&idx) {
                 for extra in extras {
@@ -3138,7 +3562,7 @@ fn run_wave_cycle_dfs(
                         arena,
                         extra,
                         u_start,
-                        is_ind_block,
+                        false,
                         min_unit_start,
                         &mut seen_units,
                         &mut deps,
@@ -3316,7 +3740,7 @@ fn collect_decl_unit_deps(
         }
     }
     if saw_lit_str {
-        for opt in [
+        for n in [
             wk.string,
             wk.string_of_list,
             wk.string_mk,
@@ -3324,10 +3748,11 @@ fn collect_decl_unit_deps(
             wk.char_,
             wk.char_of_nat,
             wk.nat,
-        ] {
-            if let Some(n) = opt {
-                add_name_dep(n, seen_units, out);
-            }
+        ]
+        .into_iter()
+        .flatten()
+        {
+            add_name_dep(n, seen_units, out);
         }
     }
     if saw_nat_cmp {
@@ -3582,9 +4007,17 @@ fn execute_dag_with_upgrades(
                     &mut memo,
                     &mut visiting,
                 ) {
-                    if target != j {
-                        preds.insert(target);
+                    if target == j {
+                        let name = quot::name_to_string(arena, arena.decls[unit_start].name());
+                        let mut err = KernelError::new(
+                            "CYCLIC_DECL",
+                            format!("cyclic dependency involving {name}"),
+                        );
+                        prefix_decl_name(&mut err, &name);
+                        stats.check_time = check_start.elapsed();
+                        return Err(KernelOutcome::Rejected(err));
                     }
+                    preds.insert(target);
                 }
             }
         }
@@ -3610,10 +4043,18 @@ fn execute_dag_with_upgrades(
         );
         let mut count = 0usize;
         for pred in preds {
-            if pred != node_id {
-                succs[pred].push(node_id);
-                count += 1;
+            if pred == node_id {
+                let name = quot::name_to_string(arena, arena.decls[base_idx].name());
+                let mut err = KernelError::new(
+                    "CYCLIC_DECL",
+                    format!("cyclic dependency involving {name}"),
+                );
+                prefix_decl_name(&mut err, &name);
+                stats.check_time = check_start.elapsed();
+                return Err(KernelOutcome::Rejected(err));
             }
+            succs[pred].push(node_id);
+            count += 1;
         }
         in_deg[node_id] = count;
     }
@@ -3640,10 +4081,20 @@ fn execute_dag_with_upgrades(
             }
         }
     }
-    for (nid, &was_emitted) in emitted.iter().enumerate() {
-        if !was_emitted {
-            order.push(nid);
-        }
+    if let Some((nid, _)) = emitted.iter().enumerate().find(|&(_, &was_emitted)| !was_emitted) {
+        let decl_idx = if nid >= num_delta {
+            unique_upgrades[nid - num_delta]
+        } else {
+            dag.nodes()[nid].declarations.start as usize
+        };
+        let name = quot::name_to_string(arena, arena.decls[decl_idx].name());
+        let mut err = KernelError::new(
+            "CYCLIC_DECL",
+            format!("cyclic dependency involving {name}"),
+        );
+        prefix_decl_name(&mut err, &name);
+        stats.check_time = check_start.elapsed();
+        return Err(KernelOutcome::Rejected(err));
     }
 
     let safe_checked = AtomicUsize::new(0);
@@ -3791,28 +4242,28 @@ fn check_reexport_and_upgrade_cycles(
 
     let collect_merged_unit_deps = |unit_start: usize| -> Vec<usize> {
         let (u_start, u_end, is_ind_block) = decl_unit_span(arena, unit_start);
-        if unit_is_unsafe_block(arena, u_start, u_end, is_ind_block) {
-            return Vec::new();
-        }
+        let skip_main_unit = unit_is_unsafe_block(arena, u_start, u_end, is_ind_block);
         let mut seen_units = FxHashSet::default();
         let mut deps = Vec::new();
         for idx in u_start..u_end {
-            collect_decl_unit_deps(
-                arena,
-                &arena.decls[idx],
-                u_start,
-                is_ind_block,
-                min_unit_start,
-                &mut seen_units,
-                &mut deps,
-            );
+            if !skip_main_unit {
+                collect_decl_unit_deps(
+                    arena,
+                    &arena.decls[idx],
+                    u_start,
+                    is_ind_block,
+                    min_unit_start,
+                    &mut seen_units,
+                    &mut deps,
+                );
+            }
             if let Some(extras) = extra_by_idx.get(&idx) {
                 for extra in extras {
                     collect_decl_unit_deps(
                         arena,
                         extra,
                         u_start,
-                        is_ind_block,
+                        false,
                         min_unit_start,
                         &mut seen_units,
                         &mut deps,
@@ -3864,6 +4315,102 @@ fn check_reexport_and_upgrade_cycles(
     Ok(())
 }
 
+fn validate_extra_theorems_against_arena(
+    arena: &GlobalArena,
+    extra_theorems: &[Decl],
+    max_slot: usize,
+) -> Result<(), KernelOutcome> {
+    let slot_bound = max_slot.min(arena.decls.len());
+    for extra in extra_theorems {
+        let Decl::Theorem {
+            name,
+            level_params,
+            ty,
+            val,
+            ..
+        } = extra
+        else {
+            let nm = quot::name_to_string(arena, extra.name());
+            let mut err = KernelError::new(
+                "INVALID_EXTRA_THEOREM",
+                format!("re-exported declaration {nm} must be a Theorem"),
+            );
+            prefix_decl_name(&mut err, &nm);
+            return Err(KernelOutcome::Rejected(err));
+        };
+        let Some(did) = arena.get_decl_id(*name) else {
+            let nm = quot::name_to_string(arena, *name);
+            let mut err = KernelError::new(
+                "INVALID_EXTRA_THEOREM",
+                format!("re-exported theorem {nm} has no verified declaration slot"),
+            );
+            prefix_decl_name(&mut err, &nm);
+            return Err(KernelOutcome::Rejected(err));
+        };
+        let idx = did.0 as usize;
+        if idx >= slot_bound {
+            let nm = quot::name_to_string(arena, *name);
+            let mut err = KernelError::new(
+                "INVALID_EXTRA_THEOREM",
+                format!(
+                    "re-exported theorem {nm} slot {idx} is outside verified range (< {slot_bound})"
+                ),
+            );
+            prefix_decl_name(&mut err, &nm);
+            return Err(KernelOutcome::Rejected(err));
+        }
+        if decl_unit_span(arena, idx).2 {
+            let nm = quot::name_to_string(arena, *name);
+            let mut err = KernelError::new(
+                "INVALID_EXTRA_THEOREM",
+                format!("re-exported theorem {nm} target slot {idx} cannot be inside an inductive block"),
+            );
+            prefix_decl_name(&mut err, &nm);
+            return Err(KernelOutcome::Rejected(err));
+        }
+        let (main_name, main_lps, main_ty) = match &arena.decls[idx] {
+            Decl::Theorem {
+                name: main_name,
+                level_params: main_lps,
+                ty: main_ty,
+                ..
+            } => (*main_name, main_lps.as_ref(), *main_ty),
+            Decl::Axiom {
+                name: main_name,
+                level_params: main_lps,
+                ty: main_ty,
+                is_unsafe: false,
+            } => (*main_name, main_lps.as_ref(), *main_ty),
+            _ => {
+                let nm = quot::name_to_string(arena, *name);
+                let mut err = KernelError::new(
+                    "INVALID_EXTRA_THEOREM",
+                    format!(
+                        "re-exported theorem {nm} target slot {idx} must be a Theorem or safe Axiom"
+                    ),
+                );
+                prefix_decl_name(&mut err, &nm);
+                return Err(KernelOutcome::Rejected(err));
+            }
+        };
+        if main_name != *name || level_params.as_ref() != main_lps || *ty != main_ty {
+            let nm = quot::name_to_string(arena, *name);
+            let mut err = KernelError::new(
+                "INVALID_EXTRA_THEOREM",
+                format!("re-exported theorem {nm} signature does not match target slot {idx}"),
+            );
+            prefix_decl_name(&mut err, &nm);
+            return Err(KernelOutcome::Rejected(err));
+        }
+        map_kernel_outcome(
+            arena,
+            *name,
+            check_header_without_dup(arena, *name, level_params, &[*ty, *val]),
+        )?;
+    }
+    Ok(())
+}
+
 fn verify_arena_extra_theorems<'a>(
     arena: &'a GlobalArena,
     env: &KernelEnv<'a>,
@@ -3872,6 +4419,7 @@ fn verify_arena_extra_theorems<'a>(
     if arena.extra_theorems.is_empty() {
         return Ok(());
     }
+    validate_extra_theorems_against_arena(arena, &arena.extra_theorems, arena.decls.len())?;
     check_reexport_and_upgrade_cycles(arena, &[], &arena.extra_theorems)?;
     let mut tc = TcState::new(arena);
     let cutoff = arena.decls.len() as u32;
@@ -6147,5 +6695,781 @@ mod tests {
         handle
             .join()
             .expect("1500-deep base dep traversal must not overflow 256 KiB OS stack");
+    }
+
+    #[test]
+    fn issue267_extra_theorems_validated_across_all_four_public_entries() {
+        // Build an OleanLibrary-valid base arena containing every declaration kind:
+        //   - Eq inductive block (Inductive / Constructor / Recursor)
+        //   - Quot (Quot.type)
+        //   - Prop axioms P, Q, a : P, q_pf : Q, safe_ax : P, unsafe_ax : P (is_unsafe = true)
+        //   - Safe Definition def_p : P := a
+        //   - Safe Opaque opq_p : P := a
+        //   - Safe Theorem thm_p.{u} : P := a (and monomorphic thm_mono : P := a)
+        let build_fixture = || {
+            let mut b = TestArenaBuilder::new();
+            let (eq_n, refl_n) = b.add_eq();
+            let u_n = b.name(&["u"]);
+            let lu = b.l_param(u_n);
+            let sort_u = b.sort(lu);
+            let prop = b.prop();
+            let b0 = b.bvar(0);
+            let b1 = b.bvar(1);
+            let quot_n = b.name(&["Quot"]);
+            let r_ty = b.pi(&[b0, b1], prop);
+            let quot_ty = b.pi(&[sort_u, r_ty], sort_u);
+            b.arena.push_decl(Decl::Quot {
+                name: quot_n,
+                level_params: Box::new([u_n]),
+                ty: quot_ty,
+                kind: QuotKind::Type,
+            });
+
+            let p_n = b.name(&["P"]);
+            let q_n = b.name(&["Q"]);
+            let a_n = b.name(&["a"]);
+            let a2_n = b.name(&["a2"]);
+            let q_pf_n = b.name(&["q_pf"]);
+            let safe_ax_n = b.name(&["safe_ax"]);
+            let unsafe_ax_n = b.name(&["unsafe_ax"]);
+            let def_p_n = b.name(&["def_p"]);
+            let opq_p_n = b.name(&["opq_p"]);
+            let thm_mono_n = b.name(&["thm_mono"]);
+            let thm_poly_n = b.name(&["thm_poly"]);
+
+            b.arena.push_decl(Decl::Axiom {
+                name: p_n,
+                level_params: Box::new([]),
+                ty: prop,
+                is_unsafe: false,
+            });
+            b.arena.push_decl(Decl::Axiom {
+                name: q_n,
+                level_params: Box::new([]),
+                ty: prop,
+                is_unsafe: false,
+            });
+            let p_c = b.cnst(p_n, &[]);
+            let q_c = b.cnst(q_n, &[]);
+            b.arena.push_decl(Decl::Axiom {
+                name: a_n,
+                level_params: Box::new([]),
+                ty: p_c,
+                is_unsafe: false,
+            });
+            b.arena.push_decl(Decl::Axiom {
+                name: a2_n,
+                level_params: Box::new([]),
+                ty: p_c,
+                is_unsafe: false,
+            });
+            b.arena.push_decl(Decl::Axiom {
+                name: q_pf_n,
+                level_params: Box::new([]),
+                ty: q_c,
+                is_unsafe: false,
+            });
+            let a_c = b.cnst(a_n, &[]);
+            let a2_c = b.cnst(a2_n, &[]);
+            let q_pf_c = b.cnst(q_pf_n, &[]);
+
+            b.arena.push_decl(Decl::Axiom {
+                name: safe_ax_n,
+                level_params: Box::new([]),
+                ty: p_c,
+                is_unsafe: false,
+            });
+            b.arena.push_decl(Decl::Axiom {
+                name: unsafe_ax_n,
+                level_params: Box::new([]),
+                ty: p_c,
+                is_unsafe: true,
+            });
+            b.arena.push_decl(Decl::Definition {
+                name: def_p_n,
+                level_params: Box::new([]),
+                ty: p_c,
+                val: a_c,
+                hints: ReducibilityHints::Regular(0),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([def_p_n]),
+            });
+            b.arena.push_decl(Decl::Opaque {
+                name: opq_p_n,
+                level_params: Box::new([]),
+                ty: p_c,
+                val: a_c,
+                is_unsafe: false,
+                all: Box::new([opq_p_n]),
+            });
+            b.arena.push_decl(Decl::Theorem {
+                name: thm_mono_n,
+                level_params: Box::new([]),
+                ty: p_c,
+                val: a_c,
+                all: Box::new([thm_mono_n]),
+            });
+            b.arena.push_decl(Decl::Theorem {
+                name: thm_poly_n,
+                level_params: Box::new([u_n]),
+                ty: p_c,
+                val: a_c,
+                all: Box::new([thm_poly_n]),
+            });
+
+            let ghost_n = b.name(&["GhostThm"]);
+            let eq_rec_n = b.name(&["Eq", "rec"]);
+            let v_n = b.name(&["v"]);
+            (
+                b.arena,
+                (
+                    eq_n, refl_n, eq_rec_n, quot_n, p_c, q_c, a2_c, q_pf_c, safe_ax_n, unsafe_ax_n,
+                    def_p_n, opq_p_n, thm_mono_n, thm_poly_n, ghost_n, u_n, v_n,
+                ),
+            )
+        };
+
+        let (
+            mut base_arena,
+            (
+                eq_n,
+                refl_n,
+                eq_rec_n,
+                quot_n,
+                p_c,
+                q_c,
+                a2_c,
+                q_pf_c,
+                safe_ax_n,
+                unsafe_ax_n,
+                def_p_n,
+                opq_p_n,
+                thm_mono_n,
+                thm_poly_n,
+                ghost_n,
+                u_n,
+                v_n,
+            ),
+        ) = build_fixture();
+
+        let bad_cases: Vec<(&str, Decl)> = vec![
+            (
+                "non-theorem-extra",
+                Decl::Axiom {
+                    name: thm_mono_n,
+                    level_params: Box::new([]),
+                    ty: p_c,
+                    is_unsafe: false,
+                },
+            ),
+            (
+                "unknown-name",
+                Decl::Theorem {
+                    name: ghost_n,
+                    level_params: Box::new([]),
+                    ty: p_c,
+                    val: a2_c,
+                    all: Box::new([ghost_n]),
+                },
+            ),
+            (
+                "target-definition",
+                Decl::Theorem {
+                    name: def_p_n,
+                    level_params: Box::new([]),
+                    ty: p_c,
+                    val: a2_c,
+                    all: Box::new([def_p_n]),
+                },
+            ),
+            (
+                "target-opaque",
+                Decl::Theorem {
+                    name: opq_p_n,
+                    level_params: Box::new([]),
+                    ty: p_c,
+                    val: a2_c,
+                    all: Box::new([opq_p_n]),
+                },
+            ),
+            (
+                "target-unsafe-axiom",
+                Decl::Theorem {
+                    name: unsafe_ax_n,
+                    level_params: Box::new([]),
+                    ty: p_c,
+                    val: a2_c,
+                    all: Box::new([unsafe_ax_n]),
+                },
+            ),
+            (
+                "target-inductive",
+                Decl::Theorem {
+                    name: eq_n,
+                    level_params: Box::new([]),
+                    ty: p_c,
+                    val: a2_c,
+                    all: Box::new([eq_n]),
+                },
+            ),
+            (
+                "target-constructor",
+                Decl::Theorem {
+                    name: refl_n,
+                    level_params: Box::new([]),
+                    ty: p_c,
+                    val: a2_c,
+                    all: Box::new([refl_n]),
+                },
+            ),
+            (
+                "target-recursor",
+                Decl::Theorem {
+                    name: eq_rec_n,
+                    level_params: Box::new([]),
+                    ty: p_c,
+                    val: a2_c,
+                    all: Box::new([eq_rec_n]),
+                },
+            ),
+            (
+                "target-quot",
+                Decl::Theorem {
+                    name: quot_n,
+                    level_params: Box::new([]),
+                    ty: p_c,
+                    val: a2_c,
+                    all: Box::new([quot_n]),
+                },
+            ),
+            (
+                "mismatched-ty-vs-theorem",
+                Decl::Theorem {
+                    name: thm_mono_n,
+                    level_params: Box::new([]),
+                    ty: q_c,
+                    val: q_pf_c,
+                    all: Box::new([thm_mono_n]),
+                },
+            ),
+            (
+                "mismatched-ty-vs-safe-axiom",
+                Decl::Theorem {
+                    name: safe_ax_n,
+                    level_params: Box::new([]),
+                    ty: q_c,
+                    val: q_pf_c,
+                    all: Box::new([safe_ax_n]),
+                },
+            ),
+            (
+                "mismatched-level-params",
+                Decl::Theorem {
+                    name: thm_poly_n,
+                    level_params: Box::new([v_n]),
+                    ty: p_c,
+                    val: a2_c,
+                    all: Box::new([thm_poly_n]),
+                },
+            ),
+        ];
+
+        let cfg = CheckConfig {
+            num_threads: 2,
+            policy: CheckPolicy::OleanLibrary,
+            cache_shard_limit: 256,
+        };
+
+        let assert_invalid_extra = |entry: &str, case_name: &str, out: KernelOutcome| {
+            assert!(
+                matches!(out, KernelOutcome::Rejected(ref e) if e.code == "INVALID_EXTRA_THEOREM"),
+                "{entry} / {case_name}: expected INVALID_EXTRA_THEOREM, got {out:?}"
+            );
+        };
+
+        for (case_name, bad_extra) in &bad_cases {
+            // Entry 1a: check_arena_with_config (`verify_arena_extra_theorems`, parallel)
+            {
+                base_arena.extra_theorems.clear();
+                base_arena.extra_theorems.push(bad_extra.clone());
+                let (out, _) = check_arena_with_config(&base_arena, cfg);
+                base_arena.extra_theorems.clear();
+                assert_invalid_extra("check_arena_with_config", case_name, out);
+            }
+            // Entry 1b: IncrementalCheckSession::new (`verify_arena_extra_theorems`)
+            {
+                base_arena.extra_theorems.clear();
+                base_arena.extra_theorems.push(bad_extra.clone());
+                let (sess_res, _) = IncrementalCheckSession::new(&base_arena, cfg);
+                base_arena.extra_theorems.clear();
+                let out = sess_res.err().expect("IncrementalCheckSession::new must reject");
+                assert_invalid_extra("IncrementalCheckSession::new", case_name, out);
+            }
+            // Entry 2: IncrementalCheckSession::check_delta_with_policy
+            {
+                let (sess_res, _) = IncrementalCheckSession::new(&base_arena, cfg);
+                let mut sess = sess_res.expect("valid base incremental session");
+                let (out, _) = sess.check_delta_with_policy(
+                    &base_arena,
+                    2,
+                    std::slice::from_ref(bad_extra),
+                    &[],
+                    CheckPolicy::OleanLibrary,
+                );
+                assert_invalid_extra("check_delta_with_policy", case_name, out);
+            }
+            // Entry 3: StreamingOleanSession::verify_wave_theorems_with_extras
+            {
+                let mut sess = StreamingOleanSession::new(cfg);
+                assert!(matches!(
+                    sess.verify_wave_durable(&base_arena, 0),
+                    KernelOutcome::Accepted
+                ));
+                let out = sess.verify_wave_theorems_with_extras(
+                    &base_arena,
+                    0,
+                    &[],
+                    std::slice::from_ref(bad_extra),
+                );
+                assert_invalid_extra("verify_wave_theorems_with_extras", case_name, out);
+            }
+            // Entry 4: StreamingOleanSession::verify_wave_with_extras_and_policy
+            {
+                let mut sess = StreamingOleanSession::new(cfg);
+                let out = sess.verify_wave_with_extras_and_policy(
+                    &base_arena,
+                    0,
+                    &[],
+                    std::slice::from_ref(bad_extra),
+                    CheckPolicy::OleanLibrary,
+                );
+                assert_invalid_extra("verify_wave_with_extras_and_policy", case_name, out);
+            }
+        }
+
+        // Positive controls: valid extra theorems targeting a Theorem or safe Axiom MUST accept
+        // on all 4 entries.
+        let good_extras = vec![
+            Decl::Theorem {
+                name: thm_mono_n,
+                level_params: Box::new([]),
+                ty: p_c,
+                val: a2_c,
+                all: Box::new([thm_mono_n]),
+            },
+            Decl::Theorem {
+                name: safe_ax_n,
+                level_params: Box::new([]),
+                ty: p_c,
+                val: a2_c,
+                all: Box::new([safe_ax_n]),
+            },
+            Decl::Theorem {
+                name: thm_poly_n,
+                level_params: Box::new([u_n]),
+                ty: p_c,
+                val: a2_c,
+                all: Box::new([thm_poly_n]),
+            },
+        ];
+
+        {
+            base_arena.extra_theorems = good_extras.clone();
+            let (out, _) = check_arena_with_config(&base_arena, cfg);
+            base_arena.extra_theorems.clear();
+            assert!(matches!(out, KernelOutcome::Accepted), "Entry 1 good: {out:?}");
+        }
+        {
+            let (sess_res, _) = IncrementalCheckSession::new(&base_arena, cfg);
+            let mut sess = sess_res.expect("valid base incremental session");
+            let (out, _) = sess.check_delta_with_policy(
+                &base_arena,
+                2,
+                &good_extras,
+                &[],
+                CheckPolicy::OleanLibrary,
+            );
+            assert!(matches!(out, KernelOutcome::Accepted), "Entry 2 good: {out:?}");
+        }
+        {
+            let mut sess = StreamingOleanSession::new(cfg);
+            assert!(matches!(
+                sess.verify_wave_durable(&base_arena, 0),
+                KernelOutcome::Accepted
+            ));
+            let out = sess.verify_wave_theorems_with_extras(&base_arena, 0, &[], &good_extras);
+            assert!(matches!(out, KernelOutcome::Accepted), "Entry 3 good: {out:?}");
+        }
+        {
+            let mut sess = StreamingOleanSession::new(cfg);
+            let out = sess.verify_wave_with_extras_and_policy(
+                &base_arena,
+                0,
+                &[],
+                &good_extras,
+                CheckPolicy::OleanLibrary,
+            );
+            assert!(matches!(out, KernelOutcome::Accepted), "Entry 4 good: {out:?}");
+        }
+
+        // Also verify `max_slot` boundary enforcement directly and sequential StrictArena entry.
+        let thm_mono_slot = base_arena.get_decl_id(thm_mono_n).unwrap().0 as usize;
+        let out_oob = validate_extra_theorems_against_arena(
+            &base_arena,
+            std::slice::from_ref(&good_extras[0]),
+            thm_mono_slot,
+        )
+        .expect_err("slot == max_slot must be rejected");
+        assert_invalid_extra("validate_extra_theorems_against_arena", "max-slot-bound", out_oob);
+
+        // Sequential StrictArena entry (`check_arena_sequential` -> `verify_arena_extra_theorems`):
+        {
+            let mut b = TestArenaBuilder::new();
+            let prop = b.prop();
+            let p_n = b.name(&["P"]);
+            let a_n = b.name(&["a"]);
+            let d_n = b.name(&["d"]);
+            b.arena.push_decl(Decl::Axiom {
+                name: p_n,
+                level_params: Box::new([]),
+                ty: prop,
+                is_unsafe: false,
+            });
+            let p_c = b.cnst(p_n, &[]);
+            b.arena.push_decl(Decl::Axiom {
+                name: a_n,
+                level_params: Box::new([]),
+                ty: p_c,
+                is_unsafe: false,
+            });
+            let a_c = b.cnst(a_n, &[]);
+            b.arena.push_decl(Decl::Definition {
+                name: d_n,
+                level_params: Box::new([]),
+                ty: p_c,
+                val: a_c,
+                hints: ReducibilityHints::Regular(0),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([d_n]),
+            });
+            b.arena.extra_theorems.push(Decl::Theorem {
+                name: d_n,
+                level_params: Box::new([]),
+                ty: p_c,
+                val: a_c,
+                all: Box::new([d_n]),
+            });
+            let (out, _) = check_arena_with_config(
+                &b.arena,
+                CheckConfig {
+                    num_threads: 1,
+                    policy: CheckPolicy::StrictArena,
+                    cache_shard_limit: 256,
+                },
+            );
+            assert_invalid_extra("check_arena_sequential", "target-definition", out);
+        }
+    }
+
+    #[test]
+    fn issue267_cycle_dfs_hardened_against_extra_theorem_on_inductive_and_unsafe_blocks() {
+        // Defense-in-depth: even if `check_reexport_and_upgrade_cycles` or
+        // `check_wave_theorem_cycles` is called directly with an extra theorem whose name
+        // resolves inside a safe OR unsafe InductiveBlockSpan, self-references MUST be rejected
+        // as CYCLIC_DECL (never exempted by `is_inductive_block` or skipped by `unit_is_unsafe_block`).
+        for is_unsafe in [false, true] {
+            let mut b = TestArenaBuilder::new();
+            let prop = b.prop();
+            let ind_n = b.name(&[if is_unsafe { "UnsafeInd" } else { "SafeInd" }]);
+            let ctor_n = b.name(&[if is_unsafe { "UnsafeInd" } else { "SafeInd" }, "mk"]);
+            let ind_c = b.cnst(ind_n, &[]);
+            b.arena.push_inductive_block(
+                vec![InductiveInfo {
+                    name: ind_n,
+                    level_params: Box::new([]),
+                    ty: prop,
+                    num_params: 0,
+                    num_indices: 0,
+                    all: Box::new([ind_n]),
+                    ctors: Box::new([ctor_n]),
+                    num_nested: 0,
+                    is_rec: false,
+                    is_unsafe,
+                    is_reflexive: false,
+                }],
+                vec![ConstructorInfo {
+                    name: ctor_n,
+                    level_params: Box::new([]),
+                    ty: ind_c,
+                    indep_ind: ind_n,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe,
+                }],
+                vec![],
+            );
+
+            let self_loop_extra = Decl::Theorem {
+                name: ind_n,
+                level_params: Box::new([]),
+                ty: prop,
+                val: ind_c, // self-reference to inductive block
+                all: Box::new([ind_n]),
+            };
+
+            let res_reexport = check_reexport_and_upgrade_cycles(
+                &b.arena,
+                &[],
+                std::slice::from_ref(&self_loop_extra),
+            );
+            assert!(
+                matches!(res_reexport, Err(KernelOutcome::Rejected(ref e)) if e.code == "CYCLIC_DECL"),
+                "check_reexport_and_upgrade_cycles (is_unsafe={is_unsafe}) must reject self-referencing extra on inductive block, got {res_reexport:?}"
+            );
+
+            let empty_elided = ElidedProofDepGraph::default();
+            let res_wave = check_wave_theorem_cycles(
+                &b.arena,
+                0,
+                &[],
+                std::slice::from_ref(&self_loop_extra),
+                &empty_elided,
+            );
+            assert!(
+                matches!(res_wave, Err(KernelOutcome::Rejected(ref e)) if e.code == "CYCLIC_DECL"),
+                "check_wave_theorem_cycles (is_unsafe={is_unsafe}) must reject self-referencing extra on inductive block, got {res_wave:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn issue267_execute_dag_with_upgrades_rejects_cycle_instead_of_silent_append() {
+        // Construct a base arena (`P : Prop`, `A : P`), then upgrade `A` to `theorem A : P := B`
+        // while adding delta `theorem B : P := A` (mutual cycle between upgraded base and delta).
+        // Calling `execute_dag_with_upgrades` directly MUST fail closed with `CYCLIC_DECL` rather
+        // than silently appending un-emitted cyclic nodes and accepting the cycle.
+        let mut b = TestArenaBuilder::new();
+        let prop = b.prop();
+        let p_n = b.name(&["P"]);
+        let a_n = b.name(&["A"]);
+        let b_n = b.name(&["B"]);
+        b.arena.push_decl(Decl::Axiom {
+            name: p_n,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        let p_c = b.cnst(p_n, &[]);
+        b.arena.push_decl(Decl::Axiom {
+            name: a_n,
+            level_params: Box::new([]),
+            ty: p_c,
+            is_unsafe: false,
+        });
+        let base_decl_len = b.arena.num_decls();
+        let a_slot = 1usize;
+
+        let mut parallel_env = ParallelEnv::new(&b.arena);
+        let cfg = CheckConfig {
+            num_threads: 1,
+            policy: CheckPolicy::StrictArena,
+            cache_shard_limit: 0,
+        };
+        let base_dag = DeclDag::from_arena_checked(&b.arena);
+        let mut base_stats = CheckStats::default();
+        let (base_res, _) = execute_dag_parallel_into(
+            &b.arena,
+            &base_dag,
+            &mut parallel_env,
+            None,
+            cfg,
+            1,
+            0,
+            0,
+            &[],
+            &mut base_stats,
+        );
+        assert!(base_res.is_ok(), "base arena must verify cleanly");
+
+        // Now append delta `theorem B : P := A` and mutate base slot `A` into `theorem A : P := B`.
+        let a_c = b.cnst(a_n, &[]);
+        let b_c = b.cnst(b_n, &[]);
+        b.arena.push_decl(Decl::Theorem {
+            name: b_n,
+            level_params: Box::new([]),
+            ty: p_c,
+            val: a_c,
+            all: Box::new([b_n]),
+        });
+        b.arena.decls[a_slot] = Decl::Theorem {
+            name: a_n,
+            level_params: Box::new([]),
+            ty: p_c,
+            val: b_c,
+            all: Box::new([a_n]),
+        };
+
+        let delta_dag = DeclDag::from_arena_range(&b.arena, base_decl_len).expect("delta dag");
+        parallel_env.extend_for_delta(&b.arena, base_decl_len);
+        let mut delta_stats = CheckStats::default();
+        let res = execute_dag_with_upgrades(
+            &b.arena,
+            &delta_dag,
+            &mut parallel_env,
+            cfg,
+            base_decl_len,
+            &[],
+            &[a_slot],
+            &mut delta_stats,
+        );
+        assert!(
+            matches!(res, Err(KernelOutcome::Rejected(ref e)) if e.code == "CYCLIC_DECL"),
+            "execute_dag_with_upgrades must reject cyclic upgraded/delta graph with CYCLIC_DECL, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn issue267_streaming_single_phase_upgrade_evicts_stale_session_cache() {
+        // Wave 0 (durable) caches closed terms with `valid_from >= ax_slot`.
+        // Wave 1 (`verify_wave_with_extras_and_policy`) upgrades `ax_slot` from Axiom to Theorem.
+        // The session MUST evict stale cache entries with `valid_from >= min_upgraded`.
+        let mut b = TestArenaBuilder::new();
+        let prop = b.prop();
+        let p_n = b.name(&["P"]);
+        let a_n = b.name(&["a"]);
+        let ax_n = b.name(&["ax"]);
+        let id_n = b.name(&["idP"]);
+        let use_ax_n = b.name(&["useAx"]);
+        let w1_n = b.name(&["w1Def"]);
+
+        b.arena.push_decl(Decl::Axiom {
+            name: p_n,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        let p_c = b.cnst(p_n, &[]);
+        b.arena.push_decl(Decl::Axiom {
+            name: a_n,
+            level_params: Box::new([]),
+            ty: p_c,
+            is_unsafe: false,
+        });
+        let ax_slot = b.arena.num_decls();
+        b.arena.push_decl(Decl::Axiom {
+            name: ax_n,
+            level_params: Box::new([]),
+            ty: p_c,
+            is_unsafe: false,
+        });
+        let b0 = b.bvar(0);
+        let id_ty = b.pi(&[p_c], p_c);
+        let id_val = b.lam(&[p_c], b0);
+        b.arena.push_decl(Decl::Definition {
+            name: id_n,
+            level_params: Box::new([]),
+            ty: id_ty,
+            val: id_val,
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([id_n]),
+        });
+        let id_c = b.cnst(id_n, &[]);
+        let ax_c = b.cnst(ax_n, &[]);
+        let id_ax = b.app(id_c, &[ax_c]);
+        b.arena.push_decl(Decl::Definition {
+            name: use_ax_n,
+            level_params: Box::new([]),
+            ty: p_c,
+            val: id_ax,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([use_ax_n]),
+        });
+
+        let cfg = CheckConfig {
+            num_threads: 1,
+            policy: CheckPolicy::OleanLibrary,
+            cache_shard_limit: 4096,
+        };
+        let mut session = StreamingOleanSession::new(cfg);
+        assert!(matches!(
+            session.verify_wave_durable(&b.arena, 0),
+            KernelOutcome::Accepted
+        ));
+        assert!(
+            session.stats().cache_stats.inserts > 0,
+            "Wave 0 must populate MonotonicSessionCache, got {:?}",
+            session.stats().cache_stats
+        );
+        let evictions_before = session.stats().cache_stats.evictions;
+
+        // Wave 1: upgrade `ax_slot` to a Theorem and append a Wave 1 definition.
+        let wave1_start = b.arena.num_decls();
+        let a_c = b.cnst(a_n, &[]);
+        b.arena.decls[ax_slot] = Decl::Theorem {
+            name: ax_n,
+            level_params: Box::new([]),
+            ty: p_c,
+            val: a_c,
+            all: Box::new([ax_n]),
+        };
+        b.arena.push_decl(Decl::Definition {
+            name: w1_n,
+            level_params: Box::new([]),
+            ty: p_c,
+            val: id_ax,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([w1_n]),
+        });
+
+        let out = session.verify_wave_with_extras_and_policy(
+            &b.arena,
+            wave1_start,
+            &[ax_slot],
+            &[],
+            CheckPolicy::OleanLibrary,
+        );
+        assert!(matches!(out, KernelOutcome::Accepted), "Wave 1 failed: {out:?}");
+        let evictions_after = session.stats().cache_stats.evictions;
+        assert!(
+            evictions_after > evictions_before,
+            "upgrading base slot {ax_slot} in verify_wave_with_extras_and_policy must evict stale session_cache entries (before={evictions_before}, after={evictions_after})"
+        );
+    }
+
+    #[test]
+    fn issue267_theorem_dag_worker_panic_wakes_parked_peers_without_deadlock() {
+        // Verify `ActiveWorkerGuard` unwinds cleanly when a worker panics while sibling workers
+        // are parked on the Condvar waiting for dependent nodes: sibling threads MUST wake and
+        // exit instead of deadlocking inside `std::thread::scope`.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = std::panic::catch_unwind(|| {
+                let in_deg = vec![0usize, 1];
+                let succs = vec![vec![1usize], Vec::new()];
+                let _ = run_theorem_dag_workers(
+                    2,
+                    &in_deg,
+                    &succs,
+                    4,
+                    || (),
+                    |_, idx| {
+                        if idx == 0 {
+                            std::thread::sleep(Duration::from_millis(25));
+                            panic!("simulated theorem worker panic");
+                        }
+                        Ok(())
+                    },
+                );
+            });
+            let _ = tx.send(res.is_err());
+        });
+        let panicked = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker panic inside theorem DAG must wake parked peers without deadlocking");
+        assert!(panicked, "scoped worker panic must propagate cleanly");
     }
 }

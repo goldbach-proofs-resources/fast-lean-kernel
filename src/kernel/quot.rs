@@ -8,8 +8,13 @@
 //! - Enforces exact structural types (transparent to `MData`, zero-trust on exported types),
 //!   blocking exploits such as `bad/bugs/quot-bad-type.ndjson` (`Quot.{u} : False`).
 
+use rustc_hash::FxHashMap;
+
 use crate::arena::intern::GlobalArena;
-use crate::types::{ExprHot, ExprId, ExprTag, InductiveInfo, KernelError, LevelId, LevelNode, NameId, NameNode, QuotKind};
+use crate::types::{
+    ConstructorInfo, Decl, ExprHot, ExprId, ExprTag, InductiveInfo, KernelError, LevelId,
+    LevelNode, NameId, NameNode, QuotKind,
+};
 
 /// Canonical dotted name for each `QuotKind`.
 pub const fn expected_quot_name(kind: QuotKind) -> &'static str {
@@ -117,16 +122,96 @@ pub fn name_matches_str_path(arena: &GlobalArena, name: NameId, path: &[&str]) -
     matches!(arena.names.get(cur.0 as usize), Some(NameNode::Anonymous))
 }
 
+/// Locates the `Decl::Constructor` for `Eq.refl` belonging to `eq_ind`.
+fn find_eq_refl_ctor<'a>(
+    arena: &'a GlobalArena,
+    eq_ind: &InductiveInfo,
+    ctor_name: NameId,
+) -> Option<&'a ConstructorInfo> {
+    // Prefer the exact safe inductive block containing `eq_ind` so an earlier skipped
+    // unsafe block (including one with an unsafe Recursor) in `OleanLibrary` mode cannot shadow it.
+    let mut saw_eq_ind_block = false;
+    for span in &arena.inductive_blocks {
+        let Some(block_slice) = arena.decls.get(span.types_start as usize..span.recs_end as usize)
+        else {
+            continue;
+        };
+        let block_defines_eq = arena
+            .decls
+            .get(span.types_start as usize..span.types_end as usize)
+            .is_some_and(|types| {
+                types
+                    .iter()
+                    .any(|d| matches!(d, Decl::Inductive(i) if i.name == eq_ind.name))
+            });
+        if block_defines_eq {
+            saw_eq_ind_block = true;
+        }
+        let block_has_unsafe = block_slice.iter().any(|d| match d {
+            Decl::Inductive(i) => i.is_unsafe,
+            Decl::Constructor(c) => c.is_unsafe,
+            Decl::Recursor(r) => r.is_unsafe,
+            Decl::Axiom { is_unsafe, .. } => *is_unsafe,
+            _ => false,
+        });
+        if block_has_unsafe || span.types_end.saturating_sub(span.types_start) != 1 {
+            continue;
+        }
+        let Some(Decl::Inductive(ind)) = arena.decls.get(span.types_start as usize) else {
+            continue;
+        };
+        if ind.name == eq_ind.name
+            && ind.ty == eq_ind.ty
+            && ind.is_unsafe == eq_ind.is_unsafe
+            && ind.level_params == eq_ind.level_params
+            && ind.ctors == eq_ind.ctors
+            && ind.all == eq_ind.all
+            && ind.num_nested == eq_ind.num_nested
+        {
+            let ctors_start = span.ctors_start as usize;
+            let ctors_end = span.ctors_end as usize;
+            if let Some(slice) = arena.decls.get(ctors_start..ctors_end) {
+                for decl in slice {
+                    if let Decl::Constructor(c) = decl {
+                        if c.name == ctor_name && !c.is_unsafe {
+                            return Some(c);
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+    }
+    if saw_eq_ind_block {
+        return None;
+    }
+    // Fallback for standalone unit tests that push `Decl::Constructor` without `push_inductive_block`.
+    let did = arena.decl_by_name.get(&ctor_name)?;
+    match arena.decls.get(did.0 as usize) {
+        Some(Decl::Constructor(c)) if c.name == ctor_name && !c.is_unsafe => Some(c),
+        _ => None,
+    }
+}
+
 /// Validates that `eq_ind` is the authentic Lean 4 `Eq` inductive type required by `Quot`:
 /// - Name is exactly `Eq`
 /// - `level_params = [u]` (1 universe param)
 /// - `num_params == 2`, `num_indices == 1`
-/// - Type is structurally `∀ (α : Sort u) (a : #0) (b : #1), Sort 0` (transparent to `MData`).
+/// - Type is structurally `∀ (α : Sort u) (a : #0) (b : #1), Sort 0` (transparent to `MData`)
+/// - Exactly 1 constructor `Eq.refl` with `level_params == eq_ind.level_params`,
+///   `num_params == 2`, `num_fields == 0`, and type structurally
+///   `∀ (α : Sort u) (a : #0), Eq.{u} #1 #0 #0` (transparent to `MData`).
 pub fn validate_eq_prereq(arena: &GlobalArena, eq_ind: &InductiveInfo) -> Result<(), KernelError> {
     if !name_matches_str_path(arena, eq_ind.name, &["Eq"]) {
         return Err(KernelError::new(
             "QUOT_BAD_EQ_PREREQ",
             format!("expected Eq declaration, got {}", name_to_string(arena, eq_ind.name)),
+        ));
+    }
+    if eq_ind.is_unsafe || eq_ind.num_nested != 0 || eq_ind.all.as_ref() != [eq_ind.name] {
+        return Err(KernelError::new(
+            "QUOT_BAD_EQ_PREREQ",
+            "Eq must be a safe, non-nested, non-mutual inductive type",
         ));
     }
     if eq_ind.level_params.len() != 1 {
@@ -153,6 +238,64 @@ pub fn validate_eq_prereq(arena: &GlobalArena, eq_ind: &InductiveInfo) -> Result
     let (dom_b, body) = expect_forall(arena, rest2, "Eq b binder")?;
     expect_bvar(arena, dom_b, 1, "Eq b : #1")?;
     expect_sort_zero(arena, body, "Eq result : Sort 0")?;
+
+    // Strict constructor check: `Eq` MUST have exactly one constructor `Eq.refl`.
+    if eq_ind.ctors.len() != 1 {
+        return Err(KernelError::new(
+            "QUOT_BAD_EQ_PREREQ",
+            format!(
+                "Eq must have exactly 1 constructor (Eq.refl), got {}",
+                eq_ind.ctors.len()
+            ),
+        ));
+    }
+    let ctor_name = eq_ind.ctors[0];
+    if !name_matches_str_path(arena, ctor_name, &["Eq", "refl"]) {
+        return Err(KernelError::new(
+            "QUOT_BAD_EQ_PREREQ",
+            format!(
+                "Eq constructor must be Eq.refl, got {}",
+                name_to_string(arena, ctor_name)
+            ),
+        ));
+    }
+    let Some(ctor) = find_eq_refl_ctor(arena, eq_ind, ctor_name) else {
+        return Err(KernelError::new(
+            "QUOT_BAD_EQ_PREREQ",
+            "Eq.refl constructor declaration missing from arena",
+        ));
+    };
+    if ctor.is_unsafe
+        || ctor.indep_ind != eq_ind.name
+        || ctor.level_params.as_ref() != eq_ind.level_params.as_ref()
+        || ctor.num_params != 2
+        || ctor.num_fields != 0
+        || ctor.cidx != 0
+    {
+        return Err(KernelError::new(
+            "QUOT_BAD_EQ_PREREQ",
+            format!(
+                "Eq.refl metadata mismatch: num_params={}, num_fields={}, cidx={}, level_params={}",
+                ctor.num_params,
+                ctor.num_fields,
+                ctor.cidx,
+                ctor.level_params.len()
+            ),
+        ));
+    }
+    // Expected `Eq.refl`: ∀ (α : Sort u) (a : #0), Eq.{u} #1 #0 #0 (MData-transparent)
+    let (refl_alpha, refl_rest) = expect_forall(arena, ctor.ty, "Eq.refl α binder")?;
+    expect_sort_param(arena, refl_alpha, u, "Eq.refl α : Sort u")?;
+    let (refl_a, refl_body) = expect_forall(arena, refl_rest, "Eq.refl a binder")?;
+    expect_bvar(arena, refl_a, 0, "Eq.refl a : #0")?;
+    let (eq_alpha_a, rhs_arg) = expect_app(arena, refl_body, "Eq.refl result Eq α a a (rhs)")?;
+    expect_bvar(arena, rhs_arg, 0, "Eq.refl rhs a (#0)")?;
+    let (eq_alpha, lhs_arg) = expect_app(arena, eq_alpha_a, "Eq.refl result Eq α a (lhs)")?;
+    expect_bvar(arena, lhs_arg, 0, "Eq.refl lhs a (#0)")?;
+    let (eq_const, alpha_arg) = expect_app(arena, eq_alpha, "Eq.refl result Eq α")?;
+    expect_bvar(arena, alpha_arg, 1, "Eq.refl α (#1)")?;
+    expect_const_with_param_level(arena, eq_const, &["Eq"], u, "Eq.refl head Eq.{u}")?;
+
     Ok(())
 }
 
@@ -470,24 +613,47 @@ fn expect_sort_zero(arena: &GlobalArena, e: ExprId, ctx: &str) -> Result<(), Ker
     Ok(())
 }
 
-/// Iterative zero-level check (handles `Zero`, `Max(0, 0)`, `IMax(_, 0)`).
+/// Iterative, DAG-memoized, cycle-rejecting zero-level check
+/// (handles `Zero`, `Max(0, 0)`, `IMax(_, 0)`).
 fn is_level_zero_strict(arena: &GlobalArena, root: LevelId) -> bool {
-    let mut stack = vec![root];
+    if root == LevelId::ZERO {
+        return true;
+    }
+    // `state`: `false` = active DFS ancestor (cycle if revisited), `true` = verified zero.
+    let mut state: FxHashMap<LevelId, bool> = FxHashMap::default();
+    let mut stack: Vec<(LevelId, bool)> = vec![(root, false)];
     let mut steps = 0usize;
     let max_steps = arena.levels.len().saturating_mul(2).saturating_add(4);
-    while let Some(l) = stack.pop() {
+    while let Some((l, exit)) = stack.pop() {
+        if exit {
+            state.insert(l, true);
+            continue;
+        }
+        if let Some(&done) = state.get(&l) {
+            if done {
+                continue;
+            }
+            return false;
+        }
         steps += 1;
         if steps > max_steps {
             return false;
         }
+        state.insert(l, false);
         match arena.levels.get(l.0 as usize) {
-            Some(LevelNode::Zero) => {}
+            Some(LevelNode::Zero) => {
+                state.insert(l, true);
+            }
             Some(LevelNode::Max(a, b)) => {
-                stack.push(*a);
-                stack.push(*b);
+                stack.push((l, true));
+                stack.push((*a, false));
+                if *a != *b {
+                    stack.push((*b, false));
+                }
             }
             Some(LevelNode::IMax(_, b)) => {
-                stack.push(*b);
+                stack.push((l, true));
+                stack.push((*b, false));
             }
             Some(LevelNode::Succ(_)) | Some(LevelNode::Param(_)) | None => return false,
         }
@@ -668,6 +834,7 @@ mod tests {
 
         fn build_eq_ind(&mut self) -> (NameId, InductiveInfo) {
             let eq_n = self.name(&["Eq"]);
+            let refl_n = self.name(&["Eq", "refl"]);
             let u_n = self.name(&["u"]);
             let u_l = self.level_param(u_n);
             let sort_u = self.sort(u_l);
@@ -677,6 +844,12 @@ mod tests {
             let t3 = self.forall(b1, sort_0);
             let t2 = self.forall(b0, t3);
             let ty = self.forall(sort_u, t2);
+            let eq_c = self.cnst(eq_n, &[u_l]);
+            let eq_a = self.app(eq_c, b1);
+            let eq_aa = self.app(eq_a, b0);
+            let eq_aaa = self.app(eq_aa, b0);
+            let refl_inner = self.forall(b0, eq_aaa);
+            let refl_ty = self.forall(sort_u, refl_inner);
             let info = InductiveInfo {
                 name: eq_n,
                 level_params: Box::new([u_n]),
@@ -684,12 +857,24 @@ mod tests {
                 num_params: 2,
                 num_indices: 1,
                 all: Box::new([eq_n]),
-                ctors: Box::new([]),
+                ctors: Box::new([refl_n]),
                 num_nested: 0,
                 is_rec: false,
                 is_unsafe: false,
                 is_reflexive: false,
             };
+            let ctor = ConstructorInfo {
+                name: refl_n,
+                level_params: Box::new([u_n]),
+                ty: refl_ty,
+                indep_ind: eq_n,
+                cidx: 0,
+                num_params: 2,
+                num_fields: 0,
+                is_unsafe: false,
+            };
+            self.arena.push_decl(Decl::Inductive(info.clone()));
+            self.arena.push_decl(Decl::Constructor(ctor));
             (eq_n, info)
         }
 
@@ -964,5 +1149,137 @@ mod tests {
         let e = validate_eq_prereq(&tb.arena, &eq_info).expect_err("forged Eq must fail");
         assert_eq!(e.code, "QUOT_BAD_TYPE");
         let _ = eq_n;
+    }
+
+    #[test]
+    fn reject_forged_eq_ctors_and_accept_mdata_refl() {
+        // 1. 0 constructors rejected
+        let mut tb = TestBuilder::new();
+        let (_, mut eq_info) = tb.build_eq_ind();
+        eq_info.ctors = Box::new([]);
+        let e = validate_eq_prereq(&tb.arena, &eq_info).expect_err("Eq with 0 ctors must fail");
+        assert_eq!(e.code, "QUOT_BAD_EQ_PREREQ");
+
+        // 2. Forged `Eq.bad : (b : α) -> Eq α a b` rejected
+        let mut tb = TestBuilder::new();
+        let eq_n = tb.name(&["Eq"]);
+        let bad_n = tb.name(&["Eq", "bad"]);
+        let u_n = tb.name(&["u"]);
+        let u_l = tb.level_param(u_n);
+        let sort_u = tb.sort(u_l);
+        let sort_0 = tb.sort(LevelId::ZERO);
+        let b0 = tb.bvar(0);
+        let b1 = tb.bvar(1);
+        let b2 = tb.bvar(2);
+        let eq_t3 = tb.forall(b1, sort_0);
+        let eq_t2 = tb.forall(b0, eq_t3);
+        let eq_ty = tb.forall(sort_u, eq_t2);
+        let eq_c = tb.cnst(eq_n, &[u_l]);
+        let bad_a1 = tb.app(eq_c, b2);
+        let bad_a2 = tb.app(bad_a1, b1);
+        let bad_ret = tb.app(bad_a2, b0);
+        let bad_t3 = tb.forall(b1, bad_ret);
+        let bad_t2 = tb.forall(b0, bad_t3);
+        let bad_ty = tb.forall(sort_u, bad_t2);
+        let bad_eq_info = InductiveInfo {
+            name: eq_n,
+            level_params: Box::new([u_n]),
+            ty: eq_ty,
+            num_params: 2,
+            num_indices: 1,
+            all: Box::new([eq_n]),
+            ctors: Box::new([bad_n]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        };
+        tb.arena.push_decl(Decl::Inductive(bad_eq_info.clone()));
+        tb.arena.push_decl(Decl::Constructor(ConstructorInfo {
+            name: bad_n,
+            level_params: Box::new([u_n]),
+            ty: bad_ty,
+            indep_ind: eq_n,
+            cidx: 0,
+            num_params: 2,
+            num_fields: 1,
+            is_unsafe: false,
+        }));
+        let e = validate_eq_prereq(&tb.arena, &bad_eq_info).expect_err("Eq.bad must fail");
+        assert_eq!(e.code, "QUOT_BAD_EQ_PREREQ");
+
+        // 3. MData-wrapped authentic `Eq.refl` accepted
+        let mut tb = TestBuilder::new();
+        let eq_n = tb.name(&["Eq"]);
+        let refl_n = tb.name(&["Eq", "refl"]);
+        let u_n = tb.name(&["u"]);
+        let u_l = tb.level_param(u_n);
+        let sort_u = tb.sort(u_l);
+        let sort_0 = tb.sort(LevelId::ZERO);
+        let b0 = tb.bvar(0);
+        let b1 = tb.bvar(1);
+        let eq_t3 = tb.forall(b1, sort_0);
+        let eq_t2 = tb.forall(b0, eq_t3);
+        let eq_ty = tb.forall(sort_u, eq_t2);
+        let eq_c = tb.cnst(eq_n, &[u_l]);
+        let eq_c_md = tb.mdata(eq_c);
+        let refl_a1 = tb.app(eq_c_md, b1);
+        let refl_a2 = tb.app(refl_a1, b0);
+        let refl_a3 = tb.app(refl_a2, b0);
+        let refl_ret = tb.mdata(refl_a3);
+        let refl_f1 = tb.forall(b0, refl_ret);
+        let refl_f1_md = tb.mdata(refl_f1);
+        let refl_f0 = tb.forall(sort_u, refl_f1_md);
+        let refl_ty = tb.mdata(refl_f0);
+        let eq_info = InductiveInfo {
+            name: eq_n,
+            level_params: Box::new([u_n]),
+            ty: eq_ty,
+            num_params: 2,
+            num_indices: 1,
+            all: Box::new([eq_n]),
+            ctors: Box::new([refl_n]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        };
+        tb.arena.push_decl(Decl::Inductive(eq_info.clone()));
+        tb.arena.push_decl(Decl::Constructor(ConstructorInfo {
+            name: refl_n,
+            level_params: Box::new([u_n]),
+            ty: refl_ty,
+            indep_ind: eq_n,
+            cidx: 0,
+            num_params: 2,
+            num_fields: 0,
+            is_unsafe: false,
+        }));
+        validate_eq_prereq(&tb.arena, &eq_info).expect("MData-wrapped Eq.refl must pass");
+    }
+
+    #[test]
+    fn is_level_zero_strict_handles_20_layer_dag_and_rejects_cycle() {
+        let mut tb = TestBuilder::new();
+        // 20-layer diamond Max(0, 0) DAG: 2^20 paths, <= 42 distinct nodes
+        let l_a0 = LevelId(tb.arena.levels.len() as u32);
+        tb.arena.levels.push(LevelNode::Max(LevelId::ZERO, LevelId::ZERO));
+        let l_b0 = LevelId(tb.arena.levels.len() as u32);
+        tb.arena.levels.push(LevelNode::IMax(LevelId::ZERO, LevelId::ZERO));
+        let (mut a, mut b) = (l_a0, l_b0);
+        for _ in 0..20 {
+            let na = LevelId(tb.arena.levels.len() as u32);
+            tb.arena.levels.push(LevelNode::Max(a, b));
+            let nb = LevelId(tb.arena.levels.len() as u32);
+            tb.arena.levels.push(LevelNode::Max(b, a));
+            a = na;
+            b = nb;
+        }
+        assert!(is_level_zero_strict(&tb.arena, a));
+
+        // Malformed cyclic LevelNode must return false (no infinite loop or false true)
+        let cyc = LevelId(tb.arena.levels.len() as u32);
+        tb.arena.levels.push(LevelNode::Max(cyc, cyc));
+        assert!(!is_level_zero_strict(&tb.arena, cyc));
     }
 }

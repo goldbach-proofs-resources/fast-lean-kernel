@@ -10,7 +10,7 @@ pub(super) fn is_unfoldable_def(env: &KernelEnv<'_>, cutoff: u32, name: NameId) 
         Decl::Definition {
             safety: DefinitionSafety::Safe,
             ..
-        } | Decl::Theorem { .. }
+        }
     )
 }
 
@@ -118,7 +118,14 @@ pub(super) fn unwrap_nat_rec_val_into<'a>(
             let env_len = whnf::compute_env_len(tc, t_env);
             for i in expr_mark..a_end {
                 let arg_e = tc.scratch.expr_buf[i];
-                let arg_v = whnf::intern_thunk_with_env(env, tc, arg_e, t_env, env_len, lsubst);
+                let arg_v =
+                    match whnf::intern_thunk_with_env(env, tc, arg_e, t_env, env_len, lsubst) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            tc.scratch.expr_buf.truncate(expr_mark);
+                            return Err(e);
+                        }
+                    };
                 tc.scratch.val_buf.push(arg_v);
             }
             tc.scratch.expr_buf.truncate(expr_mark);
@@ -212,7 +219,7 @@ pub(super) fn should_try_args_before_unfold(
             hints: ReducibilityHints::Opaque,
             safety: DefinitionSafety::Safe,
             ..
-        } | Decl::Theorem { .. }
+        }
     )
 }
 
@@ -758,7 +765,11 @@ pub(super) fn is_irreducible_const(env: &KernelEnv<'_>, cutoff: u32, cname: Name
     };
     matches!(
         env.arena.get_decl(did),
-        Decl::Axiom { .. } | Decl::Opaque { .. } | Decl::Inductive(_) | Decl::Quot { .. }
+        Decl::Axiom { .. }
+            | Decl::Opaque { .. }
+            | Decl::Theorem { .. }
+            | Decl::Inductive(_)
+            | Decl::Quot { .. }
     )
 }
 
@@ -778,7 +789,7 @@ pub(super) fn is_irreducible_app_head_const(
     };
     matches!(
         env.arena.get_decl(did),
-        Decl::Axiom { .. } | Decl::Opaque { .. } | Decl::Inductive(_)
+        Decl::Axiom { .. } | Decl::Opaque { .. } | Decl::Theorem { .. } | Decl::Inductive(_)
     )
 }
 
@@ -1107,7 +1118,7 @@ pub(super) fn is_truly_cheap_expr(
 
 /// Core reducibility priority computation for a `Const(name)` applied to `spine_len` args:
 /// `Abbrev` > saturated non-recursive eliminator-wrapper `Regular` > `Regular(h)` descending `h`
-/// > `Definition(Opaque)` > `Theorem`.
+/// > `Definition(Opaque)`. `Theorem` is never delta-unfolded (matches official Lean 4 kernel).
 #[inline]
 pub(super) fn delta_priority_for_const(
     env: &KernelEnv<'_>,
@@ -1167,7 +1178,6 @@ pub(super) fn delta_priority_for_const(
             }
             ReducibilityHints::Opaque => Some((1, 0, non_nat_op)),
         },
-        Decl::Theorem { .. } => Some((0, 0, non_nat_op)),
         _ => None,
     }
 }

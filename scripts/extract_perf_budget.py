@@ -6,7 +6,7 @@ Usage: python3 scripts/extract_perf_budget.py PROFILE.json [--headroom 1.5] [--d
 Every cap is the baseline measurement times the headroom, rounded up to 3 decimals (never below the
 measurement, at least 0.001): max_total_wall_s, max_p90_ms, max_p99_ms and max_case_ms (= --default-cap-ms);
 a case whose own headroom still exceeds the default cap is listed in per_case_max_ms.
-The baseline must be green: any UNSOUND_FALSE_ACCEPT / CRASH / TIMEOUT case makes the tool refuse (exit 1);
+The baseline must be green: any non-PASS case (UNSOUND_FALSE_ACCEPT / FALSE_REJECT / DECLINED / CRASH / TIMEOUT) makes the tool refuse (exit 1);
 exit 2 = invalid report or arguments.
 """
 import argparse
@@ -22,7 +22,7 @@ import check_perf_budget as gate
 
 
 class NotGreenError(Exception):
-    """The baseline report contains UNSOUND_FALSE_ACCEPT / CRASH / TIMEOUT cases."""
+    """The baseline report contains non-PASS cases (UNSOUND_FALSE_ACCEPT / FALSE_REJECT / DECLINED / CRASH / TIMEOUT)."""
 
 
 def round_up(value):
@@ -50,8 +50,8 @@ def self_test():
     profile = {"total_tests": 4, "total_wall_s": 2.0, "latency_s": {"p50": 0.01, "p90": 0.4, "p99": 0.9, "max": 1.0},
                "cases": [{"path": "bad/a.ndjson", "seconds": 0.4, "status": "PASS"},
                          {"path": "good/b.ndjson", "seconds": 0.9, "status": "PASS"},
-                         {"path": "good/c.ndjson", "seconds": 0.01, "status": "DECLINED"},
-                         {"path": "good/d.ndjson", "seconds": 0.0, "status": "FALSE_REJECT"}]}
+                         {"path": "good/c.ndjson", "seconds": 0.01, "status": "PASS"},
+                         {"path": "good/d.ndjson", "seconds": 0.0, "status": "PASS"}]}
     assert extract(profile, 1.5, 500.0) == {"max_total_wall_s": 3.0, "max_p90_ms": 600.0, "max_p99_ms": 1350.0,
                                            "max_case_ms": 500.0, "per_case_max_ms": {"bad/a.ndjson": 600.0, "good/b.ndjson": 1350.0}}
     assert extract(profile, 1.0, 500.0) == {"max_total_wall_s": 2.0, "max_p90_ms": 400.0, "max_p99_ms": 900.0,
@@ -60,7 +60,7 @@ def self_test():
     for headroom, cap in ((1.0, 500.0), (1.5, 500.0), (2.0, 0.001), (1.0, 1e9), (3.0, 100.0), (1.0, 0.001)):
         emitted = json.loads(json.dumps(extract(profile, headroom, cap)))        # what -o / stdout would carry
         assert gate.check(profile, gate.parse_budget(emitted))[1] == [], (headroom, cap)
-    for status in ("UNSOUND_FALSE_ACCEPT", "CRASH(7)", "TIMEOUT"):
+    for status in ("UNSOUND_FALSE_ACCEPT", "FALSE_REJECT", "DECLINED", "CRASH(7)", "TIMEOUT"):
         broken = dict(profile, cases=[dict(profile["cases"][0], status=status)])
         try:
             extract(broken, 1.5, 500.0)
@@ -85,7 +85,7 @@ def self_test():
         assert run(str(report), "-o", str(out)) == 0
         assert json.loads(out.read_text(encoding="utf-8")) == extract(profile, 1.5, 500.0)
         assert run(str(report)) == 0
-        for status in ("UNSOUND_FALSE_ACCEPT", "CRASH(7)", "TIMEOUT"):
+        for status in ("UNSOUND_FALSE_ACCEPT", "FALSE_REJECT", "DECLINED", "CRASH(7)", "TIMEOUT"):
             report.write_text(json.dumps(dict(profile, cases=[dict(profile["cases"][0], status=status)])), encoding="utf-8")
             assert run(str(report), "-o", str(refused)) == 1 and not refused.exists()
         for argv in ((str(report), "--headroom", "0.5"), (str(report), "--headroom", "nan"),
@@ -93,7 +93,8 @@ def self_test():
                      (str(report), "--default-cap-ms", "-1"), (str(report), "--default-cap-ms", "inf"),
                      (str(Path(temp, "absent.json")),), ()):
             expect(2, *argv)
-        for text in ('{"cases": []}', '{"cases": {}, "latency_s": {}}', "not json",
+        for text in ('{"cases": []}', '{"cases": [], "total_wall_s": 0.1, "latency_s": {"p90": 0.01, "p99": 0.01}}',
+                     '{"cases": {}, "latency_s": {}}', "not json",
                      '{"cases": [{"path": "a", "status": "PASS", "seconds": "1"}], "latency_s": {"p90": 1, "p99": 1}, "total_wall_s": 1}'):
             report.write_text(text, encoding="utf-8")
             expect(2, str(report))

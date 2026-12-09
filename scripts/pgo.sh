@@ -3,7 +3,7 @@
 #
 # Usage:
 #   scripts/pgo.sh [--tests DIR] [--out-dir DIR] [--offline]
-#   scripts/pgo.sh --ab-compare [--tests DIR] [--out-dir DIR] [--offline]
+#   scripts/pgo.sh --ab-compare [--allow-no-pgo] [--tests DIR] [--out-dir DIR] [--offline]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -15,14 +15,16 @@ RUSTC_BIN="${RUSTC:-rustc}"
 TESTS_DIR=""
 TESTS_EXPLICIT=0
 OUT_DIR=""
+SYNTH_FILE=""
 CARGO_BUILD_ARGS=()
 AB_COMPARE=0
+ALLOW_NO_PGO=0
 EXPECTED_OUTCOME="accepted"
 
 usage() {
   cat <<'EOF'
 Usage: scripts/pgo.sh [--tests DIR] [--out-dir DIR] [--offline]
-       scripts/pgo.sh --ab-compare [--tests DIR] [--out-dir DIR] [--offline]
+       scripts/pgo.sh --ab-compare [--allow-no-pgo] [--tests DIR] [--out-dir DIR] [--offline]
 
 Options:
   --tests DIR     Directory of NDJSON profiling fixtures (defaults to ~/arena-assets
@@ -31,6 +33,8 @@ Options:
   --offline       Pass --offline to cargo build invocations
   --ab-compare    Benchmark default-release, target-cpu=native, and PGO release
                   on the first selected NDJSON fixture; report measured wall time
+  --allow-no-pgo  With --ab-compare, exit 0 after default/native results when
+                  matching llvm-profdata is unavailable (default: exit 1)
   --expect-outcome accepted|rejected|declined
                   Expected A/B fixture result (default: accepted). Negative fixtures
                   require an explicit outcome; all runs must match the baseline's
@@ -81,6 +85,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --ab-compare)
       AB_COMPARE=1
+      shift
+      ;;
+    --allow-no-pgo)
+      ALLOW_NO_PGO=1
       shift
       ;;
     --expect-outcome)
@@ -145,6 +153,11 @@ if ! command -v "$CARGO_BIN" >/dev/null 2>&1; then
     export PATH="$HOME/.cargo/bin:$PATH"
   fi
 fi
+if ! command -v "$RUSTC_BIN" >/dev/null 2>&1; then
+  if [[ -z "${RUSTC:-}" && -n "${HOME:-}" && -x "$HOME/.cargo/bin/rustc" ]]; then
+    export PATH="$HOME/.cargo/bin:$PATH"
+  fi
+fi
 
 if ! command -v "$CARGO_BIN" >/dev/null 2>&1; then
   echo "error: cargo executable '$CARGO_BIN' not found in PATH" >&2
@@ -157,14 +170,19 @@ fi
 
 RUSTC_LLVM_VERSION="$(rustc_llvm_version || true)"
 RUSTC_HOST="$("$RUSTC_BIN" -vV | sed -n 's/^host: //p')"
-PROFILE_RUNTIME_FLAGS=()
-PROFILE_USE_FLAGS=()
+# LLVM 23.1.1's select-instruction PGO instrumentation (-pgo-instr-select, enabled
+# by default) can fold a union-tagged heap pointer into a select counter step
+# (observed on num-bigint/whnf with gf3-matrix-product), yielding ~4e17 corrupted
+# counters that llvm-profdata merge rejects. Keep -pgo-instr-select=false in both
+# Stage 1 and Stage 3 so CFG hashes match while retaining full block/edge/call PGO.
+PROFILE_USE_FLAGS=(-Cllvm-args=-pgo-instr-select=false)
+PROFILE_RUNTIME_FLAGS=("${PROFILE_USE_FLAGS[@]}")
 PROFILE_SUFFIX=""
 if [[ "$RUSTC_HOST" == *-windows-* ]]; then
   # The checker calls process::exit. On Windows its CRT exit handler may never
   # flush a profile. Continuous counters survive exit; LLVM's continuous
   # mode cannot serialize value profiles.
-  PROFILE_USE_FLAGS=(-Cllvm-args=-disable-vp=true)
+  PROFILE_USE_FLAGS+=(-Cllvm-args=-disable-vp=true)
   PROFILE_RUNTIME_FLAGS=(-Cllvm-args=-runtime-counter-relocation "${PROFILE_USE_FLAGS[@]}")
   PROFILE_SUFFIX="%c"
 fi
@@ -288,7 +306,7 @@ build_variant() {
   local name="$1" flags="$2" variant_target="$TARGET_DIR/ab-$1"
   echo "[pgo] building $name..."
   (cd "$REPO_ROOT" && RUSTFLAGS="${BASE_RUSTFLAGS:+$BASE_RUSTFLAGS }$flags" \
-    CARGO_TARGET_DIR="$variant_target" "$CARGO_BIN" build --release ${CARGO_BUILD_ARGS[@]+"${CARGO_BUILD_ARGS[@]}"})
+    CARGO_TARGET_DIR="$variant_target" "$CARGO_BIN" build --release --locked ${CARGO_BUILD_ARGS[@]+"${CARGO_BUILD_ARGS[@]}"})
 }
 
 BENCHMARK_REFERENCE=""
@@ -362,7 +380,11 @@ if [[ "$AB_COMPARE" -eq 1 ]]; then
   benchmark_variant default-release "$TARGET_DIR/ab-default-release/release/fast-lean-kernel" "$fixture"
   benchmark_variant target-cpu=native "$TARGET_DIR/ab-native-release/release/fast-lean-kernel" "$fixture"
   if [[ "$LLVM_MATCH" -ne 1 ]]; then
-    exit 0
+    if [[ "$ALLOW_NO_PGO" -eq 1 ]]; then
+      exit 0
+    fi
+    echo "error: --ab-compare failed because matching llvm-profdata is unavailable for the PGO arm (pass --allow-no-pgo to allow partial default/native-only results)" >&2
+    exit 1
   fi
 fi
 
@@ -371,21 +393,64 @@ echo "[pgo] Stage 1/3: building instrumented release binary..."
   cd "$REPO_ROOT"
   RUSTFLAGS="${BASE_RUSTFLAGS:+$BASE_RUSTFLAGS }-Ctarget-cpu=native ${PROFILE_RUNTIME_FLAGS[*]} -Cprofile-generate=${PROFRAW_DIR}" \
     CARGO_TARGET_DIR="$TARGET_DIR" \
-    "$CARGO_BIN" build --release ${CARGO_BUILD_ARGS[@]+"${CARGO_BUILD_ARGS[@]}"}
+    "$CARGO_BIN" build --release --locked ${CARGO_BUILD_ARGS[@]+"${CARGO_BUILD_ARGS[@]}"}
 )
 
 echo "[pgo] Stage 2/3: running profiling workload (${#WORKLOAD_FILES[@]} NDJSON fixture(s))..."
 PROFRAW_FILES=()
 shopt -s nullglob
+expected_training_rc() {
+  local fixture_path="$1"
+  local base="${fixture_path##*/}"
+  if [[ -n "$SYNTH_FILE" && "$fixture_path" == "$SYNTH_FILE" ]] || [[ "$base" == "init-prelude.ndjson" ]]; then
+    printf '0\n'
+    return 0
+  fi
+  if [[ -n "$TESTS_DIR" ]]; then
+    local rel="${fixture_path#"$TESTS_DIR"/}"
+    if [[ "$rel" == good/* || "/$rel" == */good/* ]]; then
+      printf '0\n'
+      return 0
+    fi
+    if [[ "$rel" == bad/* || "/$rel" == */bad/* ]]; then
+      printf '1\n'
+      return 0
+    fi
+    case "${TESTS_DIR##*/}" in
+      good) printf '0\n'; return 0 ;;
+      bad) printf '1\n'; return 0 ;;
+    esac
+  fi
+  if [[ "/$fixture_path" == */good/* ]]; then
+    printf '0\n'
+    return 0
+  fi
+  if [[ "/$fixture_path" == */bad/* ]]; then
+    printf '1\n'
+    return 0
+  fi
+  case "$EXPECTED_OUTCOME" in
+    accepted) printf '0\n' ;;
+    rejected) printf '1\n' ;;
+    declined) printf '2\n' ;;
+  esac
+}
+
 run_workload_case() {
+  local expected_rc="$1"
+  shift
   local extra_flags=("$@") profiles=()
+  local fixture_path="${extra_flags[${#extra_flags[@]}-1]}"
   local prefix="$PROFRAW_DIR/flk-${#PROFRAW_FILES[@]}-"
   local rc=0
   LLVM_PROFILE_FILE="${prefix}%p-%m${PROFILE_SUFFIX}.profraw" \
     "$STAGE1_BIN" "${extra_flags[@]}" >/dev/null || rc=$?
-  if [[ "$rc" -gt 2 ]]; then
-    echo "error: profiling run exited abnormally ($rc): $STAGE1_BIN ${extra_flags[*]}" >&2
-    exit "$rc"
+  if [[ "$rc" -ne "$expected_rc" ]]; then
+    echo "error: profiling run exited with unexpected code $rc (expected $expected_rc) for $fixture_path: $STAGE1_BIN ${extra_flags[*]}" >&2
+    if [[ "$rc" -gt 2 ]]; then
+      exit "$rc"
+    fi
+    exit 1
   fi
   profiles=("$prefix"*.profraw)
   if [[ ${#profiles[@]} -eq 0 ]]; then
@@ -396,10 +461,10 @@ run_workload_case() {
 }
 
 for fixture in "${WORKLOAD_FILES[@]}"; do
-  run_workload_case "$fixture"
+  run_workload_case "$(expected_training_rc "$fixture")" "$fixture"
 done
 # Also exercise the multi-threaded parallel DAG & session-cache path.
-run_workload_case -j 0 "${WORKLOAD_FILES[0]}"
+run_workload_case "$(expected_training_rc "${WORKLOAD_FILES[0]}")" -j 0 "${WORKLOAD_FILES[0]}"
 
 shopt -u nullglob
 
@@ -418,7 +483,7 @@ echo "[pgo] Stage 3/3: building PGO-optimized release binary..."
   cd "$REPO_ROOT"
   RUSTFLAGS="${BASE_RUSTFLAGS:+$BASE_RUSTFLAGS }-Cprofile-use=${MERGED_PROFDATA} -Ctarget-cpu=native ${PROFILE_USE_FLAGS[*]}" \
     CARGO_TARGET_DIR="$TARGET_DIR" \
-    "$CARGO_BIN" build --release ${CARGO_BUILD_ARGS[@]+"${CARGO_BUILD_ARGS[@]}"}
+    "$CARGO_BIN" build --release --locked ${CARGO_BUILD_ARGS[@]+"${CARGO_BUILD_ARGS[@]}"}
 )
 
 echo "[pgo] Done."

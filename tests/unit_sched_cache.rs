@@ -571,20 +571,41 @@ fn incremental_compiler_partials_keep_signature_and_body_visibility_isolated() {
     // Re-export checks execute AFTER compiler checking. Neither the temporary
     // signatures nor their inferred results may escape through environment/cache
     // state into that later logical phase, even with the session cache enabled.
+    let signatures_ckpt = arena.checkpoint();
     let n_escape = arena.intern_name_str(NameId::ANONYMOUS, "CompilerSignatureEscape");
+    let e_id_p = arena.intern_expr(ExprInput::Lam {
+        binder_name: n_x,
+        domain_ty: e_p,
+        body: e_b0,
+        binder_info: BinderInfo::Default,
+    });
+    arena.push_decl(Decl::Theorem {
+        name: n_escape,
+        level_params: Box::default(),
+        ty: e_p_to_p,
+        val: e_id_p,
+        all: vec![n_escape].into(),
+    });
+    let e_escape_val = arena.intern_expr(ExprInput::LetE {
+        binder_name: n_x,
+        ty: e_bad_sig_ty,
+        value: e_bad_sig_const,
+        body: e_id_p,
+        non_dep: false,
+    });
     let extra = Decl::Theorem {
         name: n_escape,
         level_params: Box::default(),
-        ty: e_bad_sig_ty,
-        val: e_bad_sig_const,
+        ty: e_p_to_p,
+        val: e_escape_val,
         all: vec![n_escape].into(),
     };
     let (rej_extra, _) = session.check_delta(&arena, 2, &[extra], &[]);
     assert!(matches!(rej_extra, KernelOutcome::Rejected(ref err) if err.code == "UNKNOWN_CONST"),
         "post-compiler logical checking must not see compiler signatures, got {rej_extra:?}");
     session.rollback_delta(None);
+    arena.rollback(signatures_ckpt);
 
-    let signatures_ckpt = arena.checkpoint();
     for safety in [DefinitionSafety::Safe, DefinitionSafety::Partial] {
         let n_escape = arena.intern_name_str(NameId::ANONYMOUS, "LogicalHeaderEscape");
         arena.push_decl(Decl::Definition {

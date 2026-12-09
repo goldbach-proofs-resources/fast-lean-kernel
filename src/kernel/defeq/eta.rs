@@ -14,15 +14,28 @@ pub(super) fn try_lit_nat_val_vs_val(
         _ => return None,
     }
     let mut peeled = false;
-    while let NbeVal::ConstLazy { name, spine, .. } = *tc.nbe.get_val(other) {
-        if spine == EMPTY_SPINE && Some(name) == env.well_known.nat_zero {
+    while let NbeVal::ConstLazy {
+        name,
+        levels,
+        spine,
+    } = *tc.nbe.get_val(other)
+    {
+        if levels == whnf::EMPTY_LEVEL_SLICE
+            && spine == EMPTY_SPINE
+            && Some(name) == env.well_known.nat_zero
+            && env.is_registered(tc.decl_cutoff, name)
+        {
             let is_zero = match small {
                 Some(n) => n == 0,
                 None => false,
             };
             return Some(DefEqValState::Return(is_zero));
         }
-        if spine != EMPTY_SPINE && Some(name) == env.well_known.nat_succ {
+        if levels == whnf::EMPTY_LEVEL_SLICE
+            && spine != EMPTY_SPINE
+            && Some(name) == env.well_known.nat_succ
+            && env.is_registered(tc.decl_cutoff, name)
+        {
             let sp0 = *tc.nbe.get_spine(spine);
             if sp0.prev == EMPTY_SPINE {
                 if let Some(n) = small {
@@ -104,8 +117,8 @@ pub(super) fn enter_lam_eta_val<'a>(
         return Ok(DefEqValState::Return(false));
     }
     let dom2_expr = ExprId(ohot.a);
-    let dom1_val = whnf::intern_thunk_with_env(env, tc, dom1_raw, env1, env1_len, ls1);
-    let dom2_val = whnf::intern_expr_to_val(env, tc, dom2_expr);
+    let dom1_val = whnf::intern_thunk_with_env(env, tc, dom1_raw, env1, env1_len, ls1)?;
+    let dom2_val = whnf::intern_expr_to_val(env, tc, dom2_expr)?;
 
     if dom1_val == dom2_val {
         let d1_expr = materialize_dom_expr(env, tc, dom1_raw, env1, ls1, dom1_val)?;
@@ -119,13 +132,25 @@ pub(super) fn enter_lam_eta_val<'a>(
             },
         );
         let next_env = whnf::intern_env(tc, fv_val, env1, env1_len + 1);
-        let lhs = whnf::intern_thunk_with_env(env, tc, body1, next_env, env1_len + 1, ls1);
+        let lhs = match whnf::intern_thunk_with_env(env, tc, body1, next_env, env1_len + 1, ls1) {
+            Ok(v) => v,
+            Err(e) => {
+                tc.local_ctx.pop_to(saved_len);
+                return Err(e);
+            }
+        };
         let rhs = match whnf::apply_val_to_arg_intern(tc, other_val, fv_val) {
             Some(v) => v,
             None => {
                 let fv_e = tc.pool.mk_fvar(fv);
                 let app = tc.pool.mk_app(other_expr, fv_e);
-                whnf::intern_expr_to_val(env, tc, app)
+                match whnf::intern_expr_to_val(env, tc, app) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        tc.local_ctx.pop_to(saved_len);
+                        return Err(e);
+                    }
+                }
             }
         };
         stack.push(DefEqValFrame::RestoreCtx { saved_len });
@@ -267,7 +292,7 @@ pub(super) fn enter_structure_eta_val<'a>(
                 let ty2 = infer::infer_type_only(env, tc, cur2_e)?;
                 let ty2_w = whnf::whnf(env, tc, ty2)?;
                 let ty2_whnf = tc.pool.strip_mdata(ty2_w);
-                whnf::intern_expr_to_val(env, tc, ty2_whnf)
+                whnf::intern_expr_to_val(env, tc, ty2_whnf)?
             };
             if ty1_vw == ty2_vw {
                 return Ok(Some(enter_val_and_list_buf(
@@ -344,8 +369,8 @@ pub(super) fn enter_structure_eta_val<'a>(
                 stack,
             )));
         } else {
-            let ty1_v = whnf::intern_expr_to_val(env, tc, ty1_whnf);
-            let ty2_v = whnf::intern_expr_to_val(env, tc, ty2_whnf);
+            let ty1_v = whnf::intern_expr_to_val(env, tc, ty1_whnf)?;
+            let ty2_v = whnf::intern_expr_to_val(env, tc, ty2_whnf)?;
             stack.push(DefEqValFrame::StructEtaType { pairs });
             return Ok(Some(DefEqValState::CheckPair {
                 v1: ty1_v,
@@ -413,7 +438,7 @@ pub(super) fn enter_structure_eta_val<'a>(
             let ty2 = infer::infer_type_only(env, tc, cur2_e)?;
             let ty2_w = whnf::whnf(env, tc, ty2)?;
             let ty2_whnf = tc.pool.strip_mdata(ty2_w);
-            whnf::intern_expr_to_val(env, tc, ty2_whnf)
+            whnf::intern_expr_to_val(env, tc, ty2_whnf)?
         };
         return Ok(Some(DefEqValState::CheckPair {
             v1: ty1_vw,
@@ -487,8 +512,8 @@ pub(super) fn enter_structure_eta_val<'a>(
     let ty2 = infer::infer_type_only(env, tc, cur2_e)?;
     let ty2_w = whnf::whnf(env, tc, ty2)?;
     let ty2_whnf = tc.pool.strip_mdata(ty2_w);
-    let ty1_v = whnf::intern_expr_to_val(env, tc, ty1_whnf);
-    let ty2_v = whnf::intern_expr_to_val(env, tc, ty2_whnf);
+    let ty1_v = whnf::intern_expr_to_val(env, tc, ty1_whnf)?;
+    let ty2_v = whnf::intern_expr_to_val(env, tc, ty2_whnf)?;
     Ok(Some(DefEqValState::CheckPair {
         v1: ty1_v,
         v2: ty2_v,

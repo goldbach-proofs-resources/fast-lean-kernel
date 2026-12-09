@@ -4,7 +4,7 @@
 Usage: python3 scripts/check_perf_budget.py PROFILE.json BUDGET.json [--json] | --self-test
 Budget keys, all optional: max_total_wall_s, max_p90_ms, max_p99_ms, max_case_ms (default per-case cap),
 per_case_max_ms (object: case path -> cap). Any other key is rejected.
-Exit status: 0 = within budget, 1 = false accept / crash / timeout or over budget, 2 = invalid input.
+Exit status: 0 = within budget, 1 = non-PASS status (false accept / false reject / declined / crash / timeout) or over budget, 2 = invalid input.
 """
 import argparse
 from contextlib import redirect_stderr, redirect_stdout
@@ -16,7 +16,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 BUDGET_KEYS = ("max_total_wall_s", "max_p90_ms", "max_p99_ms", "max_case_ms", "per_case_max_ms")
-BAD_STATUS = ("UNSOUND_FALSE_ACCEPT", "TIMEOUT")
+BAD_STATUS = ("UNSOUND_FALSE_ACCEPT", "FALSE_REJECT", "DECLINED", "TIMEOUT")
 UNITS = {"total_wall_s": "s", "p90_ms": "ms", "p99_ms": "ms", "case": "ms", "status": ""}
 
 
@@ -43,6 +43,8 @@ def check(profile, budget):
     """Return (measured, violations) for one profile report; a value equal to its budget is within it."""
     if not isinstance(profile, dict) or not isinstance(profile.get("cases"), list) or not isinstance(profile.get("latency_s"), dict):
         raise ValueError("profile must be a profile_slowest.py report with cases and latency_s")
+    if not profile["cases"]:
+        raise ValueError("profile cases must be non-empty")
     latency = profile["latency_s"]
     measured = {"cases": len(profile["cases"]),
                 "total_wall_s": number(profile.get("total_wall_s"), "total_wall_s"),
@@ -57,7 +59,7 @@ def check(profile, budget):
         if not isinstance(case, dict) or not isinstance(case.get("path"), str) or not isinstance(case.get("status"), str):
             raise ValueError(f"cases[{index}] needs a path and a status")
         path, status = case["path"], case["status"]
-        if status in BAD_STATUS or status.startswith("CRASH"):
+        if status != "PASS" or status in BAD_STATUS or status.startswith("CRASH"):
             violations.append({"check": "status", "target": path, "value": status, "budget": None, "ratio": None})
         limit = budget["per_case_max_ms"].get(path, budget.get("max_case_ms"))
         ms = 1000 * number(case.get("seconds"), f"{path}: seconds")
@@ -89,8 +91,8 @@ def self_test():
     profile = {"total_tests": 4, "total_wall_s": 2.0, "latency_s": {"p50": 0.01, "p90": 0.4, "p99": 0.9, "max": 1.0},
                "cases": [{"path": "bad/a.ndjson", "seconds": 0.4, "status": "PASS"},
                          {"path": "good/b.ndjson", "seconds": 0.9, "status": "PASS"},
-                         {"path": "good/c.ndjson", "seconds": 0.01, "status": "DECLINED"},
-                         {"path": "good/d.ndjson", "seconds": 1.0, "status": "FALSE_REJECT"}]}
+                         {"path": "good/c.ndjson", "seconds": 0.01, "status": "PASS"},
+                         {"path": "good/d.ndjson", "seconds": 1.0, "status": "PASS"}]}
     budget = {"max_total_wall_s": 2.0, "max_p90_ms": 400, "max_p99_ms": 900, "max_case_ms": 1000,
               "per_case_max_ms": {"good/b.ndjson": 900}}
     measured, violations = check(profile, parse_budget(budget))
@@ -100,7 +102,7 @@ def self_test():
     assert [(v["check"], v["target"], round(v["ratio"], 4)) for v in check(profile, parse_budget(tight))[1]] == [
         ("total_wall_s", "-", 1.3333), ("p90_ms", "-", 1.3333), ("p99_ms", "-", 1.125),
         ("case", "good/b.ndjson", 1.125), ("case", "good/c.ndjson", 2.0)]
-    for status in ("UNSOUND_FALSE_ACCEPT", "CRASH(7)", "TIMEOUT"):
+    for status in ("UNSOUND_FALSE_ACCEPT", "FALSE_REJECT", "DECLINED", "CRASH(7)", "TIMEOUT", "MEASUREMENT_ERROR"):
         broken = dict(profile, cases=[dict(profile["cases"][0], status=status)])
         assert [v["value"] for v in check(broken, parse_budget({}))[1]] == [status]
 
@@ -123,13 +125,19 @@ def self_test():
         for text, code in (("{}", 0), (json.dumps(budget), 0), (json.dumps(tight), 1)):
             caps.write_text(text, encoding="utf-8")
             assert run(str(report), str(caps)) == code, text
-        report.write_text(json.dumps({"cases": []}), encoding="utf-8")
-        try:
-            run(str(report), str(caps))
-        except SystemExit as exc:
-            assert exc.code == 2
-        else:
-            raise AssertionError("expected exit 2 for a report without latency_s")
+        caps.write_text("{}", encoding="utf-8")
+        for status in ("FALSE_REJECT", "DECLINED", "UNSOUND_FALSE_ACCEPT", "CRASH(7)", "TIMEOUT"):
+            broken = dict(profile, cases=[dict(profile["cases"][0], status=status)])
+            report.write_text(json.dumps(broken), encoding="utf-8")
+            assert run(str(report), str(caps)) == 1, status
+        for empty_report in ({"cases": []}, {"cases": [], "total_wall_s": 0.1, "latency_s": {"p90": 0.01, "p99": 0.01}}):
+            report.write_text(json.dumps(empty_report), encoding="utf-8")
+            try:
+                run(str(report), str(caps))
+            except SystemExit as exc:
+                assert exc.code == 2, empty_report
+            else:
+                raise AssertionError(f"expected exit 2 for empty/invalid report: {empty_report}")
     print("self-test passed")
 
 

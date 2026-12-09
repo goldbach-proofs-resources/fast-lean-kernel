@@ -12,6 +12,9 @@ TIER_S_FORBIDDEN = {
     "Cargo.toml",
     "Cargo.lock",
     "src/types.rs",
+    "src/main.rs",
+    "src/daemon.rs",
+    "scripts/check_tier_b_pr.py",
     "src/kernel/inductive.rs",
     "src/kernel/defeq.rs",
     "src/kernel/whnf.rs",
@@ -20,7 +23,25 @@ TIER_S_FORBIDDEN = {
     "src/kernel/decl.rs",
     "src/kernel/level.rs",
 }
+TIER_S_FORBIDDEN_PREFIXES = (
+    "src/kernel/",
+    "src/parse/",
+    "src/sched/",
+    ".github/workflows/",
+)
 PATH_TOKEN = re.compile(r"`([A-Za-z0-9_./-]+\.[A-Za-z0-9_]+)`")
+
+
+def normalize_rel_path(path):
+    norm = path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/")
+
+
+def is_tier_s_forbidden(path):
+    norm = normalize_rel_path(path)
+    return norm in TIER_S_FORBIDDEN or any(norm.startswith(prefix) for prefix in TIER_S_FORBIDDEN_PREFIXES)
 
 
 def parse_allowed_files(text):
@@ -41,7 +62,7 @@ def parse_allowed_files(text):
                 allowed.extend(hits)
             elif line.strip() == "":
                 continue
-    return sorted(set(p.lstrip("./") for p in allowed))
+    return sorted(set(normalize_rel_path(p) for p in allowed))
 
 
 def parse_numstat(text):
@@ -62,13 +83,16 @@ def parse_numstat(text):
 def check_diff(rows, allowed, max_loc):
     violations = []
     total_loc = 0
-    allowed_set = set(allowed)
+    allowed_set = {normalize_rel_path(p) for p in allowed if p and p.strip()}
+    if not allowed_set:
+        violations.append("empty ALLOWED_FILES whitelist (refusing to bypass whitelist)")
     for path, added, deleted in rows:
+        norm = normalize_rel_path(path)
         total_loc += added + deleted
-        if path in TIER_S_FORBIDDEN or path.startswith("src/kernel/"):
-            violations.append(f"touches Tier-S forbidden file: {path}")
-        if allowed_set and path not in allowed_set:
-            violations.append(f"outside ALLOWED_FILES whitelist: {path}")
+        if is_tier_s_forbidden(norm):
+            violations.append(f"touches Tier-S forbidden file: {norm}")
+        if allowed_set and norm not in allowed_set:
+            violations.append(f"outside ALLOWED_FILES whitelist: {norm}")
     if not rows:
         violations.append("empty diff")
     if total_loc > max_loc:
@@ -85,11 +109,21 @@ def check_diff(rows, allowed, max_loc):
 
 def git_numstat(base_ref, head_ref, repo):
     proc = subprocess.run(
-        ["git", "-C", str(repo), "diff", "--numstat", f"{base_ref}..{head_ref}"],
+        ["git", "-C", str(repo), "diff", "--no-renames", "--numstat", f"{base_ref}...{head_ref}"],
         shell=False, capture_output=True, text=True, errors="replace",
     )
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr.strip() or "git diff failed")
+    return proc.stdout
+
+
+def _git(repo, *git_args):
+    proc = subprocess.run(
+        ["git", "-C", str(repo), *git_args],
+        shell=False, capture_output=True, text=True, errors="replace",
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"git {' '.join(git_args)} failed: {proc.stderr.strip()}")
     return proc.stdout
 
 
@@ -103,21 +137,113 @@ def self_test():
         )
         allowed = parse_allowed_files(issue.resolve().read_text(encoding="utf-8"))
         assert allowed == ["scripts/foo.py"], allowed
-        ok_res = check_diff(parse_numstat("120\t10\tscripts/foo.py\n"), allowed, 200)
-        assert ok_res["ok"] and ok_res["total_loc"] == 130
+        ok_res = check_diff(parse_numstat("190\t10\tscripts/foo.py\n"), allowed, 200)
+        assert ok_res["ok"] and ok_res["total_loc"] == 200
         bad_wl = check_diff(parse_numstat("5\t0\tscripts/bar.py\n"), allowed, 200)
         assert not bad_wl["ok"] and any("outside" in v for v in bad_wl["violations"])
-        bad_ts = check_diff(parse_numstat("1\t0\tsrc/kernel/whnf.rs\n"), ["src/kernel/whnf.rs"], 200)
-        assert not bad_ts["ok"] and any("Tier-S" in v for v in bad_ts["violations"])
-        bad_loc = check_diff(parse_numstat("180\t30\tscripts/foo.py\n"), allowed, 200)
-        assert not bad_loc["ok"] and any("exceeds" in v for v in bad_loc["violations"])
+
+        # Negative test 1: empty ALLOWED_FILES whitelist must FAIL (never silently bypass)
+        bad_empty_wl = check_diff(parse_numstat("5\t0\tscripts/foo.py\n"), [], 200)
+        assert not bad_empty_wl["ok"] and any("empty ALLOWED_FILES" in v for v in bad_empty_wl["violations"])
+        empty_issue = root / "empty_issue.md"
+        empty_issue.write_text("No whitelist here.\n", encoding="utf-8")
         diff_file = root / "diff.txt"
         diff_file.write_text("10\t2\tscripts/foo.py\n", encoding="utf-8")
+        r_empty = subprocess.run(
+            [sys.executable, __file__, "--issue-md", str(empty_issue), "--numstat-file", str(diff_file), "--json"],
+            shell=False, capture_output=True, text=True,
+        )
+        assert r_empty.returncode == 1 and json.loads(r_empty.stdout)["ok"] is False
+
+        # Negative test 2: all expanded TIER_S_FORBIDDEN files & prefixes must FAIL even if whitelisted
+        for forbidden_path in (
+            "Cargo.toml",
+            "Cargo.lock",
+            "src/types.rs",
+            "src/main.rs",
+            "src/daemon.rs",
+            "src/kernel/whnf.rs",
+            "src/parse/ndjson.rs",
+            "src/sched/dag.rs",
+            ".github/workflows/ci.yml",
+            "scripts/check_tier_b_pr.py",
+        ):
+            bad_ts = check_diff(parse_numstat(f"1\t0\t{forbidden_path}\n"), [forbidden_path], 200)
+            assert not bad_ts["ok"] and any("Tier-S" in v for v in bad_ts["violations"]), forbidden_path
+
+        # Negative test 3: max_loc > 200 must FAIL
+        bad_loc = check_diff(parse_numstat("181\t20\tscripts/foo.py\n"), allowed, 200)
+        assert not bad_loc["ok"] and any("exceeds" in v for v in bad_loc["violations"])
+
+        # CLI green check
         r = subprocess.run(
             [sys.executable, __file__, "--issue-md", str(issue), "--numstat-file", str(diff_file), "--json"],
             shell=False, capture_output=True, text=True,
         )
         assert r.returncode == 0 and json.loads(r.stdout)["ok"] is True
+
+        # Negative & positive test 4: three-dot base...head diff excludes commits advanced on base
+        repo = root / "repo"
+        repo.mkdir()
+        _git(repo, "init")
+        _git(repo, "config", "user.name", "Test User")
+        _git(repo, "config", "user.email", "test@example.com")
+        _git(repo, "config", "commit.gpgsign", "false")
+        (repo / "scripts").mkdir()
+        (repo / "src" / "parse").mkdir(parents=True)
+        (repo / "scripts" / "foo.py").write_text("x = 1\n", encoding="utf-8")
+        (repo / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "base")
+        base_branch = _git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip()
+
+        _git(repo, "checkout", "-b", "junior/test-pr")
+        (repo / "scripts" / "foo.py").write_text("x = 1\ny = 2\n", encoding="utf-8")
+        _git(repo, "add", "scripts/foo.py")
+        _git(repo, "commit", "-m", "pr change")
+
+        # Advance base with a huge Tier-S edit; three-dot base...head must NOT include it
+        _git(repo, "checkout", base_branch)
+        (repo / "src" / "main.rs").write_text("fn main() {\n" + "    let _ = 1;\n" * 250 + "}\n", encoding="utf-8")
+        _git(repo, "add", "src/main.rs")
+        _git(repo, "commit", "-m", "advance main with Tier-S change")
+
+        r_three_dot_ok = subprocess.run(
+            [
+                sys.executable, __file__,
+                "--repo", str(repo),
+                "--base", base_branch,
+                "--head", "junior/test-pr",
+                "--issue-md", str(issue),
+                "--max-loc", "200",
+                "--json",
+            ],
+            shell=False, capture_output=True, text=True,
+        )
+        assert r_three_dot_ok.returncode == 0, r_three_dot_ok.stdout + r_three_dot_ok.stderr
+        three_dot_data = json.loads(r_three_dot_ok.stdout)
+        assert three_dot_data["ok"] is True and three_dot_data["files_changed"] == ["scripts/foo.py"]
+
+        # Adding a Tier-S file on the PR branch must FAIL
+        _git(repo, "checkout", "junior/test-pr")
+        (repo / "src" / "parse" / "bad.rs").write_text("// forbidden\n", encoding="utf-8")
+        _git(repo, "add", "src/parse/bad.rs")
+        _git(repo, "commit", "-m", "touch Tier-S parse dir")
+        r_three_dot_fail = subprocess.run(
+            [
+                sys.executable, __file__,
+                "--repo", str(repo),
+                "--base", base_branch,
+                "--head", "junior/test-pr",
+                "--issue-md", str(issue),
+                "--max-loc", "200",
+                "--json",
+            ],
+            shell=False, capture_output=True, text=True,
+        )
+        assert r_three_dot_fail.returncode == 1
+        fail_data = json.loads(r_three_dot_fail.stdout)
+        assert any("Tier-S" in v and "src/parse/bad.rs" in v for v in fail_data["violations"])
     print("Self-test passed")
 
 

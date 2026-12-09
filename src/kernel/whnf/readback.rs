@@ -169,7 +169,7 @@ pub(super) fn readback_val<'a>(
     let res = readback_val_inner(tc, root_val, &mut rs);
     tc.scratch.return_rb_scratch(rs);
     tc.scratch.val_buf.truncate(val_mark);
-    Ok(res)
+    res
 }
 
 #[inline]
@@ -208,45 +208,50 @@ pub(super) fn readback_val_with_closed_harvest<'a>(
 ) -> Result<ExprId, KernelError> {
     let val_mark = tc.scratch.val_buf.len();
     let mut rs = tc.scratch.take_rb_scratch();
-    let res = readback_val_inner(tc, root_val, &mut rs);
-    let full_tag = DeltaMode::Full as u64;
-    let mut harvested = 0usize;
-    for (&key, &vid) in closed_memo.entries_current() {
-        if (key & 3) != full_tag {
-            continue;
-        }
-        if !matches!(
-            *tc.nbe.get_val(vid),
-            NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. }
-        ) {
-            continue;
-        }
-        let expr = ExprId((key >> 2) as u32);
-        if tc.scratch.whnf_cache.contains_key(&expr.0) {
-            continue;
-        }
-        let Some(hot) = tc.pool.get_expr(expr) else {
-            continue;
-        };
-        if hot.tag != ExprTag::App
-            || hot.loose_bvar_range != 0
-            || (hot.flags & (expr_flags::HAS_LEVEL_PARAM | expr_flags::HAS_FVAR)) != 0
-        {
-            continue;
-        }
-        if let Some(res_e) = try_readback_shallow_from_memo(tc, vid, &rs.memo) {
-            if res_e != expr {
-                tc.scratch.whnf_cache.insert(expr.0, res_e.0);
-                harvested += 1;
-                if harvested >= 4_096 {
-                    break;
+    let res = match readback_val_inner(tc, root_val, &mut rs) {
+        Ok(res) => {
+            let full_tag = DeltaMode::Full as u64;
+            let mut harvested = 0usize;
+            for (&key, &vid) in closed_memo.entries_current() {
+                if (key & 3) != full_tag {
+                    continue;
+                }
+                if !matches!(
+                    *tc.nbe.get_val(vid),
+                    NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. }
+                ) {
+                    continue;
+                }
+                let expr = ExprId((key >> 2) as u32);
+                if tc.scratch.whnf_cache.contains_key(&expr.0) {
+                    continue;
+                }
+                let Some(hot) = tc.pool.get_expr(expr) else {
+                    continue;
+                };
+                if hot.tag != ExprTag::App
+                    || hot.loose_bvar_range != 0
+                    || (hot.flags & (expr_flags::HAS_LEVEL_PARAM | expr_flags::HAS_FVAR)) != 0
+                {
+                    continue;
+                }
+                if let Some(res_e) = try_readback_shallow_from_memo(tc, vid, &rs.memo) {
+                    if res_e != expr {
+                        tc.scratch.whnf_cache.insert(expr.0, res_e.0);
+                        harvested += 1;
+                        if harvested >= 4_096 {
+                            break;
+                        }
+                    }
                 }
             }
+            Ok(res)
         }
-    }
+        Err(err) => Err(err),
+    };
     tc.scratch.return_rb_scratch(rs);
     tc.scratch.val_buf.truncate(val_mark);
-    Ok(res)
+    res
 }
 
 /// Zero-recursion O(1) materialization of `vid` when `vid` itself or all of its immediate
@@ -363,7 +368,7 @@ pub(super) fn readback_val_inner<'a>(
     tc: &mut TcState<'a>,
     root_val: ValId,
     rs: &mut ReadbackScratch,
-) -> ExprId {
+) -> Result<ExprId, KernelError> {
     let stack = &mut rs.stack;
     let memo = &mut rs.memo;
     stack.push(RbTask::Enter(root_val));
@@ -486,7 +491,12 @@ pub(super) fn readback_val_inner<'a>(
                         lsubst,
                         ..
                     } => {
-                        let hot = tc.pool.get_expr(expr).expect("valid Lam expr");
+                        let Some(hot) = tc.pool.get_expr(expr) else {
+                            return Err(KernelError::new(
+                                "INVALID_EXPR",
+                                format!("ExprId({}) out of bounds", expr.0),
+                            ));
+                        };
                         let domain_ty = ExprId(hot.a);
                         let body = ExprId(hot.b);
                         let needed = if c_env == EMPTY_ENV {
@@ -506,7 +516,7 @@ pub(super) fn readback_val_inner<'a>(
                                     expr,
                                     &[],
                                     lsubst,
-                                )
+                                )?
                             };
                             memo.insert(vid, res);
                         } else {
@@ -529,7 +539,12 @@ pub(super) fn readback_val_inner<'a>(
                         env: c_env,
                         lsubst,
                     } => {
-                        let hot = tc.pool.get_expr(expr).expect("valid Pi expr");
+                        let Some(hot) = tc.pool.get_expr(expr) else {
+                            return Err(KernelError::new(
+                                "INVALID_EXPR",
+                                format!("ExprId({}) out of bounds", expr.0),
+                            ));
+                        };
                         let domain_ty = ExprId(hot.a);
                         let body = ExprId(hot.b);
                         let needed = if c_env == EMPTY_ENV {
@@ -549,7 +564,7 @@ pub(super) fn readback_val_inner<'a>(
                                     expr,
                                     &[],
                                     lsubst,
-                                )
+                                )?
                             };
                             memo.insert(vid, res);
                         } else {
@@ -589,6 +604,12 @@ pub(super) fn readback_val_inner<'a>(
                         };
                         let env_vals = push_env_capped_to_val_buf(tc, t_env, needed);
                         if env_vals.len == 0 {
+                            if tc.pool.get_expr(expr).is_none() {
+                                return Err(KernelError::new(
+                                    "INVALID_EXPR",
+                                    format!("ExprId({}) out of bounds", expr.0),
+                                ));
+                            }
                             let e1 = subst_expr_with_id(
                                 &mut tc.pool,
                                 &tc.scratch.nbe_levels,
@@ -664,7 +685,7 @@ pub(super) fn readback_val_inner<'a>(
                     lsubst,
                 );
                 tc.scratch.expr_buf.truncate(expr_mark);
-                memo.insert(val_id, res);
+                memo.insert(val_id, res?);
             }
 
             RbTask::FinishThunk {
@@ -681,20 +702,33 @@ pub(super) fn readback_val_inner<'a>(
                     tc.scratch.expr_buf.push(memo[&ev]);
                 }
                 pop_val_slice(&mut tc.scratch.val_buf, env_vals);
+                if tc.pool.get_expr(expr).is_none() {
+                    tc.scratch.expr_buf.truncate(expr_mark);
+                    return Err(KernelError::new(
+                        "INVALID_EXPR",
+                        format!("ExprId({}) out of bounds", expr.0),
+                    ));
+                }
                 let e1 = subst_expr_with_id(&mut tc.pool, &tc.scratch.nbe_levels, expr, lsubst);
                 let res = if tc.scratch.expr_buf.len() == expr_mark {
-                    e1
+                    Ok(e1)
                 } else {
                     tc.pool
-                        .instantiate_bvars(e1, &tc.scratch.expr_buf[expr_mark..])
+                        .try_instantiate_bvars(e1, &tc.scratch.expr_buf[expr_mark..])
+                        .ok_or_else(|| {
+                            KernelError::new(
+                                "INVALID_EXPR",
+                                "out-of-bounds ExprId in thunk readback",
+                            )
+                        })
                 };
                 tc.scratch.expr_buf.truncate(expr_mark);
-                memo.insert(val_id, res);
+                memo.insert(val_id, res?);
             }
         }
     }
 
-    memo[&root_val]
+    Ok(memo[&root_val])
 }
 
 pub(super) fn subst_expr_with_id(
@@ -725,10 +759,21 @@ pub(super) fn finish_lam_pi_readback(
     expr: ExprId,
     env_exprs: &[ExprId],
     lsubst: LevelSubstId,
-) -> ExprId {
-    let hot = pool.get_expr(expr).expect("valid Lam/Pi expr");
+) -> Result<ExprId, KernelError> {
+    let Some(hot) = pool.get_expr(expr) else {
+        return Err(KernelError::new(
+            "INVALID_EXPR",
+            format!("ExprId({}) out of bounds", expr.0),
+        ));
+    };
     let dom = ExprId(hot.a);
     let body = ExprId(hot.b);
+    if pool.get_expr(dom).is_none() || pool.get_expr(body).is_none() {
+        return Err(KernelError::new(
+            "INVALID_EXPR",
+            "out-of-bounds ExprId in binder readback",
+        ));
+    }
     let cb = pool.get_binder(expr).unwrap_or(ColdBinder {
         name: NameId::ANONYMOUS,
         info: BinderInfo::Default,
@@ -737,7 +782,9 @@ pub(super) fn finish_lam_pi_readback(
     let dom2 = if env_exprs.is_empty() {
         dom1
     } else {
-        pool.instantiate_bvars(dom1, env_exprs)
+        pool.try_instantiate_bvars(dom1, env_exprs).ok_or_else(|| {
+            KernelError::new("INVALID_EXPR", "out-of-bounds ExprId in domain readback")
+        })?
     };
     let body1 = subst_expr_with_id(pool, store, body, lsubst);
     let body2 = if env_exprs.is_empty() {
@@ -745,11 +792,11 @@ pub(super) fn finish_lam_pi_readback(
     } else {
         instantiate_bvars_under_binder(pool, body1, env_exprs, 1)
     };
-    if is_lam {
+    Ok(if is_lam {
         pool.mk_lam(cb.name, dom2, body2, cb.info)
     } else {
         pool.mk_forall(cb.name, dom2, body2, cb.info)
-    }
+    })
 }
 
 /// Iterative, DAG-memoized substitution of `args[0] .. args[k-1]` starting at binder depth `init_depth`

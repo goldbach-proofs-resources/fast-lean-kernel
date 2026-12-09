@@ -1073,6 +1073,8 @@ fn defeq_p4b_proj_shortcut_positive_and_fallback_to_reduction() {
     let sort1 = arena.intern_sort(l1);
 
     let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+    let n_nat_zero = arena.intern_name_str(n_nat, "zero");
+    let n_nat_succ = arena.intern_name_str(n_nat, "succ");
     let n_pair = arena.intern_name_str(NameId::ANONYMOUS, "Pair");
     let n_pair_mk = arena.intern_name_str(n_pair, "mk");
     let n_pair_fn = arena.intern_name_str(NameId::ANONYMOUS, "PairFn");
@@ -1123,12 +1125,39 @@ fn defeq_p4b_proj_shortcut_positive_and_fallback_to_reduction() {
     let pair_fn_2 = arena.intern_app(pair_fn_lam, lit2);
 
     let decls = vec![
-        Decl::Axiom {
+        Decl::Inductive(InductiveInfo {
             name: n_nat,
             level_params: Box::new([]),
             ty: sort1,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([n_nat]),
+            ctors: Box::new([n_nat_zero, n_nat_succ]),
+            num_nested: 0,
+            is_rec: true,
             is_unsafe: false,
-        },
+            is_reflexive: false,
+        }),
+        Decl::Constructor(ConstructorInfo {
+            name: n_nat_zero,
+            level_params: Box::new([]),
+            ty: nat_c,
+            indep_ind: n_nat,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 0,
+            is_unsafe: false,
+        }),
+        Decl::Constructor(ConstructorInfo {
+            name: n_nat_succ,
+            level_params: Box::new([]),
+            ty: nat_to_nat,
+            indep_ind: n_nat,
+            cidx: 1,
+            num_params: 0,
+            num_fields: 1,
+            is_unsafe: false,
+        }),
         Decl::Inductive(InductiveInfo {
             name: n_pair,
             level_params: Box::new([]),
@@ -2198,7 +2227,7 @@ fn defeq_elim_wrapper_used_mask_val_closures_and_short_circuit() {
     );
     let non_empty_env = whnf::intern_env(&mut tc, fv_val, whnf::EMPTY_ENV, 1);
 
-    let false_closed_val = whnf::intern_expr_to_val(&env, &mut tc, false_c);
+    let false_closed_val = whnf::intern_expr_to_val(&env, &mut tc, false_c).unwrap();
     let false_closure_val = whnf::intern_thunk_with_env(
         &env,
         &mut tc,
@@ -2206,7 +2235,8 @@ fn defeq_elim_wrapper_used_mask_val_closures_and_short_circuit() {
         non_empty_env,
         1,
         whnf::EMPTY_LEVEL_SUBST,
-    );
+    )
+    .unwrap();
     let true_closure_val = whnf::intern_thunk_with_env(
         &env,
         &mut tc,
@@ -2214,7 +2244,8 @@ fn defeq_elim_wrapper_used_mask_val_closures_and_short_circuit() {
         non_empty_env,
         1,
         whnf::EMPTY_LEVEL_SUBST,
-    );
+    )
+    .unwrap();
 
     let and_c = tc.pool.mk_const(n_and, &[]);
     let app_false_b0 = {
@@ -2228,7 +2259,8 @@ fn defeq_elim_wrapper_used_mask_val_closures_and_short_circuit() {
         non_empty_env,
         1,
         whnf::EMPTY_LEVEL_SUBST,
-    );
+    )
+    .unwrap();
 
     let env_with_false = whnf::intern_env(&mut tc, false_closed_val, non_empty_env, 2);
     let app_b1_b0 = {
@@ -2242,7 +2274,8 @@ fn defeq_elim_wrapper_used_mask_val_closures_and_short_circuit() {
         env_with_false,
         2,
         whnf::EMPTY_LEVEL_SUBST,
-    );
+    )
+    .unwrap();
 
     let sp_false = whnf::intern_spine(&mut tc, false_closure_val, whnf::EMPTY_SPINE);
     let sp_false_fv = whnf::intern_spine(&mut tc, fv_val, sp_false);
@@ -3695,7 +3728,7 @@ fn p0_p1_2_defense2_stuck_non_sort_domains_return_type_expected() {
     // 1. Stuck non-sort Pi domain inside `val_type_is_prop`: `∀ (_ : badNatVal), P` must error
     //    `TYPE_EXPECTED` rather than returning `Ok(false)` / `Ok(true)`.
     let bad_pi = tc.pool.mk_forall(n_x, bad_c, p_c, BinderInfo::Default);
-    let bad_pi_val = whnf::intern_expr_to_val(&env, &mut tc, bad_pi);
+    let bad_pi_val = whnf::intern_expr_to_val(&env, &mut tc, bad_pi).unwrap();
     let err_pi = val_type_is_prop(&env, &mut tc, bad_pi_val, &mut ds)
         .expect_err("val_type_is_prop must reject stuck non-sort Pi domain with TYPE_EXPECTED");
     assert_eq!(err_pi.code, "TYPE_EXPECTED", "err={err_pi:?}");
@@ -3704,7 +3737,7 @@ fn p0_p1_2_defense2_stuck_non_sort_domains_return_type_expected() {
     //    when domain sort-safety is unproven, and `check_val_is_prop` must return
     //    `Err("TYPE_EXPECTED")`.
     let bad_lam_sort = tc.pool.mk_lam(n_x, bad_c, sort1, BinderInfo::Default);
-    let bad_lam_sort_v = whnf::intern_expr_to_val(&env, &mut tc, bad_lam_sort);
+    let bad_lam_sort_v = whnf::intern_expr_to_val(&env, &mut tc, bad_lam_sort).unwrap();
     assert!(
         !try_val_known_non_prop(&env, &mut tc, bad_lam_sort_v),
         "try_val_known_non_prop must not skip ensure_sort on non-sort Lam domain"
@@ -3920,7 +3953,7 @@ fn p1_1_church_numeral_val_type_is_prop_nested_lam_over_64_and_unit_eta() {
     );
 
     let mut ds = DefEqValScratch::new();
-    let church_v = whnf::intern_expr_to_val(&env, &mut tc, church_ty);
+    let church_v = whnf::intern_expr_to_val(&env, &mut tc, church_ty).unwrap();
     assert!(
         !val_type_is_prop(&env, &mut tc, church_v, &mut ds).unwrap(),
         "Church numeral type lives in Type 1, NOT Prop"
@@ -4023,9 +4056,9 @@ fn p2_1_try_lit_nat_val_vs_val_big_and_small_without_unwrap() {
 
     // Exercising `try_lit_nat_val_vs_val` directly with `LitNatBig` vs non-nat values (`Sort 0`,
     // `Lam`) must return `None`/`Ok(false)` cleanly rather than panicking via `big.unwrap()`.
-    let big_v = whnf::intern_expr_to_val(&env, &mut tc, big_n);
-    let prop_v = whnf::intern_expr_to_val(&env, &mut tc, prop);
-    let lam_v = whnf::intern_expr_to_val(&env, &mut tc, lam);
+    let big_v = whnf::intern_expr_to_val(&env, &mut tc, big_n).unwrap();
+    let prop_v = whnf::intern_expr_to_val(&env, &mut tc, prop).unwrap();
+    let lam_v = whnf::intern_expr_to_val(&env, &mut tc, lam).unwrap();
     let big_raw = *tc.nbe.get_val(big_v);
     assert!(try_lit_nat_val_vs_val(&env, &mut tc, big_raw, prop_v).is_none());
     assert!(try_lit_nat_val_vs_val(&env, &mut tc, big_raw, lam_v).is_none());
@@ -4253,7 +4286,7 @@ fn is_val_pure_nat_lit_closures_let_caseson_and_rec_guard() {
     let lsub = tc.scratch.nbe_levels.intern_subst(lp_u, ls_l1);
     let pow_2 = tc.pool.mk_app(pow_c, lit2);
     let pow_2_b0 = tc.pool.mk_app(pow_2, b0);
-    let thunk_pow = whnf::intern_thunk_with_env(&env, &mut tc, pow_2_b0, env32, 1, lsub);
+    let thunk_pow = whnf::intern_thunk_with_env(&env, &mut tc, pow_2_b0, env32, 1, lsub).unwrap();
     assert!(
         heuristics::is_val_pure_nat_lit(&env, &mut tc, thunk_pow),
         "closed-over Nat.pow Thunk must count as pure nat lit"
@@ -4281,7 +4314,7 @@ fn is_val_pure_nat_lit_closures_let_caseson_and_rec_guard() {
     );
 
     let cases_app = tc.pool.mk_app(cases_c, lit32);
-    let cases_val_id = whnf::intern_expr_to_val(&env, &mut tc, cases_app);
+    let cases_val_id = whnf::intern_expr_to_val(&env, &mut tc, cases_app).unwrap();
     assert!(
         heuristics::is_val_pure_nat_lit(&env, &mut tc, cases_val_id),
         "ih-unused casesWrap must count as pure nat lit"
@@ -4289,7 +4322,7 @@ fn is_val_pure_nat_lit_closures_let_caseson_and_rec_guard() {
 
     // 3. LetE + let-bound local FVar
     let let_e = tc.pool.mk_let(n_x, nat_c, lit32, pow_2_b0, false);
-    let let_v = whnf::intern_expr_to_val(&env, &mut tc, let_e);
+    let let_v = whnf::intern_expr_to_val(&env, &mut tc, let_e).unwrap();
     assert!(
         heuristics::is_val_pure_nat_lit(&env, &mut tc, let_v),
         "LetE wrapping Nat.pow must count as pure nat lit"
@@ -4309,13 +4342,13 @@ fn is_val_pure_nat_lit_closures_let_caseson_and_rec_guard() {
 
     // 4. Negative / unfold-before-literal guards: `gRec` (`ih`-used `Nat.rec`), unbound FVar, bare Lam, direct Nat.rec
     let g_b0 = tc.pool.mk_app(g_c, b0);
-    let thunk_g = whnf::intern_thunk_with_env(&env, &mut tc, g_b0, env32, 1, lsub);
+    let thunk_g = whnf::intern_thunk_with_env(&env, &mut tc, g_b0, env32, 1, lsub).unwrap();
     assert!(
         !heuristics::is_val_pure_nat_lit(&env, &mut tc, thunk_g),
         "recursive gRec inside closure Thunk must be rejected (unfold-before-literal safety)"
     );
     let let_g = tc.pool.mk_let(n_x, nat_c, g_b0, pow_2_b0, false);
-    let let_gv = whnf::intern_expr_to_val(&env, &mut tc, let_g);
+    let let_gv = whnf::intern_expr_to_val(&env, &mut tc, let_g).unwrap();
     assert!(
         !heuristics::is_val_pure_nat_lit(&env, &mut tc, let_gv),
         "recursive gRec inside LetE value must be rejected"
@@ -4324,7 +4357,7 @@ fn is_val_pure_nat_lit_closures_let_caseson_and_rec_guard() {
     let dr_2 = tc.pool.mk_app(dr_1, zero_c);
     let dr_3 = tc.pool.mk_app(dr_2, rec_step_rec);
     let direct_rec = tc.pool.mk_app(dr_3, lit32);
-    let direct_rec_v = whnf::intern_expr_to_val(&env, &mut tc, direct_rec);
+    let direct_rec_v = whnf::intern_expr_to_val(&env, &mut tc, direct_rec).unwrap();
     assert!(
         !heuristics::is_val_pure_nat_lit(&env, &mut tc, direct_rec_v),
         "direct Nat.rec with ih used must be rejected"
@@ -4338,10 +4371,162 @@ fn is_val_pure_nat_lit_closures_let_caseson_and_rec_guard() {
         },
     );
     assert!(!heuristics::is_val_pure_nat_lit(&env, &mut tc, free_v));
-    let prop_v = whnf::intern_expr_to_val(&env, &mut tc, prop);
+    let prop_v = whnf::intern_expr_to_val(&env, &mut tc, prop).unwrap();
     assert!(heuristics::is_val_pure_nat_lit(&env, &mut tc, prop_v));
-    let pi_v = whnf::intern_expr_to_val(&env, &mut tc, fn_nat1);
+    let pi_v = whnf::intern_expr_to_val(&env, &mut tc, fn_nat1).unwrap();
     assert!(!heuristics::is_val_pure_nat_lit(&env, &mut tc, pi_v));
-    let lam_v = whnf::intern_expr_to_val(&env, &mut tc, nat_mot);
+    let lam_v = whnf::intern_expr_to_val(&env, &mut tc, nat_mot).unwrap();
     assert!(!heuristics::is_val_pure_nat_lit(&env, &mut tc, lam_v));
+}
+
+#[test]
+fn issue270_defeq_does_not_publish_session_cache_while_temp_inds_non_empty() {
+    use crate::sched::session_cache::{ClosedExprId, MonotonicSessionCache};
+    use crate::types::{DeclId, InductiveInfo};
+
+    let mut arena = GlobalArena::new();
+    let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+    let n_tmp = arena.intern_name_str(NameId::ANONYMOUS, "TempInd");
+    let prop = arena.intern_sort(LevelId::ZERO);
+    let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = arena.intern_sort(l1);
+    let let_prop = arena.intern_let(n_x, type0, prop, prop, false);
+
+    let cache = MonotonicSessionCache::new(&arena, 1024);
+    let mut env = KernelEnv::new(&arena);
+    env.session_cache = Some(&cache);
+    let mut tc = TcState::new(&arena);
+    tc.set_decl_context(0, DeclId(0));
+    tc.temp_inds.insert(
+        n_tmp,
+        InductiveInfo {
+            name: n_tmp,
+            level_params: Box::new([]),
+            ty: prop,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([n_tmp]),
+            ctors: Box::new([]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        },
+    );
+
+    assert!(is_def_eq(&env, &mut tc, prop, let_prop).unwrap());
+    let c1 = ClosedExprId::try_from_arena(&arena, prop).unwrap();
+    let c2 = ClosedExprId::try_from_arena(&arena, let_prop).unwrap();
+    assert!(
+        !cache.get_defeq_true(c1, c2, DeclId(0)),
+        "defeq must NOT publish into MonotonicSessionCache while temp_inds is non-empty"
+    );
+}
+
+#[test]
+fn issue270_lit_nat_vs_expr_checks_level_arity_and_registration() {
+    use crate::types::{ConstructorInfo, InductiveInfo};
+
+    let mut arena = GlobalArena::new();
+    let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+    let n_zero = arena.intern_name_str(n_nat, "zero");
+    let n_succ = arena.intern_name_str(n_nat, "succ");
+    let n_u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+    let lu = arena.intern_level(LevelNode::Param(n_u));
+    let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = arena.intern_sort(l1);
+    let nat_c = arena.intern_const(n_nat, &[]);
+    let succ_ty = arena.intern_forall(NameId::ANONYMOUS, nat_c, nat_c, BinderInfo::Default);
+
+    // 1. Register genuine `Inductive Nat` while leaving `Nat.zero` / `Nat.succ` UNREGISTERED.
+    //    With #266's `validate_nat_lit_prereq`, `LitNat` rejects unregistered `Nat.zero`/`Nat.succ`
+    //    with `INVALID_NAT_DECL` (and never equates them with `LitNat`).
+    let d_nat = arena.push_decl(Decl::Inductive(InductiveInfo {
+        name: n_nat,
+        level_params: Box::new([]),
+        ty: type0,
+        num_params: 0,
+        num_indices: 0,
+        all: Box::new([n_nat]),
+        ctors: Box::new([n_zero, n_succ]),
+        num_nested: 0,
+        is_rec: true,
+        is_unsafe: false,
+        is_reflexive: false,
+    }));
+    let mut env_unreg = KernelEnv::new(&arena);
+    env_unreg.registered.insert(n_nat, d_nat);
+    let mut tc_unreg = TcState::new(&arena);
+    let lit0 = tc_unreg.pool.mk_nat_u64(0);
+    let lit1 = tc_unreg.pool.mk_nat_u64(1);
+    let zero_c = tc_unreg.pool.mk_const(n_zero, &[]);
+    let succ_0 = {
+        let sc = tc_unreg.pool.mk_const(n_succ, &[]);
+        tc_unreg.pool.mk_app(sc, lit0)
+    };
+    assert_eq!(
+        is_def_eq(&env_unreg, &mut tc_unreg, lit0, zero_c)
+            .unwrap_err()
+            .code,
+        "INVALID_NAT_DECL",
+        "unregistered Nat.zero must fail Nat literal validation"
+    );
+    assert_eq!(
+        is_def_eq(&env_unreg, &mut tc_unreg, lit1, succ_0)
+            .unwrap_err()
+            .code,
+        "INVALID_NAT_DECL",
+        "unregistered Nat.succ 0 must fail Nat literal validation"
+    );
+
+    // 2. Registered genuine `Nat.zero` / `Nat.succ`, applied to spurious universe levels (`levels != 0`):
+    let d_zero = arena.push_decl(Decl::Constructor(ConstructorInfo {
+        name: n_zero,
+        level_params: Box::new([]),
+        ty: nat_c,
+        indep_ind: n_nat,
+        cidx: 0,
+        num_params: 0,
+        num_fields: 0,
+        is_unsafe: false,
+    }));
+    let d_succ = arena.push_decl(Decl::Constructor(ConstructorInfo {
+        name: n_succ,
+        level_params: Box::new([]),
+        ty: succ_ty,
+        indep_ind: n_nat,
+        cidx: 1,
+        num_params: 0,
+        num_fields: 1,
+        is_unsafe: false,
+    }));
+    let mut env_reg = KernelEnv::new(&arena);
+    env_reg.registered.insert(n_nat, d_nat);
+    env_reg.registered.insert(n_zero, d_zero);
+    env_reg.registered.insert(n_succ, d_succ);
+    let mut tc_reg = TcState::new(&arena);
+    tc_reg.reset_for_decl(&env_reg, &[n_u]);
+    let lit0_r = tc_reg.pool.mk_nat_u64(0);
+    let lit1_r = tc_reg.pool.mk_nat_u64(1);
+    let zero_bad_lvl = tc_reg.pool.mk_const(n_zero, &[lu]);
+    let succ_bad_lvl_0 = {
+        let sc = tc_reg.pool.mk_const(n_succ, &[lu]);
+        tc_reg.pool.mk_app(sc, lit0_r)
+    };
+    assert!(
+        !is_def_eq(&env_reg, &mut tc_reg, lit0_r, zero_bad_lvl).unwrap(),
+        "Nat.zero.{{u}} (levels != 0) must not equate with LitNat(0)"
+    );
+    assert!(
+        !is_def_eq(&env_reg, &mut tc_reg, lit1_r, succ_bad_lvl_0).unwrap(),
+        "Nat.succ.{{u}} 0 (levels != 0) must not equate with LitNat(1)"
+    );
+    // Valid 0-level registered `Nat.zero` and `Nat.succ 0` still succeed:
+    let zero_ok = tc_reg.pool.mk_const(n_zero, &[]);
+    let succ_ok_0 = {
+        let sc = tc_reg.pool.mk_const(n_succ, &[]);
+        tc_reg.pool.mk_app(sc, lit0_r)
+    };
+    assert!(is_def_eq(&env_reg, &mut tc_reg, lit0_r, zero_ok).unwrap());
+    assert!(is_def_eq(&env_reg, &mut tc_reg, lit1_r, succ_ok_0).unwrap());
 }

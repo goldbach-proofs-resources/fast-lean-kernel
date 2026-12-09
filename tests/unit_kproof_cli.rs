@@ -1268,7 +1268,7 @@ fn malformed_magic_truncated_and_missing_kproof_fail_cleanly_without_panic() {
     let truncated = dir.write_file("truncated.kproof", &valid[..valid.len() / 2]);
     let missing = dir.path().join("missing.kproof");
 
-    for path in [&bad_magic, &truncated, &missing] {
+    for path in [&bad_magic, &truncated] {
         let p = path.to_str().unwrap();
         let out = run_bin(&["--kproof", p, "--json"], None);
         assert_eq!(out.status.code(), Some(1), "path={p}");
@@ -1290,6 +1290,33 @@ fn malformed_magic_truncated_and_missing_kproof_fail_cleanly_without_panic() {
             .unwrap()
             .is_empty());
     }
+
+    // Missing `.kproof` (`kproof_io`) harmonizes with NDJSON & daemon I/O error exit code `2`.
+    let missing_p = missing.to_str().unwrap();
+    let missing_out = run_bin(&["--kproof", missing_p, "--json"], None);
+    assert_eq!(missing_out.status.code(), Some(2), "path={missing_p}");
+    let missing_stderr = String::from_utf8_lossy(&missing_out.stderr);
+    assert!(
+        missing_stderr.contains("DECLINED:"),
+        "path={missing_p} stderr={missing_stderr}"
+    );
+    assert!(
+        !missing_stderr.contains("panicked"),
+        "path={missing_p} stderr={missing_stderr}"
+    );
+    let (_root_m, run_m) = parse_first_run(&missing_out);
+    assert_eq!(run_m.get("mode").and_then(JsonVal::as_str), Some("kproof"));
+    assert_eq!(run_m.get("ok").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(
+        run_m.get("outcome").and_then(JsonVal::as_str),
+        Some("declined")
+    );
+    assert_eq!(run_m.get("exit_code").and_then(JsonVal::as_f64), Some(2.0));
+    assert!(!run_m
+        .get("error")
+        .and_then(JsonVal::as_str)
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
@@ -3085,5 +3112,342 @@ fn cli_check_axioms_of_resolves_colliding_normal_and_numeric_root_names() {
     assert_eq!(
         run.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
         Some(vec!["Coll.1"]),
+    );
+}
+
+#[test]
+fn stdin_io_error_exits_two_cleanly_without_abort() {
+    let dir = TempDir::new("stdin-io-err");
+
+    // Trigger a genuine OS `io::Error` from `io::stdin().read_to_end()`:
+    // - On Unix, Rust's `std::io::Stdin` intentionally converts `EBADF` (e.g. from an `O_WRONLY`
+    //   descriptor) into `Ok(0)` (EOF), so pass a directory fd (`File::open(dir)`), which makes
+    //   `read(0, ...)` fail with `EISDIR` and propagate as an `io::Error`.
+    // - On Windows, pass a write-only regular file handle, which makes `ReadFile` fail with
+    //   `ERROR_ACCESS_DENIED`.
+    for extra_args in [&[][..], &["--json"][..]] {
+        #[cfg(unix)]
+        let bad_stdin = fs::File::open(dir.path()).expect("open temp dir as failing Unix stdin");
+        #[cfg(not(unix))]
+        let bad_stdin = {
+            let wo_path = dir.path().join("write_only_stdin.bin");
+            fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&wo_path)
+                .expect("open write-only file")
+        };
+        let mut cmd = Command::new(BIN);
+        cmd.args(extra_args)
+            .env_remove("IN")
+            .env_remove("LEAN_PATH")
+            .env_remove("LEAN_INIT_LIB")
+            .stdin(Stdio::from(bad_stdin))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let out = cmd.output().expect("run fast-lean-kernel");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "args={extra_args:?}: stdin I/O error MUST exit cleanly with code 2 (not abort/SIGABRT!), status={:?} stdout={} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("panicked"), "stderr={stderr}");
+        if extra_args.contains(&"--json") {
+            let (_root, run) = parse_first_run(&out);
+            assert_eq!(run.get("ok").and_then(JsonVal::as_bool), Some(false));
+            assert_eq!(run.get("outcome").and_then(JsonVal::as_str), Some("declined"));
+            assert_eq!(run.get("exit_code").and_then(JsonVal::as_f64), Some(2.0));
+        }
+    }
+}
+
+#[test]
+fn io_error_exit_codes_and_compiler_axiom_precedence_harmonized_across_cli_modes() {
+    let dir = TempDir::new("issue268-harmonize");
+    let lib = dir.path().join("lib");
+    write_olean_axioms(&lib, "Harm268.Base", &[], &["propext", "Lean.trustCompiler"]);
+
+    let missing_kp = dir.path().join("missing_268.kproof");
+    let missing_s = missing_kp.to_str().unwrap();
+    let lib_s = lib.to_str().unwrap();
+
+    // 1. Missing `.kproof` (`kproof_io`) consistently exits 2 (`declined`) across all CLI modes.
+    for args in [
+        vec!["--kproof", missing_s, "--json"],
+        vec![
+            "--olean",
+            "Harm268.Base",
+            "--lean-path",
+            lib_s,
+            "--kproof",
+            missing_s,
+            "--json",
+        ],
+        vec![
+            "--olean",
+            "Harm268.Base",
+            "--lean-path",
+            lib_s,
+            "--lazy-proofs",
+            "--kproof",
+            missing_s,
+            "--json",
+        ],
+    ] {
+        let out = run_bin(&args, None);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "args={args:?}: kproof_io must exit 2, stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        let (_root, run) = parse_first_run(&out);
+        assert_eq!(run.get("outcome").and_then(JsonVal::as_str), Some("declined"));
+        assert_eq!(run.get("exit_code").and_then(JsonVal::as_f64), Some(2.0));
+    }
+
+    // 2. Compiler-trust axiom (`Lean.trustCompiler`) + `--allowed-axioms propext` consistently
+    //    returns `Declined` (exit 2) while still surfacing `disallowed_axioms: ["Lean.trustCompiler"]`
+    //    across standalone `--kproof`, `--olean + --kproof`, and `--lazy-proofs --olean + --kproof`.
+    let standalone_tc = {
+        let mut b = KProofBuilder::new();
+        let m = b.name_path(&["HarmStandalone"]);
+        let tc = b.name_path(&["Lean", "trustCompiler"]);
+        let prop = b.expr_sort(0);
+        b.decl_axiom(tc, &[], prop, false);
+        dir.write_file("standalone_tc.kproof", &b.finish(m, &[tc]))
+    };
+    let uses_base_tc = dir.write_file(
+        "uses_base_tc.kproof",
+        &build_base_dep_kproof("HarmDelta", "thm", "Lean.trustCompiler", false),
+    );
+
+    for args in [
+        vec![
+            "--kproof",
+            standalone_tc.to_str().unwrap(),
+            "--allowed-axioms",
+            "propext",
+            "--json",
+        ],
+        vec![
+            "--olean",
+            "Harm268.Base",
+            "--lean-path",
+            lib_s,
+            "--kproof",
+            uses_base_tc.to_str().unwrap(),
+            "--allowed-axioms",
+            "propext",
+            "--json",
+        ],
+        vec![
+            "--olean",
+            "Harm268.Base",
+            "--lean-path",
+            lib_s,
+            "--lazy-proofs",
+            "--kproof",
+            uses_base_tc.to_str().unwrap(),
+            "--allowed-axioms",
+            "propext",
+            "--json",
+        ],
+    ] {
+        let out = run_bin(&args, None);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "args={args:?}: compiler axiom under StrictArena must DECLINE (exit 2), stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        let (_root, run) = parse_first_run(&out);
+        assert_eq!(run.get("outcome").and_then(JsonVal::as_str), Some("declined"));
+        assert_eq!(
+            run.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+            Some(vec!["Lean.trustCompiler"]),
+            "args={args:?} run={run:?}"
+        );
+    }
+}
+
+#[test]
+fn lazy_proofs_implicit_literal_axiom_closure_catches_lit_str_before_strip() {
+    let dir = TempDir::new("issue268-lazy-lit-str");
+    let lib = dir.path().join("lib");
+
+    // Synthetic `.olean`:
+    //   axiom Char : Type 0
+    //   axiom List.{u} : Type u -> Type u
+    //   axiom sorryAx : Prop
+    //   inductive String : Type 0 | mk (xs : List.{0} Char) : String (+ String.rec)
+    //   axiom String.raw : List.{0} Char -> String
+    //   def String.ofList : List.{0} Char -> String := fun xs => let _ : Prop := sorryAx in String.raw xs
+    //   theorem LazyStrThm : ∀ P : Prop, P -> P := let _s : String := "hi" in fun P h => h
+    // Under `--lazy-proofs`, `LazyStrThm`'s proof body is stripped after Wave 0 verification,
+    // so `LazyAxiomTracker::record_wave` MUST capture the implicit `LitStr -> String.ofList` edge
+    // before stripping!
+    let mut ob = OleanBuilder::new();
+    let n_u = ob.name(["u"]);
+    let n_motive = ob.name(["motive"]);
+    let n_mk_case = ob.name(["mk"]);
+    let n_t = ob.name(["t"]);
+    let l_zero: u64 = 1; // Level.zero scalar
+    let l_one = ob.ctor(1, &[l_zero], &[0; 8]); // Level.succ(Level.zero)
+    let l_u = ob.ctor(4, &[n_u], &[0; 8]); // Level.param(u)
+    let l_u_succ = ob.ctor(1, &[l_u], &[0; 8]); // Level.succ(u)
+    let e_prop = ob.expr_sort_prop();
+    let e_type0 = ob.ctor(3, &[l_one], &[0; 8]);
+    let e_sort_u = ob.ctor(3, &[l_u], &[0; 8]);
+    let e_type_u = ob.ctor(3, &[l_u_succ], &[0; 8]);
+    let eb0 = ob.expr_bvar(0);
+    let eb1 = ob.expr_bvar(1);
+    let eb2 = ob.expr_bvar(2);
+
+    let n_str = ob.name(["String"]);
+    let n_str_mk = ob.name(["String", "mk"]);
+    let n_str_rec = ob.name(["String", "rec"]);
+    let n_char = ob.name(["Char"]);
+    let n_list = ob.name(["List"]);
+    let n_sorry = ob.name(["sorryAx"]);
+    let n_raw = ob.name(["String", "raw"]);
+    let n_of_list = ob.name(["String", "ofList"]);
+    let n_thm = ob.name(["LazyStrThm"]);
+    let n_p = ob.name(["P"]);
+    let n_h = ob.name(["h"]);
+    let n_a = ob.name(["a"]);
+    let n_xs = ob.name(["xs"]);
+    let n_tmp = ob.name(["tmp"]);
+
+    let e_str = ob.expr_const0(n_str);
+    let e_str_mk = ob.expr_const0(n_str_mk);
+    let e_char = ob.expr_const0(n_char);
+    let lvls_zero = ob.ctor(1, &[l_zero, 1], &[]);
+    let e_list0 = ob.ctor(4, &[n_list, lvls_zero], &[0; 8]); // List.{0}
+    let e_sorry = ob.expr_const0(n_sorry);
+    let e_raw = ob.expr_const0(n_raw);
+
+    let e_typeu_to_typeu = ob.expr_forall0(n_a, e_type_u, e_type_u);
+    let e_list_char = ob.ctor(5, &[e_list0, e_char], &[0; 8]); // Expr.app (List.{0}) Char
+    let e_list_char_to_str = ob.expr_forall0(n_xs, e_list_char, e_str);
+    let e_raw_xs = ob.ctor(5, &[e_raw, eb1], &[0; 8]);
+    let e_let_sorry = ob.ctor(8, &[n_tmp, e_prop, e_sorry, e_raw_xs], &[0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let e_of_list_val = ob.expr_lam0(n_xs, e_list_char, e_let_sorry);
+
+    // Genuine `String.rec.{u}`
+    let str_motive_ty = ob.expr_forall0(n_t, e_str, e_sort_u);
+    let str_mk_xs = ob.ctor(5, &[e_str_mk, eb0], &[0; 8]);
+    let str_m_mk_xs = ob.ctor(5, &[eb1, str_mk_xs], &[0; 8]);
+    let str_mk_minor = ob.expr_forall0(n_xs, e_list_char, str_m_mk_xs);
+    let str_rec_ret = ob.ctor(5, &[eb2, eb0], &[0; 8]);
+    let str_rec_t2 = ob.expr_forall0(n_t, e_str, str_rec_ret);
+    let str_rec_t1 = ob.expr_forall0(n_mk_case, str_mk_minor, str_rec_t2);
+    let str_rec_ty = ob.expr_forall0(n_motive, str_motive_ty, str_rec_t1);
+    let str_mk_body = ob.ctor(5, &[eb1, eb0], &[0; 8]);
+    let str_mk_rhs_2 = ob.expr_lam0(n_xs, e_list_char, str_mk_body);
+    let str_mk_rhs_1 = ob.expr_lam0(n_mk_case, str_mk_minor, str_mk_rhs_2);
+    let str_mk_rhs = ob.expr_lam0(n_motive, str_motive_ty, str_mk_rhs_1);
+
+    let e_p_to_p = ob.expr_forall0(n_h, eb0, eb1);
+    let e_poly_id_ty = ob.expr_forall0(n_p, e_prop, e_p_to_p);
+    let e_lam_h = ob.expr_lam0(n_h, eb0, eb0);
+    let e_poly_id_val = ob.expr_lam0(n_p, e_prop, e_lam_h);
+    let s_hi = ob.string("hi");
+    let lit_hi = ob.ctor(1, &[s_hi], &[]); // Literal.strVal
+    let e_lit_hi = ob.ctor(9, &[lit_hi], &[0; 8]); // Expr.lit
+    let e_thm_val = ob.ctor(8, &[n_tmp, e_str, e_lit_hi, e_poly_id_val], &[0, 0, 0, 0, 0, 0, 0, 0, 1]);
+
+    // DefnVal (tag 1 of ConstantInfo): common, value, hints=abbrev(scalar 3), safety=safe(byte 1), all
+    let d_of_list = {
+        let common = ob.ctor(0, &[n_of_list, 1, e_list_char_to_str], &[]);
+        let all = ob.ctor(1, &[n_of_list, 1], &[]);
+        // ReducibilityHints.abbrev = tag 1 -> scalar `(1 << 1) | 1 = 3`
+        let val = ob.ctor(0, &[common, e_of_list_val, 3, all], &[1]);
+        ob.ctor(1, &[val], &[])
+    };
+
+    let lp_u = ob.ctor(1, &[n_u, 1], &[]);
+    let d_char = ob.axiom_decl(n_char, e_type0);
+    let d_list = {
+        let common = ob.ctor(0, &[n_list, lp_u, e_typeu_to_typeu], &[]);
+        let val = ob.ctor(0, &[common], &[0]);
+        ob.ctor(0, &[val], &[])
+    };
+    let d_sorry = ob.axiom_decl(n_sorry, e_prop);
+    // Genuine `String` inductive block: InductVal (tag 5), CtorVal (tag 6), RecVal (tag 7)
+    let all_str = ob.ctor(1, &[n_str, 1], &[]);
+    let ctors_str = ob.ctor(1, &[n_str_mk, 1], &[]);
+    let d_str = {
+        let common = ob.ctor(0, &[n_str, 1, e_type0], &[]);
+        let val = ob.ctor(0, &[common, 1, 1, all_str, ctors_str, 1], &[0, 0, 0]);
+        ob.ctor(5, &[val], &[])
+    };
+    let d_str_mk = {
+        let common = ob.ctor(0, &[n_str_mk, 1, e_list_char_to_str], &[]);
+        // cidx=0 (1), num_params=0 (1), num_fields=1 (3)
+        let val = ob.ctor(0, &[common, n_str, 1, 1, 3], &[0]);
+        ob.ctor(6, &[val], &[])
+    };
+    let d_str_rec = {
+        let common = ob.ctor(0, &[n_str_rec, lp_u, str_rec_ty], &[]);
+        let rule = ob.ctor(0, &[n_str_mk, 3, str_mk_rhs], &[]);
+        let rules = ob.ctor(1, &[rule, 1], &[]);
+        // num_params=0(1), num_indices=0(1), num_motives=1(3), num_minors=1(3)
+        let val = ob.ctor(0, &[common, all_str, 1, 1, 3, 3, rules], &[0, 0]);
+        ob.ctor(7, &[val], &[])
+    };
+    let d_raw = ob.axiom_decl(n_raw, e_list_char_to_str);
+    let d_thm = ob.thm_decl(n_thm, e_poly_id_ty, e_thm_val);
+
+    let bytes = ob.finish_module(&[
+        (n_char, d_char),
+        (n_list, d_list),
+        (n_sorry, d_sorry),
+        (n_str, d_str),
+        (n_str_mk, d_str_mk),
+        (n_str_rec, d_str_rec),
+        (n_raw, d_raw),
+        (n_of_list, d_of_list),
+        (n_thm, d_thm),
+    ]);
+    write_olean_bytes(&lib, "LazyLit268", &bytes);
+
+    let out = run_bin(
+        &[
+            "--olean",
+            "LazyLit268",
+            "--lean-path",
+            lib.to_str().unwrap(),
+            "--lazy-proofs",
+            "--check-axioms-of",
+            "LazyStrThm",
+            "--allowed-axioms",
+            "String",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "lazy-proofs must catch implicit LitStr -> String.ofList -> sorryAx before stripping! stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let (_root, run) = parse_first_run(&out);
+    let disallowed = run
+        .get("disallowed_axioms")
+        .and_then(JsonVal::as_str_vec)
+        .expect("disallowed_axioms");
+    assert!(
+        disallowed.contains(&"sorryAx"),
+        "expected sorryAx in disallowed_axioms, got {disallowed:?}"
     );
 }

@@ -2126,12 +2126,19 @@ fn whnf_k_like_skips_huge_major_unfold_and_preserves_soundness() {
     let ax_wrap_ty = arena.intern_app(wrap_c, lit1);
 
     let decls = vec![
-        Decl::Axiom {
+        Decl::Inductive(crate::types::InductiveInfo {
             name: n_nat,
             level_params: Box::new([]),
             ty: sort1,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([n_nat]),
+            ctors: Box::new([n_zero, n_succ]),
+            num_nested: 0,
+            is_rec: true,
             is_unsafe: false,
-        },
+            is_reflexive: false,
+        }),
         Decl::Constructor(ConstructorInfo {
             name: n_zero,
             level_params: Box::new([]),
@@ -2882,7 +2889,7 @@ fn eval_val_to_whnf_none_collector_runs_scoped_gc() {
     for _ in 0..20_000 {
         chain = tc.pool.mk_app(add1, chain);
     }
-    let chain_val = intern_expr_to_val(&env, &mut tc, chain);
+    let chain_val = intern_expr_to_val(&env, &mut tc, chain).unwrap();
 
     let _ = gc::take_samples();
     let res = eval_val_to_whnf(&env, &mut tc, chain_val, DeltaMode::Full, None, None).unwrap();
@@ -3140,7 +3147,7 @@ fn p1_2_gc_inside_full_whnf_preserves_disabled_nbe_intern() {
     );
 
     gc::take_samples();
-    let v_root = intern_expr_to_val(&env, &mut tc, proj_e);
+    let v_root = intern_expr_to_val(&env, &mut tc, proj_e).unwrap();
     let out = eval_val_to_whnf(&env, &mut tc, v_root, DeltaMode::Full, None, None).unwrap();
     let samples = gc::take_samples();
     assert!(
@@ -3538,5 +3545,960 @@ fn p1_4_nbe_level_store_overflow_dedup_rollback_and_arena_epoch_invalidation() {
         whnf(&env1, &mut tc1, val_c).unwrap(),
         one_c,
         "GlobalArena::rollback mutation_epoch must invalidate stale NbeFastCache entries"
+    );
+}
+
+#[test]
+fn issue270_theorem_never_delta_unfolded_and_proof_irrel_works() {
+    let mut arena = GlobalArena::new();
+    let n_true = arena.intern_name_str(NameId::ANONYMOUS, "True");
+    let n_intro = arena.intern_name_str(n_true, "intro");
+    let n_thm = arena.intern_name_str(NameId::ANONYMOUS, "myThm");
+    let n_thm_fn = arena.intern_name_str(NameId::ANONYMOUS, "myThmFn");
+    let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+    let prop = arena.intern_sort(LevelId::ZERO);
+    let true_c = arena.intern_const(n_true, &[]);
+    let intro_c = arena.intern_const(n_intro, &[]);
+    let b0 = arena.intern_bvar(0);
+    let fn_ty = arena.intern_forall(n_x, true_c, true_c, BinderInfo::Default);
+    let fn_val = arena.intern_lam(n_x, true_c, b0, BinderInfo::Default);
+
+    let decls = vec![
+        Decl::Axiom {
+            name: n_true,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_intro,
+            level_params: Box::new([]),
+            ty: true_c,
+            is_unsafe: false,
+        },
+        Decl::Theorem {
+            name: n_thm,
+            level_params: Box::new([]),
+            ty: true_c,
+            val: intro_c,
+            all: Box::new([n_thm]),
+        },
+        Decl::Theorem {
+            name: n_thm_fn,
+            level_params: Box::new([]),
+            ty: fn_ty,
+            val: fn_val,
+            all: Box::new([n_thm_fn]),
+        },
+    ];
+    let arena = finalize_arena(arena, decls);
+    let (env, mut tc) = setup_env(&arena);
+
+    let thm_c = tc.pool.mk_const(n_thm, &[]);
+    let thm_fn_c = tc.pool.mk_const(n_thm_fn, &[]);
+    let thm_fn_app = tc.pool.mk_app(thm_fn_c, intro_c);
+    let beta_thm = {
+        let lam = tc.pool.mk_lam(n_x, prop, thm_c, BinderInfo::Default);
+        tc.pool.mk_app(lam, prop)
+    };
+
+    // `whnf` and `unfold_definition_step` must NEVER delta-unfold `Decl::Theorem`!
+    assert_eq!(whnf(&env, &mut tc, thm_c).unwrap(), thm_c);
+    assert_eq!(whnf(&env, &mut tc, thm_fn_app).unwrap(), thm_fn_app);
+    assert_eq!(whnf(&env, &mut tc, beta_thm).unwrap(), thm_c);
+    assert_eq!(unfold_definition_step(&env, &mut tc, thm_c).unwrap(), None);
+    assert_eq!(
+        unfold_definition_step(&env, &mut tc, thm_fn_app).unwrap(),
+        None
+    );
+    // `is_def_eq` still equates `myThm` and `True.intro` via Proof Irrelevance!
+    assert!(defeq::is_def_eq(&env, &mut tc, thm_c, intro_c).unwrap());
+    assert!(defeq::is_def_eq(&env, &mut tc, thm_fn_app, intro_c).unwrap());
+}
+
+fn mk_arena_apps(arena: &mut GlobalArena, mut f: ExprId, args: &[ExprId]) -> ExprId {
+    for &a in args {
+        f = arena.intern_app(f, a);
+    }
+    f
+}
+
+fn mk_pool_apps(pool: &mut ExprPool<'_>, mut f: ExprId, args: &[ExprId]) -> ExprId {
+    for &a in args {
+        f = pool.mk_app(f, a);
+    }
+    f
+}
+
+#[test]
+fn issue270_cross_module_reentry_depth_limit_returns_err() {
+    let mut arena = GlobalArena::new();
+    let n_u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+    let n_v = arena.intern_name_str(NameId::ANONYMOUS, "v");
+    let n_t = arena.intern_name_str(NameId::ANONYMOUS, "T");
+    let n_t0 = arena.intern_name_str(NameId::ANONYMOUS, "t0");
+    let n_eq = arena.intern_name_str(NameId::ANONYMOUS, "Eq");
+    let n_eq_refl = arena.intern_name_str(n_eq, "refl");
+    let n_eq_rec = arena.intern_name_str(n_eq, "rec");
+    let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+    let prop = arena.intern_sort(LevelId::ZERO);
+    let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = arena.intern_sort(l1);
+    let lu = arena.intern_level(LevelNode::Param(n_u));
+    let lv = arena.intern_level(LevelNode::Param(n_v));
+    let sort_u = arena.intern_sort(lu);
+    let sort_v = arena.intern_sort(lv);
+    let b0 = arena.intern_bvar(0);
+    let b1 = arena.intern_bvar(1);
+    let b2 = arena.intern_bvar(2);
+    let b3 = arena.intern_bvar(3);
+    let b4 = arena.intern_bvar(4);
+
+    let t_c = arena.intern_const(n_t, &[]);
+    let t0_c = arena.intern_const(n_t0, &[]);
+    let eq_u = arena.intern_const(n_eq, &[lu]);
+    let refl_u = arena.intern_const(n_eq_refl, &[lu]);
+    let eq_ty = {
+        let p1 = arena.intern_forall(n_x, b1, prop, BinderInfo::Default);
+        let p2 = arena.intern_forall(n_x, b0, p1, BinderInfo::Default);
+        arena.intern_forall(n_x, sort_u, p2, BinderInfo::Default)
+    };
+    let refl_ty = {
+        let e = mk_arena_apps(&mut arena, eq_u, &[b1, b0, b0]);
+        let p1 = arena.intern_forall(n_x, b0, e, BinderInfo::Default);
+        arena.intern_forall(n_x, sort_u, p1, BinderInfo::Default)
+    };
+    let eq_in_mot = mk_arena_apps(&mut arena, eq_u, &[b2, b1, b0]);
+    let mot_ty = {
+        let p1 = arena.intern_forall(n_x, eq_in_mot, sort_v, BinderInfo::Default);
+        arena.intern_forall(n_x, b1, p1, BinderInfo::Default)
+    };
+    let refl_in_min = mk_arena_apps(&mut arena, refl_u, &[b2, b1]);
+    let minor_ty = mk_arena_apps(&mut arena, b0, &[b1, refl_in_min]);
+    let eq_major = mk_arena_apps(&mut arena, eq_u, &[b4, b3, b0]);
+    let rec_ret = mk_arena_apps(&mut arena, b3, &[b1, b0]);
+    let eq_rec_ty = {
+        let p5 = arena.intern_forall(n_x, eq_major, rec_ret, BinderInfo::Default);
+        let p4 = arena.intern_forall(n_x, b3, p5, BinderInfo::Default);
+        let p3 = arena.intern_forall(n_x, minor_ty, p4, BinderInfo::Default);
+        let p2 = arena.intern_forall(n_x, mot_ty, p3, BinderInfo::Default);
+        let p1 = arena.intern_forall(n_x, b0, p2, BinderInfo::Default);
+        arena.intern_forall(n_x, sort_u, p1, BinderInfo::Default)
+    };
+    let eq_rhs = {
+        let l4 = arena.intern_lam(n_x, minor_ty, b0, BinderInfo::Default);
+        let l3 = arena.intern_lam(n_x, mot_ty, l4, BinderInfo::Default);
+        let l2 = arena.intern_lam(n_x, b0, l3, BinderInfo::Default);
+        arena.intern_lam(n_x, sort_u, l2, BinderInfo::Default)
+    };
+
+    let eq_1 = arena.intern_const(n_eq, &[l1]);
+    let eq_rec_1_1 = arena.intern_const(n_eq_rec, &[l1, l1]);
+    let eq_t_t0_b0 = mk_arena_apps(&mut arena, eq_1, &[t_c, t0_c, b0]);
+    let mot_in = arena.intern_lam(n_x, eq_t_t0_b0, t_c, BinderInfo::Default);
+    let mot = arena.intern_lam(n_x, t_c, mot_in, BinderInfo::Default);
+
+    let mut decls = vec![
+        Decl::Axiom {
+            name: n_t,
+            level_params: Box::new([]),
+            ty: type0,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_t0,
+            level_params: Box::new([]),
+            ty: t_c,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_eq,
+            level_params: Box::new([n_u]),
+            ty: eq_ty,
+            is_unsafe: false,
+        },
+        Decl::Constructor(crate::types::ConstructorInfo {
+            name: n_eq_refl,
+            level_params: Box::new([n_u]),
+            ty: refl_ty,
+            indep_ind: n_eq,
+            cidx: 0,
+            num_params: 2,
+            num_fields: 0,
+            is_unsafe: false,
+        }),
+        Decl::Recursor(RecursorInfo {
+            name: n_eq_rec,
+            level_params: Box::new([n_v, n_u]),
+            ty: eq_rec_ty,
+            all: Box::new([n_eq]),
+            num_params: 2,
+            num_indices: 1,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([crate::types::RecursorRule {
+                ctor: n_eq_refl,
+                nfields: 0,
+                rhs: eq_rhs,
+            }]),
+            k: true,
+            is_unsafe: false,
+        }),
+    ];
+
+    // Build a 200-deep nested K-like `Eq.rec` chain:
+    // `h_k : Eq T t0 e_{k-1}` and `e_k = Eq.rec T t0 mot t0 e_{k-1} h_k`.
+    // Evaluating `e_k` enters `whnf -> try_k_like_reduction -> is_def_eq(e_{k-1}, t0) -> ...`
+    // adding 2 reentry frames per level (200 levels => 400 > MAX_REENTRY_DEPTH).
+    let mut chain = vec![t0_c];
+    for k in 1..=200u32 {
+        let prev = *chain.last().unwrap();
+        let hk_name = arena.intern_name_num(NameId::ANONYMOUS, k as u64);
+        let hk_ty = mk_arena_apps(&mut arena, eq_1, &[t_c, t0_c, prev]);
+        decls.push(Decl::Axiom {
+            name: hk_name,
+            level_params: Box::new([]),
+            ty: hk_ty,
+            is_unsafe: false,
+        });
+        let hk_c = arena.intern_const(hk_name, &[]);
+        let rec_app = mk_arena_apps(&mut arena, eq_rec_1_1, &[t_c, t0_c, mot, t0_c, prev, hk_c]);
+        chain.push(rec_app);
+    }
+
+    let arena = finalize_arena(arena, decls);
+    let (env, mut tc) = setup_env(&arena);
+
+    // Shallow nesting (depth 5 => ~10 reentry frames) must succeed cleanly!
+    assert_eq!(whnf(&env, &mut tc, chain[5]).unwrap(), t0_c);
+
+    // Deep nesting (depth 200 => ~400 reentry frames > MAX_REENTRY_DEPTH) must fail cleanly
+    // with `REENTRY_LIMIT` instead of overflowing the OS stack!
+    let err = whnf(&env, &mut tc, chain[200])
+        .expect_err("deep whnf<->defeq reentry chain must return Err(REENTRY_LIMIT)");
+    assert_eq!(err.code, "REENTRY_LIMIT", "err={err:?}");
+
+    // After error unwind, RAII guard must restore reentry_depth so subsequent calls succeed.
+    assert_eq!(whnf(&env, &mut tc, chain[5]).unwrap(), t0_c);
+}
+
+#[test]
+fn issue270_fast_beta_whnf_invalid_expr_ids_no_panic() {
+    use crate::types::ExprHot;
+
+    let mut arena = GlobalArena::new();
+    let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+    let n_f = arena.intern_name_str(NameId::ANONYMOUS, "f");
+    let prop = arena.intern_sort(LevelId::ZERO);
+    let f_c = arena.intern_const(n_f, &[]);
+    let b0 = arena.intern_bvar(0);
+    let b1 = arena.intern_bvar(1);
+    let f_b0 = arena.intern_app(f_c, b0);
+    let lam1 = arena.intern_lam(n_x, prop, f_b0, BinderInfo::Default);
+    let f_b1_b0 = mk_arena_apps(&mut arena, f_c, &[b1, b0]);
+    let lam2_in = arena.intern_lam(n_x, prop, f_b1_b0, BinderInfo::Default);
+    let lam2 = arena.intern_lam(n_x, prop, lam2_in, BinderInfo::Default);
+
+    let push_raw = |a: &mut GlobalArena, hot: ExprHot| -> ExprId {
+        let id = ExprId(a.expr_hot.len() as u32);
+        a.expr_hot.push(hot);
+        id
+    };
+
+    // Case A: single-arg beta with invalid App.b (`ExprId(999_999)`).
+    let bad_app1 = push_raw(
+        &mut arena,
+        ExprHot {
+            tag: ExprTag::App,
+            flags: 0,
+            loose_bvar_range: 0,
+            a: lam1.0,
+            b: 999_999,
+            c: 0,
+        },
+    );
+    // Case B: multi-arg beta (`instantiate_bvars`) with invalid App.b.
+    let app2_first = arena.intern_app(lam2, prop);
+    let bad_app2 = push_raw(
+        &mut arena,
+        ExprHot {
+            tag: ExprTag::App,
+            flags: 0,
+            loose_bvar_range: 0,
+            a: app2_first.0,
+            b: 999_999,
+            c: 0,
+        },
+    );
+    // Case C: `LetE` with invalid `val` (`LetE.b = 999_999`).
+    let bad_let_val = push_raw(
+        &mut arena,
+        ExprHot {
+            tag: ExprTag::LetE,
+            flags: 0,
+            loose_bvar_range: 0,
+            a: prop.0,
+            b: 999_999,
+            c: f_b0.0,
+        },
+    );
+    // Case D: nested invalid `ExprId(999_999)` inside `body` (`f (App(999_999, #0))`).
+    let bad_inner = push_raw(
+        &mut arena,
+        ExprHot {
+            tag: ExprTag::App,
+            flags: 0,
+            loose_bvar_range: 1,
+            a: 999_999,
+            b: b0.0,
+            c: 0,
+        },
+    );
+    let f_bad_inner = push_raw(
+        &mut arena,
+        ExprHot {
+            tag: ExprTag::App,
+            flags: 0,
+            loose_bvar_range: 1,
+            a: f_c.0,
+            b: bad_inner.0,
+            c: 0,
+        },
+    );
+    let lam_bad_body = arena.intern_lam(n_x, prop, f_bad_inner, BinderInfo::Default);
+    let bad_nested_body_app = arena.intern_app(lam_bad_body, prop);
+    // Case E: `LetE` with invalid `body` (`LetE.c = 999_999`).
+    let bad_let_body = push_raw(
+        &mut arena,
+        ExprHot {
+            tag: ExprTag::LetE,
+            flags: 0,
+            loose_bvar_range: 0,
+            a: prop.0,
+            b: prop.0,
+            c: 999_999,
+        },
+    );
+    // Case F: trailing invalid arg after peeled lambda (`((fun x => f x) Prop) 999_999`).
+    let lam1_prop = arena.intern_app(lam1, prop);
+    let bad_trailing_arg = push_raw(
+        &mut arena,
+        ExprHot {
+            tag: ExprTag::App,
+            flags: 0,
+            loose_bvar_range: 0,
+            a: lam1_prop.0,
+            b: 999_999,
+            c: 0,
+        },
+    );
+
+    let env = KernelEnv::new(&arena);
+    let mut tc = TcState::new(&arena);
+    for (label, expr) in [
+        ("bad_app1", bad_app1),
+        ("bad_app2", bad_app2),
+        ("bad_let_val", bad_let_val),
+        ("bad_nested_body_app", bad_nested_body_app),
+        ("bad_let_body", bad_let_body),
+        ("bad_trailing_arg", bad_trailing_arg),
+    ] {
+        match whnf(&env, &mut tc, expr) {
+            Err(err) => assert_eq!(err.code, "INVALID_EXPR", "{label}: err={err:?}"),
+            Ok(ok) => panic!("{label}: expected Err(INVALID_EXPR), got Ok({ok:?})"),
+        }
+    }
+}
+
+#[test]
+fn issue270_whnf_does_not_publish_session_cache_while_temp_inds_non_empty() {
+    use crate::sched::session_cache::{ClosedExprId, MonotonicSessionCache};
+    use crate::types::{DeclId, InductiveInfo};
+
+    let mut arena = GlobalArena::new();
+    let n_def = arena.intern_name_str(NameId::ANONYMOUS, "myPropDef");
+    let n_tmp = arena.intern_name_str(NameId::ANONYMOUS, "TempInd");
+    let prop = arena.intern_sort(LevelId::ZERO);
+    let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = arena.intern_sort(l1);
+    let d_def = arena.push_decl(Decl::Definition {
+        name: n_def,
+        level_params: Box::new([]),
+        ty: type0,
+        val: prop,
+        hints: ReducibilityHints::Regular(0),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([n_def]),
+    });
+    let def_c = arena.intern_const(n_def, &[]);
+
+    let cache = MonotonicSessionCache::new(&arena, 1024);
+    let mut env = KernelEnv::new(&arena);
+    env.registered.insert(n_def, d_def);
+    env.session_cache = Some(&cache);
+    let mut tc = TcState::new(&arena);
+    tc.set_decl_context(1, DeclId(1));
+    tc.temp_inds.insert(
+        n_tmp,
+        InductiveInfo {
+            name: n_tmp,
+            level_params: Box::new([]),
+            ty: prop,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([n_tmp]),
+            ctors: Box::new([]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        },
+    );
+
+    assert_eq!(whnf(&env, &mut tc, def_c).unwrap(), prop);
+    let ce = ClosedExprId::try_from_arena(&arena, def_c).unwrap();
+    assert!(
+        cache.get_whnf(ce, DeclId(1)).is_none(),
+        "whnf must NOT publish into MonotonicSessionCache while temp_inds is non-empty"
+    );
+}
+
+#[test]
+fn issue270_nat_beq_unfolds_when_bool_unregistered() {
+    let mut arena = GlobalArena::new();
+    let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+    let n_beq = arena.intern_name_str(n_nat, "beq");
+    let n_add = arena.intern_name_str(n_nat, "add");
+    let n_custom = arena.intern_name_str(NameId::ANONYMOUS, "CustomBool");
+    let n_custom_true = arena.intern_name_str(n_custom, "yes");
+    let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+    let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = arena.intern_sort(l1);
+    let nat_c = arena.intern_const(n_nat, &[]);
+    let custom_c = arena.intern_const(n_custom, &[]);
+    let custom_true_c = arena.intern_const(n_custom_true, &[]);
+    let nat_to_custom = arena.intern_forall(n_x, nat_c, custom_c, BinderInfo::Default);
+    let nat2_to_custom = arena.intern_forall(n_x, nat_c, nat_to_custom, BinderInfo::Default);
+    let beq_in = arena.intern_lam(n_x, nat_c, custom_true_c, BinderInfo::Default);
+    let beq_val = arena.intern_lam(n_x, nat_c, beq_in, BinderInfo::Default);
+    let nat_to_nat = arena.intern_forall(n_x, nat_c, nat_c, BinderInfo::Default);
+    let nat2_to_nat = arena.intern_forall(n_x, nat_c, nat_to_nat, BinderInfo::Default);
+
+    // Intentionally DO NOT declare/register `Bool`, `Bool.true`, or `Bool.false`!
+    let decls = vec![
+        Decl::Axiom {
+            name: n_nat,
+            level_params: Box::new([]),
+            ty: type0,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_add,
+            level_params: Box::new([]),
+            ty: nat2_to_nat,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_custom,
+            level_params: Box::new([]),
+            ty: type0,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_custom_true,
+            level_params: Box::new([]),
+            ty: custom_c,
+            is_unsafe: false,
+        },
+        Decl::Definition {
+            name: n_beq,
+            level_params: Box::new([]),
+            ty: nat2_to_custom,
+            val: beq_val,
+            hints: ReducibilityHints::Regular(0),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_beq]),
+        },
+    ];
+    let arena = finalize_arena(arena, decls);
+    let (env, mut tc) = setup_env(&arena);
+
+    let beq_c = tc.pool.mk_const(n_beq, &[]);
+    let add_c = tc.pool.mk_const(n_add, &[]);
+    let lit1 = tc.pool.mk_nat_u64(1);
+    let lit0 = tc.pool.mk_nat_u64(0);
+    // 1. Direct literal args (ApplyConst path): must fall back to DeltaUnfold -> CustomBool.yes
+    let beq_direct = mk_pool_apps(&mut tc.pool, beq_c, &[lit1, lit1]);
+    assert_eq!(
+        whnf(&env, &mut tc, beq_direct).unwrap(),
+        custom_true_c,
+        "Nat.beq with literal args must fall back to DeltaUnfold when Bool is unregistered"
+    );
+    // 2. Non-literal args reducing to literals (NatBinOp1 -> NatBinOp2 path):
+    let add_0_1 = mk_pool_apps(&mut tc.pool, add_c, &[lit0, lit1]);
+    let beq_eval = mk_pool_apps(&mut tc.pool, beq_c, &[add_0_1, add_0_1]);
+    assert_eq!(
+        whnf(&env, &mut tc, beq_eval).unwrap(),
+        custom_true_c,
+        "Nat.beq via NatBinOp2 must fall back to DeltaUnfold when Bool is unregistered"
+    );
+}
+
+#[test]
+fn issue270_whnf_core_never_writes_whnf_cache() {
+    let mut arena = GlobalArena::new();
+    let n_box = arena.intern_name_str(NameId::ANONYMOUS, "Box");
+    let n_box_mk = arena.intern_name_str(n_box, "mk");
+    let n_box_rec = arena.intern_name_str(n_box, "rec");
+    let n_f = arena.intern_name_str(NameId::ANONYMOUS, "f");
+    let n_id = arena.intern_name_str(NameId::ANONYMOUS, "myId");
+    let n_u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+    let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+    let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = arena.intern_sort(l1);
+    let lu = arena.intern_level(LevelNode::Param(n_u));
+    let sort_u = arena.intern_sort(lu);
+    let box_c = arena.intern_const(n_box, &[]);
+    let box_mk_c = arena.intern_const(n_box_mk, &[]);
+    let f_c = arena.intern_const(n_f, &[]);
+    let b0 = arena.intern_bvar(0);
+    let id_ty = arena.intern_forall(n_x, box_c, box_c, BinderInfo::Default);
+    let id_val = arena.intern_lam(n_x, box_c, b0, BinderInfo::Default);
+    let mot_ty = arena.intern_forall(n_x, box_c, sort_u, BinderInfo::Default);
+    // `Box.rec` with 0-field ctor `Box.mk : Box`, rule returns minor (`#0`).
+    let rec_rhs = {
+        let l1 = arena.intern_lam(n_x, type0, b0, BinderInfo::Default);
+        arena.intern_lam(n_x, mot_ty, l1, BinderInfo::Default)
+    };
+
+    let decls = vec![
+        Decl::Axiom {
+            name: n_box,
+            level_params: Box::new([]),
+            ty: type0,
+            is_unsafe: false,
+        },
+        Decl::Constructor(crate::types::ConstructorInfo {
+            name: n_box_mk,
+            level_params: Box::new([]),
+            ty: box_c,
+            indep_ind: n_box,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 0,
+            is_unsafe: false,
+        }),
+        Decl::Recursor(RecursorInfo {
+            name: n_box_rec,
+            level_params: Box::new([n_u]),
+            ty: type0,
+            all: Box::new([n_box]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([crate::types::RecursorRule {
+                ctor: n_box_mk,
+                nfields: 0,
+                rhs: rec_rhs,
+            }]),
+            k: false,
+            is_unsafe: false,
+        }),
+        Decl::Axiom {
+            name: n_f,
+            level_params: Box::new([]),
+            ty: id_ty,
+            is_unsafe: false,
+        },
+        Decl::Definition {
+            name: n_id,
+            level_params: Box::new([]),
+            ty: id_ty,
+            val: id_val,
+            hints: ReducibilityHints::Regular(0),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_id]),
+        },
+    ];
+
+    // `major = myId (myId (... (myId Box.mk)))` (24 nested closed Apps):
+    // Under `whnf_core(Box.rec mot (f Box.mk) major)` (`mode == DeltaMode::Off`),
+    // `RecursorMajor` temporarily enters `DeltaMode::Full`, inserting 24 closed Apps ->
+    // `ConstLazy(Box.mk, EMPTY_SPINE)` into `ws.closed_memo`, and returns non-trivial `f Box.mk`.
+    // `eval_and_readback_with_rollback_impl` must NOT harvest into `tc.scratch.whnf_cache`
+    // when `mode != DeltaMode::Full`!
+    let id_c = arena.intern_const(n_id, &[]);
+    let mut major = box_mk_c;
+    for _ in 0..24 {
+        major = arena.intern_app(id_c, major);
+    }
+    let rec_c = arena.intern_const(n_box_rec, &[l1]);
+    let mot = arena.intern_lam(n_x, box_c, box_c, BinderInfo::Default);
+    let f_mk = arena.intern_app(f_c, box_mk_c);
+    let root = mk_arena_apps(&mut arena, rec_c, &[mot, f_mk, major]);
+
+    let arena = finalize_arena(arena, decls);
+    let (env, mut tc) = setup_env(&arena);
+
+    assert_eq!(whnf_core(&env, &mut tc, root).unwrap(), f_mk);
+    assert!(
+        tc.scratch.whnf_cache.is_empty(),
+        "whnf_core (DeltaMode::Off) must NEVER write to tc.scratch.whnf_cache, got len={}",
+        tc.scratch.whnf_cache.len()
+    );
+}
+
+#[test]
+fn issue270_partial_nat_binop_memoization_in_whnf_core_and_full() {
+    let mut arena = GlobalArena::new();
+    let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+    let n_zero = arena.intern_name_str(n_nat, "zero");
+    let n_succ = arena.intern_name_str(n_nat, "succ");
+    let n_rec = arena.intern_name_str(n_nat, "rec");
+    let n_add = arena.intern_name_str(n_nat, "add");
+    let n_u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+    let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+    let n_h = arena.intern_name_str(NameId::ANONYMOUS, "h");
+    let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = arena.intern_sort(l1);
+    let lu = arena.intern_level(LevelNode::Param(n_u));
+    let sort_u = arena.intern_sort(lu);
+    let nat_c = arena.intern_const(n_nat, &[]);
+    let b1 = arena.intern_bvar(1);
+    let nat_to_nat = arena.intern_forall(n_x, nat_c, nat_c, BinderInfo::Default);
+    let nat2_to_nat = arena.intern_forall(n_x, nat_c, nat_to_nat, BinderInfo::Default);
+    let add_in = arena.intern_lam(n_x, nat_c, b1, BinderInfo::Default);
+    let add_body = arena.intern_lam(n_x, nat_c, add_in, BinderInfo::Default);
+    let mot_ty = arena.intern_forall(n_x, nat_c, sort_u, BinderInfo::Default);
+    let rec_rhs_zero = {
+        let l2 = arena.intern_lam(n_x, type0, b1, BinderInfo::Default);
+        let l1 = arena.intern_lam(n_x, type0, l2, BinderInfo::Default);
+        arena.intern_lam(n_x, mot_ty, l1, BinderInfo::Default)
+    };
+    let decls = vec![
+        Decl::Axiom {
+            name: n_nat,
+            level_params: Box::new([]),
+            ty: type0,
+            is_unsafe: false,
+        },
+        Decl::Constructor(crate::types::ConstructorInfo {
+            name: n_zero,
+            level_params: Box::new([]),
+            ty: nat_c,
+            indep_ind: n_nat,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 0,
+            is_unsafe: false,
+        }),
+        Decl::Constructor(crate::types::ConstructorInfo {
+            name: n_succ,
+            level_params: Box::new([]),
+            ty: nat_to_nat,
+            indep_ind: n_nat,
+            cidx: 1,
+            num_params: 0,
+            num_fields: 1,
+            is_unsafe: false,
+        }),
+        Decl::Recursor(RecursorInfo {
+            name: n_rec,
+            level_params: Box::new([n_u]),
+            ty: type0,
+            all: Box::new([n_nat]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 2,
+            rules: Box::new([crate::types::RecursorRule {
+                ctor: n_zero,
+                nfields: 0,
+                rhs: rec_rhs_zero,
+            }]),
+            k: false,
+            is_unsafe: false,
+        }),
+        Decl::Definition {
+            name: n_add,
+            level_params: Box::new([]),
+            ty: nat2_to_nat,
+            val: add_body,
+            hints: ReducibilityHints::Regular(0),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_add]),
+        },
+        Decl::Axiom {
+            name: n_h,
+            level_params: Box::new([]),
+            ty: type0,
+            is_unsafe: false,
+        },
+    ];
+    let arena = finalize_arena(arena, decls);
+    let (env, mut tc) = setup_env(&arena);
+
+    // 1. In `DeltaMode::Full`, `let f := Nat.add` used first as `f 0 0` (native eval via
+    //    pending spine on MemoFVar) and then returned bare as `f` must STILL delta-unfold `f`
+    //    to `add_body` (must NOT poison `fvar_memo` with un-unfolded `ConstLazy(Nat.add)`!).
+    let add_c = tc.pool.mk_const(n_add, &[]);
+    let f_fv = tc
+        .local_ctx
+        .push_let(nat2_to_nat, add_c, BinderInfo::Default);
+    let f_e = tc.pool.mk_fvar(f_fv);
+    let lit0 = tc.pool.mk_nat_u64(0);
+    let f_0_0 = mk_pool_apps(&mut tc.pool, f_e, &[lit0, lit0]);
+    let rec_c = tc.pool.mk_const(n_rec, &[l1]);
+    let mot = tc.pool.mk_lam(n_x, nat_c, nat2_to_nat, BinderInfo::Default);
+    let rec_expr = mk_pool_apps(&mut tc.pool, rec_c, &[mot, f_e, f_e, f_0_0]);
+    assert_eq!(
+        whnf(&env, &mut tc, rec_expr).unwrap(),
+        add_body,
+        "bare `f` returned after `f 0 0` must still delta-unfold in DeltaMode::Full"
+    );
+
+    // 2. In `DeltaMode::Off`, `MemoFVar` MUST memoize partial `Nat.add 1`!
+    let lit1 = tc.pool.mk_nat_u64(1);
+    let partial_add = tc.pool.mk_app(add_c, lit1);
+    let v0_fv = tc
+        .local_ctx
+        .push_let(nat_to_nat, partial_add, BinderInfo::Default);
+    let v0_e = tc.pool.mk_fvar(v0_fv);
+    let mut ws = WhnfEvalScratch::new();
+    let initial_state = EvalState::EvalExpr {
+        expr: v0_e,
+        env: EMPTY_ENV,
+        env_len: 0,
+        lsubst: EMPTY_LEVEL_SUBST,
+        spine: EMPTY_SPINE,
+        spine_len: 0,
+    };
+    let _ = eval_state_to_val::<false>(
+        &env,
+        &mut tc,
+        DeltaMode::Off,
+        initial_state,
+        false,
+        None,
+        &mut ws,
+        None,
+    )
+    .unwrap();
+    assert!(
+        ws.fvar_memo
+            .get(&fvar_memo_key(v0_fv, DeltaMode::Off))
+            .is_some(),
+        "DeltaMode::Off must memoize partial Nat.add 1 in fvar_memo"
+    );
+}
+
+#[test]
+fn issue270_polymorphic_reduction_loop_bounds_level_buf() {
+    let mut arena = GlobalArena::new();
+    let n_u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+    let n_v = arena.intern_name_str(NameId::ANONYMOUS, "v");
+    let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+    let n_zero = arena.intern_name_str(n_nat, "zero");
+    let n_succ = arena.intern_name_str(n_nat, "succ");
+    let n_rec = arena.intern_name_str(n_nat, "rec");
+    let n_step = arena.intern_name_str(NameId::ANONYMOUS, "polyStep");
+    let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+    let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = arena.intern_sort(l1);
+    let lu = arena.intern_level(LevelNode::Param(n_u));
+    let sort_u = arena.intern_sort(lu);
+    let nat_c = arena.intern_const(n_nat, &[]);
+    let b0 = arena.intern_bvar(0);
+    let b1 = arena.intern_bvar(1);
+    let b2 = arena.intern_bvar(2);
+    let b3 = arena.intern_bvar(3);
+    let nat_to_nat = arena.intern_forall(n_x, nat_c, nat_c, BinderInfo::Default);
+    let step_ty = arena.intern_forall(n_x, sort_u, sort_u, BinderInfo::Default);
+    let step_val = arena.intern_lam(n_x, sort_u, b0, BinderInfo::Default);
+    let mot_ty = arena.intern_forall(n_x, nat_c, sort_u, BinderInfo::Default);
+    let rec_c_u = arena.intern_const(n_rec, &[lu]);
+    let rec_rhs_zero = {
+        let l2 = arena.intern_lam(n_x, type0, b1, BinderInfo::Default);
+        let l1 = arena.intern_lam(n_x, type0, l2, BinderInfo::Default);
+        arena.intern_lam(n_x, mot_ty, l1, BinderInfo::Default)
+    };
+    let ih = mk_arena_apps(&mut arena, rec_c_u, &[b3, b2, b1, b0]);
+    let succ_body = mk_arena_apps(&mut arena, b1, &[b0, ih]);
+    let rec_rhs_succ = {
+        let l3 = arena.intern_lam(n_x, nat_c, succ_body, BinderInfo::Default);
+        let l2 = arena.intern_lam(n_x, type0, l3, BinderInfo::Default);
+        let l1 = arena.intern_lam(n_x, type0, l2, BinderInfo::Default);
+        arena.intern_lam(n_x, mot_ty, l1, BinderInfo::Default)
+    };
+
+    let decls = vec![
+        Decl::Axiom {
+            name: n_nat,
+            level_params: Box::new([]),
+            ty: type0,
+            is_unsafe: false,
+        },
+        Decl::Constructor(crate::types::ConstructorInfo {
+            name: n_zero,
+            level_params: Box::new([]),
+            ty: nat_c,
+            indep_ind: n_nat,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 0,
+            is_unsafe: false,
+        }),
+        Decl::Constructor(crate::types::ConstructorInfo {
+            name: n_succ,
+            level_params: Box::new([]),
+            ty: nat_to_nat,
+            indep_ind: n_nat,
+            cidx: 1,
+            num_params: 0,
+            num_fields: 1,
+            is_unsafe: false,
+        }),
+        Decl::Recursor(RecursorInfo {
+            name: n_rec,
+            level_params: Box::new([n_u]),
+            ty: type0,
+            all: Box::new([n_nat]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 2,
+            rules: Box::new([
+                crate::types::RecursorRule {
+                    ctor: n_zero,
+                    nfields: 0,
+                    rhs: rec_rhs_zero,
+                },
+                crate::types::RecursorRule {
+                    ctor: n_succ,
+                    nfields: 1,
+                    rhs: rec_rhs_succ,
+                },
+            ]),
+            k: false,
+            is_unsafe: false,
+        }),
+        Decl::Definition {
+            name: n_step,
+            level_params: Box::new([n_u, n_v]),
+            ty: step_ty,
+            val: step_val,
+            hints: ReducibilityHints::Regular(0),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_step]),
+        },
+    ];
+    let arena = finalize_arena(arena, decls);
+    let (env, mut tc) = setup_env(&arena);
+
+    let l2 = tc.pool.levels.mk_succ(l1);
+    let type1 = tc.pool.mk_sort(l2);
+    let prop = tc.pool.mk_sort(LevelId::ZERO);
+    let rec_2 = tc.pool.mk_const(n_rec, &[l2]);
+    let step_2_1 = tc.pool.mk_const(n_step, &[l2, l1]);
+    let mot = tc.pool.mk_lam(n_x, nat_c, type1, BinderInfo::Default);
+    let step_ih = tc.pool.mk_app(step_2_1, b0);
+    let minor_in = tc.pool.mk_lam(n_x, type1, step_ih, BinderInfo::Default);
+    let minor_succ = tc.pool.mk_lam(n_x, nat_c, minor_in, BinderInfo::Default);
+    let iters = tc.pool.mk_nat_u64(40_000);
+    let root = mk_pool_apps(&mut tc.pool, rec_2, &[mot, prop, minor_succ, iters]);
+
+    let prefix = [LevelId(777), LevelId(888)];
+    tc.scratch.level_buf.extend_from_slice(&prefix);
+    let prefix_len = tc.scratch.level_buf.len();
+
+    let val = eval_to_val(&env, &mut tc, DeltaMode::Full, root, false).unwrap();
+    assert!(matches!(*tc.nbe.get_val(val), NbeVal::Sort(LevelId::ZERO)));
+    assert_eq!(&tc.scratch.level_buf[..prefix_len], &prefix);
+    assert!(
+        tc.scratch.level_buf.len() < 120_000,
+        "level_buf grew unboundedly during polymorphic loop: len={}",
+        tc.scratch.level_buf.len()
+    );
+}
+
+#[test]
+fn issue270_nat_pow_cap_exceeded_stays_stuck_without_unfold_or_double_eval() {
+    let mut arena = GlobalArena::new();
+    let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+    let n_pow = arena.intern_name_str(n_nat, "pow");
+    let n_add = arena.intern_name_str(n_nat, "add");
+    let n_sentinel = arena.intern_name_str(NameId::ANONYMOUS, "sentinelNat");
+    let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+    let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = arena.intern_sort(l1);
+    let nat_c = arena.intern_const(n_nat, &[]);
+    let sentinel_c = arena.intern_const(n_sentinel, &[]);
+    let nat_to_nat = arena.intern_forall(n_x, nat_c, nat_c, BinderInfo::Default);
+    let nat2_to_nat = arena.intern_forall(n_x, nat_c, nat_to_nat, BinderInfo::Default);
+    let pow_in = arena.intern_lam(n_x, nat_c, sentinel_c, BinderInfo::Default);
+    let pow_body = arena.intern_lam(n_x, nat_c, pow_in, BinderInfo::Default);
+
+    let decls = vec![
+        Decl::Axiom {
+            name: n_nat,
+            level_params: Box::new([]),
+            ty: type0,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_add,
+            level_params: Box::new([]),
+            ty: nat2_to_nat,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
+            name: n_sentinel,
+            level_params: Box::new([]),
+            ty: nat_c,
+            is_unsafe: false,
+        },
+        // Register `Nat.pow` as a `Definition` with sentinel body: if `CapExceeded` ever fell
+        // back to `DeltaUnfold`, `whnf` would return `sentinelNat` instead of staying stuck!
+        Decl::Definition {
+            name: n_pow,
+            level_params: Box::new([]),
+            ty: nat2_to_nat,
+            val: pow_body,
+            hints: ReducibilityHints::Regular(0),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_pow]),
+        },
+    ];
+    let arena = finalize_arena(arena, decls);
+    let (env, mut tc) = setup_env(&arena);
+
+    let pow_c = tc.pool.mk_const(n_pow, &[]);
+    let add_c = tc.pool.mk_const(n_add, &[]);
+    let lit3 = tc.pool.mk_nat_u64(3);
+    let lit1 = tc.pool.mk_nat_u64(1);
+    let lit2 = tc.pool.mk_nat_u64(2);
+    let exp_over_cap = tc.pool.mk_nat_u64(11_000_000);
+    let exp_a = tc.pool.mk_nat_u64(5_000_000);
+    let exp_b = tc.pool.mk_nat_u64(6_000_000);
+
+    // 1. Direct literal args (`ApplyConst` path): `3 ^ 11_000_000` exceeds 16M-bit cap.
+    //    Must immediately return stuck `Nat.pow 3 11_000_000` without falling through to
+    //    `NatBinOp1/NatBinOp2` (no double eval) and without `DeltaUnfold` to `sentinelNat`.
+    let pow_direct = mk_pool_apps(&mut tc.pool, pow_c, &[lit3, exp_over_cap]);
+    let res_direct = whnf(&env, &mut tc, pow_direct).unwrap();
+    assert_eq!(
+        res_direct, pow_direct,
+        "ApplyConst CapExceeded must stay stuck without delta-unfolding"
+    );
+
+    // 2. Non-literal args (`NatBinOp1 -> NatBinOp2` path): `Nat.pow (1 + 2) (5M + 6M)`.
+    let base_expr = mk_pool_apps(&mut tc.pool, add_c, &[lit1, lit2]);
+    let exp_expr = mk_pool_apps(&mut tc.pool, add_c, &[exp_a, exp_b]);
+    let pow_indirect = mk_pool_apps(&mut tc.pool, pow_c, &[base_expr, exp_expr]);
+    let res_indirect = whnf(&env, &mut tc, pow_indirect).unwrap();
+    assert_eq!(
+        res_indirect, pow_direct,
+        "NatBinOp2 CapExceeded must stay stuck with reduced args and NOT delta-unfold"
     );
 }

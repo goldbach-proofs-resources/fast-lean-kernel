@@ -108,30 +108,41 @@ impl<'a> LevelPool<'a> {
         self.inst_param_map.clear();
     }
 
+    /// Returns `true` if any scratch vector or cache map exceeds its steady-state capacity bound.
+    #[inline]
+    pub(crate) fn is_any_table_bloated(&self) -> bool {
+        self.scratch.capacity() > 16_384
+            || self.intern.capacity() > 16_384
+            || self.norm_cache.capacity() > 16_384
+            || self.inst_stack.capacity() > 16_384
+            || self.inst_memo.capacity() > 16_384
+            || self.inst_param_map.capacity() > 1_024
+    }
+
     /// Release excess capacity if an extreme declaration bloated level scratch pools.
+    /// Whenever any table shrinks, all coupled scratch/cache tables are cleared together
+    /// so no dangling scratch `LevelId` can survive in `intern`, `norm_cache`, or `inst_*`.
     pub fn shrink_if_bloated(&mut self) {
+        if !self.is_any_table_bloated() {
+            return;
+        }
+        self.clear_scratch();
         if self.scratch.capacity() > 16_384 {
-            self.scratch.clear();
             self.scratch.shrink_to(4_096);
         }
         if self.intern.capacity() > 16_384 {
-            self.intern.clear();
             self.intern.shrink_to(4_096);
         }
         if self.norm_cache.capacity() > 16_384 {
-            self.norm_cache.clear();
             self.norm_cache.shrink_to(4_096);
         }
         if self.inst_stack.capacity() > 16_384 {
-            self.inst_stack.clear();
             self.inst_stack.shrink_to(4_096);
         }
         if self.inst_memo.capacity() > 16_384 {
-            self.inst_memo.clear();
             self.inst_memo.shrink_to(2_048);
         }
         if self.inst_param_map.capacity() > 1_024 {
-            self.inst_param_map.clear();
             self.inst_param_map.shrink_to(128);
         }
     }
@@ -1156,8 +1167,14 @@ impl<'a> LevelPool<'a> {
             return true;
         }
 
+        /// Conservative cap on `imax` parameter case-splits in a single `is_geq` call to prevent
+        /// exponential `2^k` DoS blowup on pathological multi-parameter `imax` universe terms
+        /// while preserving full completeness on legitimate Lean 4 / Mathlib universe comparisons.
+        const MAX_IMAX_SPLITS: usize = 4_096;
+
         let mut work: Vec<(LevelId, LevelId)> = vec![(a_root, b_root)];
         let mut proved: Option<FxHashSet<(LevelId, LevelId)>> = None;
+        let mut imax_splits: usize = 0;
 
         while let Some((raw_a, raw_b)) = work.pop() {
             if raw_a == raw_b || raw_b == LevelId::ZERO {
@@ -1170,11 +1187,6 @@ impl<'a> LevelPool<'a> {
             }
             if a == LevelId::ZERO {
                 return false;
-            }
-            if let Some(ref pset) = proved {
-                if pset.contains(&(a, b)) {
-                    continue;
-                }
             }
 
             // Strip common outer Succ offsets: `a + m >= b + m <=> a >= b`.
@@ -1196,6 +1208,14 @@ impl<'a> LevelPool<'a> {
             } else {
                 (a, b, ka, kb)
             };
+
+            // Query `proved` AFTER stripping common outer `Succ` offsets so lookup keys
+            // match the canonical offset-stripped `(a, b)` inserted below.
+            if let Some(ref pset) = proved {
+                if pset.contains(&(a, b)) {
+                    continue;
+                }
+            }
 
             // Constant-on-left shortcut: since `b` is normalized, `const(ka) >= b`
             // iff `b` is a constant `<= ka`.
@@ -1231,8 +1251,15 @@ impl<'a> LevelPool<'a> {
 
             match split_param {
                 Some(p) => {
+                    imax_splits += 1;
+                    if imax_splits > MAX_IMAX_SPLITS {
+                        return false;
+                    }
                     if proved.is_none() {
                         proved = Some(FxHashSet::default());
+                    }
+                    if let Some(ref mut pset) = proved {
+                        pset.insert((a, b));
                     }
                     let a_zero = self.subst_param(a, p, LevelId::ZERO);
                     let b_zero = self.subst_param(b, p, LevelId::ZERO);
@@ -2557,5 +2584,87 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn issue270_level_pool_shrink_if_bloated_no_dangling_indices() {
+        let mut p = LevelPool::new();
+        // Record `LevelId(1) -> LevelId(1)` in `norm_cache`, then bloat `scratch` past 16,384
+        // while keeping `norm_cache` small (<= 16,384).
+        let u = p.mk_param(U);
+        assert_eq!(u, LevelId(1));
+        assert_eq!(p.normalize(u), LevelId(1));
+        let mut cur = u;
+        for _ in 0..17_000 {
+            cur = p.mk_succ(cur);
+        }
+        assert!(p.scratch.capacity() > 16_384);
+        assert!(p.norm_cache.capacity() <= 16_384);
+
+        // Calling `shrink_if_bloated()` directly must clear coupled `norm_cache`/`intern` too!
+        // Otherwise newly allocated `LevelId(1) = Max(Zero, Zero)` hits stale `norm_cache[1] = 1`!
+        p.shrink_if_bloated();
+        let unnorm = p.mk_max_raw(LevelId::ZERO, LevelId::ZERO);
+        assert_eq!(unnorm, LevelId(1));
+        assert_eq!(
+            p.normalize(unnorm),
+            LevelId::ZERO,
+            "stale norm_cache entry survived LevelPool::shrink_if_bloated"
+        );
+    }
+
+    #[test]
+    fn issue270_is_geq_imax_split_dos_terminates_fast_and_preserves_valid() {
+        // Legitimate multi-param imax tautology:
+        // `max(imax(u_1, p_1), ..., imax(u_k, p_k), 1, imax(succ(p_0), p_0)) >= succ(p_0)`
+        // With `p_0` having the highest NameId so canonical sort places `p_1..p_k` before `p_0`,
+        // forcing `is_geq` to split `2^k` branches before reaching `p_0`!
+        let build_case = |p: &mut LevelPool<'_>, k: u32| -> (LevelId, LevelId) {
+            let p0 = p.mk_param(NameId(10_000));
+            let sp0 = p.mk_succ(p0);
+            let one = p.mk_const(1);
+            let im0 = p.mk_imax_raw(sp0, p0);
+            let mut a = p.mk_max_raw(one, im0);
+            for i in 1..=k {
+                let ui = p.mk_param(NameId(100 + i));
+                let pi = p.mk_param(NameId(1_000 + i));
+                let im = p.mk_imax_raw(ui, pi);
+                a = p.mk_max_raw(a, im);
+            }
+            (a, sp0)
+        };
+
+        // Small legitimate case (`k = 6`, 2^6 = 64 splits): must still return `true`.
+        let mut p_small = LevelPool::new();
+        let (a_small, b_small) = build_case(&mut p_small, 6);
+        assert!(p_small.is_geq(a_small, b_small));
+
+        // Moderate exponential blowup (`k = 14`, 2^14 = 16,384 splits > MAX_IMAX_SPLITS):
+        // must be safely capped and return `false` instead of exploring all 16,384 branches.
+        let mut p_mid = LevelPool::new();
+        let (a_mid, b_mid) = build_case(&mut p_mid, 14);
+        assert!(
+            !p_mid.is_geq(a_mid, b_mid),
+            "exponential imax split must be bounded by MAX_IMAX_SPLITS"
+        );
+
+        // Adversarial 30-parameter `imax` DoS (`2^30` splits uncapped): must terminate swiftly!
+        let mut p_dos = LevelPool::new();
+        let (a_dos, b_dos) = build_case(&mut p_dos, 30);
+        let start = std::time::Instant::now();
+        assert!(!p_dos.is_geq(a_dos, b_dos));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "30-param imax DoS took too long: {:?}",
+            start.elapsed()
+        );
+
+        // Common-offset stripping + `proved` cache consistency on shifted `imax` terms:
+        let mut p_off = LevelPool::new();
+        let (a_off, b_off) = build_case(&mut p_off, 4);
+        let a_off_s3 = p_off.add_offset(a_off, 3);
+        let b_off_s3 = p_off.add_offset(b_off, 3);
+        assert!(p_off.is_geq(a_off_s3, b_off_s3));
+        assert!(!p_off.is_geq(a_off, b_off_s3));
     }
 }

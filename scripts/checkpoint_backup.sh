@@ -1,23 +1,46 @@
 #!/usr/bin/env bash
 # One-shot pause/handoff checkpoint script:
-# 1. Pull latest code from spot VM (if reachable)
-# 2. Record git status / branch snapshot into docs/HANDOFF_ROADMAP.md
-# 3. Commit checkpoint locally & push to GitHub origin if configured
+# 1. Pull latest code from spot VM via SPOT_HOST / SPOT_SSH_KEY (unless --local-only)
+# 2. Record git status / branch snapshot into docs/CHECKPOINT_LOG.md
+# 3. Commit ONLY docs/CHECKPOINT_LOG.md locally (never git add -A or git push --all)
 set -euo pipefail
 
+LOCAL_ONLY=0
+if [ "${1:-}" = "--local-only" ]; then
+  LOCAL_ONLY=1
+  shift
+fi
+
 REASON="${1:-manual checkpoint}"
-REPO="/root/fast-lean-kernel"
-SPOT_HOST="${SPOT_HOST:-ubuntu@111.231.90.41}"
-SPOT_KEY="${SPOT_KEY:-/root/.ssh/lean_kernel_spot.pem}"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO="${REPO:-$(cd "$SCRIPT_DIR/.." && pwd)}"
+SPOT_HOST="${SPOT_HOST:-}"
+SPOT_SSH_KEY="${SPOT_SSH_KEY:-${SPOT_KEY:-}}"
 TS="$(date '+%Y-%m-%d %H:%M:%S %Z')"
+
+if [ "$LOCAL_ONLY" -eq 0 ]; then
+  if [ -z "$SPOT_HOST" ] || [ -z "$SPOT_SSH_KEY" ]; then
+    echo "error: SPOT_HOST and SPOT_SSH_KEY environment variables are required (or pass --local-only)" >&2
+    exit 2
+  fi
+  if [ ! -f "$SPOT_SSH_KEY" ]; then
+    echo "error: SPOT_SSH_KEY file not found: $SPOT_SSH_KEY" >&2
+    exit 2
+  fi
+fi
 
 cd "$REPO"
 
-echo "[checkpoint] 1/3 Pulling latest work from spot VM if reachable..."
-if ssh -i "$SPOT_KEY" -o ConnectTimeout=5 -o BatchMode=yes "$SPOT_HOST" "test -d ~/fast-lean-kernel" 2>/dev/null; then
-  bash "$REPO/scripts/sync_to_spot.sh" pull
+if [ "$LOCAL_ONLY" -eq 0 ]; then
+  echo "[checkpoint] 1/3 Pulling latest work from spot VM if reachable..."
+  if ssh -i "$SPOT_SSH_KEY" -o ConnectTimeout=5 -o BatchMode=yes "$SPOT_HOST" "test -d ~/fast-lean-kernel" 2>/dev/null; then
+    SPOT_HOST="$SPOT_HOST" SPOT_SSH_KEY="$SPOT_SSH_KEY" LOCAL_DIR="$REPO/" \
+      bash "$REPO/scripts/sync_to_spot.sh" pull
+  else
+    echo "[checkpoint] Spot VM unreachable or not initialized; backing up local mirror."
+  fi
 else
-  echo "[checkpoint] Spot VM unreachable or not initialized; backing up local mirror."
+  echo "[checkpoint] 1/3 Skipping spot VM pull (--local-only)."
 fi
 
 echo "[checkpoint] 2/3 Recording checkpoint metadata..."
@@ -33,14 +56,19 @@ $(git status --short)
 \`\`\`
 EOF
 
-git add -A
-if ! git diff --cached --quiet; then
-  git commit -m "[Chore]: 自动留档备份 - $REASON ($TS)"
+git add -- docs/CHECKPOINT_LOG.md
+if ! git diff --cached --quiet -- docs/CHECKPOINT_LOG.md; then
+  git commit --only docs/CHECKPOINT_LOG.md -m "[Chore]: 自动留档备份 - $REASON ($TS)"
 fi
 
-echo "[checkpoint] 3/3 Pushing to origin if configured..."
-if git remote get-url origin >/dev/null 2>&1; then
-  git push --all origin && echo "[checkpoint] Pushed all branches to origin."
+echo "[checkpoint] 3/3 Local checkpoint committed safely at $REPO."
+if [ "${CHECKPOINT_PUSH:-0}" = "1" ]; then
+  if git remote get-url origin >/dev/null 2>&1; then
+    BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+    git push origin "$BRANCH" && echo "[checkpoint] Pushed current branch ($BRANCH) to origin."
+  else
+    echo "[checkpoint] No git remote 'origin' configured; skipping push."
+  fi
 else
-  echo "[checkpoint] No git remote 'origin' configured yet. Local backup committed safely at $REPO."
+  echo "[checkpoint] Push skipped by default (set CHECKPOINT_PUSH=1 to push current branch only)."
 fi

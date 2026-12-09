@@ -188,8 +188,7 @@ def profile(checker, root, jobs, timeout, top, threads=None, perf_instructions=F
     wall = time.perf_counter() - started
     cases.sort(key=lambda row: (-row["seconds"], row["path"]))
     counts = Counter(row["status"] for row in cases)
-    failed = any(s in ("UNSOUND_FALSE_ACCEPT", "TIMEOUT") or s.startswith("CRASH(")
-                 for s in counts)
+    failed = any(s != "PASS" for s in counts)
     return {
         "total_tests": len(cases), "total_wall_s": wall, "status_counts": dict(counts),
         "latency_s": latency_summary([row["seconds"] for row in cases]),
@@ -239,25 +238,35 @@ def self_test():
     # Python acts as the checker, executing each synthetic case as a tiny program.
     with TemporaryDirectory() as temp:
         root = Path(temp)
-        for name, code in (("bad/nested/reject", 1), ("good/accept", 0),
-                           ("good/decline", 2), ("good/reject", 1)):
+        for name, code in (("bad/nested/reject", 1), ("good/accept", 0)):
             path = root / (name + ".ndjson")
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(f"raise SystemExit({code})", encoding="utf-8")
         report, rc = profile(sys.executable, root, 2, 10, 2)
-        assert rc == 0 and report["total_tests"] == 4 and len(report["top"]) == 2
-        assert report["status_counts"] == {"PASS": 2, "DECLINED": 1, "FALSE_REJECT": 1}
+        assert rc == 0 and report["total_tests"] == 2 and len(report["top"]) == 2
+        assert report["status_counts"] == {"PASS": 2}
         assert report["latency_s"]["max"] == report["top"][0]["seconds"]
         assert all(row["bytes"] and row["mib_per_s"] > 0 for row in report["cases"])
+
+        # DECLINED and FALSE_REJECT must return rc == 1 (never silently exit 0)
+        decline_case = root / "good/decline.ndjson"
+        decline_case.write_text("raise SystemExit(2)", encoding="utf-8")
+        report_dec, rc_dec = profile(sys.executable, root, 2, 10, 2)
+        assert rc_dec == 1 and report_dec["status_counts"] == {"PASS": 2, "DECLINED": 1}
+        reject_case = root / "good/reject.ndjson"
+        reject_case.write_text("raise SystemExit(1)", encoding="utf-8")
+        report_rej, rc_rej = profile(sys.executable, root, 2, 10, 2)
+        assert rc_rej == 1 and report_rej["status_counts"] == {"PASS": 2, "DECLINED": 1, "FALSE_REJECT": 1}
+
         if sys.platform.startswith("linux") or os.name == "nt":
-            assert all(row["peak_rss_mib"] > 0 for row in report["cases"])
+            assert all(row["peak_rss_mib"] > 0 for row in report_rej["cases"])
             heavy = root / "good/accept.ndjson"
             heavy.write_text("buf = bytearray(32 * 1024**2)", encoding="utf-8")
             separate, _ = profile(sys.executable, root, 2, 10, 2)
             peaks = {row["path"]: row["peak_rss_mib"] for row in separate["cases"]}
             assert peaks["good/accept.ndjson"] > peaks["good/reject.ndjson"] + 16, peaks
-        assert all(row["instructions"] is None and row["arena_virtual_s"] is None for row in report["cases"])
-        assert "Slowest 2 cases" in markdown(report)
+        assert all(row["instructions"] is None and row["arena_virtual_s"] is None for row in report_rej["cases"])
+        assert "Slowest 2 cases" in markdown(report_rej)
         target = root / "bad/error.ndjson"
         for code, expected in ((0, "UNSOUND_FALSE_ACCEPT"), (7, "CRASH(7)")):
             target.write_text(f"raise SystemExit({code})", encoding="utf-8")

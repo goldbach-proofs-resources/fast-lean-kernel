@@ -128,7 +128,7 @@ pub(crate) fn eval_val_to_whnf<'a>(
     res
 }
 
-/// Unfolds ONE safe `Definition` or `Theorem` head of `val` directly in `NbeVal` and immediately
+/// Unfolds ONE safe `Definition` head of `val` directly in `NbeVal` and immediately
 /// reduces the result to `whnf_core` (`DeltaMode::Off`) without `readback_val` or `ExprPool` subst.
 pub(crate) fn unfold_val_one_step_whnf_core<'a>(
     env: &KernelEnv<'a>,
@@ -154,9 +154,6 @@ pub(crate) fn unfold_val_one_step_whnf_core<'a>(
             val,
             safety: DefinitionSafety::Safe,
             ..
-        } => (level_params.as_ref(), *val),
-        Decl::Theorem {
-            level_params, val, ..
         } => (level_params.as_ref(), *val),
         _ => return Ok(None),
     };
@@ -603,7 +600,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                         let arg_id = ExprId(hot.b);
                         let arg_val = alloc_lazy_arg::<INTERN>(
                             env, tc, arg_id, env_id, env_len, lsubst, delta,
-                        );
+                        )?;
                         spine = alloc_spine_mode::<INTERN>(
                             tc,
                             NbeSpine {
@@ -626,7 +623,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                         let body_id = ExprId(hot.c);
                         let let_val = alloc_lazy_arg::<INTERN>(
                             env, tc, val_id, env_id, env_len, lsubst, delta,
-                        );
+                        )?;
                         env_id = alloc_env_mode::<INTERN>(
                             tc,
                             NbeEnvFrame {
@@ -1180,7 +1177,8 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                 spine_len,
             } => {
                 // 1. Native `Nat.succ` + 14 binary `Nat` ops (strictly excluding `Nat.log2`/`Nat.pred`).
-                if Some(name) == env.well_known.nat_succ
+                if const_ls.is_empty()
+                    && Some(name) == env.well_known.nat_succ
                     && spine_len >= 1
                     && env.is_registered(tc.decl_cutoff, name)
                 {
@@ -1223,7 +1221,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                 }
 
                 if let Some(op) = env.well_known.nat_bin_op(name) {
-                    if env.is_registered(tc.decl_cutoff, name) {
+                    if const_ls.is_empty() && env.is_registered(tc.decl_cutoff, name) {
                         if spine_len >= 2 {
                             let sp0 = *tc.nbe.get_spine(spine);
                             let arg0 = sp0.arg;
@@ -1235,25 +1233,60 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                 let n0_opt = val_as_nat_arg(tc, env, arg0);
                                 let n1_opt = val_as_nat_arg(tc, env, arg1);
                                 if let (Some(n0), Some(n1)) = (n0_opt, n1_opt) {
-                                    if let Some(res_raw) = eval_native_nat_binop_args(
+                                    match eval_native_nat_binop_args(
                                         env,
                                         tc,
                                         op,
                                         (n0, arg0),
                                         (n1, arg1),
                                     ) {
-                                        let res_val =
-                                            canonicalize_nat_result::<INTERN>(tc, res_raw);
-                                        if spine_len == 2 {
-                                            state = EvalState::ReturnVal(res_val);
-                                        } else {
-                                            state = EvalState::ApplySpine {
-                                                val: res_val,
-                                                spine: sp1.prev,
-                                                spine_len: spine_len - 2,
-                                            };
+                                        NativeNatEval::Reduced(res_raw) => {
+                                            let res_val =
+                                                canonicalize_nat_result::<INTERN>(tc, res_raw);
+                                            if spine_len == 2 {
+                                                state = EvalState::ReturnVal(res_val);
+                                            } else {
+                                                state = EvalState::ApplySpine {
+                                                    val: res_val,
+                                                    spine: sp1.prev,
+                                                    spine_len: spine_len - 2,
+                                                };
+                                            }
+                                            continue;
                                         }
-                                        continue;
+                                        NativeNatEval::CapExceeded => {
+                                            let stuck = alloc_val_mode::<INTERN>(
+                                                tc,
+                                                NbeVal::ConstLazy {
+                                                    name,
+                                                    levels: const_ls,
+                                                    spine,
+                                                },
+                                            );
+                                            state = EvalState::ReturnVal(stuck);
+                                            continue;
+                                        }
+                                        NativeNatEval::CannotEval => {
+                                            if delta == DeltaMode::Full {
+                                                state = EvalState::DeltaUnfold {
+                                                    name,
+                                                    const_ls,
+                                                    spine,
+                                                    spine_len,
+                                                };
+                                            } else {
+                                                let stuck = alloc_val_mode::<INTERN>(
+                                                    tc,
+                                                    NbeVal::ConstLazy {
+                                                        name,
+                                                        levels: const_ls,
+                                                        spine,
+                                                    },
+                                                );
+                                                state = EvalState::ReturnVal(stuck);
+                                            }
+                                            continue;
+                                        }
                                     }
                                 }
                                 let trailing = if spine_len == 2 {
@@ -1556,7 +1589,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                     }
                 }
 
-                // 4. Delta unfolding (`Definition` / `Theorem` ONLY when `delta != Off`).
+                // 4. Delta unfolding (safe `Definition` ONLY when `delta != Off`; never `Theorem`).
                 state = EvalState::DeltaUnfold {
                     name,
                     const_ls,
@@ -1585,9 +1618,6 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                             {
                                 Some((level_params.as_ref(), *val))
                             }
-                            Decl::Theorem {
-                                level_params, val, ..
-                            } if delta == DeltaMode::Full => Some((level_params.as_ref(), *val)),
                             _ => None,
                         };
                         if let Some((level_params, val_expr)) = unfold_info {
@@ -1956,11 +1986,13 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                         spine,
                         spine_len,
                     } => {
-                        let partial_nat = is_partial_nat_binop(env, tc, ret_val);
-                        if !partial_nat {
+                        let skip_memo = is_partial_nat_binop(env, tc, ret_val)
+                            && delta_used == DeltaMode::Full
+                            && (spine_len > 0 || pending_spine_args(stack) > 0);
+                        if !skip_memo {
                             fvar_memo.insert(fvar_memo_key(fvar, delta_used), ret_val);
                         }
-                        if spine_len == 0 && (!partial_nat || pending_spine_args(stack) > 0) {
+                        if spine_len == 0 {
                             state = EvalState::ReturnVal(ret_val);
                         } else {
                             state = EvalState::ApplySpine {
@@ -1977,7 +2009,9 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                         spine,
                         spine_len,
                     } => {
-                        let partial_nat = is_partial_nat_binop(env, tc, ret_val);
+                        let skip_memo = is_partial_nat_binop(env, tc, ret_val)
+                            && delta_used == DeltaMode::Full
+                            && (spine_len > 0 || pending_spine_args(stack) > 0);
                         let admit = match tc.nbe.get_val(ret_val) {
                             NbeVal::LitNatBig(id) => {
                                 let bytes = tc.scratch.big_nats[*id as usize]
@@ -1993,10 +2027,10 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                             }
                             _ => true,
                         };
-                        if !partial_nat && admit {
+                        if !skip_memo && admit {
                             closed_memo.insert(closed_memo_key(expr, delta_used), ret_val);
                         }
-                        if spine_len == 0 && (!partial_nat || pending_spine_args(stack) > 0) {
+                        if spine_len == 0 {
                             state = EvalState::ReturnVal(ret_val);
                         } else {
                             state = EvalState::ApplySpine {
@@ -2013,7 +2047,9 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                         spine_len,
                     } => {
                         let key = memo_app_keys.pop().expect("MemoApp key stack underflow");
-                        let partial_nat = is_partial_nat_binop(env, tc, ret_val);
+                        let skip_memo = is_partial_nat_binop(env, tc, ret_val)
+                            && delta == DeltaMode::Full
+                            && (spine_len > 0 || pending_spine_args(stack) > 0);
                         let admit = match tc.nbe.get_val(ret_val) {
                             NbeVal::LitNatBig(id) => {
                                 let bytes = tc.scratch.big_nats[*id as usize]
@@ -2029,10 +2065,10 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                             }
                             _ => true,
                         };
-                        if !partial_nat && admit && val_app_memo.generation() == gen {
+                        if !skip_memo && admit && val_app_memo.generation() == gen {
                             val_app_memo.insert(key, ret_val);
                         }
-                        if spine_len == 0 && (!partial_nat || pending_spine_args(stack) > 0) {
+                        if spine_len == 0 {
                             state = EvalState::ReturnVal(ret_val);
                         } else {
                             state = EvalState::ApplySpine {
@@ -2049,7 +2085,9 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                         prev_expr,
                     } => {
                         *active_memo_lam_expr = prev_expr;
-                        let partial_nat = is_partial_nat_binop(env, tc, ret_val);
+                        let skip_memo = is_partial_nat_binop(env, tc, ret_val)
+                            && delta == DeltaMode::Full
+                            && pending_spine_args(stack) > 0;
                         let admit = match tc.nbe.get_val(ret_val) {
                             NbeVal::LitNatBig(id) => {
                                 let bytes = tc.scratch.big_nats[*id as usize]
@@ -2065,7 +2103,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                             }
                             _ => true,
                         };
-                        if !partial_nat && admit {
+                        if !skip_memo && admit {
                             lam_nat_memo.insert((lam_val, arg_nat), ret_val);
                         }
                         state = EvalState::ReturnVal(ret_val);
@@ -2081,9 +2119,11 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                         if INTERN {
                             tc.scratch.nbe_intern.enabled = delta == DeltaMode::Off;
                         }
-                        let partial_nat = is_partial_nat_binop(env, tc, ret_val);
+                        let skip_memo = is_partial_nat_binop(env, tc, ret_val)
+                            && delta == DeltaMode::Full
+                            && (spine_len > 0 || pending_spine_args(stack) > 0);
                         let mut apply_val = ret_val;
-                        if ret_val != thunk_val && !partial_nat {
+                        if ret_val != thunk_val && !skip_memo {
                             if matches!(
                                 *tc.nbe.get_val(thunk_val),
                                 NbeVal::Thunk { alloc_delta, .. }
@@ -2100,7 +2140,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                     .insert(thunk_delta_key(thunk_val, prev_delta), ret_val);
                             }
                         }
-                        if spine_len == 0 && (!partial_nat || pending_spine_args(stack) > 0) {
+                        if spine_len == 0 {
                             state = EvalState::ReturnVal(ret_val);
                         } else {
                             state = EvalState::ApplySpine {
@@ -2406,7 +2446,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                         } else {
                             (first_val, ret_val)
                         };
-                        let reduced = if let Some(second_nat) = second_n_opt {
+                        let eval_res = if let Some(second_nat) = second_n_opt {
                             if arg1_first {
                                 eval_native_nat_binop_args(
                                     env,
@@ -2425,16 +2465,35 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                 )
                             }
                         } else {
-                            None
+                            NativeNatEval::CannotEval
                         };
-                        if let Some(res_raw) = reduced {
-                            let res_val = canonicalize_nat_result::<INTERN>(tc, res_raw);
-                            if trailing.len == 0 {
-                                state = EvalState::ReturnVal(res_val);
-                            } else {
-                                let t_len = trailing.len;
+                        match eval_res {
+                            NativeNatEval::Reduced(res_raw) => {
+                                let res_val = canonicalize_nat_result::<INTERN>(tc, res_raw);
+                                if trailing.len == 0 {
+                                    state = EvalState::ReturnVal(res_val);
+                                } else {
+                                    let t_len = trailing.len;
+                                    let t_start = trailing.start as usize;
+                                    let t_end = t_start + t_len as usize;
+                                    let t_spine = push_spine_from_val_slice_mode::<INTERN>(
+                                        tc,
+                                        EMPTY_SPINE,
+                                        t_start,
+                                        t_end,
+                                    );
+                                    pop_val_slice(&mut tc.scratch.val_buf, trailing);
+                                    state = EvalState::ApplySpine {
+                                        val: res_val,
+                                        spine: t_spine,
+                                        spine_len: t_len,
+                                    };
+                                }
+                            }
+                            NativeNatEval::CapExceeded | NativeNatEval::CannotEval => {
+                                let sp_len = 2 + trailing.len;
                                 let t_start = trailing.start as usize;
-                                let t_end = t_start + t_len as usize;
+                                let t_end = t_start + trailing.len as usize;
                                 let t_spine = push_spine_from_val_slice_mode::<INTERN>(
                                     tc,
                                     EMPTY_SPINE,
@@ -2442,49 +2501,35 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                     t_end,
                                 );
                                 pop_val_slice(&mut tc.scratch.val_buf, trailing);
-                                state = EvalState::ApplySpine {
-                                    val: res_val,
-                                    spine: t_spine,
-                                    spine_len: t_len,
-                                };
-                            }
-                        } else {
-                            let sp_len = 2 + trailing.len;
-                            let t_start = trailing.start as usize;
-                            let t_end = t_start + trailing.len as usize;
-                            let t_spine = push_spine_from_val_slice_mode::<INTERN>(
-                                tc,
-                                EMPTY_SPINE,
-                                t_start,
-                                t_end,
-                            );
-                            pop_val_slice(&mut tc.scratch.val_buf, trailing);
-                            let sp1 = alloc_spine_mode::<INTERN>(
-                                tc,
-                                NbeSpine {
-                                    arg: v1,
-                                    prev: t_spine,
-                                },
-                            );
-                            let sp =
-                                alloc_spine_mode::<INTERN>(tc, NbeSpine { arg: v0, prev: sp1 });
-                            if delta == DeltaMode::Full && second_n_opt.is_none() {
-                                state = EvalState::DeltaUnfold {
-                                    name,
-                                    const_ls,
-                                    spine: sp,
-                                    spine_len: sp_len,
-                                };
-                            } else {
-                                let stuck = alloc_val_mode::<INTERN>(
+                                let sp1 = alloc_spine_mode::<INTERN>(
                                     tc,
-                                    NbeVal::ConstLazy {
-                                        name,
-                                        levels: const_ls,
-                                        spine: sp,
+                                    NbeSpine {
+                                        arg: v1,
+                                        prev: t_spine,
                                     },
                                 );
-                                state = EvalState::ReturnVal(stuck);
+                                let sp =
+                                    alloc_spine_mode::<INTERN>(tc, NbeSpine { arg: v0, prev: sp1 });
+                                if delta == DeltaMode::Full
+                                    && matches!(eval_res, NativeNatEval::CannotEval)
+                                {
+                                    state = EvalState::DeltaUnfold {
+                                        name,
+                                        const_ls,
+                                        spine: sp,
+                                        spine_len: sp_len,
+                                    };
+                                } else {
+                                    let stuck = alloc_val_mode::<INTERN>(
+                                        tc,
+                                        NbeVal::ConstLazy {
+                                            name,
+                                            levels: const_ls,
+                                            spine: sp,
+                                        },
+                                    );
+                                    state = EvalState::ReturnVal(stuck);
+                                }
                             }
                         }
                     }

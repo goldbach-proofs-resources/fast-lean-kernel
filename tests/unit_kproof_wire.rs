@@ -525,7 +525,11 @@ fn build_rich_valid_kproof_bytes() -> Vec<u8> {
     let n_mut_b_mk1 = b.name_str(n_mut_b, "mk1");
     let n_mut_b_rec = b.name_str(n_mut_b, "rec");
 
+    let n_byte_array = b.name_path(&["ByteArray"]);
+    let n_ba_valid = b.name_path(&["ByteArray", "IsValidUTF8"]);
     let n_string = b.name_path(&["String"]);
+    let n_string_ctor = b.name_path(&["String", "ofByteArray"]);
+    let n_string_rec = b.name_path(&["String", "rec"]);
     let n_ax_poly = b.name_str(n_mod, "axPoly");
     let n_def_poly = b.name_str(n_mod, "idPoly");
     let n_def_box = b.name_str(n_mod, "wrapNat");
@@ -629,8 +633,24 @@ fn build_rich_valid_kproof_bytes() -> Vec<u8> {
     let rhs_b_mk1_body = b.expr_app_many(b1, &[b0, rhs_b_mk1_call]);
     let rhs_b_mk1 = b.expr_lam_many(n_x, &[mot_a, mot_b, m_a_mk, m_b_mk0, m_b_mk1, a_c], rhs_b_mk1_body);
 
-    // Definitions, Opaque, Axiom, Literals, Proj, LetE, BinderInfo variants
+    // Canonical Lean 4.36 String inductive (`String.ofByteArray`)
+    let ba_c = b.expr_const(n_byte_array, &[]);
+    let ba_valid_c = b.expr_const(n_ba_valid, &[]);
+    let ba_valid_ty = b.expr_pi_many(n_x, &[ba_c], prop);
     let str_c = b.expr_const(n_string, &[]);
+    let str_ctor_c = b.expr_const(n_string_ctor, &[]);
+    let valid_b0 = b.expr_app(ba_valid_c, b0);
+    let str_ctor_ty = b.expr_pi_many(n_x, &[ba_c, valid_b0], str_c);
+    let str_mot = b.expr_pi_many(n_x, &[str_c], sort_u);
+    let str_ctor_app = b.expr_app_many(str_ctor_c, &[b1, b0]);
+    let str_minor_ret = b.expr_app(b2, str_ctor_app);
+    let str_minor = b.expr_pi_many(n_x, &[ba_c, valid_b0], str_minor_ret);
+    let str_rec_ret = b.expr_app(b2, b0);
+    let str_rec_ty = b.expr_pi_many(n_x, &[str_mot, str_minor, str_c], str_rec_ret);
+    let str_rhs_body = b.expr_app_many(b2, &[b1, b0]);
+    let str_rhs = b.expr_lam_many(n_x, &[str_mot, str_minor, ba_c, valid_b0], str_rhs_body);
+
+    // Definitions, Opaque, Axiom, Literals, Proj, LetE, BinderInfo variants
     let e_str = b.expr_str("kproof-α-🚀");
     let e_nat_small = b.expr_nat_u64(42);
     let e_nat_big = b.expr_nat_limbs(&[1, 1]); // 2^64 + 1
@@ -752,7 +772,35 @@ fn build_rich_valid_kproof_bytes() -> Vec<u8> {
     );
     b.decl_defn(n_def_poly, &[n_u], id_poly_ty, id_poly_val, 2, 4, 1, &[n_def_poly]);
     b.decl_ctor(n_nat_zero, &[], nat_c, n_nat, 0, 0, 0, false);
-    b.decl_axiom(n_string, &[], type0, false);
+    b.decl_axiom(n_byte_array, &[], type0, false);
+    b.decl_axiom(n_ba_valid, &[], ba_valid_ty, false);
+    b.decl_induct(
+        n_string,
+        &[],
+        type0,
+        0,
+        0,
+        &[n_string],
+        &[n_string_ctor],
+        0,
+        false,
+        false,
+        false,
+    );
+    b.decl_ctor(n_string_ctor, &[], str_ctor_ty, n_string, 0, 0, 2, false);
+    b.decl_rec(
+        n_string_rec,
+        &[n_u],
+        str_rec_ty,
+        &[n_string],
+        0,
+        0,
+        1,
+        1,
+        &[(n_string_ctor, 2, str_rhs)],
+        false,
+        false,
+    );
     b.decl_ctor(n_mut_a_mk, &[], a_mk_ty, n_mut_a, 0, 0, 1, false);
     b.decl_rec(
         n_nat_rec,
@@ -1885,10 +1933,10 @@ fn e2e_rich_scrambled_kproof_loads_sorts_and_passes_kernel_single_and_parallel()
     assert_eq!(stats.header.version, 1);
     assert_eq!(stats.header.module_name, "WireSuite");
     assert_eq!(stats.header.extras.len(), 3);
-    assert_eq!(stats.constants, 25);
-    assert_eq!(stats.inductive_blocks, 3);
-    assert_eq!(arena.num_decls(), 25);
-    assert_eq!(arena.inductive_blocks.len(), 3);
+    assert_eq!(stats.constants, 29);
+    assert_eq!(stats.inductive_blocks, 4);
+    assert_eq!(arena.num_decls(), 29);
+    assert_eq!(arena.inductive_blocks.len(), 4);
 
     // Verify mutual inductive block was grouped and ctors sorted by (ind_rank, cidx).
     let mut_block = arena
@@ -1938,9 +1986,9 @@ fn e2e_rich_scrambled_kproof_loads_sorts_and_passes_kernel_single_and_parallel()
             matches!(outcome, KernelOutcome::Accepted),
             "threads={threads} policy={policy:?} failed: {outcome:?}"
         );
-        assert_eq!(cstats.total_decls, 25);
-        assert_eq!(cstats.safe_checked, 25);
-        assert_eq!(cstats.inductive_blocks, 3);
+        assert_eq!(cstats.total_decls, 29);
+        assert_eq!(cstats.safe_checked, 29);
+        assert_eq!(cstats.inductive_blocks, 4);
     }
 }
 
@@ -2363,6 +2411,7 @@ fn load_kproof_file_reports_kproof_io_on_missing_or_directory_paths() {
 }
 
 #[test]
+#[ignore = "requires local Goldbach .kproof fixture"]
 fn smoke_loads_real_goldbach_kproof_and_toposorts_if_present() {
     let path = Path::new("/root/AI4S/scratch/agy-psi/blitz/Task8e78ac21647ba04105f97cb2.kproof");
     if !path.exists() {
@@ -2382,22 +2431,16 @@ fn smoke_loads_real_goldbach_kproof_and_toposorts_if_present() {
         .unwrap_or_else(|e| panic!("topo_sort failed on {}: {e}", path.display()));
 }
 
-#[cfg(target_os = "linux")]
-fn read_proc_vm_peak_kib() -> Option<u64> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("VmPeak:") {
-            return rest.split_whitespace().next()?.parse::<u64>().ok();
-        }
-    }
-    None
-}
-
 #[test]
 fn issue241_kproof_truncated_huge_counts_do_not_overallocate_and_non_regular_rejected() {
-    // 11-byte truncated kproof declaring n_names=1, n_levels=1, n_exprs=50_000_000 (MAX_EXPRS).
-    // Without cursor.remaining() preallocation capping, Vec::<ExprId>::with_capacity(50_000_000)
-    // reserves ~200 MiB immediately from an 11-byte input!
+    // 1. 8-byte truncated kproof declaring n_names=2_000_000 (MAX_NAMES).
+    // Without capped_prealloc on GlobalArena::with_capacity(n_names, ...), each call
+    // allocates ~64 MiB (including 16 MiB memset in InternTable::with_capacity).
+    let mut forged_names = b"KPRF\x01".to_vec();
+    put_var_u64(&mut forged_names, MAX_NAMES as u64);
+    assert_eq!(forged_names.len(), 8);
+
+    // 2. 11-byte truncated kproof declaring n_names=1, n_levels=1, n_exprs=50_000_000 (MAX_EXPRS).
     let mut forged_exprs = b"KPRF\x01".to_vec();
     forged_exprs.push(1); // n_names = 1
     forged_exprs.push(1); // n_levels = 1
@@ -2405,47 +2448,43 @@ fn issue241_kproof_truncated_huge_counts_do_not_overallocate_and_non_regular_rej
     forged_exprs.extend_from_slice(&[0x80, 0x90, 0xeb, 0x17]);
     assert!(forged_exprs.len() <= 15);
 
-    #[cfg(target_os = "linux")]
-    let vm_before = read_proc_vm_peak_kib().unwrap_or(0);
-    let t0 = std::time::Instant::now();
-    let mut arena = GlobalArena::new();
-    let err = load_kproof_bytes(&forged_exprs, &mut arena).unwrap_err();
-    let elapsed = t0.elapsed();
-    #[cfg(target_os = "linux")]
-    let vm_after = read_proc_vm_peak_kib().unwrap_or(0);
-
-    assert_eq!(err.code, "kproof_truncated");
-    assert_arena_empty(&arena);
-    assert!(
-        elapsed.as_millis() < 50,
-        "truncated huge n_exprs took {:?} (expected < 50 ms)",
-        elapsed
-    );
-    #[cfg(target_os = "linux")]
-    assert!(
-        vm_after.saturating_sub(vm_before) < 16 * 1024,
-        "11-byte forged n_exprs spiked VmPeak by {} KiB (before={vm_before}, after={vm_after})",
-        vm_after.saturating_sub(vm_before)
-    );
-
-    // Also test huge n_consts=200_000 in a 13-byte payload (Vec<Decl> + FxHashSet).
+    // 3. 13-byte truncated kproof declaring n_consts=200_000 (MAX_CONSTANTS).
     let mut forged_consts = b"KPRF\x01".to_vec();
     forged_consts.extend_from_slice(&[1, 1, 0, 0, 0]); // n_names=1, n_levels=1, n_exprs=0, mod=0, extras=0
     // LEB128(200_000) = 0xc0, 0x9a, 0x0c
     forged_consts.extend_from_slice(&[0xc0, 0x9a, 0x0c]);
     assert!(forged_consts.len() <= 15);
-    #[cfg(target_os = "linux")]
-    let vm_before2 = read_proc_vm_peak_kib().unwrap_or(0);
-    let err2 = load_kproof_bytes(&forged_consts, &mut arena).unwrap_err();
-    #[cfg(target_os = "linux")]
-    let vm_after2 = read_proc_vm_peak_kib().unwrap_or(0);
-    assert_eq!(err2.code, "kproof_truncated");
-    #[cfg(target_os = "linux")]
-    assert!(
-        vm_after2.saturating_sub(vm_before2) < 8 * 1024,
-        "13-byte forged n_consts spiked VmPeak by {} KiB",
-        vm_after2.saturating_sub(vm_before2)
-    );
+
+    for (label, payload) in [
+        ("8B_n_names", forged_names.as_slice()),
+        ("11B_n_exprs", forged_exprs.as_slice()),
+        ("13B_n_consts", forged_consts.as_slice()),
+    ] {
+        let t0 = std::time::Instant::now();
+        for _ in 0..16 {
+            let mut arena = GlobalArena::new();
+            let err = load_kproof_bytes(payload, &mut arena).unwrap_err();
+            assert_eq!(err.code, "kproof_truncated", "{label}");
+            assert_arena_empty(&arena);
+            assert!(
+                arena.names.capacity() <= 64
+                    && arena.expr_hot.capacity() == 0
+                    && arena.decls.capacity() == 0,
+                "{label}: unexpected arena capacity growth: names={}, exprs={}, decls={}",
+                arena.names.capacity(),
+                arena.expr_hot.capacity(),
+                arena.decls.capacity()
+            );
+        }
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed.as_millis() < 50,
+            "{label}: 16 iterations took {:?} (expected < 50 ms)",
+            elapsed
+        );
+    }
+
+    let mut arena = GlobalArena::new();
 
     // Non-regular device path (e.g. /dev/null) MUST be rejected as kproof_io before reading!
     #[cfg(unix)]
@@ -2468,4 +2507,166 @@ fn issue241_kproof_truncated_huge_counts_do_not_overallocate_and_non_regular_rej
     let _ = std::fs::remove_file(&tmp);
     assert_eq!(err_cap.code, "kproof_limit");
     assert_arena_empty(&arena);
+}
+
+#[cfg(unix)]
+#[test]
+fn issue269_kproof_unix_fifo_rejected_immediately_without_blocking() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let dir = std::env::temp_dir().join(format!(
+        "flk_issue269_fifo_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let fifo = dir.join("hang.kproof");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success(), "mkfifo failed");
+
+    let fifo_bg = fifo.clone();
+    let (tx, rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let t0 = Instant::now();
+        let mut arena = GlobalArena::new();
+        let res = load_kproof_file(&fifo_bg, &mut arena);
+        let _ = tx.send((res, t0.elapsed(), arena.num_decls()));
+    });
+
+    match rx.recv_timeout(Duration::from_secs(2)) {
+        Ok((res, elapsed, decls)) => {
+            handle.join().expect("worker joined");
+            let _ = std::fs::remove_dir_all(&dir);
+            let err = res.expect_err("FIFO must be rejected as kproof_io");
+            assert_eq!(err.code, "kproof_io", "got {err:?}");
+            assert_eq!(decls, 0);
+            assert!(
+                elapsed < Duration::from_millis(500),
+                "FIFO rejection took too long: {elapsed:?}"
+            );
+        }
+        Err(_) => {
+            // Unblock the stuck open(2) before cleaning up and failing.
+            let _ = std::fs::OpenOptions::new().write(true).open(&fifo);
+            let _ = handle.join();
+            let _ = std::fs::remove_dir_all(&dir);
+            panic!("load_kproof_file blocked on Unix FIFO instead of returning kproof_io");
+        }
+    }
+}
+
+#[test]
+fn issue269_kproof_non_empty_arena_and_overlay_rollback_atomically_on_failure() {
+    use fast_lean_kernel::parse::kproof::{load_kproof_overlay, load_kproof_overlay_daemon};
+
+    // Base bundle:
+    // - `axiom BaseP : Prop`
+    // - `axiom BaseH : BaseP`
+    // - `axiom SharedAx : BaseP` (will be upgraded by overlay before a later conflict!)
+    // - `def ConflictDef : BaseP := BaseH` (will conflict with overlay!)
+    let mut base = KProofEncoder::new();
+    let n_mod = base.name_str(0, "BaseMod");
+    let n_p = base.name_str(0, "BaseP");
+    let n_h = base.name_str(0, "BaseH");
+    let n_ax = base.name_str(0, "SharedAx");
+    let n_def = base.name_str(0, "ConflictDef");
+    let e_prop = base.expr_sort(0);
+    let e_p = base.expr_const(n_p, &[]);
+    let e_h = base.expr_const(n_h, &[]);
+    base.decl_axiom(n_p, &[], e_prop, false);
+    base.decl_axiom(n_h, &[], e_p, false);
+    base.decl_axiom(n_ax, &[], e_p, false);
+    base.decl_defn(n_def, &[], e_p, e_h, 0, 0, 1, &[n_def]);
+    let base_bytes = base.finish(n_mod, &[]);
+
+    let mut arena = GlobalArena::new();
+    load_kproof_bytes(&base_bytes, &mut arena).unwrap();
+    let snap_names = arena.names.clone();
+    let snap_levels = arena.levels.clone();
+    let snap_exprs = arena.expr_hot.clone();
+    let snap_decls = format!("{:?}", arena.decls);
+    let snap_meta = arena.decl_meta.clone();
+    let snap_by_name = arena.decl_by_name.clone();
+    let snap_blocks = arena.inductive_blocks.clone();
+    let snap_extras = format!("{:?}", arena.extra_theorems);
+
+    let assert_unchanged = |a: &GlobalArena, label: &str| {
+        assert_eq!(a.names, snap_names, "{label}: names leaked");
+        assert_eq!(a.levels, snap_levels, "{label}: levels leaked");
+        assert_eq!(a.expr_hot, snap_exprs, "{label}: expr_hot leaked");
+        assert_eq!(format!("{:?}", a.decls), snap_decls, "{label}: decls corrupted");
+        assert_eq!(a.decl_meta, snap_meta, "{label}: decl_meta corrupted");
+        assert_eq!(a.decl_by_name, snap_by_name, "{label}: decl_by_name corrupted");
+        assert_eq!(a.inductive_blocks, snap_blocks, "{label}: blocks leaked");
+        assert_eq!(
+            format!("{:?}", a.extra_theorems),
+            snap_extras,
+            "{label}: extra_theorems leaked"
+        );
+    };
+
+    // Part A: `load_kproof_bytes` failing mid-stream on a non-empty arena must roll back
+    // newly interned names/levels/exprs atomically.
+    let mut partial = KProofEncoder::new();
+    let n_leak = partial.name_str(0, "LeakedName");
+    let l_u = partial.level_param(n_leak);
+    let _e_leak = partial.expr_sort(l_u);
+    let mut broken = partial.finish(n_leak, &[]);
+    broken.truncate(broken.len() - 1);
+    let err = load_kproof_bytes(&broken, &mut arena).unwrap_err();
+    assert_eq!(err.code, "kproof_truncated");
+    assert_unchanged(&arena, "load_kproof_bytes_non_empty_truncated");
+
+    // Part B & C: Overlay that first upgrades base `SharedAx` (Axiom -> Theorem using fresh
+    // exprs) and then triggers `olean_duplicate_constant` on `ConflictDef` inside
+    // `merge_reexports` / `merge_reexports_daemon`.
+    let mut ov = KProofEncoder::new();
+    let n_ov_mod = ov.name_str(0, "OverlayMod");
+    let n_ov_fresh = ov.name_str(0, "OverlayFreshOnly");
+    let n_ov_p = ov.name_str(0, "BaseP");
+    let n_ov_h = ov.name_str(0, "BaseH");
+    let n_ov_ax = ov.name_str(0, "SharedAx");
+    let n_ov_def = ov.name_str(0, "ConflictDef");
+    let e_ov_prop = ov.expr_sort(0);
+    let e_ov_p = ov.expr_const(n_ov_p, &[]);
+    let e_ov_h = ov.expr_const(n_ov_h, &[]);
+    let e_b0 = ov.expr_bvar(0);
+    let e_id = ov.expr_lam(n_ov_fresh, e_ov_p, e_b0, 0);
+    let e_proof = ov.expr_app(e_id, e_ov_h);
+    // 1. Fresh decl
+    ov.decl_axiom(n_ov_fresh, &[], e_ov_prop, false);
+    // 2. Upgrades base slot 2 (`SharedAx` Axiom -> Theorem referencing fresh `e_proof`)
+    ov.decl_thm(n_ov_ax, &[], e_ov_p, e_proof, &[n_ov_ax]);
+    // 3. Conflicts with base slot 3 (`ConflictDef`: different type `Prop` vs `BaseP`)
+    ov.decl_defn(n_ov_def, &[], e_ov_prop, e_ov_prop, 0, 0, 1, &[n_ov_def]);
+    let ov_bytes = ov.finish(n_ov_mod, &[]);
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "flk_issue269_overlay_rollback_{}.kproof",
+        std::process::id()
+    ));
+    std::fs::write(&tmp_path, &ov_bytes).expect("write overlay kproof");
+
+    let initial_roots: Vec<NameId> = arena.decls.iter().map(Decl::name).collect();
+
+    let mut roots1 = initial_roots.clone();
+    let err1 = load_kproof_overlay(&tmp_path, &mut arena, &mut roots1).unwrap_err();
+    assert_eq!(err1.code, "olean_duplicate_constant", "{err1:?}");
+    assert_eq!(roots1, initial_roots, "load_kproof_overlay leaked root_names");
+    assert_unchanged(&arena, "load_kproof_overlay_conflict");
+
+    let mut roots2 = initial_roots.clone();
+    let err2 = load_kproof_overlay_daemon(&tmp_path, &mut arena, &mut roots2).unwrap_err();
+    assert_eq!(err2.code, "olean_duplicate_constant", "{err2:?}");
+    assert_eq!(
+        roots2, initial_roots,
+        "load_kproof_overlay_daemon leaked root_names"
+    );
+    assert_unchanged(&arena, "load_kproof_overlay_daemon_conflict");
+
+    let _ = std::fs::remove_file(&tmp_path);
 }

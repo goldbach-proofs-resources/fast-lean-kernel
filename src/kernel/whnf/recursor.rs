@@ -1079,6 +1079,14 @@ pub(super) fn bool_const_val(env: &KernelEnv<'_>, tc: &mut TcState<'_>, b: bool)
     }))
 }
 
+pub(super) enum NativeNatEval {
+    Reduced(ValId),
+    /// Exceeded `MAX_NAT_RESULT_BITS` (DoS/OOM cap): stay stuck without retrying or delta-unfolding.
+    CapExceeded,
+    /// Cannot natively evaluate (e.g. `Bool` constructors not registered): may fall back to `DeltaUnfold`.
+    CannotEval,
+}
+
 #[inline]
 pub(super) fn eval_native_nat_binop_args(
     env: &KernelEnv<'_>,
@@ -1086,18 +1094,18 @@ pub(super) fn eval_native_nat_binop_args(
     op: NativeNatBinOp,
     (n0, v0): (NatArg, ValId),
     (n1, v1): (NatArg, ValId),
-) -> Option<ValId> {
+) -> NativeNatEval {
     match op {
         NativeNatBinOp::Add => match (n0, n1) {
             (NatArg::Small(a), NatArg::Small(b)) => match a.checked_add(b) {
-                Some(s) => Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(s))),
-                None => Some(alloc_big_nat_val(
+                Some(s) => NativeNatEval::Reduced(tc.nbe.alloc_val(NbeVal::LitNatSmall(s))),
+                None => NativeNatEval::Reduced(alloc_big_nat_val(
                     tc,
                     BigUint::from((a as u128) + (b as u128)),
                 )),
             },
-            (NatArg::Big(_), NatArg::Small(0)) => Some(v0),
-            (NatArg::Small(0), NatArg::Big(_)) => Some(v1),
+            (NatArg::Big(_), NatArg::Small(0)) => NativeNatEval::Reduced(v0),
+            (NatArg::Small(0), NatArg::Big(_)) => NativeNatEval::Reduced(v1),
             (NatArg::Big(i), NatArg::Small(s)) | (NatArg::Small(s), NatArg::Big(i)) => {
                 let res = {
                     let b = &tc.scratch.big_nats[i as usize];
@@ -1111,7 +1119,7 @@ pub(super) fn eval_native_nat_binop_args(
                         b + s
                     }
                 };
-                Some(alloc_big_nat_val(tc, res))
+                NativeNatEval::Reduced(alloc_big_nat_val(tc, res))
             }
             (NatArg::Big(i0), NatArg::Big(i1)) => {
                 let res = {
@@ -1127,34 +1135,42 @@ pub(super) fn eval_native_nat_binop_args(
                         a + b
                     }
                 };
-                Some(alloc_big_nat_val(tc, res))
+                NativeNatEval::Reduced(alloc_big_nat_val(tc, res))
             }
         },
         NativeNatBinOp::Sub => match (n0, n1) {
             (NatArg::Small(a), NatArg::Small(b)) => {
-                Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(a.saturating_sub(b))))
+                NativeNatEval::Reduced(tc.nbe.alloc_val(NbeVal::LitNatSmall(a.saturating_sub(b))))
             }
-            (NatArg::Small(_), NatArg::Big(_)) => Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(0))),
-            (NatArg::Big(_), NatArg::Small(0)) => Some(v0),
+            (NatArg::Small(_), NatArg::Big(_)) => {
+                NativeNatEval::Reduced(tc.nbe.alloc_val(NbeVal::LitNatSmall(0)))
+            }
+            (NatArg::Big(_), NatArg::Small(0)) => NativeNatEval::Reduced(v0),
             (NatArg::Big(i), NatArg::Small(s)) => {
                 let b = &tc.scratch.big_nats[i as usize];
                 if let Some(bv) = big_to_u128(b) {
-                    return Some(alloc_nat_val(tc, NatVal::from_u128(bv - (s as u128))));
+                    return NativeNatEval::Reduced(alloc_nat_val(
+                        tc,
+                        NatVal::from_u128(bv - (s as u128)),
+                    ));
                 }
                 let res = b - s;
-                Some(alloc_big_nat_val(tc, res))
+                NativeNatEval::Reduced(alloc_big_nat_val(tc, res))
             }
             (NatArg::Big(i0), NatArg::Big(i1)) => {
                 let a = &tc.scratch.big_nats[i0 as usize];
                 let b = &tc.scratch.big_nats[i1 as usize];
                 if let (Some(av), Some(bv)) = (big_to_u128(a), big_to_u128(b)) {
-                    return Some(alloc_nat_val(tc, NatVal::from_u128(av.saturating_sub(bv))));
+                    return NativeNatEval::Reduced(alloc_nat_val(
+                        tc,
+                        NatVal::from_u128(av.saturating_sub(bv)),
+                    ));
                 }
                 if i0 == i1 || a <= b {
-                    Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(0)))
+                    NativeNatEval::Reduced(tc.nbe.alloc_val(NbeVal::LitNatSmall(0)))
                 } else {
                     let res = a - b;
-                    Some(alloc_big_nat_val(tc, res))
+                    NativeNatEval::Reduced(alloc_big_nat_val(tc, res))
                 }
             }
         },
@@ -1162,183 +1178,205 @@ pub(super) fn eval_native_nat_binop_args(
             (NatArg::Small(a), NatArg::Small(b)) => {
                 let prod = (a as u128) * (b as u128);
                 if prod <= u64::MAX as u128 {
-                    Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(prod as u64)))
+                    NativeNatEval::Reduced(tc.nbe.alloc_val(NbeVal::LitNatSmall(prod as u64)))
                 } else {
-                    Some(alloc_big_nat_val(tc, BigUint::from(prod)))
+                    NativeNatEval::Reduced(alloc_big_nat_val(tc, BigUint::from(prod)))
                 }
             }
             (NatArg::Small(0), _) | (_, NatArg::Small(0)) => {
-                Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(0)))
+                NativeNatEval::Reduced(tc.nbe.alloc_val(NbeVal::LitNatSmall(0)))
             }
-            (NatArg::Big(_), NatArg::Small(1)) => Some(v0),
-            (NatArg::Small(1), NatArg::Big(_)) => Some(v1),
+            (NatArg::Big(_), NatArg::Small(1)) => NativeNatEval::Reduced(v0),
+            (NatArg::Small(1), NatArg::Big(_)) => NativeNatEval::Reduced(v1),
             (NatArg::Big(i), NatArg::Small(s)) | (NatArg::Small(s), NatArg::Big(i)) => {
                 let res = mul_big_small_ref(&tc.scratch.big_nats[i as usize], s);
-                Some(alloc_big_nat_val(tc, res))
+                NativeNatEval::Reduced(alloc_big_nat_val(tc, res))
             }
             (NatArg::Big(i0), NatArg::Big(i1)) => {
                 let res = mul_big_ref(
                     &tc.scratch.big_nats[i0 as usize],
                     &tc.scratch.big_nats[i1 as usize],
                 );
-                Some(alloc_big_nat_val(tc, res))
+                NativeNatEval::Reduced(alloc_big_nat_val(tc, res))
             }
         },
         NativeNatBinOp::Div => match (n0, n1) {
             (_, NatArg::Small(0)) | (NatArg::Small(_), NatArg::Big(_)) => {
-                Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(0)))
+                NativeNatEval::Reduced(tc.nbe.alloc_val(NbeVal::LitNatSmall(0)))
             }
             (NatArg::Small(a), NatArg::Small(b)) => {
-                Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(a / b)))
+                NativeNatEval::Reduced(tc.nbe.alloc_val(NbeVal::LitNatSmall(a / b)))
             }
-            (NatArg::Big(_), NatArg::Small(1)) => Some(v0),
+            (NatArg::Big(_), NatArg::Small(1)) => NativeNatEval::Reduced(v0),
             (NatArg::Big(i), NatArg::Small(s)) => {
                 let a = &tc.scratch.big_nats[i as usize];
                 if s.is_power_of_two() {
                     let sh = s.trailing_zeros() as u64;
                     let bits = a.bits();
                     if bits - sh <= 64 {
-                        return Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(big_shr_to_u64(a, sh))));
+                        return NativeNatEval::Reduced(
+                            tc.nbe.alloc_val(NbeVal::LitNatSmall(big_shr_to_u64(a, sh))),
+                        );
                     }
                     if bits - sh <= 128 {
                         let res = BigUint::from(big_shr_to_u128(a, sh));
-                        return Some(alloc_big_nat_val(tc, res));
+                        return NativeNatEval::Reduced(alloc_big_nat_val(tc, res));
                     }
                     let res = a >> (sh as usize);
-                    return Some(alloc_big_nat_val(tc, res));
+                    return NativeNatEval::Reduced(alloc_big_nat_val(tc, res));
                 }
                 if let Some(av) = big_to_u128(a) {
-                    return Some(alloc_nat_val(tc, NatVal::from_u128(av / (s as u128))));
+                    return NativeNatEval::Reduced(alloc_nat_val(
+                        tc,
+                        NatVal::from_u128(av / (s as u128)),
+                    ));
                 }
                 let res = if s <= u32::MAX as u64 {
                     a / (s as u32)
                 } else {
                     a / s
                 };
-                Some(alloc_big_nat_val(tc, res))
+                NativeNatEval::Reduced(alloc_big_nat_val(tc, res))
             }
             (NatArg::Big(i0), NatArg::Big(i1)) => {
                 if i0 == i1 {
-                    return Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(1)));
+                    return NativeNatEval::Reduced(tc.nbe.alloc_val(NbeVal::LitNatSmall(1)));
                 }
                 let a = &tc.scratch.big_nats[i0 as usize];
                 let b = &tc.scratch.big_nats[i1 as usize];
                 if let (Some(av), Some(bv)) = (big_to_u128(a), big_to_u128(b)) {
-                    return Some(alloc_nat_val(tc, NatVal::from_u128(av / bv)));
+                    return NativeNatEval::Reduced(alloc_nat_val(tc, NatVal::from_u128(av / bv)));
                 }
                 if a < b {
-                    Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(0)))
+                    NativeNatEval::Reduced(tc.nbe.alloc_val(NbeVal::LitNatSmall(0)))
                 } else {
                     let res = a / b;
-                    Some(alloc_big_nat_val(tc, res))
+                    NativeNatEval::Reduced(alloc_big_nat_val(tc, res))
                 }
             }
         },
         NativeNatBinOp::Mod => match (n0, n1) {
-            (NatArg::Small(a), NatArg::Small(0)) => Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(a))),
-            (NatArg::Big(_), NatArg::Small(0)) => Some(v0),
-            (NatArg::Small(a), NatArg::Small(b)) => {
-                Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(a % b)))
+            (NatArg::Small(a), NatArg::Small(0)) => {
+                NativeNatEval::Reduced(tc.nbe.alloc_val(NbeVal::LitNatSmall(a)))
             }
-            (NatArg::Small(_), NatArg::Big(_)) => Some(v0),
-            (_, NatArg::Small(1)) => Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(0))),
+            (NatArg::Big(_), NatArg::Small(0)) => NativeNatEval::Reduced(v0),
+            (NatArg::Small(a), NatArg::Small(b)) => {
+                NativeNatEval::Reduced(tc.nbe.alloc_val(NbeVal::LitNatSmall(a % b)))
+            }
+            (NatArg::Small(_), NatArg::Big(_)) => NativeNatEval::Reduced(v0),
+            (_, NatArg::Small(1)) => {
+                NativeNatEval::Reduced(tc.nbe.alloc_val(NbeVal::LitNatSmall(0)))
+            }
             (NatArg::Big(i), NatArg::Small(s)) => {
                 let r = big_rem_u64(&tc.scratch.big_nats[i as usize], s);
-                Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(r)))
+                NativeNatEval::Reduced(tc.nbe.alloc_val(NbeVal::LitNatSmall(r)))
             }
             (NatArg::Big(i0), NatArg::Big(i1)) => {
                 if i0 == i1 {
-                    return Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(0)));
+                    return NativeNatEval::Reduced(tc.nbe.alloc_val(NbeVal::LitNatSmall(0)));
                 }
                 let a = &tc.scratch.big_nats[i0 as usize];
                 let b = &tc.scratch.big_nats[i1 as usize];
                 if let (Some(av), Some(bv)) = (big_to_u128(a), big_to_u128(b)) {
-                    return Some(alloc_nat_val(tc, NatVal::from_u128(av % bv)));
+                    return NativeNatEval::Reduced(alloc_nat_val(tc, NatVal::from_u128(av % bv)));
                 }
                 if a < b {
-                    Some(v0)
+                    NativeNatEval::Reduced(v0)
                 } else {
                     let res = rem_big_ref(a, b);
-                    Some(alloc_nat_val(tc, res))
+                    NativeNatEval::Reduced(alloc_nat_val(tc, res))
                 }
             }
         },
         NativeNatBinOp::Pow => match (n0, n1) {
-            (NatArg::Small(a), NatArg::Small(b)) => NatVal::Small(a)
-                .checked_pow(&NatVal::Small(b))
-                .map(|r| alloc_nat_val(tc, r)),
-            (_, NatArg::Small(0)) => Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(1))),
-            (NatArg::Small(0), NatArg::Big(_)) => Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(0))),
-            (NatArg::Small(1), NatArg::Big(_)) => Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(1))),
-            (NatArg::Big(_), NatArg::Small(1)) => Some(v0),
-            (NatArg::Big(i), NatArg::Small(e_u64)) => {
-                let e = u32::try_from(e_u64).ok()?;
-                let res = pow_big_u32_ref(&tc.scratch.big_nats[i as usize], e)?;
-                Some(alloc_big_nat_val(tc, res))
+            (NatArg::Small(a), NatArg::Small(b)) => {
+                match NatVal::Small(a).checked_pow(&NatVal::Small(b)) {
+                    Some(r) => NativeNatEval::Reduced(alloc_nat_val(tc, r)),
+                    None => NativeNatEval::CapExceeded,
+                }
             }
-            (_, NatArg::Big(_)) => None,
+            (_, NatArg::Small(0)) => {
+                NativeNatEval::Reduced(tc.nbe.alloc_val(NbeVal::LitNatSmall(1)))
+            }
+            (NatArg::Small(0), NatArg::Big(_)) => {
+                NativeNatEval::Reduced(tc.nbe.alloc_val(NbeVal::LitNatSmall(0)))
+            }
+            (NatArg::Small(1), NatArg::Big(_)) => {
+                NativeNatEval::Reduced(tc.nbe.alloc_val(NbeVal::LitNatSmall(1)))
+            }
+            (NatArg::Big(_), NatArg::Small(1)) => NativeNatEval::Reduced(v0),
+            (NatArg::Big(i), NatArg::Small(e_u64)) => {
+                let Ok(e) = u32::try_from(e_u64) else {
+                    return NativeNatEval::CapExceeded;
+                };
+                match pow_big_u32_ref(&tc.scratch.big_nats[i as usize], e) {
+                    Some(res) => NativeNatEval::Reduced(alloc_big_nat_val(tc, res)),
+                    None => NativeNatEval::CapExceeded,
+                }
+            }
+            (_, NatArg::Big(_)) => NativeNatEval::CapExceeded,
         },
         NativeNatBinOp::Gcd => match (n0, n1) {
             (NatArg::Small(a), NatArg::Small(b)) => {
-                Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(gcd_u64(a, b))))
+                NativeNatEval::Reduced(tc.nbe.alloc_val(NbeVal::LitNatSmall(gcd_u64(a, b))))
             }
-            (NatArg::Small(0), NatArg::Big(_)) => Some(v1),
-            (NatArg::Big(_), NatArg::Small(0)) => Some(v0),
+            (NatArg::Small(0), NatArg::Big(_)) => NativeNatEval::Reduced(v1),
+            (NatArg::Big(_), NatArg::Small(0)) => NativeNatEval::Reduced(v0),
             (NatArg::Small(s), NatArg::Big(i)) | (NatArg::Big(i), NatArg::Small(s)) => {
                 let r = big_rem_u64(&tc.scratch.big_nats[i as usize], s);
-                Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(gcd_u64(s, r))))
+                NativeNatEval::Reduced(tc.nbe.alloc_val(NbeVal::LitNatSmall(gcd_u64(s, r))))
             }
             (NatArg::Big(i0), NatArg::Big(i1)) => {
                 if i0 == i1 {
-                    return Some(v0);
+                    return NativeNatEval::Reduced(v0);
                 }
                 let res = {
                     let a = &tc.scratch.big_nats[i0 as usize];
                     let b = &tc.scratch.big_nats[i1 as usize];
                     if a == b {
-                        return Some(v0);
+                        return NativeNatEval::Reduced(v0);
                     }
                     gcd_big_ref(a, b)
                 };
-                Some(alloc_nat_val(tc, res))
+                NativeNatEval::Reduced(alloc_nat_val(tc, res))
             }
         },
         NativeNatBinOp::Land => match (n0, n1) {
             (NatArg::Small(a), NatArg::Small(b)) => {
-                Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(a & b)))
+                NativeNatEval::Reduced(tc.nbe.alloc_val(NbeVal::LitNatSmall(a & b)))
             }
             (NatArg::Small(s), NatArg::Big(i)) | (NatArg::Big(i), NatArg::Small(s)) => {
                 let lo = tc.scratch.big_nats[i as usize]
                     .iter_u64_digits()
                     .next()
                     .unwrap_or(0);
-                Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(s & lo)))
+                NativeNatEval::Reduced(tc.nbe.alloc_val(NbeVal::LitNatSmall(s & lo)))
             }
             (NatArg::Big(i0), NatArg::Big(i1)) => {
                 if i0 == i1 {
-                    return Some(v0);
+                    return NativeNatEval::Reduced(v0);
                 }
                 let a = &tc.scratch.big_nats[i0 as usize];
                 let b = &tc.scratch.big_nats[i1 as usize];
                 if let (Some(av), Some(bv)) = (big_to_u128(a), big_to_u128(b)) {
-                    return Some(alloc_nat_val(tc, NatVal::from_u128(av & bv)));
+                    return NativeNatEval::Reduced(alloc_nat_val(tc, NatVal::from_u128(av & bv)));
                 }
                 let mut ia = a.iter_u64_digits();
                 let mut ib = b.iter_u64_digits();
                 let lo = ia.next().unwrap_or(0) & ib.next().unwrap_or(0);
                 if ia.zip(ib).all(|(da, db)| (da & db) == 0) {
-                    return Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(lo)));
+                    return NativeNatEval::Reduced(tc.nbe.alloc_val(NbeVal::LitNatSmall(lo)));
                 }
                 let res = a & b;
-                Some(alloc_big_nat_val(tc, res))
+                NativeNatEval::Reduced(alloc_big_nat_val(tc, res))
             }
         },
         NativeNatBinOp::Lor => match (n0, n1) {
             (NatArg::Small(a), NatArg::Small(b)) => {
-                Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(a | b)))
+                NativeNatEval::Reduced(tc.nbe.alloc_val(NbeVal::LitNatSmall(a | b)))
             }
-            (NatArg::Small(0), NatArg::Big(_)) => Some(v1),
-            (NatArg::Big(_), NatArg::Small(0)) => Some(v0),
+            (NatArg::Small(0), NatArg::Big(_)) => NativeNatEval::Reduced(v1),
+            (NatArg::Big(_), NatArg::Small(0)) => NativeNatEval::Reduced(v0),
             (NatArg::Small(s), NatArg::Big(i)) | (NatArg::Big(i), NatArg::Small(s)) => {
                 let res = {
                     let b = &tc.scratch.big_nats[i as usize];
@@ -1348,22 +1386,22 @@ pub(super) fn eval_native_nat_binop_args(
                         b | &BigUint::from(s)
                     }
                 };
-                Some(alloc_big_nat_val(tc, res))
+                NativeNatEval::Reduced(alloc_big_nat_val(tc, res))
             }
             (NatArg::Big(i0), NatArg::Big(i1)) => {
                 if i0 == i1 {
-                    return Some(v0);
+                    return NativeNatEval::Reduced(v0);
                 }
                 let res = &tc.scratch.big_nats[i0 as usize] | &tc.scratch.big_nats[i1 as usize];
-                Some(alloc_big_nat_val(tc, res))
+                NativeNatEval::Reduced(alloc_big_nat_val(tc, res))
             }
         },
         NativeNatBinOp::Xor => match (n0, n1) {
             (NatArg::Small(a), NatArg::Small(b)) => {
-                Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(a ^ b)))
+                NativeNatEval::Reduced(tc.nbe.alloc_val(NbeVal::LitNatSmall(a ^ b)))
             }
-            (NatArg::Small(0), NatArg::Big(_)) => Some(v1),
-            (NatArg::Big(_), NatArg::Small(0)) => Some(v0),
+            (NatArg::Small(0), NatArg::Big(_)) => NativeNatEval::Reduced(v1),
+            (NatArg::Big(_), NatArg::Small(0)) => NativeNatEval::Reduced(v0),
             (NatArg::Small(s), NatArg::Big(i)) | (NatArg::Big(i), NatArg::Small(s)) => {
                 let res = {
                     let b = &tc.scratch.big_nats[i as usize];
@@ -1373,69 +1411,80 @@ pub(super) fn eval_native_nat_binop_args(
                         b ^ &BigUint::from(s)
                     }
                 };
-                Some(alloc_big_nat_val(tc, res))
+                NativeNatEval::Reduced(alloc_big_nat_val(tc, res))
             }
             (NatArg::Big(i0), NatArg::Big(i1)) => {
                 if i0 == i1 {
-                    return Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(0)));
+                    return NativeNatEval::Reduced(tc.nbe.alloc_val(NbeVal::LitNatSmall(0)));
                 }
                 let a = &tc.scratch.big_nats[i0 as usize];
                 let b = &tc.scratch.big_nats[i1 as usize];
                 if let (Some(av), Some(bv)) = (big_to_u128(a), big_to_u128(b)) {
-                    return Some(alloc_nat_val(tc, NatVal::from_u128(av ^ bv)));
+                    return NativeNatEval::Reduced(alloc_nat_val(tc, NatVal::from_u128(av ^ bv)));
                 }
                 let mut ia = a.iter_u64_digits();
                 let mut ib = b.iter_u64_digits();
                 if ia.len() == ib.len() {
                     let lo = ia.next().unwrap_or(0) ^ ib.next().unwrap_or(0);
                     if ia.eq(ib) {
-                        return Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(lo)));
+                        return NativeNatEval::Reduced(tc.nbe.alloc_val(NbeVal::LitNatSmall(lo)));
                     }
                 }
                 let res = a ^ b;
-                Some(alloc_big_nat_val(tc, res))
+                NativeNatEval::Reduced(alloc_big_nat_val(tc, res))
             }
         },
         NativeNatBinOp::ShiftLeft => match (n0, n1) {
-            (NatArg::Small(0), _) => Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(0))),
-            (_, NatArg::Small(0)) => Some(v0),
+            (NatArg::Small(0), _) => {
+                NativeNatEval::Reduced(tc.nbe.alloc_val(NbeVal::LitNatSmall(0)))
+            }
+            (_, NatArg::Small(0)) => NativeNatEval::Reduced(v0),
             (NatArg::Small(a), NatArg::Small(s_u64)) => {
-                let s_u32 = u32::try_from(s_u64).ok()?;
+                let Ok(s_u32) = u32::try_from(s_u64) else {
+                    return NativeNatEval::CapExceeded;
+                };
                 if s_u32 < 64 && a.leading_zeros() >= s_u32 {
-                    Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(a << s_u32)))
+                    NativeNatEval::Reduced(tc.nbe.alloc_val(NbeVal::LitNatSmall(a << s_u32)))
                 } else {
-                    NatVal::Small(a)
-                        .checked_shift_left(&NatVal::Small(s_u64))
-                        .map(|r| alloc_nat_val(tc, r))
+                    match NatVal::Small(a).checked_shift_left(&NatVal::Small(s_u64)) {
+                        Some(r) => NativeNatEval::Reduced(alloc_nat_val(tc, r)),
+                        None => NativeNatEval::CapExceeded,
+                    }
                 }
             }
             (NatArg::Big(i), NatArg::Small(s_u64)) => {
-                let s_u32 = u32::try_from(s_u64).ok()?;
-                let res = shift_left_big_u32_checked(&tc.scratch.big_nats[i as usize], s_u32)?;
-                Some(alloc_big_nat_val(tc, res))
+                let Ok(s_u32) = u32::try_from(s_u64) else {
+                    return NativeNatEval::CapExceeded;
+                };
+                match shift_left_big_u32_checked(&tc.scratch.big_nats[i as usize], s_u32) {
+                    Some(res) => NativeNatEval::Reduced(alloc_big_nat_val(tc, res)),
+                    None => NativeNatEval::CapExceeded,
+                }
             }
-            (_, NatArg::Big(_)) => None,
+            (_, NatArg::Big(_)) => NativeNatEval::CapExceeded,
         },
         NativeNatBinOp::ShiftRight => match (n0, n1) {
-            (_, NatArg::Small(0)) => Some(v0),
+            (_, NatArg::Small(0)) => NativeNatEval::Reduced(v0),
             (NatArg::Small(a), NatArg::Small(s)) => {
                 let res = if s >= 64 { 0 } else { a >> s };
-                Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(res)))
+                NativeNatEval::Reduced(tc.nbe.alloc_val(NbeVal::LitNatSmall(res)))
             }
-            (_, NatArg::Big(_)) => Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(0))),
+            (_, NatArg::Big(_)) => NativeNatEval::Reduced(tc.nbe.alloc_val(NbeVal::LitNatSmall(0))),
             (NatArg::Big(i), NatArg::Small(s)) => {
                 let a = &tc.scratch.big_nats[i as usize];
                 let bits = a.bits();
                 if s >= bits {
-                    Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(0)))
+                    NativeNatEval::Reduced(tc.nbe.alloc_val(NbeVal::LitNatSmall(0)))
                 } else if bits - s <= 64 {
-                    Some(tc.nbe.alloc_val(NbeVal::LitNatSmall(big_shr_to_u64(a, s))))
+                    NativeNatEval::Reduced(
+                        tc.nbe.alloc_val(NbeVal::LitNatSmall(big_shr_to_u64(a, s))),
+                    )
                 } else if bits - s <= 128 {
                     let res = BigUint::from(big_shr_to_u128(a, s));
-                    Some(alloc_big_nat_val(tc, res))
+                    NativeNatEval::Reduced(alloc_big_nat_val(tc, res))
                 } else {
                     let res = a >> (s as usize);
-                    Some(alloc_big_nat_val(tc, res))
+                    NativeNatEval::Reduced(alloc_big_nat_val(tc, res))
                 }
             }
         },
@@ -1447,7 +1496,10 @@ pub(super) fn eval_native_nat_binop_args(
                 }
                 _ => false,
             };
-            bool_const_val(env, tc, b)
+            match bool_const_val(env, tc, b) {
+                Some(val) => NativeNatEval::Reduced(val),
+                None => NativeNatEval::CannotEval,
+            }
         }
         NativeNatBinOp::Ble => {
             let b = match (n0, n1) {
@@ -1458,7 +1510,10 @@ pub(super) fn eval_native_nat_binop_args(
                     i0 == i1 || tc.scratch.big_nats[i0 as usize] <= tc.scratch.big_nats[i1 as usize]
                 }
             };
-            bool_const_val(env, tc, b)
+            match bool_const_val(env, tc, b) {
+                Some(val) => NativeNatEval::Reduced(val),
+                None => NativeNatEval::CannotEval,
+            }
         }
     }
 }
