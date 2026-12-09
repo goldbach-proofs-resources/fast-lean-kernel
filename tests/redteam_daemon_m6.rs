@@ -5542,3 +5542,163 @@ fn redteam_issue268_daemon_roots_incremental_compiler_gate_on_large_base() {
         assert_declined(line, &format!("round {i}: incremental compiler gate must decline"));
     }
 }
+
+#[test]
+fn redteam_issue268_non_kproof_compiler_axiom_root_does_not_preempt_unknown_or_disallowed() {
+    let dir = TempDir::new("issue268-compiler-precedence-edge");
+    let lib = dir.path().join("lib");
+
+    // Base `.olean` contains:
+    //   - `propext : Prop` (allowed by server CLI)
+    //   - `Lean.trustCompiler : Prop` (compiler axiom in base library)
+    //   - `Base.UsesTrust : Lean.trustCompiler -> Lean.trustCompiler := fun x => x`
+    let mut ob = OleanBuilder::new();
+    let e_prop = ob.expr_sort_prop();
+    let eb0 = ob.expr_bvar(0);
+    let n_p = ob.name(["propext"]);
+    let n_tc = ob.name(["Lean", "trustCompiler"]);
+    let n_uses_tc = ob.name(["Base", "UsesTrust"]);
+    let n_x = ob.name(["x"]);
+    let e_tc = ob.expr_const0(n_tc);
+    let e_tc_imp = ob.expr_forall0(n_x, e_tc, e_tc);
+    let e_tc_id = ob.expr_lam0(n_x, e_tc, eb0);
+    let d_p = ob.axiom_decl(n_p, e_prop);
+    let d_tc = ob.axiom_decl(n_tc, e_prop);
+    let d_uses_tc = ob.thm_decl(n_uses_tc, e_tc_imp, e_tc_id);
+    write_olean_bytes(
+        &lib,
+        "PrecEdge268.Base",
+        &ob.finish_module(&[(n_p, d_p), (n_tc, d_tc), (n_uses_tc, d_uses_tc)]),
+    );
+
+    // Clean `.kproof` using ONLY `propext` (NO compiler axioms!).
+    let clean_kp = dir.write_file(
+        "clean.kproof",
+        &build_base_ax_dep_kproof("PrecEdge268Clean", "Ok", &["propext"], false),
+    );
+    let q_clean = json_quote_path(&clean_kp);
+    let lib_s = lib.to_str().unwrap();
+
+    // Verify one-shot CLI parity first: `--check-axioms-of Base.UsesTrust --allowed-axioms propext`
+    // on a CLEAN `.kproof` rejects with `DISALLOWED_AXIOM` (exit 1), NOT `Declined` (exit 2).
+    let cli_disallowed = run_bin(
+        &[
+            "--olean",
+            "PrecEdge268.Base",
+            "--lean-path",
+            lib_s,
+            "--kproof",
+            clean_kp.to_str().unwrap(),
+            "--check-axioms-of",
+            "Base.UsesTrust",
+            "--allowed-axioms",
+            "propext",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(
+        cli_disallowed.status.code(),
+        Some(1),
+        "oneshot CLI parity: stdout={} stderr={}",
+        String::from_utf8_lossy(&cli_disallowed.stdout),
+        String::from_utf8_lossy(&cli_disallowed.stderr),
+    );
+
+    // Daemon under `--allowed-axioms propext`:
+    // 1. Clean `.kproof` + `roots: ["Base.UsesTrust", "No.Such.Decl"]` -> MUST reject `UNKNOWN_DECL`
+    //    (not `Declined` from non-kproof base root!).
+    // 2. Clean `.kproof` + `roots: ["Base.UsesTrust"]` -> MUST reject `DISALLOWED_AXIOM`
+    //    (not `Declined` from non-kproof base root!), matching one-shot CLI!
+    let script = format!(
+        "{{\"id\":\"unk-over-base-tc\",\"kproof\":{q_clean},\"roots\":[\"Base.UsesTrust\",\"No.Such.Decl\"]}}\n\
+         {{\"id\":\"disallowed-over-base-tc\",\"kproof\":{q_clean},\"roots\":[\"Base.UsesTrust\"]}}\n\
+         {{\"cmd\":\"shutdown\"}}\n"
+    );
+    let out = run_bin(
+        &[
+            "--serve-kproof",
+            "--olean",
+            "PrecEdge268.Base",
+            "--lean-path",
+            lib_s,
+            "--allowed-axioms",
+            "propext",
+        ],
+        Some(script.as_bytes()),
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    let lines = parse_jsonl(&out);
+    assert_eq!(lines.len(), 3, "lines={lines:?}");
+
+    assert_rejected(
+        &lines[0],
+        "non-kproof base compiler axiom must not preempt UNKNOWN_DECL",
+    );
+    assert!(
+        lines[0]
+            .get("error")
+            .and_then(JsonVal::as_str)
+            .unwrap_or("")
+            .contains("UNKNOWN_DECL"),
+        "expected UNKNOWN_DECL, got {:?}",
+        lines[0]
+    );
+
+    assert_rejected(
+        &lines[1],
+        "non-kproof base compiler axiom must not preempt DISALLOWED_AXIOM",
+    );
+    assert!(
+        lines[1]
+            .get("error")
+            .and_then(JsonVal::as_str)
+            .unwrap_or("")
+            .contains("DISALLOWED_AXIOM"),
+        "expected DISALLOWED_AXIOM, got {:?}",
+        lines[1]
+    );
+    assert_eq!(
+        lines[1].get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["Lean.trustCompiler"]),
+    );
+}
+
+#[test]
+fn redteam_issue268_kproof_root_preserves_leading_whitespace_in_dir_path() {
+    let dir = TempDir::new("issue268-kproof-root-space");
+    let spaced_root = dir.path().join(" lead_root");
+    fs::create_dir_all(&spaced_root).expect("create leading-space dir");
+    let ok_kp = spaced_root.join("ok.kproof");
+    fs::write(&ok_kp, build_pure_kproof("LeadSpaceMod", "ok")).expect("write kproof");
+
+    // Pass relative `" lead_root"` from `dir.path()` so the CLI arg string itself begins with
+    // whitespace; trimming would look for nonexistent `"lead_root"` and fail startup!
+    let script = "{\"id\":\"ok\",\"kproof\":\"ok.kproof\"}\n{\"cmd\":\"shutdown\"}\n";
+    let mut cmd = Command::new(BIN);
+    cmd.current_dir(dir.path())
+        .args(["--serve-kproof", "--kproof-root", " lead_root"])
+        .env_remove("IN")
+        .env_remove("LEAN_PATH")
+        .env_remove("LEAN_INIT_LIB")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn daemon");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .expect("write stdin");
+    let out = child.wait_with_output().expect("wait daemon");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "leading-space --kproof-root must not be trimmed; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines = parse_jsonl(&out);
+    assert_eq!(lines.len(), 2);
+    assert_accepted(&lines[0], "kproof inside leading-space --kproof-root");
+}

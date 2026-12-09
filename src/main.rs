@@ -228,7 +228,7 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
                 let val = it
                     .next()
                     .ok_or_else(|| "--kproof-root requires a directory path".to_string())?;
-                if val.trim().is_empty() {
+                if val.is_empty() || val.trim().is_empty() || val.as_bytes().contains(&0) {
                     return Err("--kproof-root requires a non-empty directory path".to_string());
                 }
                 cli.kproof_roots.push(val);
@@ -264,7 +264,7 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
             }
             s if s.starts_with("--kproof-root=") => {
                 let val = &s["--kproof-root=".len()..];
-                if val.trim().is_empty() {
+                if val.is_empty() || val.trim().is_empty() || val.as_bytes().contains(&0) {
                     return Err("--kproof-root requires a non-empty directory path".to_string());
                 }
                 cli.kproof_roots.push(val.to_string());
@@ -1909,11 +1909,10 @@ const SANITIZED_KPROOF_IO_ERROR: &str = "kproof_io: failed to access kproof file
 fn canonicalize_kproof_roots(raw_roots: &[String]) -> Result<Vec<PathBuf>, String> {
     let mut canonical = Vec::with_capacity(raw_roots.len());
     for raw in raw_roots {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        if raw.is_empty() || raw.trim().is_empty() || raw.as_bytes().contains(&0) {
             return Err("--kproof-root requires a non-empty directory path".to_string());
         }
-        let canon = std::fs::canonicalize(Path::new(trimmed))
+        let canon = std::fs::canonicalize(Path::new(raw))
             .map_err(|e| format!("invalid --kproof-root {raw:?}: {e}"))?;
         let meta =
             std::fs::metadata(&canon).map_err(|e| format!("invalid --kproof-root {raw:?}: {e}"))?;
@@ -2376,13 +2375,23 @@ impl KProofDaemonBackend {
         // Incremental O(delta) compiler-trust axiom gate: ensure no unaudited `.kproof`
         // declaration can smuggle `Lean.trustCompiler` / `Lean.ofReduceBool` / `Lean.ofReduceNat`
         // (even when `req.roots` selects a clean base declaration) without scanning the base arena.
+        // Compiler axioms reachable ONLY from non-kproof extra roots (`req.roots` /
+        // `default_check_axioms_of`) must NOT pre-empt `UNKNOWN_DECL` / `DISALLOWED_AXIOM`,
+        // matching one-shot CLI `enforce_kproof_compiler_axiom_gate`.
         if matches!(outcome, KernelOutcome::Accepted) {
-            let kproof_compiler_ax = if roots_cover_all_kproof {
+            let roots_eq_kproof = roots == kproof_roots;
+            let kproof_compiler_ax = if kproof_roots.is_empty() {
+                None
+            } else if roots_eq_kproof {
                 used_axioms
                     .iter()
                     .find(|a| is_compiler_trust_axiom_name(a))
                     .cloned()
-            } else if !kproof_roots.is_empty() {
+            } else if roots_cover_all_kproof
+                && !used_axioms.iter().any(|a| is_compiler_trust_axiom_name(a))
+            {
+                None
+            } else {
                 let kp_used = self.collect_incremental_axioms(
                     &wk,
                     &delta_name_to_decls,
@@ -2393,8 +2402,6 @@ impl KProofDaemonBackend {
                     .iter()
                     .find(|a| is_compiler_trust_axiom_name(a))
                     .cloned()
-            } else {
-                None
             };
 
             if let Some(ax) = kproof_compiler_ax {
@@ -3336,6 +3343,8 @@ mod tests {
             vec!["--kproof", "a.kproof", "--kproof-root", "/srv/kproofs"],
             vec!["--serve-kproof", "--kproof-root"],
             vec!["--serve-kproof", "--kproof-root", ""],
+            vec!["--serve-kproof", "--kproof-root", "   "],
+            vec!["--serve-kproof", "--kproof-root", "/srv/bad\0root"],
             vec!["--serve-kproof", "--kproof-root="],
         ] {
             assert!(
@@ -3343,6 +3352,26 @@ mod tests {
                 "expected invalid --kproof-root args to fail: {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn canonicalize_kproof_roots_preserves_leading_space_and_rejects_blank_or_nul() {
+        assert!(canonicalize_kproof_roots(&["".to_string()]).is_err());
+        assert!(canonicalize_kproof_roots(&["   ".to_string()]).is_err());
+        assert!(canonicalize_kproof_roots(&["foo\0bar".to_string()]).is_err());
+
+        let base =
+            std::env::temp_dir().join(format!("flk-kproof-root-lead-space-{}", std::process::id()));
+        let spaced = base.join(" leading_space_dir");
+        std::fs::create_dir_all(&spaced).expect("create spaced dir");
+        // Verify verbatim path with a leading space in the final component resolves cleanly
+        // (would fail if `canonicalize_kproof_roots` trimmed whitespace).
+        let raw_with_leading_space = spaced.to_string_lossy().into_owned();
+        let resolved = canonicalize_kproof_roots(&[raw_with_leading_space])
+            .expect("leading-space directory path must not be trimmed");
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0], std::fs::canonicalize(&spaced).unwrap());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
