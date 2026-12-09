@@ -884,18 +884,67 @@ impl Builder {
             is_unsafe: false,
         });
 
-        // String + String.ofList
+        // String (canonical inductive with `String.mk : List.{0} Char -> String`) + `String.ofList`
         let str_n = self.name(&["String"]);
+        let str_mk = self.name(&["String", "mk"]);
+        let str_rec = self.name(&["String", "rec"]);
         let str_of_list = self.name(&["String", "ofList"]);
-        self.arena.push_decl(Decl::Axiom {
-            name: str_n,
-            level_params: Box::new([]),
-            ty: type0,
-            is_unsafe: false,
-        });
         let str_c = self.cnst(str_n, &[]);
+        let str_mk_c = self.cnst(str_mk, &[]);
         let list0 = self.cnst(list_n, &[LevelId::ZERO]);
         let list_char = self.app(list0, &[char_c]);
+        let str_mk_ty = self.pi(&[list_char], str_c);
+        let sort_u = self.sort(lu);
+        let str_mot = self.pi(&[str_c], sort_u);
+        let str_mk_b0 = self.app(str_mk_c, &[b0]);
+        let str_minor_ret = self.app(b1, &[str_mk_b0]);
+        let str_minor = self.pi(&[list_char], str_minor_ret);
+        let str_rec_ret = self.app(b2, &[b0]);
+        let str_rec_ty = self.pi(&[str_mot, str_minor, str_c], str_rec_ret);
+        let str_rhs_body = self.app(b1, &[b0]);
+        let str_rhs = self.lam(&[str_mot, str_minor, list_char], str_rhs_body);
+        self.arena.push_inductive_block(
+            vec![InductiveInfo {
+                name: str_n,
+                level_params: Box::new([]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([str_n]),
+                ctors: Box::new([str_mk]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: str_mk,
+                level_params: Box::new([]),
+                ty: str_mk_ty,
+                indep_ind: str_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: str_rec,
+                level_params: Box::new([u]),
+                ty: str_rec_ty,
+                all: Box::new([str_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: str_mk,
+                    nfields: 1,
+                    rhs: str_rhs,
+                }]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
         let str_of_list_ty = self.pi(&[list_char], str_c);
         self.arena.push_decl(Decl::Axiom {
             name: str_of_list,
@@ -1163,7 +1212,7 @@ fn valid_rich_arena_equivalent_across_1_4_8_threads() {
         assert_eq!(stats.safe_checked, arena.decls.len());
         assert_eq!(stats.unsafe_skipped, 0);
         assert_eq!(stats.trust_axioms, 0);
-        assert_eq!(stats.inductive_blocks, 8);
+        assert_eq!(stats.inductive_blocks, 9);
         if threads > 1 {
             assert!(stats.dag_nodes > 0);
             assert!(stats.dag_edges > 0);
@@ -2442,7 +2491,6 @@ fn shrink_if_bloated_across_consecutive_declarations_remains_sound() {
             val: n_val,
             prev: fast_lean_kernel::types::EnvId(u32::MAX),
             len: i + 1,
-            ..Default::default()
         });
         tc.nbe.alloc_spine(whnf::NbeSpine {
             arg: n_val,
@@ -6164,5 +6212,274 @@ fn incremental_upgraded_base_theorem_unfolded_by_delta_and_ordering_parity() {
     assert!(
         matches!(full_out, KernelOutcome::Accepted),
         "full check must accept upgraded arena, got {full_out:?}"
+    );
+}
+
+#[test]
+fn issue270_theorem_opacity_proof_irrelevance_and_k_like_end_to_end_parallel() {
+    let build_base = || {
+        let mut b = Builder::new();
+        let prop = b.prop();
+        let l1 = b.l_succ(LevelId::ZERO);
+        let u = b.name(&["u"]);
+        let lu = b.l_param(u);
+        let sort_u = b.sort(lu);
+
+        let (true_n, intro_n) = b.add_true();
+        let (eq_n, refl_n) = b.add_eq();
+        let (nat_n, _zero_n, _succ_n, _nat_rec_n) = b.add_nat();
+        let true_c = b.cnst(true_n, &[]);
+        let intro_c = b.cnst(intro_n, &[]);
+        let nat_c = b.cnst(nat_n, &[]);
+
+        // `Box : Prop` with 1 Prop-field ctor `Box.mk : True -> Box` and `k: false` recursor
+        // eliminating into `Sort u` (valid subsingleton large elimination).
+        let box_n = b.name(&["Box"]);
+        let box_mk_n = b.name(&["Box", "mk"]);
+        let box_rec_n = b.name(&["Box", "rec"]);
+        let box_c = b.cnst(box_n, &[]);
+        let box_mk_c = b.cnst(box_mk_n, &[]);
+        let box_mk_ty = b.pi(&[true_c], box_c);
+        let b0 = b.bvar(0);
+        let b1 = b.bvar(1);
+        let b2 = b.bvar(2);
+        let mot_ty = b.pi(&[box_c], sort_u);
+        let mk_b0 = b.app(box_mk_c, &[b0]);
+        let minor_ret = b.app(b1, &[mk_b0]);
+        let minor_ty = b.pi(&[true_c], minor_ret);
+        let rec_ret = b.app(b2, &[b0]);
+        let rec_ty = b.pi(&[mot_ty, minor_ty, box_c], rec_ret);
+        let rhs_body = b.app(b1, &[b0]);
+        let rhs = b.lam(&[mot_ty, minor_ty, true_c], rhs_body);
+        b.arena.push_inductive_block(
+            vec![InductiveInfo {
+                name: box_n,
+                level_params: Box::new([]),
+                ty: prop,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([box_n]),
+                ctors: Box::new([box_mk_n]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: box_mk_n,
+                level_params: Box::new([]),
+                ty: box_mk_ty,
+                indep_ind: box_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: box_rec_n,
+                level_params: Box::new([u]),
+                ty: rec_ty,
+                all: Box::new([box_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: box_mk_n,
+                    nfields: 1,
+                    rhs,
+                }]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        let box_mk_intro = b.app(box_mk_c, &[intro_c]);
+        let t_def_n = b.name(&["t_def"]);
+        b.arena.push_decl(Decl::Definition {
+            name: t_def_n,
+            level_params: Box::new([]),
+            ty: box_c,
+            val: box_mk_intro,
+            hints: ReducibilityHints::Regular(0),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([t_def_n]),
+        });
+        let t_thm_n = b.name(&["t_thm"]);
+        b.arena.push_decl(Decl::Theorem {
+            name: t_thm_n,
+            level_params: Box::new([]),
+            ty: box_c,
+            val: box_mk_intro,
+            all: Box::new([t_thm_n]),
+        });
+
+        let eq_0 = b.cnst(eq_n, &[LevelId::ZERO]);
+        let refl_0 = b.cnst(refl_n, &[LevelId::ZERO]);
+        let eq_1 = b.cnst(eq_n, &[l1]);
+        let refl_1 = b.cnst(refl_n, &[l1]);
+        let eq_rec_n = b.name(&["Eq", "rec"]);
+        let eq_rec_1_1 = b.cnst(eq_rec_n, &[l1, l1]);
+        let box_rec_1 = b.cnst(box_rec_n, &[l1]);
+        let t_def_c = b.cnst(t_def_n, &[]);
+        let t_thm_c = b.cnst(t_thm_n, &[]);
+        let lit0 = b.arena.intern_nat_u64(0);
+        let lit42 = b.arena.intern_nat_u64(42);
+        let mot_box_nat = b.lam(&[box_c], nat_c);
+        let minor_42 = b.lam(&[true_c], lit42);
+
+        // 1. Definition `t_def` DOES unfold, so `Box.rec (fun _ => Nat) (fun _ => 42) t_def = 42`.
+        let rec_def = b.app(box_rec_1, &[mot_box_nat, minor_42, t_def_c]);
+        let ok_def_ty = b.app(eq_1, &[nat_c, rec_def, lit42]);
+        let ok_def_val = b.app(refl_1, &[nat_c, lit42]);
+        let ok_def_n = b.name(&["ok_def_unfolds"]);
+        b.arena.push_decl(Decl::Theorem {
+            name: ok_def_n,
+            level_params: Box::new([]),
+            ty: ok_def_ty,
+            val: ok_def_val,
+            all: Box::new([ok_def_n]),
+        });
+
+        // 2. Proof irrelevance equates `t_thm` and `Box.mk True.intro` (and `t_def`) WITHOUT unfolding `t_thm`.
+        let ok_irrel_ty = b.app(eq_0, &[box_c, t_thm_c, box_mk_intro]);
+        let ok_irrel_val = b.app(refl_0, &[box_c, t_thm_c]);
+        let ok_irrel_n = b.name(&["ok_proof_irrel"]);
+        b.arena.push_decl(Decl::Theorem {
+            name: ok_irrel_n,
+            level_params: Box::new([]),
+            ty: ok_irrel_ty,
+            val: ok_irrel_val,
+            all: Box::new([ok_irrel_n]),
+        });
+
+        // 3. K-like `Eq.rec` with a `Decl::Theorem` major proof reduces WITHOUT unfolding `h_thm`.
+        let h_thm_n = b.name(&["h_eq_0_0"]);
+        let eq_0_0_ty = b.app(eq_1, &[nat_c, lit0, lit0]);
+        let eq_0_0_val = b.app(refl_1, &[nat_c, lit0]);
+        b.arena.push_decl(Decl::Theorem {
+            name: h_thm_n,
+            level_params: Box::new([]),
+            ty: eq_0_0_ty,
+            val: eq_0_0_val,
+            all: Box::new([h_thm_n]),
+        });
+        let h_thm_c = b.cnst(h_thm_n, &[]);
+        let eq_nat_0_b0 = b.app(eq_1, &[nat_c, lit0, b0]);
+        let mot_eq_nat = b.lam(&[nat_c, eq_nat_0_b0], nat_c);
+        let k_app = b.app(eq_rec_1_1, &[nat_c, lit0, mot_eq_nat, lit42, lit0, h_thm_c]);
+        let ok_k_ty = b.app(eq_1, &[nat_c, k_app, lit42]);
+        let ok_k_val = b.app(refl_1, &[nat_c, lit42]);
+        let ok_k_n = b.name(&["ok_k_like_on_theorem"]);
+        b.arena.push_decl(Decl::Theorem {
+            name: ok_k_n,
+            level_params: Box::new([]),
+            ty: ok_k_ty,
+            val: ok_k_val,
+            all: Box::new([ok_k_n]),
+        });
+
+        (b, box_rec_1, mot_box_nat, minor_42, t_thm_c, eq_1, refl_1, nat_c, lit42)
+    };
+
+    // Valid arena (Definition unfold + Proof Irrelevance + K-like on Theorem) passes across 1 & 4 threads.
+    let (mut b, box_rec_1, mot_box_nat, minor_42, t_thm_c, eq_1, refl_1, nat_c, lit42) = build_base();
+    for threads in [1usize, 4] {
+        let out = check_arena_parallel(&b.arena, threads);
+        assert!(
+            matches!(out, KernelOutcome::Accepted),
+            "threads={threads}: expected Accepted, got {out:?}"
+        );
+    }
+
+    // Now add a theorem that DEPENDS on delta-unfolding `t_thm` (a `Decl::Theorem`) inside non-K `Box.rec`:
+    // `Eq Nat (Box.rec.{1} (fun _ => Nat) (fun _ => 42) t_thm) 42 := Eq.refl Nat 42`.
+    // Official Lean 4 kernel NEVER unfolds `Decl::Theorem`, so this MUST be rejected!
+    let rec_thm = b.app(box_rec_1, &[mot_box_nat, minor_42, t_thm_c]);
+    let bad_ty = b.app(eq_1, &[nat_c, rec_thm, lit42]);
+    let bad_val = b.app(refl_1, &[nat_c, lit42]);
+    let bad_n = b.name(&["bad_relies_on_theorem_unfold"]);
+    b.arena.push_decl(Decl::Theorem {
+        name: bad_n,
+        level_params: Box::new([]),
+        ty: bad_ty,
+        val: bad_val,
+        all: Box::new([bad_n]),
+    });
+    for threads in [1usize, 4] {
+        let out = check_arena_parallel(&b.arena, threads);
+        assert!(
+            matches!(out, KernelOutcome::Rejected(ref e) if e.code == "TYPE_MISMATCH"),
+            "threads={threads}: relying on Decl::Theorem delta-unfold must be Rejected(TYPE_MISMATCH), got {out:?}"
+        );
+    }
+}
+
+#[test]
+fn issue270_dag_invalid_expr_and_unsorted_ind_blocks_rejected_end_to_end() {
+    use fast_lean_kernel::arena::intern::InductiveBlockSpan;
+    use fast_lean_kernel::kernel::decl::IncrementalCheckSession;
+    use fast_lean_kernel::sched::dag::DeclDag;
+
+    // 1. Out-of-bounds ExprId in declaration must return Err(INVALID_EXPR) from `from_arena_range`
+    //    AND Rejected(INVALID_EXPR) from `IncrementalCheckSession::check_delta` without panic.
+    let mut b1 = Builder::new();
+    let (true_n, _) = b1.add_true();
+    let _ = true_n;
+    let cfg = CheckConfig {
+        num_threads: 2,
+        policy: CheckPolicy::StrictArena,
+        cache_shard_limit: 64,
+    };
+    let (sess_res, _) = IncrementalCheckSession::new(&b1.arena, cfg);
+    let mut sess1 = sess_res.expect("valid base arena verifies");
+
+    let bad_ax = b1.name(&["BadOobExpr"]);
+    b1.arena.push_decl(Decl::Axiom {
+        name: bad_ax,
+        level_params: Box::new([]),
+        ty: ExprId(999_999),
+        is_unsafe: false,
+    });
+    let err1 = DeclDag::from_arena_range(&b1.arena, 0)
+        .expect_err("OOB ExprId must fail from_arena_range");
+    assert_eq!(err1.code, "INVALID_EXPR", "err={err1:?}");
+    let (out1, _) = sess1.check_delta(&b1.arena, 2, &[], &[]);
+    assert!(
+        matches!(out1, KernelOutcome::Rejected(ref e) if e.code == "INVALID_EXPR"),
+        "check_delta with OOB ExprId must return Rejected(INVALID_EXPR), got {out1:?}"
+    );
+
+    // 2. Unsorted `inductive_blocks` must return Err(INVALID_IND_BLOCK_SPAN) without panic.
+    let mut b2 = Builder::new();
+    b2.add_false();
+    b2.add_true();
+    assert_eq!(b2.arena.inductive_blocks.len(), 2);
+    b2.arena.inductive_blocks.swap(0, 1);
+    let err2 = DeclDag::from_arena_range(&b2.arena, 0)
+        .expect_err("unsorted inductive_blocks must fail from_arena_range");
+    assert_eq!(err2.code, "INVALID_IND_BLOCK_SPAN", "err={err2:?}");
+
+    // 3. Out-of-bounds `inductive_blocks` span must return Rejected(INVALID_IND_BLOCK_SPAN)
+    //    both directly and through `IncrementalCheckSession::check_delta`.
+    let mut b3 = Builder::new();
+    b3.add_false();
+    let (sess3_res, _) = IncrementalCheckSession::new(&b3.arena, cfg);
+    let mut sess3 = sess3_res.expect("valid base arena verifies");
+    b3.arena.inductive_blocks.push(InductiveBlockSpan {
+        types_start: 50,
+        types_end: 51,
+        ctors_start: 51,
+        ctors_end: 51,
+        recs_start: 51,
+        recs_end: 52,
+    });
+    let err3 = DeclDag::from_arena_range(&b3.arena, 0)
+        .expect_err("OOB inductive_blocks must fail from_arena_range");
+    assert_eq!(err3.code, "INVALID_IND_BLOCK_SPAN", "err={err3:?}");
+    let (out3, _) = sess3.check_delta(&b3.arena, 2, &[], &[]);
+    assert!(
+        matches!(out3, KernelOutcome::Rejected(ref e) if e.code == "INVALID_IND_BLOCK_SPAN"),
+        "check_delta with OOB inductive_blocks must return Rejected(INVALID_IND_BLOCK_SPAN), got {out3:?}"
     );
 }

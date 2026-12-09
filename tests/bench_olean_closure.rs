@@ -450,24 +450,183 @@ impl Builder {
 fn synthetic() -> GlobalArena {
     let mut b = Builder::new();
     let ty = b.type0();
-    let nat = b.name(&["Nat"]);
-    let string = b.name(&["String"]);
-    let trust = b.name(&["Lean", "trustCompiler"]);
-    for name in [nat, string, trust] {
-        b.arena.push_decl(Decl::Axiom {
-            name,
-            ty,
-            level_params: Box::default(),
-            is_unsafe: false,
-        });
-    }
-    let (eq, refl) = b.add_eq();
+    let prop = b.prop();
     let u = b.name(&["u"]);
     let lu = b.l_param(u);
     let sort = b.sort(lu);
-    let prop = b.prop();
     let var0 = b.bvar(0);
     let var1 = b.bvar(1);
+    let var2 = b.bvar(2);
+    let var3 = b.bvar(3);
+
+    // Canonical `Nat` inductive block (`Nat.zero`, `Nat.succ`, `Nat.rec`).
+    let nat = b.name(&["Nat"]);
+    let nat_zero = b.name(&["Nat", "zero"]);
+    let nat_succ = b.name(&["Nat", "succ"]);
+    let nat_rec = b.name(&["Nat", "rec"]);
+    let nat_c = b.cnst(nat, &[]);
+    let zero_c = b.cnst(nat_zero, &[]);
+    let succ_c = b.cnst(nat_succ, &[]);
+    let nat_rec_c = b.cnst(nat_rec, &[lu]);
+    let nat_succ_ty = b.pi(&[nat_c], nat_c);
+    let nat_mot = b.pi(&[nat_c], sort);
+    let nat_m_zero = b.app(var0, &[zero_c]);
+    let nat_ih = b.app(var2, &[var0]);
+    let nat_succ_b1 = b.app(succ_c, &[var1]);
+    let nat_m_succ_ret = b.app(var3, &[nat_succ_b1]);
+    let nat_m_succ = b.pi(&[nat_c, nat_ih], nat_m_succ_ret);
+    let nat_rec_ret = b.app(var3, &[var0]);
+    let nat_rec_ty = b.pi(&[nat_mot, nat_m_zero, nat_m_succ, nat_c], nat_rec_ret);
+    let nat_rhs_zero = b.lam(&[nat_mot, nat_m_zero, nat_m_succ], var1);
+    let nat_rec_call = b.app(nat_rec_c, &[var3, var2, var1, var0]);
+    let nat_rhs_succ_body = b.app(var1, &[var0, nat_rec_call]);
+    let nat_rhs_succ = b.lam(&[nat_mot, nat_m_zero, nat_m_succ, nat_c], nat_rhs_succ_body);
+    b.arena.push_inductive_block(
+        vec![InductiveInfo {
+            name: nat,
+            level_params: Box::default(),
+            ty,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([nat]),
+            ctors: Box::new([nat_zero, nat_succ]),
+            num_nested: 0,
+            is_rec: true,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![
+            ConstructorInfo {
+                name: nat_zero,
+                level_params: Box::default(),
+                ty: nat_c,
+                indep_ind: nat,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            },
+            ConstructorInfo {
+                name: nat_succ,
+                level_params: Box::default(),
+                ty: nat_succ_ty,
+                indep_ind: nat,
+                cidx: 1,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            },
+        ],
+        vec![RecursorInfo {
+            name: nat_rec,
+            level_params: Box::new([u]),
+            ty: nat_rec_ty,
+            all: Box::new([nat]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 2,
+            rules: Box::new([
+                RecursorRule {
+                    ctor: nat_zero,
+                    nfields: 0,
+                    rhs: nat_rhs_zero,
+                },
+                RecursorRule {
+                    ctor: nat_succ,
+                    nfields: 1,
+                    rhs: nat_rhs_succ,
+                },
+            ]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    // Canonical Lean 4.36 `String` inductive block (`String.ofByteArray`).
+    let ba = b.name(&["ByteArray"]);
+    let ba_valid = b.name(&["ByteArray", "IsValidUTF8"]);
+    let ba_c = b.cnst(ba, &[]);
+    let ba_valid_c = b.cnst(ba_valid, &[]);
+    let ba_valid_ty = b.pi(&[ba_c], prop);
+    b.arena.push_decl(Decl::Axiom {
+        name: ba,
+        ty,
+        level_params: Box::default(),
+        is_unsafe: false,
+    });
+    b.arena.push_decl(Decl::Axiom {
+        name: ba_valid,
+        ty: ba_valid_ty,
+        level_params: Box::default(),
+        is_unsafe: false,
+    });
+    let string = b.name(&["String"]);
+    let str_ctor = b.name(&["String", "ofByteArray"]);
+    let str_rec = b.name(&["String", "rec"]);
+    let str_c = b.cnst(string, &[]);
+    let str_ctor_c = b.cnst(str_ctor, &[]);
+    let valid_b0 = b.app(ba_valid_c, &[var0]);
+    let str_ctor_ty = b.pi(&[ba_c, valid_b0], str_c);
+    let str_mot = b.pi(&[str_c], sort);
+    let str_ctor_app = b.app(str_ctor_c, &[var1, var0]);
+    let str_minor_ret = b.app(var2, &[str_ctor_app]);
+    let str_minor = b.pi(&[ba_c, valid_b0], str_minor_ret);
+    let str_rec_ret = b.app(var2, &[var0]);
+    let str_rec_ty = b.pi(&[str_mot, str_minor, str_c], str_rec_ret);
+    let str_rhs_body = b.app(var2, &[var1, var0]);
+    let str_rhs = b.lam(&[str_mot, str_minor, ba_c, valid_b0], str_rhs_body);
+    b.arena.push_inductive_block(
+        vec![InductiveInfo {
+            name: string,
+            level_params: Box::default(),
+            ty,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([string]),
+            ctors: Box::new([str_ctor]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: str_ctor,
+            level_params: Box::default(),
+            ty: str_ctor_ty,
+            indep_ind: string,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 2,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: str_rec,
+            level_params: Box::new([u]),
+            ty: str_rec_ty,
+            all: Box::new([string]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: str_ctor,
+                nfields: 2,
+                rhs: str_rhs,
+            }]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    let trust = b.name(&["Lean", "trustCompiler"]);
+    b.arena.push_decl(Decl::Axiom {
+        name: trust,
+        ty,
+        level_params: Box::default(),
+        is_unsafe: false,
+    });
+    let (eq, refl) = b.add_eq();
     let relation = b.pi(&[var0, var1], prop);
     let quot_ty = b.pi(&[sort, relation], sort);
     let name = b.name(&["Quot"]);
@@ -581,7 +740,7 @@ fn accepted_counts_are_deterministic() {
                 stats.unsafe_skipped,
                 stats.trust_axioms
             ),
-            (3, 1, 1)
+            (5, 1, 1)
         );
         assert!(stats.safe_checked >= 128 && stats.dag_edges >= 128);
         assert_eq!(*reference.get_or_insert(counts(&stats)), counts(&stats));

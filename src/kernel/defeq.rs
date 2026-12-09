@@ -6,7 +6,7 @@
 use crate::arena::scratch::GenMap;
 use crate::kernel::expr_pool::ExprPool;
 use crate::kernel::whnf::{self, two_consts_levels_equiv, unwrap_app_spine_into};
-use crate::kernel::{infer, ExprStore, KernelEnv, LocalCtx, TcState};
+use crate::kernel::{infer, ExprStore, KernelEnv, LocalCtx, ReentryGuard, TcState};
 use crate::sched::ClosedExprId;
 use crate::types::{
     expr_flags, BinderInfo, ColdBinder, Decl, DefinitionSafety, ExprId, ExprTag, FVarId,
@@ -69,7 +69,7 @@ impl DefEqScratch {
 /// 3. `whnf_core` on both sides
 /// 4. Structural fast-paths (`==`, `Sort`, `LitNat`, `LitStr`, `ForallE` telescope)
 /// 5. Proof Irrelevance BEFORE comparing `Prop` ctor args or `Lam` bodies (Defense #2)
-/// 6. Lazy Delta + Same-Head Spine loop (`Lam`, cheap-first `Constructor`, positive-only `Definition`/`Theorem`)
+/// 6. Lazy Delta + Same-Head Spine loop (`Lam`, cheap-first `Constructor`, positive-only `Definition`)
 /// 7. Post-delta normal-form checks (`LitNat`, `LitStr`, `Lam`-Eta, Structure-Eta, stuck neutrals)
 /// 8. Store final `bool` in `tc.scratch.defeq_cache`
 pub fn is_def_eq<'a>(
@@ -78,8 +78,9 @@ pub fn is_def_eq<'a>(
     t1: ExprId,
     t2: ExprId,
 ) -> Result<bool, KernelError> {
+    let mut tc = ReentryGuard::enter(tc, "is_def_eq")?;
     let entry_ctx_len = tc.local_ctx.len();
-    let res = is_def_eq_iter(env, tc, t1, t2);
+    let res = is_def_eq_iter(env, &mut tc, t1, t2);
     if res.is_err() {
         tc.local_ctx.pop_to(entry_ctx_len);
     }
@@ -1210,7 +1211,7 @@ fn is_def_eq_loop<'a>(
                 match frame {
                     DefEqFrame::CacheResult { cache_key } => {
                         tc.scratch.defeq_cache.insert(cache_key, res);
-                        if res {
+                        if res && tc.temp_inds.is_empty() {
                             if let Some(sc) = env.session_cache {
                                 if let (Some(c1), Some(c2)) = (
                                     closed_no_level_param(env.arena, ExprId(cache_key.0)),
@@ -1553,7 +1554,7 @@ fn is_unfoldable_def(env: &KernelEnv<'_>, cutoff: u32, name: NameId) -> bool {
         Decl::Definition {
             safety: DefinitionSafety::Safe,
             ..
-        } | Decl::Theorem { .. }
+        }
     )
 }
 
@@ -1675,7 +1676,7 @@ fn should_try_args_before_unfold(env: &KernelEnv<'_>, cutoff: u32, name: NameId)
             hints: ReducibilityHints::Opaque,
             safety: DefinitionSafety::Safe,
             ..
-        } | Decl::Theorem { .. }
+        }
     )
 }
 
@@ -2135,7 +2136,11 @@ fn is_irreducible_const(env: &KernelEnv<'_>, cutoff: u32, cname: NameId) -> bool
     };
     matches!(
         env.arena.get_decl(did),
-        Decl::Axiom { .. } | Decl::Opaque { .. } | Decl::Inductive(_) | Decl::Quot { .. }
+        Decl::Axiom { .. }
+            | Decl::Opaque { .. }
+            | Decl::Theorem { .. }
+            | Decl::Inductive(_)
+            | Decl::Quot { .. }
     )
 }
 
@@ -2151,7 +2156,7 @@ fn is_irreducible_app_head_const(env: &KernelEnv<'_>, cutoff: u32, cname: NameId
     };
     matches!(
         env.arena.get_decl(did),
-        Decl::Axiom { .. } | Decl::Opaque { .. } | Decl::Inductive(_)
+        Decl::Axiom { .. } | Decl::Opaque { .. } | Decl::Theorem { .. } | Decl::Inductive(_)
     )
 }
 
@@ -2848,7 +2853,7 @@ fn elim_wrapper_used_mask(
 
 /// Reducibility priority for Lazy Delta:
 /// `Abbrev` > saturated non-recursive eliminator-wrapper `Regular` > `Regular(h)` descending `h`
-/// > `Definition(Opaque)` > `Theorem`.
+/// > `Definition(Opaque)`. `Theorem` is never delta-unfolded (matches official Lean 4 kernel).
 #[inline]
 fn delta_priority(
     env: &KernelEnv<'_>,
@@ -2932,7 +2937,6 @@ fn delta_priority(
             }
             ReducibilityHints::Opaque => Some((1, 0, non_nat_op)),
         },
-        Decl::Theorem { .. } => Some((0, 0, non_nat_op)),
         _ => None,
     }
 }
@@ -3196,7 +3200,11 @@ fn try_lit_nat_vs_expr<'a>(
             break;
         };
         if hot.tag == ExprTag::Const {
-            if Some(NameId(hot.a)) == env.well_known.nat_zero {
+            let cname = NameId(hot.a);
+            if hot.c == 0
+                && Some(cname) == env.well_known.nat_zero
+                && env.is_registered(tc.decl_cutoff, cname)
+            {
                 return Ok(Some(DefEqState::Return(n.is_zero())));
             }
             break;
@@ -3204,7 +3212,12 @@ fn try_lit_nat_vs_expr<'a>(
         if hot.tag == ExprTag::App {
             let fn_clean = tc.pool.strip_mdata(ExprId(hot.a));
             if let Some(fh) = tc.pool.get_expr(fn_clean) {
-                if fh.tag == ExprTag::Const && Some(NameId(fh.a)) == env.well_known.nat_succ {
+                let cname = NameId(fh.a);
+                if fh.tag == ExprTag::Const
+                    && fh.c == 0
+                    && Some(cname) == env.well_known.nat_succ
+                    && env.is_registered(tc.decl_cutoff, cname)
+                {
                     if n.is_zero() {
                         return Ok(Some(DefEqState::Return(false)));
                     }
@@ -4406,6 +4419,8 @@ mod tests {
         let sort1 = arena.intern_sort(l1);
 
         let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let n_nat_zero = arena.intern_name_str(n_nat, "zero");
+        let n_nat_succ = arena.intern_name_str(n_nat, "succ");
         let n_pair = arena.intern_name_str(NameId::ANONYMOUS, "Pair");
         let n_pair_mk = arena.intern_name_str(n_pair, "mk");
         let n_pair_fn = arena.intern_name_str(NameId::ANONYMOUS, "PairFn");
@@ -4458,7 +4473,39 @@ mod tests {
         let pair_fn_2 = arena.intern_app(pair_fn_lam, lit2);
 
         let decls = vec![
-            Decl::Axiom { name: n_nat, level_params: Box::new([]), ty: sort1, is_unsafe: false },
+            Decl::Inductive(InductiveInfo {
+                name: n_nat,
+                level_params: Box::new([]),
+                ty: sort1,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([n_nat]),
+                ctors: Box::new([n_nat_zero, n_nat_succ]),
+                num_nested: 0,
+                is_rec: true,
+                is_unsafe: false,
+                is_reflexive: false,
+            }),
+            Decl::Constructor(ConstructorInfo {
+                name: n_nat_zero,
+                level_params: Box::new([]),
+                ty: nat_c,
+                indep_ind: n_nat,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            }),
+            Decl::Constructor(ConstructorInfo {
+                name: n_nat_succ,
+                level_params: Box::new([]),
+                ty: nat_to_nat,
+                indep_ind: n_nat,
+                cidx: 1,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            }),
             Decl::Inductive(InductiveInfo {
                 name: n_pair,
                 level_params: Box::new([]),
@@ -5648,5 +5695,153 @@ mod tests {
             !cache.get_defeq_true(c1, c2, DeclId(0)),
             "defeq must NOT publish HAS_LEVEL_PARAM expressions into MonotonicSessionCache"
         );
+    }
+
+    #[test]
+    fn issue270_defeq_does_not_publish_session_cache_while_temp_inds_non_empty() {
+        use crate::sched::session_cache::{ClosedExprId, MonotonicSessionCache};
+        use crate::types::{DeclId, InductiveInfo};
+
+        let mut arena = GlobalArena::new();
+        let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+        let n_tmp = arena.intern_name_str(NameId::ANONYMOUS, "TempInd");
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = arena.intern_sort(l1);
+        let let_prop = arena.intern_let(n_x, type0, prop, prop, false);
+
+        let cache = MonotonicSessionCache::new(&arena, 1024);
+        let mut env = KernelEnv::new(&arena);
+        env.session_cache = Some(&cache);
+        let mut tc = TcState::new(&arena);
+        tc.set_decl_context(0, DeclId(0));
+        tc.temp_inds.insert(
+            n_tmp,
+            InductiveInfo {
+                name: n_tmp,
+                level_params: Box::new([]),
+                ty: prop,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([n_tmp]),
+                ctors: Box::new([]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            },
+        );
+
+        assert!(is_def_eq(&env, &mut tc, prop, let_prop).unwrap());
+        let c1 = ClosedExprId::try_from_arena(&arena, prop).unwrap();
+        let c2 = ClosedExprId::try_from_arena(&arena, let_prop).unwrap();
+        assert!(
+            !cache.get_defeq_true(c1, c2, DeclId(0)),
+            "defeq must NOT publish into MonotonicSessionCache while temp_inds is non-empty"
+        );
+    }
+
+    #[test]
+    fn issue270_lit_nat_vs_expr_checks_level_arity_and_registration() {
+        use crate::types::{ConstructorInfo, InductiveInfo};
+
+        let mut arena = GlobalArena::new();
+        let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let n_zero = arena.intern_name_str(n_nat, "zero");
+        let n_succ = arena.intern_name_str(n_nat, "succ");
+        let n_u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+        let lu = arena.intern_level(LevelNode::Param(n_u));
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = arena.intern_sort(l1);
+        let nat_c = arena.intern_const(n_nat, &[]);
+        let succ_ty = arena.intern_forall(NameId::ANONYMOUS, nat_c, nat_c, BinderInfo::Default);
+
+        // 1. Register genuine `Inductive Nat` while leaving `Nat.zero` / `Nat.succ` UNREGISTERED.
+        //    With #266's `validate_nat_lit_prereq`, `LitNat` rejects unregistered `Nat.zero`/`Nat.succ`
+        //    with `INVALID_NAT_DECL` (and never equates them with `LitNat`).
+        let d_nat = arena.push_decl(Decl::Inductive(InductiveInfo {
+            name: n_nat,
+            level_params: Box::new([]),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([n_nat]),
+            ctors: Box::new([n_zero, n_succ]),
+            num_nested: 0,
+            is_rec: true,
+            is_unsafe: false,
+            is_reflexive: false,
+        }));
+        let mut env_unreg = KernelEnv::new(&arena);
+        env_unreg.registered.insert(n_nat, d_nat);
+        let mut tc_unreg = TcState::new(&arena);
+        let lit0 = tc_unreg.pool.mk_nat_u64(0);
+        let lit1 = tc_unreg.pool.mk_nat_u64(1);
+        let zero_c = tc_unreg.pool.mk_const(n_zero, &[]);
+        let succ_0 = {
+            let sc = tc_unreg.pool.mk_const(n_succ, &[]);
+            tc_unreg.pool.mk_app(sc, lit0)
+        };
+        assert_eq!(
+            is_def_eq(&env_unreg, &mut tc_unreg, lit0, zero_c).unwrap_err().code,
+            "INVALID_NAT_DECL",
+            "unregistered Nat.zero must fail Nat literal validation"
+        );
+        assert_eq!(
+            is_def_eq(&env_unreg, &mut tc_unreg, lit1, succ_0).unwrap_err().code,
+            "INVALID_NAT_DECL",
+            "unregistered Nat.succ 0 must fail Nat literal validation"
+        );
+
+        // 2. Registered genuine `Nat.zero` / `Nat.succ`, applied to spurious universe levels (`hot.c != 0`):
+        let d_zero = arena.push_decl(Decl::Constructor(ConstructorInfo {
+            name: n_zero,
+            level_params: Box::new([]),
+            ty: nat_c,
+            indep_ind: n_nat,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 0,
+            is_unsafe: false,
+        }));
+        let d_succ = arena.push_decl(Decl::Constructor(ConstructorInfo {
+            name: n_succ,
+            level_params: Box::new([]),
+            ty: succ_ty,
+            indep_ind: n_nat,
+            cidx: 1,
+            num_params: 0,
+            num_fields: 1,
+            is_unsafe: false,
+        }));
+        let mut env_reg = KernelEnv::new(&arena);
+        env_reg.registered.insert(n_nat, d_nat);
+        env_reg.registered.insert(n_zero, d_zero);
+        env_reg.registered.insert(n_succ, d_succ);
+        let mut tc_reg = TcState::new(&arena);
+        tc_reg.reset_for_decl(&env_reg, &[n_u]);
+        let lit0_r = tc_reg.pool.mk_nat_u64(0);
+        let lit1_r = tc_reg.pool.mk_nat_u64(1);
+        let zero_bad_lvl = tc_reg.pool.mk_const(n_zero, &[lu]);
+        let succ_bad_lvl_0 = {
+            let sc = tc_reg.pool.mk_const(n_succ, &[lu]);
+            tc_reg.pool.mk_app(sc, lit0_r)
+        };
+        assert!(
+            !is_def_eq(&env_reg, &mut tc_reg, lit0_r, zero_bad_lvl).unwrap(),
+            "Nat.zero.{{u}} (hot.c != 0) must not equate with LitNat(0)"
+        );
+        assert!(
+            !is_def_eq(&env_reg, &mut tc_reg, lit1_r, succ_bad_lvl_0).unwrap(),
+            "Nat.succ.{{u}} 0 (hot.c != 0) must not equate with LitNat(1)"
+        );
+        // Valid 0-level registered `Nat.zero` and `Nat.succ 0` still succeed:
+        let zero_ok = tc_reg.pool.mk_const(n_zero, &[]);
+        let succ_ok_0 = {
+            let sc = tc_reg.pool.mk_const(n_succ, &[]);
+            tc_reg.pool.mk_app(sc, lit0_r)
+        };
+        assert!(is_def_eq(&env_reg, &mut tc_reg, lit0_r, zero_ok).unwrap());
+        assert!(is_def_eq(&env_reg, &mut tc_reg, lit1_r, succ_ok_0).unwrap());
     }
 }

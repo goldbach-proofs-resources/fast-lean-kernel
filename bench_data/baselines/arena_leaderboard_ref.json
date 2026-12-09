@@ -1,4 +1,5 @@
 {
+  "timing_metric": "arena_virtual_seconds",
   "checkers": [
     "official",
     "alien",

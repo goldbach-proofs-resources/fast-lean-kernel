@@ -137,23 +137,223 @@ fn resolve_candidate_fallback(root: &Path, relative: &Path) -> Result<Option<Pat
     Ok(Some(path))
 }
 
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-fn read_pinned_fd(fd: &Path, file_len: u64) -> Result<Vec<u8>> {
-    let len = usize::try_from(file_len).map_err(|_| format_error("module length overflow"))?;
+#[cfg(unix)]
+pub(super) fn unix_open_flags(nofollow: bool) -> i32 {
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "riscv32",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
+    ))]
+    let (nonblock, nf) = (0o4000, 0o400000);
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    let (nonblock, nf) = (0o4000, 0o100000);
+    #[cfg(all(target_os = "linux", any(target_arch = "powerpc64", target_arch = "powerpc")))]
+    let (nonblock, nf) = (0o4000, 0o100000);
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    let (nonblock, nf) = (0x0004, 0x0100);
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "riscv64",
+                target_arch = "riscv32",
+                target_arch = "powerpc64",
+                target_arch = "powerpc",
+                target_arch = "s390x",
+                target_arch = "loongarch64"
+            )
+        ),
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )))]
+    let (nonblock, nf) = (0, 0);
+    if nofollow {
+        nonblock | nf
+    } else {
+        nonblock
+    }
+}
+
+pub(super) fn read_exact_file(mut file: File, file_len: u64, what: &str) -> Result<Vec<u8>> {
+    let len = usize::try_from(file_len).map_err(|_| format_error(&format!("{what} length overflow")))?;
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(len)
-        .map_err(|_| format_error("module too large"))?;
+        .map_err(|_| format_error(&format!("{what} too large")))?;
     bytes.resize(len, 0);
-    let mut file = File::open(fd).map_err(io_error)?;
     file.read_exact(&mut bytes).map_err(io_error)?;
     if file.read(&mut [0]).map_err(io_error)? != 0 {
-        return Err(KernelError::new("olean_io", "module grew during read"));
+        return Err(KernelError::new("olean_io", format!("{what} grew during read")));
     }
     Ok(bytes)
+}
+
+fn open_verified_regular_path(resolved: &Path, display_path: &Path) -> Result<(File, u64)> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(unix_open_flags(true))
+            .open(resolved)
+            .map_err(io_error)?
+    };
+    #[cfg(not(unix))]
+    let file = File::open(resolved).map_err(io_error)?;
+    let meta = file.metadata().map_err(io_error)?;
+    if !meta.is_file() {
+        return Err(KernelError::new(
+            "olean_io",
+            format!("{} is not a regular file", display_path.display()),
+        ));
+    }
+    Ok((file, meta.len()))
+}
+
+/// Open `path` ensuring its resolved referent stays strictly inside `canonical_root`
+/// and is a regular file. Uses Linux `O_PATH` + `/proc/self/fd` inode pinning when
+/// available, and Unix `O_NONBLOCK | O_NOFOLLOW` fallback elsewhere.
+pub(super) fn open_regular_contained_file(
+    path: &Path,
+    canonical_root: &Path,
+    display_candidate: &Path,
+) -> Result<(PathBuf, File, u64)> {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+        const O_PATH: i32 = 0o10000000;
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_PATH)
+            .open(path)
+            .map_err(io_error)?;
+        let fd = PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()));
+        if let Ok(resolved) = fs::read_link(&fd) {
+            if !resolved.starts_with(canonical_root) {
+                return Err(KernelError::new(
+                    "olean_path_escape",
+                    format!(
+                        "{} resolves outside {}",
+                        display_candidate.display(),
+                        canonical_root.display()
+                    ),
+                ));
+            }
+            let meta = handle.metadata().map_err(io_error)?;
+            if !meta.is_file() {
+                return Err(KernelError::new(
+                    "olean_io",
+                    format!("{} is not a regular file", resolved.display()),
+                ));
+            }
+            let file = File::open(fd).map_err(io_error)?;
+            return Ok((resolved, file, meta.len()));
+        }
+    }
+    let resolved = fs::canonicalize(path).map_err(io_error)?;
+    if !resolved.starts_with(canonical_root) {
+        return Err(KernelError::new(
+            "olean_path_escape",
+            format!(
+                "{} resolves outside {}",
+                display_candidate.display(),
+                canonical_root.display()
+            ),
+        ));
+    }
+    let (file, len) = open_verified_regular_path(&resolved, &resolved)?;
+    Ok((resolved, file, len))
+}
+
+fn resolve_candidate_fallback_open(
+    root: &Path,
+    relative: &Path,
+) -> Result<Option<(PathBuf, PathBuf, File, u64)>> {
+    let candidate = root.join(relative);
+    let canonical_root = match fs::canonicalize(root) {
+        Ok(p) => p,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io_error(e)),
+    };
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+        const O_PATH: i32 = 0o10000000;
+        match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_PATH)
+            .open(&candidate)
+        {
+            Ok(handle) => {
+                let fd = PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()));
+                if let Ok(resolved) = fs::read_link(&fd) {
+                    if !resolved.starts_with(&canonical_root) {
+                        return Err(KernelError::new(
+                            "olean_path_escape",
+                            format!(
+                                "{} resolves outside {}",
+                                candidate.display(),
+                                canonical_root.display()
+                            ),
+                        ));
+                    }
+                    let meta = handle.metadata().map_err(io_error)?;
+                    if !meta.is_file() {
+                        return Err(KernelError::new(
+                            "olean_io",
+                            format!("{} is not a regular file", resolved.display()),
+                        ));
+                    }
+                    let file = File::open(fd).map_err(io_error)?;
+                    return Ok(Some((canonical_root, resolved, file, meta.len())));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(context(&candidate.display().to_string(), io_error(e))),
+        }
+    }
+    let path = match fs::canonicalize(&candidate) {
+        Ok(p) => p,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(context(&candidate.display().to_string(), io_error(e))),
+    };
+    if !path.starts_with(&canonical_root) {
+        return Err(KernelError::new(
+            "olean_path_escape",
+            format!(
+                "{} resolves outside {}",
+                candidate.display(),
+                canonical_root.display()
+            ),
+        ));
+    }
+    let (file, len) = open_verified_regular_path(&path, &path)?;
+    Ok(Some((canonical_root, path, file, len)))
 }
 
 enum RootState {
@@ -208,61 +408,64 @@ impl<'a> ResolveCache<'a> {
         if parent_rel.as_os_str().is_empty() {
             return DirState::Inside(canonical_root.to_path_buf());
         }
-        if let Some(hit) = self.dirs[root_idx]
-            .read()
-            .expect("directory cache")
-            .get(parent_rel)
-            .cloned()
+        let mut cur_rel = PathBuf::new();
+        let mut base_dir = canonical_root.to_path_buf();
+        let mut remaining_start = 0usize;
         {
-            return hit;
-        }
-        let base_dir = match parent_rel.parent() {
-            Some(grandparent) if !grandparent.as_os_str().is_empty() => {
-                match self.cached_parent(root_idx, canonical_root, grandparent) {
-                    DirState::Inside(dir) => dir,
-                    state @ (DirState::Missing | DirState::Fallback) => {
-                        self.dirs[root_idx]
-                            .write()
-                            .expect("directory cache")
-                            .entry(parent_rel.to_path_buf())
-                            .or_insert_with(|| state.clone());
-                        return state;
+            let cache = self.dirs[root_idx].read().expect("directory cache");
+            if let Some(hit) = cache.get(parent_rel) {
+                return hit.clone();
+            }
+            for comp in parent_rel.components() {
+                let std::path::Component::Normal(name) = comp else {
+                    return DirState::Fallback;
+                };
+                cur_rel.push(name);
+                match cache.get(&cur_rel) {
+                    Some(DirState::Inside(dir)) => {
+                        base_dir = dir.clone();
+                        remaining_start += 1;
+                    }
+                    Some(state @ (DirState::Missing | DirState::Fallback)) => {
+                        return state.clone();
+                    }
+                    None => {
+                        cur_rel.pop();
+                        break;
                     }
                 }
             }
-            _ => canonical_root.to_path_buf(),
-        };
-        let Some(component) = parent_rel.file_name() else {
-            return DirState::Fallback;
-        };
-        let dir_candidate = base_dir.join(component);
-        let state = match fs::canonicalize(&dir_candidate) {
-            Ok(canonical_dir)
-                if canonical_dir.starts_with(canonical_root)
-                    && fs::metadata(&canonical_dir).is_ok_and(|m| m.is_dir()) =>
-            {
-                DirState::Inside(canonical_dir)
+        }
+        for comp in parent_rel.components().skip(remaining_start) {
+            let std::path::Component::Normal(name) = comp else {
+                return DirState::Fallback;
+            };
+            cur_rel.push(name);
+            let dir_candidate = base_dir.join(name);
+            let state = match fs::canonicalize(&dir_candidate) {
+                Ok(canonical_dir)
+                    if canonical_dir.starts_with(canonical_root)
+                        && fs::metadata(&canonical_dir).is_ok_and(|m| m.is_dir()) =>
+                {
+                    DirState::Inside(canonical_dir)
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => DirState::Missing,
+                _ => DirState::Fallback,
+            };
+            self.dirs[root_idx]
+                .write()
+                .expect("directory cache")
+                .entry(cur_rel.clone())
+                .or_insert_with(|| state.clone());
+            match state {
+                DirState::Inside(dir) => base_dir = dir,
+                DirState::Missing | DirState::Fallback => return state,
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => DirState::Missing,
-            _ => DirState::Fallback,
-        };
-        self.dirs[root_idx]
-            .write()
-            .expect("directory cache")
-            .entry(parent_rel.to_path_buf())
-            .or_insert_with(|| state.clone());
-        state
+        }
+        DirState::Inside(base_dir)
     }
 
-    pub(super) fn resolve(&self, module: &str) -> Result<PathBuf> {
-        self.resolve_impl(module, false).map(|(path, _)| path)
-    }
-
-    pub(super) fn resolve_and_read(&self, module: &str) -> Result<(PathBuf, Vec<u8>)> {
-        self.resolve_impl(module, true)
-    }
-
-    fn resolve_impl(&self, module: &str, read_bytes: bool) -> Result<(PathBuf, Vec<u8>)> {
+    pub(super) fn resolve_and_open(&self, module: &str) -> Result<(PathBuf, PathBuf, File, u64)> {
         let (parent_rel, leaf) = split_module_path(module)?;
         for (root_idx, root) in self.search.roots.iter().enumerate() {
             let canonical_root = match &self.roots[root_idx] {
@@ -273,13 +476,8 @@ impl<'a> ResolveCache<'a> {
                     } else {
                         parent_rel.join(&leaf)
                     };
-                    if let Some(path) = resolve_candidate_fallback(root, &relative)? {
-                        let bytes = if read_bytes {
-                            fs::read(&path).map_err(io_error)?
-                        } else {
-                            Vec::new()
-                        };
-                        return Ok((path, bytes));
+                    if let Some(opened) = resolve_candidate_fallback_open(root, &relative)? {
+                        return Ok(opened);
                     }
                     continue;
                 }
@@ -289,13 +487,8 @@ impl<'a> ResolveCache<'a> {
                 DirState::Missing => continue,
                 DirState::Fallback => {
                     let relative = parent_rel.join(&leaf);
-                    if let Some(path) = resolve_candidate_fallback(root, &relative)? {
-                        let bytes = if read_bytes {
-                            fs::read(&path).map_err(io_error)?
-                        } else {
-                            Vec::new()
-                        };
-                        return Ok((path, bytes));
+                    if let Some(opened) = resolve_candidate_fallback_open(root, &relative)? {
+                        return Ok(opened);
                     }
                     continue;
                 }
@@ -335,12 +528,8 @@ impl<'a> ResolveCache<'a> {
                                     format!("{} is not a regular file", resolved.display()),
                                 ));
                             }
-                            let bytes = if read_bytes {
-                                read_pinned_fd(&fd, meta.len())?
-                            } else {
-                                Vec::new()
-                            };
-                            return Ok((resolved, bytes));
+                            let file = File::open(fd).map_err(io_error)?;
+                            return Ok((canonical_root.to_path_buf(), resolved, file, meta.len()));
                         }
                     }
                     Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -358,55 +547,62 @@ impl<'a> ResolveCache<'a> {
                     return Err(context(&candidate.display().to_string(), io_error(e)));
                 }
             };
-            let resolved = if meta.file_type().is_symlink() {
+            if meta.file_type().is_symlink() {
                 let relative = if parent_rel.as_os_str().is_empty() {
                     PathBuf::from(&leaf)
                 } else {
                     parent_rel.join(&leaf)
                 };
-                match resolve_candidate_fallback(root, &relative)? {
-                    Some(p) => p,
+                match resolve_candidate_fallback_open(root, &relative)? {
+                    Some(opened) => return Ok(opened),
                     None => continue,
                 }
-            } else {
-                if !meta.file_type().is_file() {
+            }
+            if !meta.file_type().is_file() {
+                return Err(KernelError::new(
+                    "olean_io",
+                    format!("{} is not a regular file", leaf_path.display()),
+                ));
+            }
+            #[cfg(unix)]
+            let resolved = leaf_path;
+            #[cfg(not(unix))]
+            let resolved = {
+                let p = fs::canonicalize(&leaf_path).map_err(io_error)?;
+                if !p.starts_with(canonical_root) {
+                    let candidate = root.join(&parent_rel).join(&leaf);
                     return Err(KernelError::new(
-                        "olean_io",
-                        format!("{} is not a regular file", leaf_path.display()),
+                        "olean_path_escape",
+                        format!(
+                            "{} resolves outside {}",
+                            candidate.display(),
+                            canonical_root.display()
+                        ),
                     ));
                 }
-                #[cfg(unix)]
-                {
-                    leaf_path
-                }
-                #[cfg(not(unix))]
-                {
-                    let p = fs::canonicalize(&leaf_path).map_err(io_error)?;
-                    if !p.starts_with(canonical_root) {
-                        let candidate = root.join(&parent_rel).join(&leaf);
-                        return Err(KernelError::new(
-                            "olean_path_escape",
-                            format!(
-                                "{} resolves outside {}",
-                                candidate.display(),
-                                canonical_root.display()
-                            ),
-                        ));
-                    }
-                    p
-                }
+                p
             };
-            let bytes = if read_bytes {
-                fs::read(&resolved).map_err(io_error)?
-            } else {
-                Vec::new()
-            };
-            return Ok((resolved, bytes));
+            let (file, len) = open_verified_regular_path(&resolved, &resolved)?;
+            return Ok((canonical_root.to_path_buf(), resolved, file, len));
         }
         Err(KernelError::new(
             "olean_missing_module",
             format!("cannot find module {module} on the search path"),
         ))
+    }
+
+    pub(super) fn resolve_and_read(&self, module: &str) -> Result<(PathBuf, Vec<u8>)> {
+        let (_root, path, bytes) = self.resolve_and_read_with_root(module)?;
+        Ok((path, bytes))
+    }
+
+    pub(super) fn resolve_and_read_with_root(
+        &self,
+        module: &str,
+    ) -> Result<(PathBuf, PathBuf, Vec<u8>)> {
+        let (canonical_root, path, file, len) = self.resolve_and_open(module)?;
+        let bytes = read_exact_file(file, len, "module")?;
+        Ok((canonical_root, path, bytes))
     }
 }
 
@@ -883,9 +1079,7 @@ struct Module {
     meta: Metadata,
 }
 fn discover(name: &str, cache: &ResolveCache<'_>) -> Result<Module> {
-    let path = cache.resolve(name)?;
-    let file = File::open(&path).map_err(io_error)?;
-    let len = file.metadata().map_err(io_error)?.len();
+    let (_root, path, file, len) = cache.resolve_and_open(name)?;
     Ok(Module {
         name: name.to_owned(),
         path,
@@ -1214,10 +1408,10 @@ impl ReexportMergeDelta {
 }
 
 /// Like `merge_reexports`, but preserves `a.decls[..start]` for daemon rollback safety:
+/// - Validates all suffix decisions in a pure read-only pass before mutating `a` (100% atomic on Err).
 /// - Identical base theorems/axioms are dropped without mutating `a.decls[..start]`.
 /// - Re-exported theorems with a different proof term are collected in `extra_theorems`.
-/// - Base `Axiom` -> `Theorem` upgrades are recorded in `upgraded_base_undo` and rolled back
-///   automatically if merging fails later in the same overlay.
+/// - Base `Axiom` -> `Theorem` upgrades are recorded in `upgraded_base_undo`.
 pub(crate) fn merge_reexports_daemon(
     a: &mut GlobalArena,
     start: usize,
@@ -1227,57 +1421,98 @@ pub(crate) fn merge_reexports_daemon(
     if (start..end).all(|i| a.get_decl_id(a.decls[i].name()) == Some(DeclId(i as u32))) {
         return Ok(ReexportMergeDelta::default());
     }
-    let mut delta = ReexportMergeDelta::default();
-    let mut upgraded_seen = FxHashSet::default();
+    enum Step {
+        Keep,
+        Upgrade { orig_first: usize },
+        ExtraThm,
+        Drop,
+    }
+    // Phase 1: Pure read-only validation so any conflict leaves `a` completely untouched.
+    let mut winner: FxHashMap<usize, usize> = FxHashMap::default();
+    let mut steps = Vec::with_capacity(end - start);
     let mut boundaries = Vec::with_capacity(end - start + 1);
     let mut write = start;
     for read in start..end {
         boundaries.push(write as u32);
         let name = a.decls[read].name();
         let Some(first_id) = a.get_decl_id(name) else {
-            delta.restore_base(a);
             return Err(format_error("missing declaration index"));
         };
         let first = first_id.0 as usize;
         if first == read {
-            a.decls.swap(read, write);
-            a.decl_meta.swap(read, write);
-            a.decl_by_name.insert(name, DeclId(write as u32));
+            steps.push(Step::Keep);
             write += 1;
-        } else if first >= start {
-            if subsumes(a, &a.decls[read], &a.decls[first], read) {
-                a.decls.swap(first, read);
-                a.decl_meta.swap(first, read);
-            } else if !subsumes(a, &a.decls[first], &a.decls[read], read) {
-                delta.restore_base(a);
+        } else {
+            let cur = winner.get(&first).copied().unwrap_or(first);
+            if first >= start {
+                if subsumes(a, &a.decls[read], &a.decls[cur], read) {
+                    winner.insert(first, read);
+                    steps.push(Step::Upgrade { orig_first: first });
+                } else if subsumes(a, &a.decls[cur], &a.decls[read], read) {
+                    steps.push(Step::Drop);
+                } else {
+                    return Err(KernelError::new(
+                        "olean_duplicate_constant",
+                        a.format_name(name),
+                    ));
+                }
+            } else if subsumes(a, &a.decls[cur], &a.decls[read], read) {
+                // Identical base theorem/axiom (or base theorem subsuming overlay axiom): drop without mutating base.
+                steps.push(Step::Drop);
+            } else if same_theorem_signature(&a.decls[cur], &a.decls[read]) {
+                // Re-exported overlay theorem matching a base theorem's signature with a distinct proof body:
+                // keep it in `extra_theorems` so the kernel type-checks and axiom-audits it without mutating base.
+                steps.push(Step::ExtraThm);
+            } else if subsumes(a, &a.decls[read], &a.decls[cur], read) {
+                winner.insert(first, read);
+                steps.push(Step::Upgrade { orig_first: first });
+            } else {
                 return Err(KernelError::new(
                     "olean_duplicate_constant",
                     a.format_name(name),
                 ));
             }
-        } else if subsumes(a, &a.decls[first], &a.decls[read], read) {
-            // Identical base theorem/axiom (or base theorem subsuming overlay axiom): drop without mutating base.
-        } else if same_theorem_signature(&a.decls[first], &a.decls[read]) {
-            // Re-exported overlay theorem matching a base theorem's signature with a distinct proof body:
-            // keep it in `extra_theorems` so the kernel type-checks and axiom-audits it without mutating base.
-            delta.extra_theorems.push(a.decls[read].clone());
-        } else if subsumes(a, &a.decls[read], &a.decls[first], read) {
-            if upgraded_seen.insert(first) {
-                delta
-                    .upgraded_base_undo
-                    .push((first, a.decls[first].clone(), a.decl_meta[first]));
-            }
-            a.decls.swap(first, read);
-            a.decl_meta.swap(first, read);
-        } else {
-            delta.restore_base(a);
-            return Err(KernelError::new(
-                "olean_duplicate_constant",
-                a.format_name(name),
-            ));
         }
     }
     boundaries.push(write as u32);
+
+    // Phase 2: Infallible in-place commit.
+    let mut delta = ReexportMergeDelta::default();
+    let mut upgraded_seen = FxHashSet::default();
+    let mut commit_write = start;
+    for (offset, step) in steps.into_iter().enumerate() {
+        let read = start + offset;
+        match step {
+            Step::Keep => {
+                let name = a.decls[read].name();
+                a.decls.swap(read, commit_write);
+                a.decl_meta.swap(read, commit_write);
+                a.decl_by_name.insert(name, DeclId(commit_write as u32));
+                commit_write += 1;
+            }
+            Step::Upgrade { orig_first } => {
+                let slot = if orig_first < start {
+                    if upgraded_seen.insert(orig_first) {
+                        delta.upgraded_base_undo.push((
+                            orig_first,
+                            a.decls[orig_first].clone(),
+                            a.decl_meta[orig_first],
+                        ));
+                    }
+                    orig_first
+                } else {
+                    boundaries[orig_first - start] as usize
+                };
+                a.decls.swap(slot, read);
+                a.decl_meta.swap(slot, read);
+            }
+            Step::ExtraThm => {
+                delta.extra_theorems.push(a.decls[read].clone());
+            }
+            Step::Drop => {}
+        }
+    }
+    debug_assert_eq!(commit_write, write);
     a.decls.truncate(write);
     a.decl_meta.truncate(write);
     for span in &mut a.inductive_blocks[first_block..] {
@@ -1297,11 +1532,21 @@ pub(crate) fn merge_reexports_daemon(
 
 // Compact only the newly appended suffix. Moving a canonical theorem into the
 // previous slot preserves DeclIds already referenced by earlier modules.
+// Uses a two-phase validate-then-commit pass so any error leaves `a` untouched.
 pub(crate) fn merge_reexports(a: &mut GlobalArena, start: usize, first_block: usize) -> Result<()> {
     let end = a.num_decls();
     if (start..end).all(|i| a.get_decl_id(a.decls[i].name()) == Some(DeclId(i as u32))) {
         return Ok(());
     }
+    enum Step {
+        Keep,
+        Upgrade { orig_first: usize },
+        ExtraThm,
+        Drop,
+    }
+    // Phase 1: Pure read-only validation so any conflict leaves `a` completely untouched.
+    let mut winner: FxHashMap<usize, usize> = FxHashMap::default();
+    let mut steps = Vec::with_capacity(end - start);
     let mut boundaries = Vec::with_capacity(end - start + 1);
     let mut write = start;
     for read in start..end {
@@ -1312,29 +1557,60 @@ pub(crate) fn merge_reexports(a: &mut GlobalArena, start: usize, first_block: us
             .ok_or_else(|| format_error("missing declaration index"))?
             .0 as usize;
         if first == read {
-            a.decls.swap(read, write);
-            a.decl_meta.swap(read, write);
-            a.decl_by_name.insert(name, DeclId(write as u32));
+            steps.push(Step::Keep);
             write += 1;
-        } else if subsumes(a, &a.decls[read], &a.decls[first], read) {
-            a.decls.swap(first, read);
-            a.decl_meta.swap(first, read);
-        } else if subsumes(a, &a.decls[first], &a.decls[read], read) {
-            // Subsumed (identical proof body, theorem subsuming axiom, or matching Prop axiom).
-        } else if same_theorem_signature(&a.decls[first], &a.decls[read]) {
-            // Re-exported theorem with distinct proof body: NEVER silently drop either proof!
-            // Keep `first` in `a.decls` and queue `read` in `a.extra_theorems` so the kernel
-            // type-checks and axiom-audits BOTH proof bodies.
-            let extra = a.decls[read].clone();
-            push_extra_theorem_dedup(&mut a.extra_theorems, &extra);
         } else {
-            return Err(KernelError::new(
-                "olean_duplicate_constant",
-                a.format_name(name),
-            ));
+            let cur = winner.get(&first).copied().unwrap_or(first);
+            if subsumes(a, &a.decls[read], &a.decls[cur], read) {
+                winner.insert(first, read);
+                steps.push(Step::Upgrade { orig_first: first });
+            } else if subsumes(a, &a.decls[cur], &a.decls[read], read) {
+                // Subsumed (identical proof body, theorem subsuming axiom, or matching Prop axiom).
+                steps.push(Step::Drop);
+            } else if same_theorem_signature(&a.decls[cur], &a.decls[read]) {
+                // Re-exported theorem with distinct proof body: NEVER silently drop either proof!
+                // Keep `cur` in `a.decls` and queue `read` in `a.extra_theorems` so the kernel
+                // type-checks and axiom-audits BOTH proof bodies.
+                steps.push(Step::ExtraThm);
+            } else {
+                return Err(KernelError::new(
+                    "olean_duplicate_constant",
+                    a.format_name(name),
+                ));
+            }
         }
     }
     boundaries.push(write as u32);
+
+    // Phase 2: Infallible in-place commit.
+    let mut commit_write = start;
+    for (offset, step) in steps.into_iter().enumerate() {
+        let read = start + offset;
+        match step {
+            Step::Keep => {
+                let name = a.decls[read].name();
+                a.decls.swap(read, commit_write);
+                a.decl_meta.swap(read, commit_write);
+                a.decl_by_name.insert(name, DeclId(commit_write as u32));
+                commit_write += 1;
+            }
+            Step::Upgrade { orig_first } => {
+                let slot = if orig_first < start {
+                    orig_first
+                } else {
+                    boundaries[orig_first - start] as usize
+                };
+                a.decls.swap(slot, read);
+                a.decl_meta.swap(slot, read);
+            }
+            Step::ExtraThm => {
+                let extra = a.decls[read].clone();
+                push_extra_theorem_dedup(&mut a.extra_theorems, &extra);
+            }
+            Step::Drop => {}
+        }
+    }
+    debug_assert_eq!(commit_write, write);
     a.decls.truncate(write);
     a.decl_meta.truncate(write);
     for span in &mut a.inductive_blocks[first_block..] {

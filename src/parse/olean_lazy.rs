@@ -16,34 +16,28 @@
 use super::{
     olean::{load_olean_into_arena, lower_private_parts},
     olean_loader::{
-        context, merge_reexports, metadata_with_private, LoadOptions, Metadata, OleanSearchPath,
-        ResolveCache, Toolchain,
+        context, merge_reexports, metadata_with_private, open_regular_contained_file,
+        read_exact_file, LoadOptions, Metadata, OleanSearchPath, ResolveCache, Toolchain,
     },
+    olean_private::{open_sibling, read_sibling_bytes},
 };
 use crate::arena::intern::{DeclMeta, GlobalArena};
 use crate::types::*;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
     collections::{HashMap, VecDeque},
-    fs::{self, File},
-    io::{self, BufReader, Cursor, Read},
-    path::{Path, PathBuf},
+    fs::File,
+    io::{BufReader, Cursor},
+    path::PathBuf,
     sync::Mutex,
     thread,
     time::{Duration, Instant},
 };
 
 type Result<T> = std::result::Result<T, KernelError>;
+type DiscoveryBatchSlot = Mutex<Vec<(String, Result<DiscoveredMeta>)>>;
 
 const DEFAULT_WAVE_BUDGET_BYTES: u64 = 32 * 1024 * 1024;
-
-fn io_error(e: io::Error) -> KernelError {
-    KernelError::new("olean_io", e.to_string())
-}
-
-fn invalid(detail: &str) -> KernelError {
-    KernelError::new("olean_format", detail)
-}
 
 /// Configuration for streaming wave-batched lazy proof materialization.
 #[derive(Clone, Debug)]
@@ -75,6 +69,8 @@ pub struct LazyModuleEntry {
     pub private_bytes: u64,
     pub server_bytes: u64,
     pub imports: Vec<String>,
+    canonical_root: PathBuf,
+    has_server: bool,
     toolchain: Toolchain,
     is_module: bool,
     import_flags: u8,
@@ -180,48 +176,6 @@ pub struct LazyWaveContext<'a> {
     pub extra_theorems: &'a [Decl],
 }
 
-fn open_sibling_readonly(public: &Path, extension: &str) -> Result<Option<(File, u64)>> {
-    let path = public.with_extension(extension);
-    match fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(io_error(e)),
-        Ok(_) => {}
-    }
-    let resolved = fs::canonicalize(&path).map_err(io_error)?;
-    if resolved.parent() != public.parent() {
-        return Err(KernelError::new(
-            "olean_path_escape",
-            path.display().to_string(),
-        ));
-    }
-    let file = File::open(&resolved).map_err(io_error)?;
-    let meta = file.metadata().map_err(io_error)?;
-    if !meta.is_file() {
-        return Err(KernelError::new(
-            "olean_io",
-            format!("{} is not a regular file", path.display()),
-        ));
-    }
-    Ok(Some((file, meta.len())))
-}
-
-fn read_sibling_bytes(public: &Path, extension: &str) -> Result<Option<Vec<u8>>> {
-    let Some((mut file, raw_len)) = open_sibling_readonly(public, extension)? else {
-        return Ok(None);
-    };
-    let len = usize::try_from(raw_len).map_err(|_| invalid("sidecar length overflow"))?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(len)
-        .map_err(|_| invalid("sidecar too large"))?;
-    bytes.resize(len, 0);
-    file.read_exact(&mut bytes).map_err(io_error)?;
-    if file.read(&mut [0]).map_err(io_error)? != 0 {
-        return Err(KernelError::new("olean_io", "sidecar grew during read"));
-    }
-    Ok(Some(bytes))
-}
-
 struct DiscoveredMeta {
     entry: LazyModuleEntry,
     meta: Metadata,
@@ -232,46 +186,48 @@ fn inspect_module_metadata(
     module: &str,
     include_private: bool,
 ) -> Result<DiscoveredMeta> {
-    let path = cache.resolve(module)?;
-    let pub_meta = fs::metadata(&path).map_err(io_error)?;
-    if !pub_meta.is_file() {
-        return Err(KernelError::new(
-            "olean_io",
-            format!("{} is not a regular file", path.display()),
-        ));
-    }
     // Read header/imports using streaming BufReader when private is absent, or public slice
     // briefly dropped right after metadata extraction so zero file bytes remain in RAM.
-    let (meta, public_bytes, has_private, private_bytes, server_bytes) = if include_private {
-        let priv_sidecar = open_sibling_readonly(&path, "olean.private")?;
-        let has_private = priv_sidecar.is_some();
-        let private_bytes = priv_sidecar.as_ref().map_or(0, |&(_, len)| len);
-        let srv_sidecar = open_sibling_readonly(&path, "olean.server")?;
-        let server_bytes = srv_sidecar.as_ref().map_or(0, |&(_, len)| len);
-        let pub_bytes_tmp = fs::read(&path).map_err(io_error)?;
-        let public_bytes = pub_bytes_tmp.len() as u64;
-        let meta = if let Some((priv_f, priv_len)) = priv_sidecar {
-            let mut srv_slot = srv_sidecar.map(|(f, len)| (BufReader::new(f), len));
-            metadata_with_private(
-                &pub_bytes_tmp,
-                Some((BufReader::new(priv_f), priv_len)),
-                || Ok(srv_slot.take()),
-            )?
-        } else if let Some((srv_f, srv_len)) = srv_sidecar {
-            metadata_with_private(&pub_bytes_tmp, Some((BufReader::new(srv_f), srv_len)), || {
-                Ok(None)
-            })?
+    let (canonical_root, path, meta, public_bytes, has_private, has_server, private_bytes, server_bytes) =
+        if include_private {
+            let (canonical_root, path, pub_bytes_tmp) = cache.resolve_and_read_with_root(module)?;
+            let priv_sidecar = open_sibling(&path, "olean.private")?;
+            let has_private = priv_sidecar.is_some();
+            let private_bytes = priv_sidecar.as_ref().map_or(0, |&(_, len)| len);
+            let srv_sidecar = open_sibling(&path, "olean.server")?;
+            let has_server = srv_sidecar.is_some();
+            let server_bytes = srv_sidecar.as_ref().map_or(0, |&(_, len)| len);
+            let public_bytes = pub_bytes_tmp.len() as u64;
+            let meta = if let Some((priv_f, priv_len)) = priv_sidecar {
+                let mut srv_slot = srv_sidecar.map(|(f, len)| (BufReader::new(f), len));
+                metadata_with_private(
+                    &pub_bytes_tmp,
+                    Some((BufReader::new(priv_f), priv_len)),
+                    || Ok(srv_slot.take()),
+                )?
+            } else if let Some((srv_f, srv_len)) = srv_sidecar {
+                metadata_with_private(&pub_bytes_tmp, Some((BufReader::new(srv_f), srv_len)), || {
+                    Ok(None)
+                })?
+            } else {
+                metadata_with_private::<BufReader<File>>(&pub_bytes_tmp, None, || Ok(None))?
+            };
+            // `pub_bytes_tmp` dropped immediately here — never retained across closure discovery!
+            (
+                canonical_root,
+                path,
+                meta,
+                public_bytes,
+                has_private,
+                has_server,
+                private_bytes,
+                server_bytes,
+            )
         } else {
-            metadata_with_private::<BufReader<File>>(&pub_bytes_tmp, None, || Ok(None))?
+            let (canonical_root, path, file, public_bytes) = cache.resolve_and_open(module)?;
+            let meta = super::olean_loader::metadata(BufReader::new(file), public_bytes)?;
+            (canonical_root, path, meta, public_bytes, false, false, 0, 0)
         };
-        // `pub_bytes_tmp` dropped immediately here — never retained across closure discovery!
-        (meta, public_bytes, has_private, private_bytes, server_bytes)
-    } else {
-        let file = File::open(&path).map_err(io_error)?;
-        let public_bytes = file.metadata().map_err(io_error)?.len();
-        let meta = super::olean_loader::metadata(BufReader::new(file), public_bytes)?;
-        (meta, public_bytes, false, 0, 0)
-    };
     let entry = LazyModuleEntry {
         name: module.to_owned(),
         public_path: path,
@@ -280,6 +236,8 @@ fn inspect_module_metadata(
         private_bytes,
         server_bytes,
         imports: meta.imports.clone(),
+        canonical_root,
+        has_server,
         toolchain: meta.toolchain.clone(),
         is_module: meta.is_module,
         import_flags: meta.import_flags,
@@ -337,7 +295,7 @@ pub fn plan_lazy_closure(
         }
         let workers = threads.min(batch.len());
         let next_idx = std::sync::atomic::AtomicUsize::new(0);
-        let batch_results: Vec<Mutex<Vec<(String, Result<DiscoveredMeta>)>>> =
+        let batch_results: Vec<DiscoveryBatchSlot> =
             (0..workers).map(|_| Mutex::new(Vec::new())).collect();
 
         thread::scope(|scope| {
@@ -707,7 +665,15 @@ struct DecodedLazyModule {
 }
 
 fn decode_lazy_module(entry: &LazyModuleEntry, include_private: bool) -> Result<DecodedLazyModule> {
-    let pub_bytes = fs::read(&entry.public_path).map_err(io_error)?;
+    let (resolved, pub_file, pub_len) =
+        open_regular_contained_file(&entry.public_path, &entry.canonical_root, &entry.public_path)?;
+    if resolved != entry.public_path {
+        return Err(KernelError::new(
+            "olean_changed_since_discovery",
+            "module path target changed between discovery and decode",
+        ));
+    }
+    let pub_bytes = read_exact_file(pub_file, pub_len, "module")?;
     let private = if include_private {
         read_sibling_bytes(&entry.public_path, "olean.private")?
     } else {
@@ -723,6 +689,7 @@ fn decode_lazy_module(entry: &LazyModuleEntry, include_private: bool) -> Result<
     // header/import rewrites) instead of silently dropping a private part or
     // checking an inconsistent import closure.
     if private.is_some() != entry.has_private
+        || server.is_some() != entry.has_server
         || pub_bytes.len() as u64 != entry.public_bytes
         || private.as_ref().map_or(0, |b| b.len() as u64) != entry.private_bytes
         || server.as_ref().map_or(0, |b| b.len() as u64) != entry.server_bytes
@@ -838,6 +805,469 @@ struct PendingTheoremProof {
     src_val: ExprId,
 }
 
+struct UndoTheoremSlot {
+    slot: usize,
+    stub_decl: Decl,
+    stub_meta: DeclMeta,
+    name: NameId,
+    all: Box<[NameId]>,
+}
+
+/// Phase A shared by single-phase and two-phase lazy loaders:
+/// 1. Pre-scan all `Decl::Theorem` in this wave into `pending_theorem_all`, checking `all`
+///    consistency against previously verified theorems and other theorems in the wave so
+///    same-wave `[Axiom, Axiom, Theorem]` orderings are never spuriously rejected;
+/// 2. Selectively copy persistent declarations and proof-stripped theorem stubs into `arena`,
+///    enforcing `all == orig_all` for duplicate theorems and `all == [name]` for axiom upgrades.
+fn stage_wave_persistent(
+    shards: &[DecodedLazyModule],
+    remaps: &mut [SelectiveRemap],
+    arena: &mut GlobalArena,
+    verified_theorem_all: &FxHashMap<NameId, Box<[NameId]>>,
+) -> Result<Vec<PendingTheoremProof>> {
+    let mut pending_theorem_all: FxHashMap<NameId, Box<[NameId]>> = FxHashMap::default();
+    for (shard_idx, shard) in shards.iter().enumerate() {
+        let src = &shard.arena;
+        let remap = &mut remaps[shard_idx];
+        for d in &src.decls {
+            if let Decl::Theorem { name, all, .. } = d {
+                let r_name = remap.copy_name(src, arena, *name);
+                let r_all = remap.copy_names(src, arena, all);
+                if let Some(orig_all) = verified_theorem_all.get(&r_name) {
+                    if orig_all.as_ref() != r_all.as_ref() {
+                        return Err(KernelError::new(
+                            "olean_duplicate_constant",
+                            arena.format_name(r_name),
+                        ));
+                    }
+                }
+                match pending_theorem_all.entry(r_name) {
+                    std::collections::hash_map::Entry::Occupied(entry) => {
+                        if entry.get().as_ref() != r_all.as_ref() {
+                            return Err(KernelError::new(
+                                "olean_duplicate_constant",
+                                arena.format_name(r_name),
+                            ));
+                        }
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(r_all);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut pending_proofs: Vec<PendingTheoremProof> = Vec::new();
+    let mut wave_theorem_origin: FxHashSet<NameId> = FxHashSet::default();
+
+    for (shard_idx, shard) in shards.iter().enumerate() {
+        let src = &shard.arena;
+        let remap = &mut remaps[shard_idx];
+        let mut boundaries = Vec::with_capacity(src.num_decls() + 1);
+        for d in &src.decls {
+            boundaries.push(arena.num_decls() as u32);
+            match d {
+                Decl::Theorem {
+                    name,
+                    level_params,
+                    ty,
+                    val,
+                    all,
+                } => {
+                    let r_name = remap.copy_name(src, arena, *name);
+                    let r_lps = remap.copy_names(src, arena, level_params);
+                    let r_ty = remap.copy_expr(src, arena, *ty);
+                    let r_all = remap.copy_names(src, arena, all);
+                    if let Some(id) = arena.get_decl_id(r_name) {
+                        let sig_matches = matches!(
+                            arena.get_decl(id),
+                            Decl::Axiom {
+                                level_params: ex_lps,
+                                ty: ex_ty,
+                                is_unsafe: false,
+                                ..
+                            } if ex_lps.as_ref() == r_lps.as_ref() && *ex_ty == r_ty
+                        );
+                        if !sig_matches {
+                            return Err(KernelError::new(
+                                "olean_duplicate_constant",
+                                arena.format_name(r_name),
+                            ));
+                        }
+                        if let Some(orig_all) = verified_theorem_all.get(&r_name) {
+                            if orig_all.as_ref() != r_all.as_ref() {
+                                return Err(KernelError::new(
+                                    "olean_duplicate_constant",
+                                    arena.format_name(r_name),
+                                ));
+                            }
+                        } else if !wave_theorem_origin.contains(&r_name)
+                            && r_all.as_ref() != [r_name]
+                        {
+                            // Upgrading a real public Axiom requires `all == [name]`.
+                            return Err(KernelError::new(
+                                "olean_duplicate_constant",
+                                arena.format_name(r_name),
+                            ));
+                        }
+                    } else {
+                        // Push proof-stripped persistent stub before checkpoint!
+                        arena.push_decl(Decl::Axiom {
+                            name: r_name,
+                            level_params: r_lps.clone(),
+                            ty: r_ty,
+                            is_unsafe: false,
+                        });
+                        wave_theorem_origin.insert(r_name);
+                    }
+                    pending_proofs.push(PendingTheoremProof {
+                        shard_idx,
+                        name: r_name,
+                        level_params: r_lps,
+                        ty: r_ty,
+                        all: r_all,
+                        src_val: *val,
+                    });
+                }
+                Decl::Axiom {
+                    name,
+                    level_params,
+                    ty,
+                    is_unsafe,
+                } => {
+                    let r_name = remap.copy_name(src, arena, *name);
+                    let r_lps = remap.copy_names(src, arena, level_params);
+                    let r_ty = remap.copy_expr(src, arena, *ty);
+                    if let Some(thm_all) = verified_theorem_all
+                        .get(&r_name)
+                        .or_else(|| pending_theorem_all.get(&r_name))
+                    {
+                        if *is_unsafe || thm_all.as_ref() != [r_name] {
+                            return Err(KernelError::new(
+                                "olean_duplicate_constant",
+                                arena.format_name(r_name),
+                            ));
+                        }
+                        if let Some(id) = arena.get_decl_id(r_name) {
+                            let sig_matches = matches!(
+                                arena.get_decl(id),
+                                Decl::Axiom {
+                                    level_params: ex_lps,
+                                    ty: ex_ty,
+                                    is_unsafe: false,
+                                    ..
+                                } if ex_lps.as_ref() == r_lps.as_ref() && *ex_ty == r_ty
+                            );
+                            if !sig_matches {
+                                return Err(KernelError::new(
+                                    "olean_duplicate_constant",
+                                    arena.format_name(r_name),
+                                ));
+                            }
+                        } else {
+                            arena.push_decl(Decl::Axiom {
+                                name: r_name,
+                                level_params: r_lps,
+                                ty: r_ty,
+                                is_unsafe: false,
+                            });
+                        }
+                    } else {
+                        arena.push_decl(Decl::Axiom {
+                            name: r_name,
+                            level_params: r_lps,
+                            ty: r_ty,
+                            is_unsafe: *is_unsafe,
+                        });
+                    }
+                }
+                Decl::Definition {
+                    name,
+                    level_params,
+                    ty,
+                    val,
+                    hints,
+                    safety,
+                    all,
+                } => {
+                    let r_name = remap.copy_name(src, arena, *name);
+                    let r_lps = remap.copy_names(src, arena, level_params);
+                    let r_ty = remap.copy_expr(src, arena, *ty);
+                    let r_val = remap.copy_expr(src, arena, *val);
+                    let r_all = remap.copy_names(src, arena, all);
+                    arena.push_decl(Decl::Definition {
+                        name: r_name,
+                        level_params: r_lps,
+                        ty: r_ty,
+                        val: r_val,
+                        hints: *hints,
+                        safety: *safety,
+                        all: r_all,
+                    });
+                }
+                Decl::Opaque {
+                    name,
+                    level_params,
+                    ty,
+                    val,
+                    is_unsafe,
+                    all,
+                } => {
+                    let r_name = remap.copy_name(src, arena, *name);
+                    let r_lps = remap.copy_names(src, arena, level_params);
+                    let r_ty = remap.copy_expr(src, arena, *ty);
+                    let r_val = remap.copy_expr(src, arena, *val);
+                    let r_all = remap.copy_names(src, arena, all);
+                    arena.push_decl(Decl::Opaque {
+                        name: r_name,
+                        level_params: r_lps,
+                        ty: r_ty,
+                        val: r_val,
+                        is_unsafe: *is_unsafe,
+                        all: r_all,
+                    });
+                }
+                Decl::Quot {
+                    name,
+                    level_params,
+                    ty,
+                    kind,
+                } => {
+                    let r_name = remap.copy_name(src, arena, *name);
+                    let r_lps = remap.copy_names(src, arena, level_params);
+                    let r_ty = remap.copy_expr(src, arena, *ty);
+                    arena.push_decl(Decl::Quot {
+                        name: r_name,
+                        level_params: r_lps,
+                        ty: r_ty,
+                        kind: *kind,
+                    });
+                }
+                Decl::Inductive(info) => {
+                    let r_info = InductiveInfo {
+                        name: remap.copy_name(src, arena, info.name),
+                        level_params: remap.copy_names(src, arena, &info.level_params),
+                        ty: remap.copy_expr(src, arena, info.ty),
+                        num_params: info.num_params,
+                        num_indices: info.num_indices,
+                        all: remap.copy_names(src, arena, &info.all),
+                        ctors: remap.copy_names(src, arena, &info.ctors),
+                        num_nested: info.num_nested,
+                        is_rec: info.is_rec,
+                        is_unsafe: info.is_unsafe,
+                        is_reflexive: info.is_reflexive,
+                    };
+                    arena.push_decl(Decl::Inductive(r_info));
+                }
+                Decl::Constructor(info) => {
+                    let r_info = ConstructorInfo {
+                        name: remap.copy_name(src, arena, info.name),
+                        level_params: remap.copy_names(src, arena, &info.level_params),
+                        ty: remap.copy_expr(src, arena, info.ty),
+                        indep_ind: remap.copy_name(src, arena, info.indep_ind),
+                        cidx: info.cidx,
+                        num_params: info.num_params,
+                        num_fields: info.num_fields,
+                        is_unsafe: info.is_unsafe,
+                    };
+                    arena.push_decl(Decl::Constructor(r_info));
+                }
+                Decl::Recursor(info) => {
+                    let rules = info
+                        .rules
+                        .iter()
+                        .map(|r| RecursorRule {
+                            ctor: remap.copy_name(src, arena, r.ctor),
+                            nfields: r.nfields,
+                            rhs: remap.copy_expr(src, arena, r.rhs),
+                        })
+                        .collect();
+                    let r_info = RecursorInfo {
+                        name: remap.copy_name(src, arena, info.name),
+                        level_params: remap.copy_names(src, arena, &info.level_params),
+                        ty: remap.copy_expr(src, arena, info.ty),
+                        all: remap.copy_names(src, arena, &info.all),
+                        num_params: info.num_params,
+                        num_indices: info.num_indices,
+                        num_motives: info.num_motives,
+                        num_minors: info.num_minors,
+                        rules,
+                        k: info.k,
+                        is_unsafe: info.is_unsafe,
+                    };
+                    arena.push_decl(Decl::Recursor(r_info));
+                }
+            }
+        }
+        boundaries.push(arena.num_decls() as u32);
+        for &(mut span) in &src.inductive_blocks {
+            for edge in [
+                &mut span.types_start,
+                &mut span.types_end,
+                &mut span.ctors_start,
+                &mut span.ctors_end,
+                &mut span.recs_start,
+                &mut span.recs_end,
+            ] {
+                *edge = boundaries[*edge as usize];
+            }
+            arena.inductive_blocks.push(span);
+        }
+    }
+
+    Ok(pending_proofs)
+}
+
+/// Phase B shared helper: materialize pending theorem proof bodies strictly above `proof_ckpt`.
+#[allow(clippy::too_many_arguments)]
+fn materialize_wave_proofs(
+    pending_proofs: Vec<PendingTheoremProof>,
+    shards: &[DecodedLazyModule],
+    remaps: &mut [SelectiveRemap],
+    arena: &mut GlobalArena,
+    verified_theorem_all: &FxHashMap<NameId, Box<[NameId]>>,
+    wave_decl_start: usize,
+    undo_slots: &mut Vec<UndoTheoremSlot>,
+    materialized_slots: Option<&mut Vec<usize>>,
+    upgraded_base_slots: Option<&mut Vec<usize>>,
+    extra_theorems: &mut Vec<Decl>,
+) -> Result<()> {
+    let mut materialized_slots = materialized_slots;
+    let mut upgraded_base_slots = upgraded_base_slots;
+    let mut seen_slot_in_wave: FxHashSet<usize> = FxHashSet::default();
+
+    for pt in pending_proofs {
+        let Some(slot_id) = arena.get_decl_id(pt.name) else {
+            continue;
+        };
+        let slot = slot_id.0 as usize;
+        let is_primary =
+            !verified_theorem_all.contains_key(&pt.name) && seen_slot_in_wave.insert(slot);
+        if is_primary {
+            if !matches!(arena.decls[slot], Decl::Axiom { .. }) {
+                return Err(KernelError::new(
+                    "olean_duplicate_constant",
+                    arena.format_name(pt.name),
+                ));
+            }
+            let r_val = remaps[pt.shard_idx].copy_expr(
+                &shards[pt.shard_idx].arena,
+                arena,
+                pt.src_val,
+            );
+            let stub_decl = arena.decls[slot].clone();
+            let stub_meta = arena.decl_meta[slot];
+            let orig_all = pt.all.clone();
+            let thm_decl = Decl::Theorem {
+                name: pt.name,
+                level_params: pt.level_params,
+                ty: pt.ty,
+                val: r_val,
+                all: pt.all,
+            };
+            // Push computes exact DeclMeta without modifying decl_by_name (already mapped to `slot`),
+            // then swap_remove places the full Theorem into `slot` and restores decls.len().
+            arena.push_decl(thm_decl);
+            arena.decls.swap_remove(slot);
+            arena.decl_meta.swap_remove(slot);
+            undo_slots.push(UndoTheoremSlot {
+                slot,
+                stub_decl,
+                stub_meta,
+                name: pt.name,
+                all: orig_all,
+            });
+            if let Some(slots) = materialized_slots.as_deref_mut() {
+                slots.push(slot);
+            }
+            if slot < wave_decl_start {
+                if let Some(upgraded) = upgraded_base_slots.as_deref_mut() {
+                    upgraded.push(slot);
+                }
+            }
+        } else {
+            let sig_and_all_ok = match &arena.decls[slot] {
+                Decl::Theorem {
+                    level_params: cur_lps,
+                    ty: cur_ty,
+                    all: cur_all,
+                    ..
+                } => {
+                    cur_lps.as_ref() == pt.level_params.as_ref()
+                        && *cur_ty == pt.ty
+                        && cur_all.as_ref() == pt.all.as_ref()
+                }
+                Decl::Axiom {
+                    level_params: cur_lps,
+                    ty: cur_ty,
+                    is_unsafe: false,
+                    ..
+                } => {
+                    verified_theorem_all
+                        .get(&pt.name)
+                        .is_some_and(|orig_all| orig_all.as_ref() == pt.all.as_ref())
+                        && cur_lps.as_ref() == pt.level_params.as_ref()
+                        && *cur_ty == pt.ty
+                }
+                _ => false,
+            };
+            if !sig_and_all_ok {
+                return Err(KernelError::new(
+                    "olean_duplicate_constant",
+                    arena.format_name(pt.name),
+                ));
+            }
+            let r_val = remaps[pt.shard_idx].copy_expr(
+                &shards[pt.shard_idx].arena,
+                arena,
+                pt.src_val,
+            );
+            let same_as_materialized = matches!(
+                &arena.decls[slot],
+                Decl::Theorem {
+                    level_params: cur_lps,
+                    ty: cur_ty,
+                    val: cur_val,
+                    all: cur_all,
+                    ..
+                } if cur_lps.as_ref() == pt.level_params.as_ref()
+                    && *cur_ty == pt.ty
+                    && *cur_val == r_val
+                    && cur_all.as_ref() == pt.all.as_ref()
+            );
+            if !same_as_materialized {
+                let already_queued = extra_theorems.iter().any(|ex| {
+                    matches!(
+                        ex,
+                        Decl::Theorem {
+                            name: ex_name,
+                            level_params: ex_lps,
+                            ty: ex_ty,
+                            val: ex_val,
+                            all: ex_all,
+                        } if *ex_name == pt.name
+                            && ex_lps.as_ref() == pt.level_params.as_ref()
+                            && *ex_ty == pt.ty
+                            && *ex_val == r_val
+                            && ex_all.as_ref() == pt.all.as_ref()
+                    )
+                });
+                if !already_queued {
+                    extra_theorems.push(Decl::Theorem {
+                        name: pt.name,
+                        level_params: pt.level_params,
+                        ty: pt.ty,
+                        val: r_val,
+                        all: pt.all,
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Stream a module closure in memory-budgeted topological waves, materializing each wave's
 /// `Decl::Theorem` proof bodies strictly above `GlobalArena::checkpoint()`, invoking `verify_wave`,
 /// and immediately reclaiming all proof-exclusive expressions via `GlobalArena::rollback()`.
@@ -863,7 +1293,7 @@ where
     let waves = partition_into_waves(&plan.load_order, options.wave_budget_bytes);
 
     let mut arena = GlobalArena::new();
-    let mut verified_theorems: FxHashSet<NameId> = FxHashSet::default();
+    let mut verified_theorem_all: FxHashMap<NameId, Box<[NameId]>> = FxHashMap::default();
     let mut hook_time = Duration::ZERO;
     let mut summary = LazyClosureSummary {
         modules: plan.load_order.len(),
@@ -894,224 +1324,8 @@ where
 
         // 2. Phase A: Selective-copy ONLY persistent declarations & theorem signatures (NO theorem `val`s!).
         let mut remaps: Vec<SelectiveRemap> = shards.iter().map(|s| SelectiveRemap::new(&s.arena)).collect();
-        let mut pending_proofs: Vec<PendingTheoremProof> = Vec::new();
-        let mut pending_theorem_names: FxHashSet<NameId> = FxHashSet::default();
-
-        for (shard_idx, shard) in shards.iter().enumerate() {
-            let src = &shard.arena;
-            let remap = &mut remaps[shard_idx];
-            let mut boundaries = Vec::with_capacity(src.num_decls() + 1);
-            for d in &src.decls {
-                boundaries.push(arena.num_decls() as u32);
-                match d {
-                    Decl::Theorem {
-                        name,
-                        level_params,
-                        ty,
-                        val,
-                        all,
-                    } => {
-                        let r_name = remap.copy_name(src, &mut arena, *name);
-                        let r_lps = remap.copy_names(src, &mut arena, level_params);
-                        let r_ty = remap.copy_expr(src, &mut arena, *ty);
-                        let r_all = remap.copy_names(src, &mut arena, all);
-                        // Reconcile identical re-exported theorem / public-stub signatures without
-                        // forcing `is_prop_cheap` on stripped theorem stubs in `merge_reexports`.
-                        let matched_existing_stub = arena.get_decl_id(r_name).is_some_and(|id| {
-                            matches!(
-                                arena.get_decl(id),
-                                Decl::Axiom {
-                                    level_params: ex_lps,
-                                    ty: ex_ty,
-                                    is_unsafe: false,
-                                    ..
-                                } if ex_lps.as_ref() == r_lps.as_ref() && *ex_ty == r_ty
-                            )
-                        });
-                        if !matched_existing_stub {
-                            // Push proof-stripped persistent stub before checkpoint!
-                            arena.push_decl(Decl::Axiom {
-                                name: r_name,
-                                level_params: r_lps.clone(),
-                                ty: r_ty,
-                                is_unsafe: false,
-                            });
-                        }
-                        pending_theorem_names.insert(r_name);
-                        pending_proofs.push(PendingTheoremProof {
-                            shard_idx,
-                            name: r_name,
-                            level_params: r_lps,
-                            ty: r_ty,
-                            all: r_all,
-                            src_val: *val,
-                        });
-                    }
-                    Decl::Axiom {
-                        name,
-                        level_params,
-                        ty,
-                        is_unsafe,
-                    } => {
-                        let r_name = remap.copy_name(src, &mut arena, *name);
-                        let r_lps = remap.copy_names(src, &mut arena, level_params);
-                        let r_ty = remap.copy_expr(src, &mut arena, *ty);
-                        let already_verified_thm_stub = !*is_unsafe
-                            && (verified_theorems.contains(&r_name)
-                                || pending_theorem_names.contains(&r_name))
-                            && arena.get_decl_id(r_name).is_some_and(|id| {
-                                matches!(
-                                    arena.get_decl(id),
-                                    Decl::Axiom {
-                                        level_params: ex_lps,
-                                        ty: ex_ty,
-                                        is_unsafe: false,
-                                        ..
-                                    } if ex_lps.as_ref() == r_lps.as_ref() && *ex_ty == r_ty
-                                )
-                            });
-                        if !already_verified_thm_stub {
-                            arena.push_decl(Decl::Axiom {
-                                name: r_name,
-                                level_params: r_lps,
-                                ty: r_ty,
-                                is_unsafe: *is_unsafe,
-                            });
-                        }
-                    }
-                    Decl::Definition {
-                        name,
-                        level_params,
-                        ty,
-                        val,
-                        hints,
-                        safety,
-                        all,
-                    } => {
-                        let r_name = remap.copy_name(src, &mut arena, *name);
-                        let r_lps = remap.copy_names(src, &mut arena, level_params);
-                        let r_ty = remap.copy_expr(src, &mut arena, *ty);
-                        let r_val = remap.copy_expr(src, &mut arena, *val);
-                        let r_all = remap.copy_names(src, &mut arena, all);
-                        arena.push_decl(Decl::Definition {
-                            name: r_name,
-                            level_params: r_lps,
-                            ty: r_ty,
-                            val: r_val,
-                            hints: *hints,
-                            safety: *safety,
-                            all: r_all,
-                        });
-                    }
-                    Decl::Opaque {
-                        name,
-                        level_params,
-                        ty,
-                        val,
-                        is_unsafe,
-                        all,
-                    } => {
-                        let r_name = remap.copy_name(src, &mut arena, *name);
-                        let r_lps = remap.copy_names(src, &mut arena, level_params);
-                        let r_ty = remap.copy_expr(src, &mut arena, *ty);
-                        let r_val = remap.copy_expr(src, &mut arena, *val);
-                        let r_all = remap.copy_names(src, &mut arena, all);
-                        arena.push_decl(Decl::Opaque {
-                            name: r_name,
-                            level_params: r_lps,
-                            ty: r_ty,
-                            val: r_val,
-                            is_unsafe: *is_unsafe,
-                            all: r_all,
-                        });
-                    }
-                    Decl::Quot {
-                        name,
-                        level_params,
-                        ty,
-                        kind,
-                    } => {
-                        let r_name = remap.copy_name(src, &mut arena, *name);
-                        let r_lps = remap.copy_names(src, &mut arena, level_params);
-                        let r_ty = remap.copy_expr(src, &mut arena, *ty);
-                        arena.push_decl(Decl::Quot {
-                            name: r_name,
-                            level_params: r_lps,
-                            ty: r_ty,
-                            kind: *kind,
-                        });
-                    }
-                    Decl::Inductive(info) => {
-                        let r_info = InductiveInfo {
-                            name: remap.copy_name(src, &mut arena, info.name),
-                            level_params: remap.copy_names(src, &mut arena, &info.level_params),
-                            ty: remap.copy_expr(src, &mut arena, info.ty),
-                            num_params: info.num_params,
-                            num_indices: info.num_indices,
-                            all: remap.copy_names(src, &mut arena, &info.all),
-                            ctors: remap.copy_names(src, &mut arena, &info.ctors),
-                            num_nested: info.num_nested,
-                            is_rec: info.is_rec,
-                            is_unsafe: info.is_unsafe,
-                            is_reflexive: info.is_reflexive,
-                        };
-                        arena.push_decl(Decl::Inductive(r_info));
-                    }
-                    Decl::Constructor(info) => {
-                        let r_info = ConstructorInfo {
-                            name: remap.copy_name(src, &mut arena, info.name),
-                            level_params: remap.copy_names(src, &mut arena, &info.level_params),
-                            ty: remap.copy_expr(src, &mut arena, info.ty),
-                            indep_ind: remap.copy_name(src, &mut arena, info.indep_ind),
-                            cidx: info.cidx,
-                            num_params: info.num_params,
-                            num_fields: info.num_fields,
-                            is_unsafe: info.is_unsafe,
-                        };
-                        arena.push_decl(Decl::Constructor(r_info));
-                    }
-                    Decl::Recursor(info) => {
-                        let rules = info
-                            .rules
-                            .iter()
-                            .map(|r| RecursorRule {
-                                ctor: remap.copy_name(src, &mut arena, r.ctor),
-                                nfields: r.nfields,
-                                rhs: remap.copy_expr(src, &mut arena, r.rhs),
-                            })
-                            .collect();
-                        let r_info = RecursorInfo {
-                            name: remap.copy_name(src, &mut arena, info.name),
-                            level_params: remap.copy_names(src, &mut arena, &info.level_params),
-                            ty: remap.copy_expr(src, &mut arena, info.ty),
-                            all: remap.copy_names(src, &mut arena, &info.all),
-                            num_params: info.num_params,
-                            num_indices: info.num_indices,
-                            num_motives: info.num_motives,
-                            num_minors: info.num_minors,
-                            rules,
-                            k: info.k,
-                            is_unsafe: info.is_unsafe,
-                        };
-                        arena.push_decl(Decl::Recursor(r_info));
-                    }
-                }
-            }
-            boundaries.push(arena.num_decls() as u32);
-            for &(mut span) in &src.inductive_blocks {
-                for edge in [
-                    &mut span.types_start,
-                    &mut span.types_end,
-                    &mut span.ctors_start,
-                    &mut span.ctors_end,
-                    &mut span.recs_start,
-                    &mut span.recs_end,
-                ] {
-                    *edge = boundaries[*edge as usize];
-                }
-                arena.inductive_blocks.push(span);
-            }
-        }
+        let pending_proofs =
+            stage_wave_persistent(&shards, &mut remaps, &mut arena, &verified_theorem_all)?;
 
         // Reconcile cross-module re-exports across the newly appended persistent wave suffix.
         merge_reexports(&mut arena, wave_decl_start, wave_block_start)?;
@@ -1121,103 +1335,21 @@ where
         let proof_ckpt = arena.checkpoint();
 
         // 4. Phase B: Materialize wave theorem proof bodies strictly ABOVE `proof_ckpt`.
-        let mut undo_slots: Vec<(usize, Decl, DeclMeta, NameId)> =
-            Vec::with_capacity(pending_proofs.len());
+        let mut undo_slots: Vec<UndoTheoremSlot> = Vec::with_capacity(pending_proofs.len());
         let mut extra_theorems: Vec<Decl> = Vec::new();
         let mut upgraded_base_slots: Vec<usize> = Vec::new();
-        let mut seen_slot_in_wave: FxHashSet<usize> = FxHashSet::default();
-
-        for pt in pending_proofs {
-            let Some(slot_id) = arena.get_decl_id(pt.name) else {
-                continue;
-            };
-            let slot = slot_id.0 as usize;
-            let is_primary =
-                !verified_theorems.contains(&pt.name) && seen_slot_in_wave.insert(slot);
-            if is_primary {
-                if !matches!(arena.decls[slot], Decl::Axiom { .. }) {
-                    return Err(KernelError::new(
-                        "olean_duplicate_constant",
-                        arena.format_name(pt.name),
-                    ));
-                }
-                let r_val = remaps[pt.shard_idx].copy_expr(
-                    &shards[pt.shard_idx].arena,
-                    &mut arena,
-                    pt.src_val,
-                );
-                let stub_decl = arena.decls[slot].clone();
-                let stub_meta = arena.decl_meta[slot];
-                let thm_decl = Decl::Theorem {
-                    name: pt.name,
-                    level_params: pt.level_params,
-                    ty: pt.ty,
-                    val: r_val,
-                    all: pt.all,
-                };
-                // Push computes exact DeclMeta without modifying decl_by_name (already mapped to `slot`),
-                // then swap_remove places the full Theorem into `slot` and restores decls.len().
-                arena.push_decl(thm_decl);
-                arena.decls.swap_remove(slot);
-                arena.decl_meta.swap_remove(slot);
-                undo_slots.push((slot, stub_decl, stub_meta, pt.name));
-                if slot < wave_decl_start {
-                    upgraded_base_slots.push(slot);
-                }
-            } else {
-                if !matches!(arena.decls[slot], Decl::Axiom { .. } | Decl::Theorem { .. }) {
-                    return Err(KernelError::new(
-                        "olean_duplicate_constant",
-                        arena.format_name(pt.name),
-                    ));
-                }
-                let r_val = remaps[pt.shard_idx].copy_expr(
-                    &shards[pt.shard_idx].arena,
-                    &mut arena,
-                    pt.src_val,
-                );
-                let same_as_materialized = matches!(
-                    &arena.decls[slot],
-                    Decl::Theorem {
-                        level_params: cur_lps,
-                        ty: cur_ty,
-                        val: cur_val,
-                        all: cur_all,
-                        ..
-                    } if cur_lps.as_ref() == pt.level_params.as_ref()
-                        && *cur_ty == pt.ty
-                        && *cur_val == r_val
-                        && cur_all.as_ref() == pt.all.as_ref()
-                );
-                if !same_as_materialized {
-                    let already_queued = extra_theorems.iter().any(|ex| {
-                        matches!(
-                            ex,
-                            Decl::Theorem {
-                                name: ex_name,
-                                level_params: ex_lps,
-                                ty: ex_ty,
-                                val: ex_val,
-                                all: ex_all,
-                            } if *ex_name == pt.name
-                                && ex_lps.as_ref() == pt.level_params.as_ref()
-                                && *ex_ty == pt.ty
-                                && *ex_val == r_val
-                                && ex_all.as_ref() == pt.all.as_ref()
-                        )
-                    });
-                    if !already_queued {
-                        extra_theorems.push(Decl::Theorem {
-                            name: pt.name,
-                            level_params: pt.level_params,
-                            ty: pt.ty,
-                            val: r_val,
-                            all: pt.all,
-                        });
-                    }
-                }
-            }
-        }
+        materialize_wave_proofs(
+            pending_proofs,
+            &shards,
+            &mut remaps,
+            &mut arena,
+            &verified_theorem_all,
+            wave_decl_start,
+            &mut undo_slots,
+            None,
+            Some(&mut upgraded_base_slots),
+            &mut extra_theorems,
+        )?;
 
         // Release all decoded wave shards and remap tables BEFORE wave topo-sort & verification!
         drop(remaps);
@@ -1238,12 +1370,12 @@ where
         ) {
             Ok(()) => {
                 let mut materialized_slots: Vec<usize> = Vec::with_capacity(undo_slots.len());
-                for (slot, _, _, thm_name) in &mut undo_slots {
+                for u in &mut undo_slots {
                     let post_topo_slot = arena
-                        .get_decl_id(*thm_name)
+                        .get_decl_id(u.name)
                         .expect("materialized theorem remains indexed after wave topo-sort")
                         .0 as usize;
-                    *slot = post_topo_slot;
+                    u.slot = post_topo_slot;
                     materialized_slots.push(post_topo_slot);
                 }
 
@@ -1268,11 +1400,11 @@ where
         // 6. Phase D: Unconditionally demote verified theorems back to proof-stripped stubs & reclaim!
         drop(extra_theorems);
         let theorems_materialized = undo_slots.len();
-        for (slot, stub_decl, stub_meta, thm_name) in undo_slots {
-            arena.decls[slot] = stub_decl;
-            arena.decl_meta[slot] = stub_meta;
+        for u in undo_slots {
+            arena.decls[u.slot] = u.stub_decl;
+            arena.decl_meta[u.slot] = u.stub_meta;
             if verify_res.is_ok() {
-                verified_theorems.insert(thm_name);
+                verified_theorem_all.insert(u.name, u.all);
             }
         }
         arena.rollback(proof_ckpt);
@@ -1332,7 +1464,7 @@ where
     let waves = partition_into_waves(&plan.load_order, options.wave_budget_bytes);
 
     let mut arena = GlobalArena::new();
-    let mut verified_theorems: FxHashSet<NameId> = FxHashSet::default();
+    let mut verified_theorem_all: FxHashMap<NameId, Box<[NameId]>> = FxHashMap::default();
     let mut hook_time = Duration::ZERO;
     let mut summary = LazyClosureSummary {
         modules: plan.load_order.len(),
@@ -1364,221 +1496,8 @@ where
         // 2. Phase A: Selective-copy ONLY persistent declarations & theorem stubs (NO theorem `val`s!).
         let mut remaps: Vec<SelectiveRemap> =
             shards.iter().map(|s| SelectiveRemap::new(&s.arena)).collect();
-        let mut pending_proofs: Vec<PendingTheoremProof> = Vec::new();
-        let mut pending_theorem_names: FxHashSet<NameId> = FxHashSet::default();
-
-        for (shard_idx, shard) in shards.iter().enumerate() {
-            let src = &shard.arena;
-            let remap = &mut remaps[shard_idx];
-            let mut boundaries = Vec::with_capacity(src.num_decls() + 1);
-            for d in &src.decls {
-                boundaries.push(arena.num_decls() as u32);
-                match d {
-                    Decl::Theorem {
-                        name,
-                        level_params,
-                        ty,
-                        val,
-                        all,
-                    } => {
-                        let r_name = remap.copy_name(src, &mut arena, *name);
-                        let r_lps = remap.copy_names(src, &mut arena, level_params);
-                        let r_ty = remap.copy_expr(src, &mut arena, *ty);
-                        let r_all = remap.copy_names(src, &mut arena, all);
-                        let matched_existing_stub = arena.get_decl_id(r_name).is_some_and(|id| {
-                            matches!(
-                                arena.get_decl(id),
-                                Decl::Axiom {
-                                    level_params: ex_lps,
-                                    ty: ex_ty,
-                                    is_unsafe: false,
-                                    ..
-                                } if ex_lps.as_ref() == r_lps.as_ref() && *ex_ty == r_ty
-                            )
-                        });
-                        if !matched_existing_stub {
-                            arena.push_decl(Decl::Axiom {
-                                name: r_name,
-                                level_params: r_lps.clone(),
-                                ty: r_ty,
-                                is_unsafe: false,
-                            });
-                        }
-                        pending_theorem_names.insert(r_name);
-                        pending_proofs.push(PendingTheoremProof {
-                            shard_idx,
-                            name: r_name,
-                            level_params: r_lps,
-                            ty: r_ty,
-                            all: r_all,
-                            src_val: *val,
-                        });
-                    }
-                    Decl::Axiom {
-                        name,
-                        level_params,
-                        ty,
-                        is_unsafe,
-                    } => {
-                        let r_name = remap.copy_name(src, &mut arena, *name);
-                        let r_lps = remap.copy_names(src, &mut arena, level_params);
-                        let r_ty = remap.copy_expr(src, &mut arena, *ty);
-                        let already_verified_thm_stub = !*is_unsafe
-                            && (verified_theorems.contains(&r_name)
-                                || pending_theorem_names.contains(&r_name))
-                            && arena.get_decl_id(r_name).is_some_and(|id| {
-                                matches!(
-                                    arena.get_decl(id),
-                                    Decl::Axiom {
-                                        level_params: ex_lps,
-                                        ty: ex_ty,
-                                        is_unsafe: false,
-                                        ..
-                                    } if ex_lps.as_ref() == r_lps.as_ref() && *ex_ty == r_ty
-                                )
-                            });
-                        if !already_verified_thm_stub {
-                            arena.push_decl(Decl::Axiom {
-                                name: r_name,
-                                level_params: r_lps,
-                                ty: r_ty,
-                                is_unsafe: *is_unsafe,
-                            });
-                        }
-                    }
-                    Decl::Definition {
-                        name,
-                        level_params,
-                        ty,
-                        val,
-                        hints,
-                        safety,
-                        all,
-                    } => {
-                        let r_name = remap.copy_name(src, &mut arena, *name);
-                        let r_lps = remap.copy_names(src, &mut arena, level_params);
-                        let r_ty = remap.copy_expr(src, &mut arena, *ty);
-                        let r_val = remap.copy_expr(src, &mut arena, *val);
-                        let r_all = remap.copy_names(src, &mut arena, all);
-                        arena.push_decl(Decl::Definition {
-                            name: r_name,
-                            level_params: r_lps,
-                            ty: r_ty,
-                            val: r_val,
-                            hints: *hints,
-                            safety: *safety,
-                            all: r_all,
-                        });
-                    }
-                    Decl::Opaque {
-                        name,
-                        level_params,
-                        ty,
-                        val,
-                        is_unsafe,
-                        all,
-                    } => {
-                        let r_name = remap.copy_name(src, &mut arena, *name);
-                        let r_lps = remap.copy_names(src, &mut arena, level_params);
-                        let r_ty = remap.copy_expr(src, &mut arena, *ty);
-                        let r_val = remap.copy_expr(src, &mut arena, *val);
-                        let r_all = remap.copy_names(src, &mut arena, all);
-                        arena.push_decl(Decl::Opaque {
-                            name: r_name,
-                            level_params: r_lps,
-                            ty: r_ty,
-                            val: r_val,
-                            is_unsafe: *is_unsafe,
-                            all: r_all,
-                        });
-                    }
-                    Decl::Quot {
-                        name,
-                        level_params,
-                        ty,
-                        kind,
-                    } => {
-                        let r_name = remap.copy_name(src, &mut arena, *name);
-                        let r_lps = remap.copy_names(src, &mut arena, level_params);
-                        let r_ty = remap.copy_expr(src, &mut arena, *ty);
-                        arena.push_decl(Decl::Quot {
-                            name: r_name,
-                            level_params: r_lps,
-                            ty: r_ty,
-                            kind: *kind,
-                        });
-                    }
-                    Decl::Inductive(info) => {
-                        let r_info = InductiveInfo {
-                            name: remap.copy_name(src, &mut arena, info.name),
-                            level_params: remap.copy_names(src, &mut arena, &info.level_params),
-                            ty: remap.copy_expr(src, &mut arena, info.ty),
-                            num_params: info.num_params,
-                            num_indices: info.num_indices,
-                            all: remap.copy_names(src, &mut arena, &info.all),
-                            ctors: remap.copy_names(src, &mut arena, &info.ctors),
-                            num_nested: info.num_nested,
-                            is_rec: info.is_rec,
-                            is_unsafe: info.is_unsafe,
-                            is_reflexive: info.is_reflexive,
-                        };
-                        arena.push_decl(Decl::Inductive(r_info));
-                    }
-                    Decl::Constructor(info) => {
-                        let r_info = ConstructorInfo {
-                            name: remap.copy_name(src, &mut arena, info.name),
-                            level_params: remap.copy_names(src, &mut arena, &info.level_params),
-                            ty: remap.copy_expr(src, &mut arena, info.ty),
-                            indep_ind: remap.copy_name(src, &mut arena, info.indep_ind),
-                            cidx: info.cidx,
-                            num_params: info.num_params,
-                            num_fields: info.num_fields,
-                            is_unsafe: info.is_unsafe,
-                        };
-                        arena.push_decl(Decl::Constructor(r_info));
-                    }
-                    Decl::Recursor(info) => {
-                        let rules = info
-                            .rules
-                            .iter()
-                            .map(|r| RecursorRule {
-                                ctor: remap.copy_name(src, &mut arena, r.ctor),
-                                nfields: r.nfields,
-                                rhs: remap.copy_expr(src, &mut arena, r.rhs),
-                            })
-                            .collect();
-                        let r_info = RecursorInfo {
-                            name: remap.copy_name(src, &mut arena, info.name),
-                            level_params: remap.copy_names(src, &mut arena, &info.level_params),
-                            ty: remap.copy_expr(src, &mut arena, info.ty),
-                            all: remap.copy_names(src, &mut arena, &info.all),
-                            num_params: info.num_params,
-                            num_indices: info.num_indices,
-                            num_motives: info.num_motives,
-                            num_minors: info.num_minors,
-                            rules,
-                            k: info.k,
-                            is_unsafe: info.is_unsafe,
-                        };
-                        arena.push_decl(Decl::Recursor(r_info));
-                    }
-                }
-            }
-            boundaries.push(arena.num_decls() as u32);
-            for &(mut span) in &src.inductive_blocks {
-                for edge in [
-                    &mut span.types_start,
-                    &mut span.types_end,
-                    &mut span.ctors_start,
-                    &mut span.ctors_end,
-                    &mut span.recs_start,
-                    &mut span.recs_end,
-                ] {
-                    *edge = boundaries[*edge as usize];
-                }
-                arena.inductive_blocks.push(span);
-            }
-        }
+        let pending_proofs =
+            stage_wave_persistent(&shards, &mut remaps, &mut arena, &verified_theorem_all)?;
 
         // Reconcile cross-module re-exports and topologically order the persistent wave suffix
         // BEFORE checkpointing or materializing any ephemeral theorem proof bodies!
@@ -1604,99 +1523,21 @@ where
         durable_res?;
 
         // 5. Phase B: Materialize wave theorem proof bodies strictly ABOVE `proof_ckpt`.
-        let mut undo_slots: Vec<(usize, Decl, DeclMeta, NameId)> =
-            Vec::with_capacity(pending_proofs.len());
+        let mut undo_slots: Vec<UndoTheoremSlot> = Vec::with_capacity(pending_proofs.len());
         let mut materialized_slots: Vec<usize> = Vec::with_capacity(pending_proofs.len());
         let mut extra_theorems: Vec<Decl> = Vec::new();
-        let mut seen_slot_in_wave: FxHashSet<usize> = FxHashSet::default();
-
-        for pt in pending_proofs {
-            let Some(slot_id) = arena.get_decl_id(pt.name) else {
-                continue;
-            };
-            let slot = slot_id.0 as usize;
-            let is_primary =
-                !verified_theorems.contains(&pt.name) && seen_slot_in_wave.insert(slot);
-            if is_primary {
-                if !matches!(arena.decls[slot], Decl::Axiom { .. }) {
-                    return Err(KernelError::new(
-                        "olean_duplicate_constant",
-                        arena.format_name(pt.name),
-                    ));
-                }
-                let r_val = remaps[pt.shard_idx].copy_expr(
-                    &shards[pt.shard_idx].arena,
-                    &mut arena,
-                    pt.src_val,
-                );
-                let stub_decl = arena.decls[slot].clone();
-                let stub_meta = arena.decl_meta[slot];
-                let thm_decl = Decl::Theorem {
-                    name: pt.name,
-                    level_params: pt.level_params,
-                    ty: pt.ty,
-                    val: r_val,
-                    all: pt.all,
-                };
-                arena.push_decl(thm_decl);
-                arena.decls.swap_remove(slot);
-                arena.decl_meta.swap_remove(slot);
-                undo_slots.push((slot, stub_decl, stub_meta, pt.name));
-                materialized_slots.push(slot);
-            } else {
-                if !matches!(arena.decls[slot], Decl::Axiom { .. } | Decl::Theorem { .. }) {
-                    return Err(KernelError::new(
-                        "olean_duplicate_constant",
-                        arena.format_name(pt.name),
-                    ));
-                }
-                let r_val = remaps[pt.shard_idx].copy_expr(
-                    &shards[pt.shard_idx].arena,
-                    &mut arena,
-                    pt.src_val,
-                );
-                let same_as_materialized = matches!(
-                    &arena.decls[slot],
-                    Decl::Theorem {
-                        level_params: cur_lps,
-                        ty: cur_ty,
-                        val: cur_val,
-                        all: cur_all,
-                        ..
-                    } if cur_lps.as_ref() == pt.level_params.as_ref()
-                        && *cur_ty == pt.ty
-                        && *cur_val == r_val
-                        && cur_all.as_ref() == pt.all.as_ref()
-                );
-                if !same_as_materialized {
-                    let already_queued = extra_theorems.iter().any(|ex| {
-                        matches!(
-                            ex,
-                            Decl::Theorem {
-                                name: ex_name,
-                                level_params: ex_lps,
-                                ty: ex_ty,
-                                val: ex_val,
-                                all: ex_all,
-                            } if *ex_name == pt.name
-                                && ex_lps.as_ref() == pt.level_params.as_ref()
-                                && *ex_ty == pt.ty
-                                && *ex_val == r_val
-                                && ex_all.as_ref() == pt.all.as_ref()
-                        )
-                    });
-                    if !already_queued {
-                        extra_theorems.push(Decl::Theorem {
-                            name: pt.name,
-                            level_params: pt.level_params,
-                            ty: pt.ty,
-                            val: r_val,
-                            all: pt.all,
-                        });
-                    }
-                }
-            }
-        }
+        materialize_wave_proofs(
+            pending_proofs,
+            &shards,
+            &mut remaps,
+            &mut arena,
+            &verified_theorem_all,
+            wave_decl_start,
+            &mut undo_slots,
+            Some(&mut materialized_slots),
+            None,
+            &mut extra_theorems,
+        )?;
 
         // Release all decoded wave shards and remap tables BEFORE theorem verification runs!
         drop(remaps);
@@ -1724,11 +1565,11 @@ where
         // 7. Phase D: Unconditionally demote verified theorems back to proof-stripped stubs & reclaim!
         drop(extra_theorems);
         let theorems_materialized = undo_slots.len();
-        for (slot, stub_decl, stub_meta, thm_name) in undo_slots {
-            arena.decls[slot] = stub_decl;
-            arena.decl_meta[slot] = stub_meta;
+        for u in undo_slots {
+            arena.decls[u.slot] = u.stub_decl;
+            arena.decl_meta[u.slot] = u.stub_meta;
             if verify_res.is_ok() {
-                verified_theorems.insert(thm_name);
+                verified_theorem_all.insert(u.name, u.all);
             }
         }
         arena.rollback(proof_ckpt);

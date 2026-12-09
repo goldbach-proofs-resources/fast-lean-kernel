@@ -51,8 +51,12 @@ impl InternTable {
             return Self::default();
         }
         // Maintain <= 70% load factor.
-        let min_slots = ((expected_items * 10) / 7 + 1).max(64);
-        let cap = min_slots.next_power_of_two();
+        let min_slots = (expected_items.saturating_mul(10) / 7)
+            .saturating_add(1)
+            .max(64);
+        let cap = min_slots
+            .checked_next_power_of_two()
+            .expect("InternTable capacity overflow");
         Self {
             slots: vec![EMPTY_SLOT; cap],
             len: 0,
@@ -1044,8 +1048,17 @@ impl GlobalArena {
                 break;
             }
         }
+        let end = self
+            .cold_levels
+            .len()
+            .checked_add(levels.len())
+            .expect("GlobalArena cold_levels length overflow");
+        assert!(
+            end <= u32::MAX as usize,
+            "GlobalArena cold_levels exceeds u32::MAX ({end})"
+        );
         let start = self.cold_levels.len() as u32;
-        let len = u32::try_from(levels.len()).expect("const level list exceeds u32::MAX");
+        let len = levels.len() as u32;
         self.cold_levels.extend_from_slice(levels);
         self.push_new_expr(
             h,
@@ -1796,7 +1809,9 @@ impl GlobalArena {
         let mut steps: usize = 0;
 
         while let Some((cur, depth)) = stack.pop() {
-            let hot = self.expr_hot[cur.0 as usize];
+            let Some(&hot) = self.expr_hot.get(cur.0 as usize) else {
+                continue;
+            };
             // O(1) subtree pruning via precomputed `loose_bvar_range`!
             if hot.loose_bvar_range != u16::MAX && (hot.loose_bvar_range as u32) <= depth {
                 continue;
@@ -2050,6 +2065,32 @@ impl GlobalArena {
         self.decl_meta.truncate(ckpt.decls_len);
         self.inductive_blocks.truncate(ckpt.inductive_blocks_len);
         self.extra_theorems.truncate(ckpt.extra_theorems_len);
+
+        #[inline]
+        fn maybe_shrink_vec<T>(v: &mut Vec<T>, base_len: usize, slack: usize) {
+            let target = base_len.saturating_mul(2).saturating_add(slack);
+            if v.capacity() > target {
+                v.shrink_to(target);
+            }
+        }
+
+        maybe_shrink_vec(&mut self.names, ckpt.names_len, 16_384);
+        maybe_shrink_vec(&mut self.levels, ckpt.levels_len, 16_384);
+        maybe_shrink_vec(&mut self.level_has_param, ckpt.levels_len, 16_384);
+        maybe_shrink_vec(&mut self.expr_hot, ckpt.exprs_len, 65_536);
+        maybe_shrink_vec(&mut self.cold_binders, ckpt.cold_binders_len, 16_384);
+        maybe_shrink_vec(&mut self.cold_levels, ckpt.cold_levels_len, 16_384);
+        maybe_shrink_vec(&mut self.cold_bignats, ckpt.cold_bignats_len, 4_096);
+        maybe_shrink_vec(&mut self.cold_strings, ckpt.cold_strings_len, 4_096);
+        maybe_shrink_vec(&mut self.decls, ckpt.decls_len, 4_096);
+        maybe_shrink_vec(&mut self.decl_meta, ckpt.decls_len, 4_096);
+        maybe_shrink_vec(&mut self.inductive_blocks, ckpt.inductive_blocks_len, 4_096);
+        maybe_shrink_vec(&mut self.extra_theorems, ckpt.extra_theorems_len, 4_096);
+
+        let decl_map_target = ckpt.decls_len.saturating_mul(2).saturating_add(4_096);
+        if self.decl_by_name.capacity() > decl_map_target {
+            self.decl_by_name.shrink_to(decl_map_target);
+        }
     }
 }
 
@@ -2502,8 +2543,18 @@ mod tests {
         assert_eq!(base_wk.nat_add, Some(n_add));
         assert_eq!(base_wk.lean_trust_compiler, None);
 
+        type RollbackRoundIds = (
+            NameId,
+            NameId,
+            LevelId,
+            ExprId,
+            ExprId,
+            ExprId,
+            ExprId,
+            DeclId,
+        );
         let big_new_val = BigUint::parse_bytes(b"123456789012345678901234567890", 10).unwrap();
-        let mut first_round_ids: Option<(NameId, NameId, LevelId, ExprId, ExprId, ExprId, ExprId, DeclId)> = None;
+        let mut first_round_ids: Option<RollbackRoundIds> = None;
 
         for round in 0..5u32 {
             // Intern fresh names, including a well-known name and numeric segments.

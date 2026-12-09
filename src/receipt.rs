@@ -188,9 +188,7 @@ pub fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-pub fn hash_file_streaming(path: &Path) -> io::Result<(u64, String)> {
-    let file = File::open(path)?;
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
+pub fn hash_reader_streaming<R: Read>(mut reader: R) -> io::Result<(u64, String)> {
     let mut hasher = Sha256::new();
     let mut total = 0u64;
     let mut buf = [0u8; 64 * 1024];
@@ -205,6 +203,22 @@ pub fn hash_file_streaming(path: &Path) -> io::Result<(u64, String)> {
     Ok((total, bytes_to_hex(&hasher.finalize())))
 }
 
+pub fn hash_file_handle(file: File) -> io::Result<(u64, String)> {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "input is not a regular file",
+        ));
+    }
+    hash_reader_streaming(BufReader::with_capacity(64 * 1024, file))
+}
+
+pub fn hash_file_streaming(path: &Path) -> io::Result<(u64, String)> {
+    let file = File::open(path)?;
+    hash_file_handle(file)
+}
+
 // =============================================================================
 // Closed Taint Monoid & Receipt Enums
 // =============================================================================
@@ -217,7 +231,6 @@ pub enum VerificationTaint {
     SorryAxiomsPresent,
     PermittedExtraAxioms,
     LazyProofsPartial,
-    UnverifiedBuiltins,
 }
 
 impl VerificationTaint {
@@ -229,7 +242,6 @@ impl VerificationTaint {
             Self::SorryAxiomsPresent => "sorry_axioms_present",
             Self::PermittedExtraAxioms => "permitted_extra_axioms",
             Self::LazyProofsPartial => "lazy_proofs_partial",
-            Self::UnverifiedBuiltins => "unverified_builtins",
         }
     }
 
@@ -241,7 +253,6 @@ impl VerificationTaint {
             "sorry_axioms_present" => Some(Self::SorryAxiomsPresent),
             "permitted_extra_axioms" => Some(Self::PermittedExtraAxioms),
             "lazy_proofs_partial" => Some(Self::LazyProofsPartial),
-            "unverified_builtins" => Some(Self::UnverifiedBuiltins),
             _ => None,
         }
     }
@@ -961,6 +972,20 @@ impl ReceiptV1 {
                 return Err(format!("invalid target type_sha256 for {}", tgt.name));
             }
         }
+        let is_extra_axiom = |ax: &str| {
+            !is_standard_lean_axiom(ax) && !is_compiler_trust_axiom(ax) && ax != "sorryAx"
+        };
+        let flag_permits_extra_axiom = |flag: &str| {
+            flag.strip_prefix("--allowed-axioms=").is_some_and(|list| {
+                list.split(',')
+                    .map(str::trim)
+                    .any(|ax| !ax.is_empty() && is_extra_axiom(ax))
+            })
+        };
+        let is_tainting_flag = |flag: &str| {
+            matches!(flag, "--allow-unsafe" | "--public-only" | "--lazy-proofs")
+                || flag_permits_extra_axiom(flag)
+        };
         match self.verdict {
             Verdict::Verified => {
                 if !self.taint_reasons.is_empty() {
@@ -977,8 +1002,23 @@ impl ReceiptV1 {
                 {
                     return Err("verdict=verified cannot contain sorryAx".to_string());
                 }
+                if let Some(ax) = self.axioms.iter().find(|a| is_compiler_trust_axiom(a)) {
+                    return Err(format!(
+                        "verdict=verified cannot contain compiler-trust axiom {ax:?}"
+                    ));
+                }
+                if let Some(ax) = self.axioms.iter().find(|a| !is_standard_lean_axiom(a)) {
+                    return Err(format!(
+                        "verdict=verified cannot contain non-standard axiom {ax:?}"
+                    ));
+                }
                 if self.verifier.policy == CheckPolicy::OleanLibrary {
                     return Err("verdict=verified cannot use policy=olean_library".to_string());
+                }
+                if let Some(flag) = self.verifier.flags.iter().find(|f| is_tainting_flag(f)) {
+                    return Err(format!(
+                        "verdict=verified cannot carry tainting flag {flag:?}"
+                    ));
                 }
                 if self.failure_kind.is_some() || self.failure_reason.is_some() {
                     return Err("verdict=verified cannot carry failure metadata".to_string());
@@ -995,8 +1035,80 @@ impl ReceiptV1 {
                         "verdict=tainted_verified cannot carry failure metadata".to_string()
                     );
                 }
+                if (self.verifier.policy == CheckPolicy::OleanLibrary
+                    || self.unsafe_skipped > 0
+                    || self.verifier.flags.iter().any(|f| f == "--allow-unsafe"))
+                    && !self
+                        .taint_reasons
+                        .contains(&VerificationTaint::OleanLibraryUnsafeSkipped)
+                {
+                    return Err(
+                        "verdict=tainted_verified missing olean_library_unsafe_skipped taint"
+                            .to_string(),
+                    );
+                }
+                if self.verifier.flags.iter().any(|f| f == "--public-only")
+                    && !self
+                        .taint_reasons
+                        .contains(&VerificationTaint::PublicOnlySkippedPrivate)
+                {
+                    return Err(
+                        "verdict=tainted_verified missing public_only_skipped_private taint"
+                            .to_string(),
+                    );
+                }
+                if self.verifier.flags.iter().any(|f| f == "--lazy-proofs")
+                    && !self
+                        .taint_reasons
+                        .contains(&VerificationTaint::LazyProofsPartial)
+                {
+                    return Err(
+                        "verdict=tainted_verified missing lazy_proofs_partial taint".to_string()
+                    );
+                }
+                if (self.trust_axioms > 0
+                    || self.axioms.iter().any(|a| is_compiler_trust_axiom(a)))
+                    && !self
+                        .taint_reasons
+                        .contains(&VerificationTaint::TrustCompilerAxiomsPresent)
+                {
+                    return Err(
+                        "verdict=tainted_verified missing trust_compiler_axioms_present taint"
+                            .to_string(),
+                    );
+                }
+                if (!self.sorry_declarations.is_empty()
+                    || self.axioms.iter().any(|a| a == "sorryAx"))
+                    && !self
+                        .taint_reasons
+                        .contains(&VerificationTaint::SorryAxiomsPresent)
+                {
+                    return Err(
+                        "verdict=tainted_verified missing sorry_axioms_present taint".to_string()
+                    );
+                }
+                if (self.axioms.iter().any(|a| is_extra_axiom(a))
+                    || self
+                        .verifier
+                        .flags
+                        .iter()
+                        .any(|f| flag_permits_extra_axiom(f)))
+                    && !self
+                        .taint_reasons
+                        .contains(&VerificationTaint::PermittedExtraAxioms)
+                {
+                    return Err(
+                        "verdict=tainted_verified missing permitted_extra_axioms taint".to_string(),
+                    );
+                }
             }
             Verdict::Rejected | Verdict::Declined | Verdict::ToolError => {
+                if self.failure_kind.is_none() {
+                    return Err(format!(
+                        "verdict={} must include non-null failure_kind",
+                        self.verdict.as_str()
+                    ));
+                }
                 if self.failure_reason.as_deref().is_none_or(str::is_empty) {
                     return Err(format!(
                         "verdict={} must include non-empty failure_reason",
@@ -1161,7 +1273,10 @@ impl ReceiptV1 {
     }
 
     pub fn from_file(path: &Path) -> Result<Self, String> {
-        let meta = fs::metadata(path)
+        let file = File::open(path)
+            .map_err(|e| format!("cannot open receipt {}: {e}", path.display()))?;
+        let meta = file
+            .metadata()
             .map_err(|e| format!("cannot stat receipt {}: {e}", path.display()))?;
         if !meta.is_file() {
             return Err(format!("receipt {} is not a regular file", path.display()));
@@ -1173,9 +1288,21 @@ impl ReceiptV1 {
                 MAX_RECEIPT_FILE_BYTES
             ));
         }
-        let text = fs::read_to_string(path)
+        let pre = usize::try_from(meta.len().min(MAX_RECEIPT_FILE_BYTES)).unwrap_or(0);
+        let mut bytes = Vec::with_capacity(pre);
+        file.take(MAX_RECEIPT_FILE_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)
             .map_err(|e| format!("cannot read receipt {}: {e}", path.display()))?;
-        Self::from_json_str(&text)
+        if (bytes.len() as u64) > MAX_RECEIPT_FILE_BYTES {
+            return Err(format!(
+                "receipt {} exceeds maximum size {} bytes",
+                path.display(),
+                MAX_RECEIPT_FILE_BYTES
+            ));
+        }
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|e| format!("receipt {} is not valid UTF-8: {e}", path.display()))?;
+        Self::from_json_str(text)
     }
 }
 
@@ -1317,7 +1444,27 @@ impl<'a> JsonReceiptParser<'a> {
     fn parse_string(&mut self) -> Result<String, String> {
         self.expect(b'"')?;
         let mut out = String::new();
-        while let Some(b) = self.peek() {
+        loop {
+            let run_start = self.pos;
+            while self.pos < self.src.len() {
+                let b = self.src[self.pos];
+                if b == b'"' || b == b'\\' || b < 0x20 {
+                    break;
+                }
+                self.pos += 1;
+            }
+            if self.pos > run_start {
+                let chunk = std::str::from_utf8(&self.src[run_start..self.pos])
+                    .map_err(|e| e.to_string())?;
+                if out.is_empty() && self.peek() == Some(b'"') {
+                    self.pos += 1;
+                    return Ok(chunk.to_owned());
+                }
+                out.push_str(chunk);
+            }
+            let Some(b) = self.peek() else {
+                return Err("unterminated JSON string".to_string());
+            };
             self.pos += 1;
             match b {
                 b'"' => return Ok(out),
@@ -1356,20 +1503,9 @@ impl<'a> JsonReceiptParser<'a> {
                     out.push(ch);
                 }
                 0..=31 => return Err("unescaped control character in JSON string".to_string()),
-                _ => {
-                    self.pos -= 1;
-                    let rest =
-                        std::str::from_utf8(&self.src[self.pos..]).map_err(|e| e.to_string())?;
-                    let ch = rest
-                        .chars()
-                        .next()
-                        .ok_or_else(|| "unexpected EOF in string".to_string())?;
-                    out.push(ch);
-                    self.pos += ch.len_utf8();
-                }
+                _ => unreachable!("non-control unescaped bytes consumed in run loop"),
             }
         }
-        Err("unterminated JSON string".to_string())
     }
 
     fn parse_u64(&mut self) -> Result<u64, String> {
@@ -2334,5 +2470,102 @@ mod tests {
         let mut hasher = CanonicalExprHasher::new();
         let digest = hasher.decl_type_sha256(&arena, &d);
         assert!(is_valid_sha256_hex(&digest));
+    }
+
+    #[test]
+    fn validate_invariants_rejects_forged_verified_tainted_and_failure_receipts() {
+        // 1. Verdict::Verified must reject compiler-trust and non-standard axioms.
+        for bad_ax in ["Lean.trustCompiler", "Lean.ofReduceBool", "Custom.Axiom", "sorryAx"] {
+            let mut r = sample_clean_receipt();
+            r.axioms.push(bad_ax.to_string());
+            let json = r.to_json_pretty();
+            assert!(
+                ReceiptV1::from_json_str(&json).is_err(),
+                "expected Verified with axiom {bad_ax} to fail invariant validation"
+            );
+        }
+
+        // 2. Verdict::Verified must reject tainting flags.
+        for bad_flag in [
+            "--allow-unsafe",
+            "--public-only",
+            "--lazy-proofs",
+            "--allowed-axioms=propext,Evil.ax",
+        ] {
+            let mut r = sample_clean_receipt();
+            r.verifier.flags.push(bad_flag.to_string());
+            let json = r.to_json_pretty();
+            assert!(
+                ReceiptV1::from_json_str(&json).is_err(),
+                "expected Verified with flag {bad_flag} to fail invariant validation"
+            );
+        }
+
+        // Non-tainting flags like --allowed-axioms=propext and empty --allowed-axioms= are fine.
+        let mut r_ok = sample_clean_receipt();
+        r_ok.verifier.flags.push("--allowed-axioms=propext".to_string());
+        assert!(r_ok.validate_invariants().is_ok());
+
+        // 3. Verdict::TaintedVerified must include implied taint reasons.
+        let mut r_missing_sorry_taint = sample_clean_receipt();
+        r_missing_sorry_taint.verdict = Verdict::TaintedVerified;
+        r_missing_sorry_taint
+            .taint_reasons
+            .push(VerificationTaint::PublicOnlySkippedPrivate);
+        r_missing_sorry_taint.axioms.push("sorryAx".to_string());
+        assert!(r_missing_sorry_taint.validate_invariants().is_err());
+
+        let mut r_missing_flag_taint = sample_clean_receipt();
+        r_missing_flag_taint.verdict = Verdict::TaintedVerified;
+        r_missing_flag_taint
+            .taint_reasons
+            .push(VerificationTaint::PublicOnlySkippedPrivate);
+        r_missing_flag_taint
+            .verifier
+            .flags
+            .push("--lazy-proofs".to_string());
+        assert!(r_missing_flag_taint.validate_invariants().is_err());
+
+        // 4. Failure verdicts must carry non-null failure_kind and non-empty failure_reason.
+        for v in [Verdict::Rejected, Verdict::Declined, Verdict::ToolError] {
+            let mut r_null_kind = sample_clean_receipt();
+            r_null_kind.verdict = v;
+            r_null_kind.failure_kind = None;
+            r_null_kind.failure_reason = Some("boom".to_string());
+            assert!(
+                ReceiptV1::from_json_str(&r_null_kind.to_json_pretty()).is_err(),
+                "expected {v:?} with failure_kind=null to fail validation"
+            );
+        }
+    }
+
+    #[test]
+    fn parser_handles_multimegabyte_strings_in_linear_time_and_from_file_validates() {
+        // Construct a >2 MiB receipt with long UTF-8 + escaped strings to guard against O(N^2) regression.
+        let mut r = sample_clean_receipt();
+        let big_name = format!("{}\\哈基米\"end", "a".repeat(2 * 1024 * 1024));
+        r.targets.push(ReceiptTarget {
+            name: big_name.clone(),
+            type_sha256: "f".repeat(64),
+        });
+        let json = r.to_json_compact();
+        assert!(json.len() > 2 * 1024 * 1024);
+
+        let parsed = ReceiptV1::from_json_str(&json).expect("2+ MiB receipt must parse cleanly");
+        assert_eq!(parsed.targets[1].name, big_name);
+
+        let dir = std::env::temp_dir().join(format!("flk-receipt-file-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Directory path must be rejected by from_file as non-regular file.
+        assert!(ReceiptV1::from_file(&dir).is_err());
+
+        let file_path = dir.join("ok.json");
+        write_atomic(&file_path, r.to_json_pretty().as_bytes()).unwrap();
+        let loaded = ReceiptV1::from_file(&file_path).expect("from_file loads written receipt");
+        assert_eq!(loaded, r);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

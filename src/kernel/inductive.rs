@@ -1961,207 +1961,251 @@ fn check_arg_positivity_impl<O: InductiveOracle>(
     initial_param_depth: u32,
     initial_allow_lam: bool,
 ) -> Result<PositivityOutcome, PositivityError> {
-    let mut cur = arg_ty;
-    let mut depth = initial_param_depth;
-    let mut under_forall = false;
-    let mut allow_lam = initial_allow_lam;
     let limit = arena.expr_hot.len().saturating_add(100_000);
+    // Explicit heap work stack for nested inductive parameter verification (zero OS stack recursion).
+    let mut work: Vec<(ExprId, u32, bool)> = Vec::new();
+    work.push((arg_ty, initial_param_depth, initial_allow_lam));
+    let mut top_outcome: Option<PositivityOutcome> = None;
+    let mut visited_nested: Option<FxHashSet<(ExprId, u32)>> = None;
+    let mut nested_checks: usize = 0;
 
-    for _ in 0..limit {
-        let w = oracle.whnf(cur);
-        let (t, node, has_occ) = {
-            let store = OracleStore(arena, oracle);
-            let t = strip_mdata_in(&store, w)?;
-            let has_occ = has_const_occ_in(&store, t, ctx.all_inds);
-            let node = store.get_expr(t);
-            (t, node, has_occ)
-        };
-        if !has_occ {
-            return Ok(PositivityOutcome::NonRecursive);
-        }
-        let Some(node) = node else {
-            return Err(PositivityError::InvalidArenaRef(format!(
-                "ExprId({}) out of bounds",
-                t.0
-            )));
-        };
-        if node.tag == ExprTag::ForallE {
-            let dom = ExprId(node.a);
-            let body = ExprId(node.b);
-            // CRITICAL: Syntactic check on `dom` WITHOUT calling `whnf` (blocks `057_indNegReducible`!).
-            if has_const_occ_in(&OracleStore(arena, oracle), dom, ctx.all_inds) {
-                return Err(PositivityError::NegativeOccurrence {
-                    ctor: ctor_name,
-                    expr: dom,
-                });
+    while let Some((start_expr, start_depth, start_allow_lam)) = work.pop() {
+        let is_top = top_outcome.is_none();
+        if !is_top {
+            nested_checks += 1;
+            if nested_checks == 16 {
+                visited_nested = Some(FxHashSet::default());
             }
-            cur = body;
-            depth = depth.saturating_add(1);
-            under_forall = true;
-            allow_lam = false;
-            continue;
-        }
-        if allow_lam && node.tag == ExprTag::Lam {
-            // Type-level lambda parameter passed to a nested inductive (e.g. `fun _ => T` in `Std.TreeMap.Raw`).
-            cur = ExprId(node.b);
-            depth = depth.saturating_add(1);
-            continue;
+            if let Some(ref mut vis) = visited_nested {
+                if !vis.insert((start_expr, start_depth)) {
+                    continue;
+                }
+            }
         }
 
-        // Not a ForallE and contains an occurrence of `ctx.all_inds`.
-        let (_head, args, hnode, inst_levels) = {
-            let store = OracleStore(arena, oracle);
-            let (head, args) = unwrap_app_spine_in(&store, t)?;
-            let hnode = store.get_expr(head);
-            let inst_levels: Box<[LevelId]> = store
-                .get_const_levels(head)
-                .map(|s| s.to_vec().into_boxed_slice())
-                .unwrap_or_else(|| Box::new([]));
-            (head, args, hnode, inst_levels)
-        };
-        let Some(hnode) = hnode else {
-            return Err(PositivityError::InvalidArenaRef("head out of bounds".into()));
-        };
-        if hnode.tag != ExprTag::Const {
-            return Err(PositivityError::NonPositiveOccurrence {
-                ctor: ctor_name,
-                expr: t,
-            });
-        }
-        let head_name = NameId(hnode.a);
+        let mut cur = start_expr;
+        let mut depth = start_depth;
+        let mut under_forall = false;
+        let mut allow_lam = start_allow_lam;
+        let mut item_done = false;
 
-        // Case A: Direct / mutual recursive occurrence (`head_name ∈ ctx.all_inds`).
-        if ctx.all_inds.contains(&head_name) {
-            let (target, _) = check_valid_ind_app_in(
-                &OracleStore(arena, oracle),
-                t,
-                ctx,
-                ctor_name,
-                None,
-                depth,
-            )?;
-            return Ok(PositivityOutcome::Recursive {
-                target,
-                reflexive: under_forall,
-            });
-        }
-
-        // Case B: Nested inductive occurrence (`head_name` is an external inductive in env).
-        let Some(outer) = oracle.lookup_external_inductive(head_name) else {
-            return Err(PositivityError::NonPositiveOccurrence {
-                ctor: ctor_name,
-                expr: t,
-            });
-        };
-        if outer.is_unsafe && !ctx.is_unsafe {
-            return Err(PositivityError::NestedInductiveInvalid {
-                ctor: ctor_name,
-                outer_ind: head_name,
-                detail: "safe inductive cannot nest inside unsafe inductive".into(),
-            });
-        }
-        if inst_levels.len() != outer.level_params.len() {
-            return Err(PositivityError::NestedInductiveInvalid {
-                ctor: ctor_name,
-                outer_ind: head_name,
-                detail: format!(
-                    "expected {} universe args, got {}",
-                    outer.level_params.len(),
-                    inst_levels.len()
-                ),
-            });
-        }
-        let expected_arity = (outer.num_params as usize).saturating_add(outer.num_indices as usize);
-        if args.len() != expected_arity {
-            return Err(PositivityError::NestedInductiveInvalid {
-                ctor: ctor_name,
-                outer_ind: head_name,
-                detail: format!("expected {expected_arity} args, got {}", args.len()),
-            });
-        }
-
-        // Indices of the external nested inductive MUST NOT mention `ctx.all_inds`.
-        {
-            let store = OracleStore(arena, oracle);
-            for &idx_arg in &args[outer.num_params as usize..] {
-                if has_const_occ_in(&store, idx_arg, ctx.all_inds) {
-                    return Err(PositivityError::InductiveInIndex {
+        for _ in 0..limit {
+            let w = oracle.whnf(cur);
+            let (t, node, has_occ) = {
+                let store = OracleStore(arena, oracle);
+                let t = strip_mdata_in(&store, w)?;
+                let has_occ = has_const_occ_in(&store, t, ctx.all_inds);
+                let node = store.get_expr(t);
+                (t, node, has_occ)
+            };
+            if !has_occ {
+                if is_top {
+                    top_outcome = Some(PositivityOutcome::NonRecursive);
+                }
+                item_done = true;
+                break;
+            }
+            let Some(node) = node else {
+                return Err(PositivityError::InvalidArenaRef(format!(
+                    "ExprId({}) out of bounds",
+                    t.0
+                )));
+            };
+            if node.tag == ExprTag::ForallE {
+                let dom = ExprId(node.a);
+                let body = ExprId(node.b);
+                // CRITICAL: Syntactic check on `dom` WITHOUT calling `whnf` (blocks `057_indNegReducible`!).
+                if has_const_occ_in(&OracleStore(arena, oracle), dom, ctx.all_inds) {
+                    return Err(PositivityError::NegativeOccurrence {
                         ctor: ctor_name,
-                        expr: idx_arg,
+                        expr: dom,
                     });
                 }
+                cur = body;
+                depth = depth.saturating_add(1);
+                under_forall = true;
+                allow_lam = false;
+                continue;
             }
-        }
+            if allow_lam && node.tag == ExprTag::Lam {
+                // Type-level lambda parameter passed to a nested inductive (e.g. `fun _ => T` in `Std.TreeMap.Raw`).
+                cur = ExprId(node.b);
+                depth = depth.saturating_add(1);
+                continue;
+            }
 
-        // Nested parameter arguments may ONLY depend on the outer inductive's `num_params` params
-        // (indices `[depth - ctx.num_params, depth)`), never on local fields or inner `∀` binders!
-        let min_param_bvar = depth.saturating_sub(ctx.num_params);
-        let param_args = &args[..outer.num_params as usize];
-        let mut any_rec_param = false;
-        for (p_idx, &p_arg) in param_args.iter().enumerate() {
-            let (in_range, has_rec) = {
+            // Not a ForallE and contains an occurrence of `ctx.all_inds`.
+            let (_head, args, hnode, inst_levels) = {
                 let store = OracleStore(arena, oracle);
-                (
-                    all_loose_bvars_in_param_range_in(&store, p_arg, min_param_bvar, depth),
-                    has_const_occ_in(&store, p_arg, ctx.all_inds),
-                )
+                let (head, args) = unwrap_app_spine_in(&store, t)?;
+                let hnode = store.get_expr(head);
+                let inst_levels: Box<[LevelId]> = store
+                    .get_const_levels(head)
+                    .map(|s| s.to_vec().into_boxed_slice())
+                    .unwrap_or_else(|| Box::new([]));
+                (head, args, hnode, inst_levels)
             };
-            if !in_range {
-                return Err(PositivityError::NestedParamDependsOnLocal {
+            let Some(hnode) = hnode else {
+                return Err(PositivityError::InvalidArenaRef("head out of bounds".into()));
+            };
+            if hnode.tag != ExprTag::Const {
+                return Err(PositivityError::NonPositiveOccurrence {
                     ctor: ctor_name,
-                    outer_ind: head_name,
-                    param_pos: p_idx,
+                    expr: t,
                 });
             }
-            if has_rec {
-                any_rec_param = true;
-                // Check positive-param certificate if provided; conservative reject if negative/unknown.
-                match &outer.positive_params {
-                    Some(flags) if flags.get(p_idx).copied().unwrap_or(false) => {
-                        // Also verify the nested arg itself is strictly positive in `ctx.all_inds`!
-                        check_arg_positivity_impl(arena, oracle, p_arg, ctx, ctor_name, depth, true)?;
-                    }
-                    Some(_) => {
-                        return Err(PositivityError::NestedInductiveInvalid {
+            let head_name = NameId(hnode.a);
+
+            // Case A: Direct / mutual recursive occurrence (`head_name ∈ ctx.all_inds`).
+            if ctx.all_inds.contains(&head_name) {
+                let (target, _) = check_valid_ind_app_in(
+                    &OracleStore(arena, oracle),
+                    t,
+                    ctx,
+                    ctor_name,
+                    None,
+                    depth,
+                )?;
+                if is_top {
+                    top_outcome = Some(PositivityOutcome::Recursive {
+                        target,
+                        reflexive: under_forall,
+                    });
+                }
+                item_done = true;
+                break;
+            }
+
+            // Case B: Nested inductive occurrence (`head_name` is an external inductive in env).
+            let Some(outer) = oracle.lookup_external_inductive(head_name) else {
+                return Err(PositivityError::NonPositiveOccurrence {
+                    ctor: ctor_name,
+                    expr: t,
+                });
+            };
+            if outer.is_unsafe && !ctx.is_unsafe {
+                return Err(PositivityError::NestedInductiveInvalid {
+                    ctor: ctor_name,
+                    outer_ind: head_name,
+                    detail: "safe inductive cannot nest inside unsafe inductive".into(),
+                });
+            }
+            if inst_levels.len() != outer.level_params.len() {
+                return Err(PositivityError::NestedInductiveInvalid {
+                    ctor: ctor_name,
+                    outer_ind: head_name,
+                    detail: format!(
+                        "expected {} universe args, got {}",
+                        outer.level_params.len(),
+                        inst_levels.len()
+                    ),
+                });
+            }
+            let expected_arity = (outer.num_params as usize).saturating_add(outer.num_indices as usize);
+            if args.len() != expected_arity {
+                return Err(PositivityError::NestedInductiveInvalid {
+                    ctor: ctor_name,
+                    outer_ind: head_name,
+                    detail: format!("expected {expected_arity} args, got {}", args.len()),
+                });
+            }
+
+            // Indices of the external nested inductive MUST NOT mention `ctx.all_inds`.
+            {
+                let store = OracleStore(arena, oracle);
+                for &idx_arg in &args[outer.num_params as usize..] {
+                    if has_const_occ_in(&store, idx_arg, ctx.all_inds) {
+                        return Err(PositivityError::InductiveInIndex {
                             ctor: ctor_name,
-                            outer_ind: head_name,
-                            detail: format!(
-                                "external inductive {} uses param #{p_idx} non-positively",
-                                name_to_string(arena, head_name)
-                            ),
-                        });
-                    }
-                    None => {
-                        return Err(PositivityError::NestedInductiveInvalid {
-                            ctor: ctor_name,
-                            outer_ind: head_name,
-                            detail: format!(
-                                "missing positivity summary / expansion for external inductive {}",
-                                name_to_string(arena, head_name)
-                            ),
+                            expr: idx_arg,
                         });
                     }
                 }
             }
+
+            // Nested parameter arguments may ONLY depend on the outer inductive's `num_params` params
+            // (indices `[depth - ctx.num_params, depth)`), never on local fields or inner `∀` binders!
+            let min_param_bvar = depth.saturating_sub(ctx.num_params);
+            let param_args = &args[..outer.num_params as usize];
+            let mut any_rec_param = false;
+            let work_mark = work.len();
+            for (p_idx, &p_arg) in param_args.iter().enumerate() {
+                let (in_range, has_rec) = {
+                    let store = OracleStore(arena, oracle);
+                    (
+                        all_loose_bvars_in_param_range_in(&store, p_arg, min_param_bvar, depth),
+                        has_const_occ_in(&store, p_arg, ctx.all_inds),
+                    )
+                };
+                if !in_range {
+                    return Err(PositivityError::NestedParamDependsOnLocal {
+                        ctor: ctor_name,
+                        outer_ind: head_name,
+                        param_pos: p_idx,
+                    });
+                }
+                if has_rec {
+                    any_rec_param = true;
+                    // Check positive-param certificate if provided; conservative reject if negative/unknown.
+                    match &outer.positive_params {
+                        Some(flags) if flags.get(p_idx).copied().unwrap_or(false) => {
+                            // Defer verification onto explicit heap work stack (zero OS stack recursion).
+                            work.push((p_arg, depth, true));
+                        }
+                        Some(_) => {
+                            return Err(PositivityError::NestedInductiveInvalid {
+                                ctor: ctor_name,
+                                outer_ind: head_name,
+                                detail: format!(
+                                    "external inductive {} uses param #{p_idx} non-positively",
+                                    name_to_string(arena, head_name)
+                                ),
+                            });
+                        }
+                        None => {
+                            return Err(PositivityError::NestedInductiveInvalid {
+                                ctor: ctor_name,
+                                outer_ind: head_name,
+                                detail: format!(
+                                    "missing positivity summary / expansion for external inductive {}",
+                                    name_to_string(arena, head_name)
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+            if !any_rec_param {
+                return Err(PositivityError::NonPositiveOccurrence {
+                    ctor: ctor_name,
+                    expr: t,
+                });
+            }
+            // Reverse newly pushed nested param checks so LIFO pop preserves left-to-right order.
+            work[work_mark..].reverse();
+            if is_top {
+                top_outcome = Some(PositivityOutcome::NestedRecursive {
+                    outer_ind: head_name,
+                    inst_levels,
+                    nested_param_args: param_args.to_vec().into_boxed_slice(),
+                    field_depth: depth,
+                    reflexive: under_forall,
+                });
+            }
+            item_done = true;
+            break;
         }
-        if !any_rec_param {
-            return Err(PositivityError::NonPositiveOccurrence {
-                ctor: ctor_name,
-                expr: t,
-            });
+
+        if !item_done {
+            return Err(PositivityError::InvalidArenaRef(
+                "exceeded traversal bound in check_arg_positivity".into(),
+            ));
         }
-        return Ok(PositivityOutcome::NestedRecursive {
-            outer_ind: head_name,
-            inst_levels,
-            nested_param_args: param_args.to_vec().into_boxed_slice(),
-            field_depth: depth,
-            reflexive: under_forall,
-        });
     }
 
-    Err(PositivityError::InvalidArenaRef(
-        "exceeded traversal bound in check_arg_positivity".into(),
-    ))
+    top_outcome.ok_or_else(|| {
+        PositivityError::InvalidArenaRef("empty work stack in check_arg_positivity".into())
+    })
 }
 
 /// Checks a single constructor's syntactic telescope, field count, return type, and strict positivity.
@@ -2741,7 +2785,7 @@ pub fn validate_recursor_metadata(
 ///    - At target field `i == field_idx`:
 ///      - If `is_prop_struct && !oracle.is_prop_type(dom)?` => REJECT (`PropProjNonPropField`)!
 ///        (Blocks `090_projProp2`, `092_projProp4`, `proj-of-imax-prop`, `proj-of-param-prop`,
-///         `proj-of-stuck-prop`, `proj-of-subst-prop`, `other/proj-of-prop`!)
+///        `proj-of-stuck-prop`, `proj-of-subst-prop`, `other/proj-of-prop`!)
 #[allow(clippy::too_many_arguments)]
 pub fn validate_proj_safety<O: ProjOracle>(
     arena: &GlobalArena,
@@ -2862,13 +2906,20 @@ pub fn validate_proj_safety<O: ProjOracle>(
     let mut pending_lowers: u32 = 0;
     for i in 0..field_idx {
         let (mut dom, mut body) = {
-            let store = ProjOracleStore(arena, oracle);
-            let c_clean = strip_mdata_in(&store, cur)
-                .map_err(|e| ProjError::OracleError(e.to_string()))?;
-            match store.get_expr(c_clean) {
-                Some(node) if node.tag == ExprTag::ForallE => (ExprId(node.a), ExprId(node.b)),
-                _ => {
-                    drop(store);
+            let direct = {
+                let store = ProjOracleStore(arena, oracle);
+                let c_clean = strip_mdata_in(&store, cur)
+                    .map_err(|e| ProjError::OracleError(e.to_string()))?;
+                match store.get_expr(c_clean) {
+                    Some(node) if node.tag == ExprTag::ForallE => {
+                        Some((ExprId(node.a), ExprId(node.b)))
+                    }
+                    _ => None,
+                }
+            };
+            match direct {
+                Some(pair) => pair,
+                None => {
                     if pending_lowers > 0 {
                         cur = oracle
                             .lower_bvars(cur, pending_lowers, pending_lowers)
@@ -2947,29 +2998,33 @@ pub fn validate_proj_safety<O: ProjOracle>(
             .map_err(|e| ProjError::OracleError(e.to_string()))?;
     }
     let target_dom = {
-        let store = ProjOracleStore(arena, oracle);
-        let c_clean = strip_mdata_in(&store, cur)
-            .map_err(|e| ProjError::OracleError(e.to_string()))?;
-        match store.get_expr(c_clean) {
-            Some(node) if node.tag == ExprTag::ForallE => ExprId(node.a),
-            _ => {
-                drop(store);
-                let w = oracle.whnf(cur);
-                let store = ProjOracleStore(arena, oracle);
-                let w_clean = strip_mdata_in(&store, w)
-                    .map_err(|e| ProjError::OracleError(e.to_string()))?;
-                let node = store.get_expr(w_clean).ok_or_else(|| {
-                    ProjError::OracleError("target field out of bounds".into())
-                })?;
-                if node.tag != ExprTag::ForallE {
-                    return Err(ProjError::CtorTelescopeTooShort {
-                        ind: struct_name,
-                        ctor: ctor.name,
-                        required: field_idx + 1,
-                    });
-                }
-                ExprId(node.a)
+        let direct = {
+            let store = ProjOracleStore(arena, oracle);
+            let c_clean = strip_mdata_in(&store, cur)
+                .map_err(|e| ProjError::OracleError(e.to_string()))?;
+            match store.get_expr(c_clean) {
+                Some(node) if node.tag == ExprTag::ForallE => Some(ExprId(node.a)),
+                _ => None,
             }
+        };
+        if let Some(dom) = direct {
+            dom
+        } else {
+            let w = oracle.whnf(cur);
+            let store = ProjOracleStore(arena, oracle);
+            let w_clean = strip_mdata_in(&store, w)
+                .map_err(|e| ProjError::OracleError(e.to_string()))?;
+            let node = store
+                .get_expr(w_clean)
+                .ok_or_else(|| ProjError::OracleError("target field out of bounds".into()))?;
+            if node.tag != ExprTag::ForallE {
+                return Err(ProjError::CtorTelescopeTooShort {
+                    ind: struct_name,
+                    ctor: ctor.name,
+                    required: field_idx + 1,
+                });
+            }
+            ExprId(node.a)
         }
     };
     if is_prop_struct {
@@ -4252,6 +4307,8 @@ fn is_param_pos_in_field<O: InductiveOracle>(
     Ok(true)
 }
 
+type RecBinderDomains = (Vec<ExprId>, Vec<ExprId>, Vec<ExprId>);
+
 /// Extract `(param_domains, motive_types, minor_types)` from a synthesized recursor type `rec_ty`
 /// (which has exact telescope `params(N) -> motives(M) -> minors(K) -> ...`) for `rule.rhs` synthesis.
 fn extract_rec_binder_domains(
@@ -4260,7 +4317,7 @@ fn extract_rec_binder_domains(
     n_params: usize,
     n_motives: usize,
     n_minors: usize,
-) -> Result<(Vec<ExprId>, Vec<ExprId>, Vec<ExprId>), PositivityError> {
+) -> Result<RecBinderDomains, PositivityError> {
     let mut params = Vec::with_capacity(n_params);
     let mut motives = Vec::with_capacity(n_motives);
     let mut minors = Vec::with_capacity(n_minors);
@@ -5338,7 +5395,7 @@ fn check_inductive_block_stages_3_to_6<'a>(
             return Err(err);
         }
     }
-    for (_, (ih_doms, _)) in ih_info_map.iter_mut() {
+    for (ih_doms, _) in ih_info_map.values_mut() {
         for dom in ih_doms.iter_mut() {
             *dom = verified_anns.strip(&mut tc.pool, *dom);
         }
@@ -5464,6 +5521,8 @@ fn check_inductive_block_stages_3_to_6<'a>(
     })
 }
 
+type IhInfoMap = FxHashMap<(usize, usize), (Vec<ExprId>, Vec<ExprId>)>;
+
 #[allow(clippy::too_many_arguments)]
 fn synthesize_expected_rec_ty_with_ih(
     pool: &mut ExprPool<'_>,
@@ -5472,7 +5531,7 @@ fn synthesize_expected_rec_ty_with_ih(
     u_elim_lvl: LevelId,
     all_ext: &[ExtIndTarget],
     ext_ctors: &[ExtCtorRecord],
-    ih_info_map: &FxHashMap<(usize, usize), (Vec<ExprId>, Vec<ExprId>)>,
+    ih_info_map: &IhInfoMap,
     target_ext_idx: usize,
 ) -> ExprId {
     let n = param_domains_bvar.len() as u32;
@@ -5629,7 +5688,7 @@ fn synthesize_expected_rule_rhs_with_ih(
     rec_names_by_ext: &[NameId],
     rec_lvl_args: &[LevelId],
     ext_ctors: &[ExtCtorRecord],
-    ih_info_map: &FxHashMap<(usize, usize), (Vec<ExprId>, Vec<ExprId>)>,
+    ih_info_map: &IhInfoMap,
     c_idx: usize,
 ) -> ExprId {
     let n = param_domains_bvar.len() as u32;
@@ -6343,11 +6402,11 @@ mod tests {
         assert!(!compute_is_k(&ab.arena, l0, 1, 0, &[]));
 
         // `True / Eq : Prop` (1 ctor, 0 fields): large-elim = true, is_k = true
-        assert!(can_elim_to_type(&ab.arena, l0, 1, 0, &[empty_ctor.clone()]));
+        assert!(can_elim_to_type(&ab.arena, l0, 1, 0, std::slice::from_ref(&empty_ctor)));
         assert!(compute_is_k(&ab.arena, l0, 1, 0, &[0]));
 
         // `PUnit.{u} : Sort u` (1 ctor, 0 fields): large-elim = true, is_k = FALSE!
-        assert!(can_elim_to_type(&ab.arena, lu, 1, 0, &[empty_ctor.clone()]));
+        assert!(can_elim_to_type(&ab.arena, lu, 1, 0, std::slice::from_ref(&empty_ctor)));
         assert!(!compute_is_k(&ab.arena, lu, 1, 0, &[0]));
 
         // `And / Acc : Prop` (1 ctor, Prop fields, >0 fields): large-elim = true, is_k = false
@@ -7362,7 +7421,11 @@ mod tests {
         };
         let err = validate_inductive_block_structure(
             &ab.arena,
-            &InductiveBlockRef { types: &[false_ind.clone()], ctors: &[orphan_ctor], recs: &[] },
+            &InductiveBlockRef {
+                types: std::slice::from_ref(&false_ind),
+                ctors: &[orphan_ctor],
+                recs: &[],
+            },
             |_| false,
         )
         .expect_err("orphan ctor must be rejected");
@@ -7430,7 +7493,7 @@ mod tests {
         let err = validate_inductive_block_structure(
             &ab.arena,
             &InductiveBlockRef {
-                types: &[dup_ind.clone()],
+                types: std::slice::from_ref(&dup_ind),
                 ctors: &[colliding_ctor],
                 recs: &[colliding_rec],
             },
@@ -7782,14 +7845,13 @@ mod tests {
         // `Shadow.mk : Cov Shadow -> Shadow`
         let shadow_mk_ty = ab.forall(cov_shadow, shadow_c);
 
-        let aux_ind_n = NameId(AUX_IND_NAME_BIT | 0);
-        let aux_ctor_n = NameId(AUX_CTOR_NAME_BIT | 0);
+        let aux_ind_n = NameId(AUX_IND_NAME_BIT);
+        let aux_ctor_n = NameId(AUX_CTOR_NAME_BIT);
 
         let mut pool = ExprPool::new(&ab.arena);
         // Instantiate `Cov.mk` at `α = Shadow` and replace `Cov Shadow` -> `aux_ind_n`
-        let c_body = match pool.get_expr(cov_mk_ty).unwrap() {
-            ExprHot { b, .. } => pool.instantiate_bvar0(ExprId(b), shadow_c),
-        };
+        let ExprHot { b, .. } = pool.get_expr(cov_mk_ty).unwrap();
+        let c_body = pool.instantiate_bvar0(ExprId(b), shadow_c);
         let replaced = replace_nested_app_in_expr(
             &mut pool,
             c_body,
@@ -8117,8 +8179,8 @@ mod tests {
         let box_mk = ab.name(&["Box", "mk"]);
 
         let foo_c = ab.cnst(foo_n, &[]);
-        let aux_0 = NameId(AUX_IND_NAME_BIT | 0);
-        let aux_0_ctor = NameId(AUX_CTOR_NAME_BIT | 0);
+        let aux_0 = NameId(AUX_IND_NAME_BIT);
+        let aux_0_ctor = NameId(AUX_CTOR_NAME_BIT);
         let aux_1 = NameId(AUX_IND_NAME_BIT | 1);
         let aux_1_ctor = NameId(AUX_CTOR_NAME_BIT | 1);
 
@@ -8646,5 +8708,61 @@ mod tests {
         assert_eq!(arena.loose_bvar_range(sat_lam), u16::MAX);
         assert!(has_loose_bvar(&arena, sat_lam, u32::from(u16::MAX) + 4));
         assert!(!has_loose_bvar(&arena, sat_lam, u32::from(u16::MAX) + 3));
+    }
+
+    #[test]
+    fn issue241_deep_nested_inductive_positivity_uses_heap_stack_not_os_stack() {
+        let mut arena = GlobalArena::new();
+        let n_wrap = arena.intern_name_str(NameId::ANONYMOUS, "Wrap");
+        let n_t = arena.intern_name_str(NameId::ANONYMOUS, "T");
+        let n_mk = arena.intern_name_str(n_t, "mk");
+
+        let e_wrap = arena.intern_const(n_wrap, &[]);
+        let e_t = arena.intern_const(n_t, &[]);
+        // Build 1200-deep `Wrap (Wrap (... (Wrap T)...))`.
+        let mut deep = e_t;
+        for _ in 0..1200 {
+            deep = arena.intern_app(e_wrap, deep);
+        }
+
+        let mut oracle = SyntacticOracle::default();
+        oracle.externals.insert(
+            n_wrap,
+            ExternalInductiveView {
+                name: n_wrap,
+                level_params: Box::new([]),
+                num_params: 1,
+                num_indices: 0,
+                is_unsafe: false,
+                positive_params: Some(Box::new([true])),
+            },
+        );
+        let mut num_indices_by_ind = FxHashMap::default();
+        num_indices_by_ind.insert(n_t, 0);
+
+        let handle = std::thread::Builder::new()
+            .name("issue241-nested-pos".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let all_inds = [n_t];
+                let ctx = InductiveCheckCtx {
+                    all_inds: &all_inds,
+                    num_indices_by_ind: &num_indices_by_ind,
+                    level_params: &[],
+                    num_params: 0,
+                    is_unsafe: false,
+                };
+                check_arg_positivity(&arena, &mut oracle, deep, &ctx, n_mk, 0)
+            })
+            .expect("spawn constrained-stack thread");
+
+        let outcome = handle
+            .join()
+            .expect("deep nested inductive positivity must not overflow 256 KiB OS stack")
+            .expect("1200-deep Wrap (... T) is strictly positive");
+        assert!(matches!(
+            outcome,
+            PositivityOutcome::NestedRecursive { outer_ind, .. } if outer_ind == n_wrap
+        ));
     }
 }

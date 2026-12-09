@@ -1,4 +1,4 @@
-use fast_lean_kernel::arena::intern::{ArenaCheckpoint, GlobalArena};
+use fast_lean_kernel::arena::intern::{ArenaCheckpoint, GlobalArena, WellKnownNames};
 use fast_lean_kernel::daemon::{
     serve_stdio, CheckOutcome, CheckRequest, CheckResponse, DaemonBackend,
 };
@@ -19,18 +19,20 @@ use fast_lean_kernel::parse::olean_loader::{
 };
 use fast_lean_kernel::parse::olean_private::load_module_closure_with_private;
 use fast_lean_kernel::receipt::{
-    diff_receipts, hash_file_streaming, is_compiler_trust_axiom, is_standard_lean_axiom,
-    pre_clean_output_path, sha256_hex, write_atomic, CanonicalExprHasher, FailureKind,
-    ReceiptInput, ReceiptTarget, ReceiptV1, TaintSet, TimingSidecarV1, VerificationTaint, Verdict,
-    VerifierInfo,
+    diff_receipts, hash_file_handle, hash_file_streaming, is_compiler_trust_axiom,
+    is_standard_lean_axiom, pre_clean_output_path, sha256_hex, write_atomic, CanonicalExprHasher,
+    FailureKind, ReceiptInput, ReceiptTarget, ReceiptV1, TaintSet, TimingSidecarV1,
+    VerificationTaint, Verdict, VerifierInfo,
 };
-use fast_lean_kernel::types::{Decl, ExprId, ExprTag, KernelError, KernelOutcome, NameId, NameNode};
+use fast_lean_kernel::types::{
+    Decl, ExprId, ExprTag, KernelError, KernelOutcome, NameId, NameNode,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process;
 use std::time::{Duration, Instant};
 
@@ -40,6 +42,7 @@ struct CliArgs {
     input_file: Option<String>,
     olean_modules: Vec<String>,
     kproof_files: Vec<String>,
+    kproof_roots: Vec<String>,
     lean_paths: Vec<String>,
     allowed_axioms: Option<Vec<String>>,
     check_axioms_of: Vec<String>,
@@ -91,6 +94,7 @@ fn print_usage() {
          Options:\n\
          \x20 -j, --threads <N>        Worker threads (0 = all cores; default 1 for NDJSON, 0 for --olean/--kproof)\n\
          \x20 --lean-path <Dir>        Search path for .olean lookup (repeatable, ':'/';'-separated; fallback: LEAN_PATH, LEAN_INIT_LIB)\n\
+         \x20 --kproof-root <Dir>      Sandbox root directory for --serve-kproof requests (repeatable)\n\
          \x20 --public-only            Load public .olean only (skip .olean.private proof bodies)\n\
          \x20 --lazy-proofs            Stream .olean waves, verify theorem proofs, and immediately reclaim proof terms\n\
          \x20 --wave-budget-mib <N>    Target byte budget per --lazy-proofs wave in MiB (default: 32, >= 1)\n\
@@ -151,6 +155,7 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
         input_file: None,
         olean_modules: Vec::new(),
         kproof_files: Vec::new(),
+        kproof_roots: Vec::new(),
         lean_paths: Vec::new(),
         allowed_axioms: None,
         check_axioms_of: Vec::new(),
@@ -273,6 +278,15 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
                     .ok_or_else(|| "--lean-path requires a directory path".to_string())?;
                 cli.lean_paths.push(val);
             }
+            "--kproof-root" => {
+                let val = it
+                    .next()
+                    .ok_or_else(|| "--kproof-root requires a directory path".to_string())?;
+                if val.is_empty() || val.trim().is_empty() || val.as_bytes().contains(&0) {
+                    return Err("--kproof-root requires a non-empty directory path".to_string());
+                }
+                cli.kproof_roots.push(val);
+            }
             "--allowed-axioms" => {
                 let val = it.next().ok_or_else(|| {
                     "--allowed-axioms requires a comma-separated axiom list".to_string()
@@ -301,6 +315,13 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
             }
             s if s.starts_with("--lean-path=") => {
                 cli.lean_paths.push(s["--lean-path=".len()..].to_string());
+            }
+            s if s.starts_with("--kproof-root=") => {
+                let val = &s["--kproof-root=".len()..];
+                if val.is_empty() || val.trim().is_empty() || val.as_bytes().contains(&0) {
+                    return Err("--kproof-root requires a non-empty directory path".to_string());
+                }
+                cli.kproof_roots.push(val.to_string());
             }
             s if s.starts_with("--allowed-axioms=") => {
                 push_allowed_axioms(&mut cli.allowed_axioms, &s["--allowed-axioms=".len()..]);
@@ -344,6 +365,7 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
     if cli.diff_receipt.is_some()
         && (!cli.olean_modules.is_empty()
             || !cli.kproof_files.is_empty()
+            || !cli.kproof_roots.is_empty()
             || cli.input_file.is_some()
             || cli.serve_kproof
             || cli.public_only
@@ -376,6 +398,9 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
             "cannot combine --serve-kproof with --kproof; pass kproof paths via stdin JSONL"
                 .to_string(),
         );
+    }
+    if !cli.kproof_roots.is_empty() && !cli.serve_kproof {
+        return Err("--kproof-root requires --serve-kproof".to_string());
     }
     if cli.wave_budget_mib.is_some() && !cli.lazy_proofs {
         return Err("--wave-budget-mib requires --lazy-proofs".to_string());
@@ -607,7 +632,9 @@ fn classify_outcome_for_receipt(
     match outcome {
         KernelOutcome::Accepted => (taint.verdict_for_accepted(), None, None),
         KernelOutcome::Declined(reason) => {
-            let is_io = reason.starts_with("cannot open ")
+            let is_io = reason.starts_with("[kproof_io]")
+                || reason.starts_with("[olean_io]")
+                || reason.starts_with("cannot open ")
                 || reason.starts_with("metadata error ")
                 || reason.starts_with("read error ")
                 || reason.starts_with("mmap error ")
@@ -736,6 +763,7 @@ fn build_receipt_and_sidecar(r: &RunReport<'_>) -> (ReceiptV1, TimingSidecarV1) 
         failure_reason,
         taint_reasons: taint.to_vec(),
     };
+    debug_assert_eq!(receipt.validate_invariants(), Ok(()));
 
     let kproof_parse_ms = json_non_neg_f64(r.kproof_parse_ms);
     let load_s = json_non_neg_f64(
@@ -1113,33 +1141,111 @@ fn resolve_explicit_roots(
     (roots, missing)
 }
 
-fn push_decl_if_unvisited(idx: usize, visited_decl: &mut [bool], decl_stack: &mut Vec<usize>) {
-    if let Some(seen) = visited_decl.get_mut(idx) {
-        if !*seen {
-            *seen = true;
-            decl_stack.push(idx);
-        }
+#[derive(Default)]
+struct ImplicitDepFlags {
+    lit_nat: bool,
+    lit_str: bool,
+    nat_cmp: bool,
+}
+
+fn enqueue_implicit_lit_nat(wk: &WellKnownNames, on_name: &mut impl FnMut(NameId)) {
+    for n in [wk.nat, wk.nat_zero, wk.nat_succ].into_iter().flatten() {
+        on_name(n);
     }
 }
 
-fn enqueue_decls_by_name(
-    name: NameId,
-    name_to_decls: &FxHashMap<NameId, Vec<usize>>,
-    visited_decl: &mut [bool],
-    decl_stack: &mut Vec<usize>,
+fn enqueue_implicit_lit_str(wk: &WellKnownNames, on_name: &mut impl FnMut(NameId)) {
+    for n in [
+        wk.string,
+        wk.string_of_list,
+        wk.string_mk,
+        wk.list,
+        wk.list_nil,
+        wk.list_cons,
+        wk.char_,
+        wk.char_of_nat,
+        wk.nat,
+        wk.nat_zero,
+        wk.nat_succ,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        on_name(n);
+    }
+}
+
+fn enqueue_implicit_nat_cmp(wk: &WellKnownNames, on_name: &mut impl FnMut(NameId)) {
+    for n in [wk.bool_, wk.bool_true, wk.bool_false]
+        .into_iter()
+        .flatten()
+    {
+        on_name(n);
+    }
+}
+
+/// Unified expression-graph traversal for transitive axiom closure and lazy-proof dependency
+/// capture. Includes implicit kernel dependencies for `ExprTag::LitNat`, `ExprTag::LitStr`, and
+/// native `Nat.beq`/`Nat.ble` reductions (`Bool`/`Bool.true`/`Bool.false`).
+fn drain_expr_stack(
+    arena: &GlobalArena,
+    wk: &WellKnownNames,
+    expr_stack: &mut Vec<ExprId>,
+    implicit_seen: &mut ImplicitDepFlags,
+    mut mark_expr: impl FnMut(ExprId) -> bool,
+    mut on_name: impl FnMut(NameId),
 ) {
-    if let Some(indices) = name_to_decls.get(&name) {
-        for &idx in indices {
-            push_decl_if_unvisited(idx, visited_decl, decl_stack);
+    let expr_len = arena.expr_hot.len();
+    let mut push = |eid: ExprId, stack: &mut Vec<ExprId>| {
+        if (eid.0 as usize) < expr_len && mark_expr(eid) {
+            stack.push(eid);
         }
-    }
-}
-
-fn push_expr_if_unvisited(eid: ExprId, visited_expr: &mut [bool], expr_stack: &mut Vec<ExprId>) {
-    if let Some(seen) = visited_expr.get_mut(eid.0 as usize) {
-        if !*seen {
-            *seen = true;
-            expr_stack.push(eid);
+    };
+    while let Some(eid) = expr_stack.pop() {
+        if (eid.0 as usize) >= expr_len {
+            continue;
+        }
+        let hot = arena.get_expr(eid);
+        match hot.tag {
+            ExprTag::Const => {
+                let cname = NameId(hot.a);
+                on_name(cname);
+                if !implicit_seen.nat_cmp
+                    && (Some(cname) == wk.nat_beq || Some(cname) == wk.nat_ble)
+                {
+                    implicit_seen.nat_cmp = true;
+                    enqueue_implicit_nat_cmp(wk, &mut on_name);
+                }
+            }
+            ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                push(ExprId(hot.a), expr_stack);
+                push(ExprId(hot.b), expr_stack);
+            }
+            ExprTag::LetE => {
+                push(ExprId(hot.a), expr_stack);
+                push(ExprId(hot.b), expr_stack);
+                push(ExprId(hot.c), expr_stack);
+            }
+            ExprTag::Proj => {
+                on_name(NameId(hot.a));
+                push(ExprId(hot.c), expr_stack);
+            }
+            ExprTag::MData => {
+                push(ExprId(hot.a), expr_stack);
+            }
+            ExprTag::LitNat => {
+                if !implicit_seen.lit_nat {
+                    implicit_seen.lit_nat = true;
+                    enqueue_implicit_lit_nat(wk, &mut on_name);
+                }
+            }
+            ExprTag::LitStr => {
+                if !implicit_seen.lit_str {
+                    implicit_seen.lit_str = true;
+                    enqueue_implicit_lit_str(wk, &mut on_name);
+                }
+            }
+            ExprTag::BVar | ExprTag::Sort | ExprTag::FVar => {}
         }
     }
 }
@@ -1174,72 +1280,29 @@ impl LazyAxiomTracker {
         if !self.track_theorem_val_deps {
             return;
         }
+        let wk = WellKnownNames::from_arena(arena);
         let mut expr_stack: Vec<ExprId> = Vec::new();
         let mut visited_expr: FxHashSet<ExprId> = FxHashSet::default();
         let mut record_val = |slot: usize, val: ExprId| {
             expr_stack.clear();
             visited_expr.clear();
             let mut deps: Vec<usize> = Vec::new();
-            if visited_expr.insert(val) {
+            let mut implicit_seen = ImplicitDepFlags::default();
+            if (val.0 as usize) < arena.expr_hot.len() && visited_expr.insert(val) {
                 expr_stack.push(val);
             }
-            while let Some(eid) = expr_stack.pop() {
-                if (eid.0 as usize) >= arena.expr_hot.len() {
-                    continue;
-                }
-                let hot = arena.get_expr(eid);
-                match hot.tag {
-                    ExprTag::Const => {
-                        if let Some(did) = arena.get_decl_id(NameId(hot.a)) {
-                            deps.push(did.0 as usize);
-                        }
+            drain_expr_stack(
+                arena,
+                &wk,
+                &mut expr_stack,
+                &mut implicit_seen,
+                |eid| visited_expr.insert(eid),
+                |name| {
+                    if let Some(did) = arena.get_decl_id(name) {
+                        deps.push(did.0 as usize);
                     }
-                    ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
-                        let a = ExprId(hot.a);
-                        let b = ExprId(hot.b);
-                        if visited_expr.insert(a) {
-                            expr_stack.push(a);
-                        }
-                        if visited_expr.insert(b) {
-                            expr_stack.push(b);
-                        }
-                    }
-                    ExprTag::LetE => {
-                        let a = ExprId(hot.a);
-                        let b = ExprId(hot.b);
-                        let c = ExprId(hot.c);
-                        if visited_expr.insert(a) {
-                            expr_stack.push(a);
-                        }
-                        if visited_expr.insert(b) {
-                            expr_stack.push(b);
-                        }
-                        if visited_expr.insert(c) {
-                            expr_stack.push(c);
-                        }
-                    }
-                    ExprTag::Proj => {
-                        if let Some(did) = arena.get_decl_id(NameId(hot.a)) {
-                            deps.push(did.0 as usize);
-                        }
-                        let c = ExprId(hot.c);
-                        if visited_expr.insert(c) {
-                            expr_stack.push(c);
-                        }
-                    }
-                    ExprTag::MData => {
-                        let a = ExprId(hot.a);
-                        if visited_expr.insert(a) {
-                            expr_stack.push(a);
-                        }
-                    }
-                    ExprTag::BVar
-                    | ExprTag::Sort
-                    | ExprTag::LitNat
-                    | ExprTag::LitStr
-                    | ExprTag::FVar => {}
-                }
-            }
+                },
+            );
             if !deps.is_empty() {
                 let entry = self.stripped_val_deps.entry(slot).or_default();
                 entry.extend(deps);
@@ -1263,6 +1326,145 @@ impl LazyAxiomTracker {
     }
 }
 
+/// Single shared transitive axiom-closure engine used by both one-shot CLI (`--kproof`,
+/// `--olean`, `--lazy-proofs`, NDJSON) and incremental `--serve-kproof` daemon auditing.
+#[allow(clippy::too_many_arguments)]
+fn collect_transitive_axioms_core(
+    arena: &GlobalArena,
+    wk: &WellKnownNames,
+    roots: &[usize],
+    lazy_axioms: Option<&LazyAxiomTracker>,
+    visited_decl_gen: &mut [u32],
+    visited_expr_gen: &mut [u32],
+    gen: u32,
+    mut for_each_decl_by_name: impl FnMut(NameId, &mut dyn FnMut(usize)),
+    mut for_each_extra_theorem: impl FnMut(NameId, &mut dyn FnMut(ExprId, ExprId)),
+) -> Vec<String> {
+    let mut decl_stack: Vec<usize> = Vec::with_capacity(roots.len());
+    let mut expr_stack: Vec<ExprId> = Vec::new();
+    let mut implicit_seen = ImplicitDepFlags::default();
+    let mut used_axioms = Vec::new();
+    let mut seen_axiom_names = HashSet::new();
+
+    let push_decl = |idx: usize, visited_decl: &mut [u32], stack: &mut Vec<usize>| {
+        if let Some(slot) = visited_decl.get_mut(idx) {
+            if *slot != gen {
+                *slot = gen;
+                stack.push(idx);
+            }
+        }
+    };
+
+    let push_expr = |eid: ExprId, visited_expr: &mut [u32], stack: &mut Vec<ExprId>| {
+        if let Some(slot) = visited_expr.get_mut(eid.0 as usize) {
+            if *slot != gen {
+                *slot = gen;
+                stack.push(eid);
+            }
+        }
+    };
+
+    for &root in roots {
+        push_decl(root, visited_decl_gen, &mut decl_stack);
+    }
+
+    while let Some(decl_idx) = decl_stack.pop() {
+        match &arena.decls[decl_idx] {
+            Decl::Axiom { name, ty, .. } => {
+                let is_demoted_theorem =
+                    lazy_axioms.is_some_and(|la| la.demoted_theorem_slots.contains(&decl_idx));
+                if is_demoted_theorem {
+                    push_expr(*ty, visited_expr_gen, &mut expr_stack);
+                    if let Some(deps) =
+                        lazy_axioms.and_then(|la| la.stripped_val_deps.get(&decl_idx))
+                    {
+                        for &dep_idx in deps {
+                            push_decl(dep_idx, visited_decl_gen, &mut decl_stack);
+                        }
+                    }
+                    for_each_extra_theorem(*name, &mut |extra_ty, extra_val| {
+                        push_expr(extra_ty, visited_expr_gen, &mut expr_stack);
+                        push_expr(extra_val, visited_expr_gen, &mut expr_stack);
+                    });
+                } else {
+                    let formatted = arena.format_name(*name);
+                    if seen_axiom_names.insert(formatted.clone()) {
+                        used_axioms.push(formatted);
+                    }
+                    push_expr(*ty, visited_expr_gen, &mut expr_stack);
+                }
+            }
+            Decl::Theorem { name, ty, val, .. } => {
+                push_expr(*ty, visited_expr_gen, &mut expr_stack);
+                push_expr(*val, visited_expr_gen, &mut expr_stack);
+                for_each_extra_theorem(*name, &mut |extra_ty, extra_val| {
+                    push_expr(extra_ty, visited_expr_gen, &mut expr_stack);
+                    push_expr(extra_val, visited_expr_gen, &mut expr_stack);
+                });
+            }
+            Decl::Definition { ty, val, .. } | Decl::Opaque { ty, val, .. } => {
+                push_expr(*ty, visited_expr_gen, &mut expr_stack);
+                push_expr(*val, visited_expr_gen, &mut expr_stack);
+            }
+            Decl::Quot { ty, .. } => {
+                push_expr(*ty, visited_expr_gen, &mut expr_stack);
+            }
+            Decl::Inductive(info) => {
+                push_expr(info.ty, visited_expr_gen, &mut expr_stack);
+                for &sibling_name in &info.all {
+                    for_each_decl_by_name(sibling_name, &mut |idx| {
+                        push_decl(idx, visited_decl_gen, &mut decl_stack);
+                    });
+                }
+                for &ctor_name in &info.ctors {
+                    for_each_decl_by_name(ctor_name, &mut |idx| {
+                        push_decl(idx, visited_decl_gen, &mut decl_stack);
+                    });
+                }
+            }
+            Decl::Constructor(info) => {
+                push_expr(info.ty, visited_expr_gen, &mut expr_stack);
+                for_each_decl_by_name(info.indep_ind, &mut |idx| {
+                    push_decl(idx, visited_decl_gen, &mut decl_stack);
+                });
+            }
+            Decl::Recursor(info) => {
+                push_expr(info.ty, visited_expr_gen, &mut expr_stack);
+                for &ind_name in &info.all {
+                    for_each_decl_by_name(ind_name, &mut |idx| {
+                        push_decl(idx, visited_decl_gen, &mut decl_stack);
+                    });
+                }
+                for rule in &info.rules {
+                    push_expr(rule.rhs, visited_expr_gen, &mut expr_stack);
+                }
+            }
+        }
+
+        drain_expr_stack(
+            arena,
+            wk,
+            &mut expr_stack,
+            &mut implicit_seen,
+            |eid| match visited_expr_gen.get_mut(eid.0 as usize) {
+                Some(slot) if *slot != gen => {
+                    *slot = gen;
+                    true
+                }
+                _ => false,
+            },
+            |name| {
+                for_each_decl_by_name(name, &mut |idx| {
+                    push_decl(idx, visited_decl_gen, &mut decl_stack);
+                });
+            },
+        );
+    }
+
+    used_axioms.sort();
+    used_axioms
+}
+
 fn collect_transitive_axioms_with_lazy(
     arena: &GlobalArena,
     name_to_decls: &FxHashMap<NameId, Vec<usize>>,
@@ -1280,149 +1482,32 @@ fn collect_transitive_axioms_with_lazy(
         }
     }
 
-    let mut visited_decl = vec![false; arena.decls.len()];
-    let mut visited_expr = vec![false; arena.expr_hot.len()];
-    let mut decl_stack: Vec<usize> = Vec::with_capacity(roots.len());
-    let mut expr_stack: Vec<ExprId> = Vec::new();
-    let mut used_axioms = Vec::new();
-    let mut seen_axiom_names = HashSet::new();
-
-    for &root in roots {
-        push_decl_if_unvisited(root, &mut visited_decl, &mut decl_stack);
-    }
-
-    while let Some(decl_idx) = decl_stack.pop() {
-        match &arena.decls[decl_idx] {
-            Decl::Axiom { name, ty, .. } => {
-                let is_demoted_theorem = lazy_axioms
-                    .is_some_and(|la| la.demoted_theorem_slots.contains(&decl_idx));
-                if is_demoted_theorem {
-                    push_expr_if_unvisited(*ty, &mut visited_expr, &mut expr_stack);
-                    if let Some(deps) =
-                        lazy_axioms.and_then(|la| la.stripped_val_deps.get(&decl_idx))
-                    {
-                        for &dep_idx in deps {
-                            push_decl_if_unvisited(dep_idx, &mut visited_decl, &mut decl_stack);
-                        }
-                    }
-                    if let Some(extras) = extra_theorems_by_name.get(name) {
-                        for &(extra_ty, extra_val) in extras {
-                            push_expr_if_unvisited(extra_ty, &mut visited_expr, &mut expr_stack);
-                            push_expr_if_unvisited(extra_val, &mut visited_expr, &mut expr_stack);
-                        }
-                    }
-                } else {
-                    let formatted = arena.format_name(*name);
-                    if seen_axiom_names.insert(formatted.clone()) {
-                        used_axioms.push(formatted);
-                    }
-                    push_expr_if_unvisited(*ty, &mut visited_expr, &mut expr_stack);
+    let wk = WellKnownNames::from_arena(arena);
+    let mut visited_decl_gen = vec![0u32; arena.decls.len()];
+    let mut visited_expr_gen = vec![0u32; arena.expr_hot.len()];
+    collect_transitive_axioms_core(
+        arena,
+        &wk,
+        roots,
+        lazy_axioms,
+        &mut visited_decl_gen,
+        &mut visited_expr_gen,
+        1,
+        |name, push| {
+            if let Some(indices) = name_to_decls.get(&name) {
+                for &idx in indices {
+                    push(idx);
                 }
             }
-            Decl::Theorem { name, ty, val, .. } => {
-                push_expr_if_unvisited(*ty, &mut visited_expr, &mut expr_stack);
-                push_expr_if_unvisited(*val, &mut visited_expr, &mut expr_stack);
-                if let Some(extras) = extra_theorems_by_name.get(name) {
-                    for &(extra_ty, extra_val) in extras {
-                        push_expr_if_unvisited(extra_ty, &mut visited_expr, &mut expr_stack);
-                        push_expr_if_unvisited(extra_val, &mut visited_expr, &mut expr_stack);
-                    }
+        },
+        |name, push| {
+            if let Some(extras) = extra_theorems_by_name.get(&name) {
+                for &(extra_ty, extra_val) in extras {
+                    push(extra_ty, extra_val);
                 }
             }
-            Decl::Definition { ty, val, .. } | Decl::Opaque { ty, val, .. } => {
-                push_expr_if_unvisited(*ty, &mut visited_expr, &mut expr_stack);
-                push_expr_if_unvisited(*val, &mut visited_expr, &mut expr_stack);
-            }
-            Decl::Quot { ty, .. } => {
-                push_expr_if_unvisited(*ty, &mut visited_expr, &mut expr_stack);
-            }
-            Decl::Inductive(info) => {
-                push_expr_if_unvisited(info.ty, &mut visited_expr, &mut expr_stack);
-                for &sibling_name in &info.all {
-                    enqueue_decls_by_name(
-                        sibling_name,
-                        name_to_decls,
-                        &mut visited_decl,
-                        &mut decl_stack,
-                    );
-                }
-                for &ctor_name in &info.ctors {
-                    enqueue_decls_by_name(
-                        ctor_name,
-                        name_to_decls,
-                        &mut visited_decl,
-                        &mut decl_stack,
-                    );
-                }
-            }
-            Decl::Constructor(info) => {
-                push_expr_if_unvisited(info.ty, &mut visited_expr, &mut expr_stack);
-                enqueue_decls_by_name(
-                    info.indep_ind,
-                    name_to_decls,
-                    &mut visited_decl,
-                    &mut decl_stack,
-                );
-            }
-            Decl::Recursor(info) => {
-                push_expr_if_unvisited(info.ty, &mut visited_expr, &mut expr_stack);
-                for &ind_name in &info.all {
-                    enqueue_decls_by_name(
-                        ind_name,
-                        name_to_decls,
-                        &mut visited_decl,
-                        &mut decl_stack,
-                    );
-                }
-                for rule in &info.rules {
-                    push_expr_if_unvisited(rule.rhs, &mut visited_expr, &mut expr_stack);
-                }
-            }
-        }
-
-        while let Some(eid) = expr_stack.pop() {
-            let hot = arena.get_expr(eid);
-            match hot.tag {
-                ExprTag::Const => {
-                    enqueue_decls_by_name(
-                        NameId(hot.a),
-                        name_to_decls,
-                        &mut visited_decl,
-                        &mut decl_stack,
-                    );
-                }
-                ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
-                    push_expr_if_unvisited(ExprId(hot.a), &mut visited_expr, &mut expr_stack);
-                    push_expr_if_unvisited(ExprId(hot.b), &mut visited_expr, &mut expr_stack);
-                }
-                ExprTag::LetE => {
-                    push_expr_if_unvisited(ExprId(hot.a), &mut visited_expr, &mut expr_stack);
-                    push_expr_if_unvisited(ExprId(hot.b), &mut visited_expr, &mut expr_stack);
-                    push_expr_if_unvisited(ExprId(hot.c), &mut visited_expr, &mut expr_stack);
-                }
-                ExprTag::Proj => {
-                    enqueue_decls_by_name(
-                        NameId(hot.a),
-                        name_to_decls,
-                        &mut visited_decl,
-                        &mut decl_stack,
-                    );
-                    push_expr_if_unvisited(ExprId(hot.c), &mut visited_expr, &mut expr_stack);
-                }
-                ExprTag::MData => {
-                    push_expr_if_unvisited(ExprId(hot.a), &mut visited_expr, &mut expr_stack);
-                }
-                ExprTag::BVar
-                | ExprTag::Sort
-                | ExprTag::LitNat
-                | ExprTag::LitStr
-                | ExprTag::FVar => {}
-            }
-        }
-    }
-
-    used_axioms.sort();
-    used_axioms
+        },
+    )
 }
 
 fn is_compiler_trust_axiom_name(name: &str) -> bool {
@@ -1434,6 +1519,64 @@ struct ReceiptData {
     targets: Vec<ReceiptTarget>,
     axioms: Vec<String>,
     sorry_declarations: Vec<String>,
+}
+
+#[derive(Copy, Clone, Default)]
+struct ReceiptCollectOpts {
+    include_targets: bool,
+    skip_sorry_scan: bool,
+}
+
+fn collect_all_arena_axioms(
+    arena: &GlobalArena,
+    lazy_axioms: Option<&LazyAxiomTracker>,
+) -> Vec<String> {
+    let mut used = Vec::new();
+    let mut seen = HashSet::new();
+    for (idx, decl) in arena.decls.iter().enumerate() {
+        let is_demoted = lazy_axioms.is_some_and(|la| la.demoted_theorem_slots.contains(&idx));
+        if !is_demoted {
+            if let Decl::Axiom { name, .. } = decl {
+                let formatted = arena.format_name(*name);
+                if seen.insert(formatted.clone()) {
+                    used.push(formatted);
+                }
+            }
+        }
+    }
+    used.sort();
+    used
+}
+
+fn resolve_scope_roots(
+    arena: &GlobalArena,
+    mode: RunMode,
+    name_to_decls: &FxHashMap<NameId, Vec<usize>>,
+    kproof_root_names: &[NameId],
+    delta_decl_start: Option<usize>,
+    upgraded_indices: &[usize],
+    check_axioms_of: &[String],
+) -> (Vec<usize>, Vec<String>) {
+    let (mut roots, missing_roots) = if !check_axioms_of.is_empty() {
+        resolve_explicit_roots(arena, name_to_decls, check_axioms_of)
+    } else if mode == RunMode::OleanAndKProof {
+        let mut r = Vec::new();
+        for &name in kproof_root_names {
+            if let Some(indices) = name_to_decls.get(&name) {
+                r.extend_from_slice(indices);
+            }
+        }
+        if let Some(start) = delta_decl_start {
+            r.extend(start..arena.decls.len());
+        }
+        r.extend_from_slice(upgraded_indices);
+        (r, Vec::new())
+    } else {
+        ((0..arena.decls.len()).collect(), Vec::new())
+    };
+    roots.sort_unstable();
+    roots.dedup();
+    (roots, missing_roots)
 }
 
 fn collect_sorry_declarations_with_lazy(
@@ -1477,6 +1620,7 @@ fn collect_sorry_declarations_with_lazy(
         }
     }
 
+    let wk = WellKnownNames::from_arena(arena);
     let mut rev_adj: Vec<Vec<usize>> = vec![Vec::new(); arena.decls.len()];
     let mut expr_stamp = vec![0u32; arena.expr_hot.len()];
     let mut dep_stamp = vec![0u32; arena.decls.len()];
@@ -1571,35 +1715,23 @@ fn collect_sorry_declarations_with_lazy(
             }
         }
 
-        while let Some(eid) = expr_stack.pop() {
-            let hot = arena.get_expr(eid);
-            match hot.tag {
-                ExprTag::Const => {
-                    add_name_deps(NameId(hot.a), &mut rev_adj, &mut dep_stamp);
+        let mut implicit_seen = ImplicitDepFlags::default();
+        drain_expr_stack(
+            arena,
+            &wk,
+            &mut expr_stack,
+            &mut implicit_seen,
+            |eid| match expr_stamp.get_mut(eid.0 as usize) {
+                Some(slot) if *slot != stamp => {
+                    *slot = stamp;
+                    true
                 }
-                ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
-                    push_expr(ExprId(hot.a), &mut expr_stamp, &mut expr_stack);
-                    push_expr(ExprId(hot.b), &mut expr_stamp, &mut expr_stack);
-                }
-                ExprTag::LetE => {
-                    push_expr(ExprId(hot.a), &mut expr_stamp, &mut expr_stack);
-                    push_expr(ExprId(hot.b), &mut expr_stamp, &mut expr_stack);
-                    push_expr(ExprId(hot.c), &mut expr_stamp, &mut expr_stack);
-                }
-                ExprTag::Proj => {
-                    add_name_deps(NameId(hot.a), &mut rev_adj, &mut dep_stamp);
-                    push_expr(ExprId(hot.c), &mut expr_stamp, &mut expr_stack);
-                }
-                ExprTag::MData => {
-                    push_expr(ExprId(hot.a), &mut expr_stamp, &mut expr_stack);
-                }
-                ExprTag::BVar
-                | ExprTag::Sort
-                | ExprTag::LitNat
-                | ExprTag::LitStr
-                | ExprTag::FVar => {}
-            }
-        }
+                _ => false,
+            },
+            |target_name| {
+                add_name_deps(target_name, &mut rev_adj, &mut dep_stamp);
+            },
+        );
     }
 
     let mut reaches_sorry = vec![false; arena.decls.len()];
@@ -1642,34 +1774,57 @@ fn collect_receipt_data(
     lazy_axioms: Option<&LazyAxiomTracker>,
     extra_theorems: &[Decl],
     audit: Option<&AxiomAuditReport>,
+    opts: ReceiptCollectOpts,
 ) -> ReceiptData {
     if arena.decls.is_empty() {
         return ReceiptData::default();
     }
-    let name_to_decls = build_name_to_decls(arena);
-    let mut axiom_roots = if !check_axioms_of.is_empty() {
-        resolve_explicit_roots(arena, &name_to_decls, check_axioms_of).0
-    } else if mode == RunMode::OleanAndKProof {
-        let mut r = Vec::new();
-        for &name in kproof_root_names {
-            if let Some(indices) = name_to_decls.get(&name) {
-                r.extend_from_slice(indices);
-            }
-        }
-        if r.is_empty() {
-            if let Some(start) = delta_decl_start {
-                r.extend(start..arena.decls.len());
-            }
-            r.extend_from_slice(upgraded_indices);
-        }
-        r
-    } else {
-        (0..arena.decls.len()).collect()
-    };
-    axiom_roots.sort_unstable();
-    axiom_roots.dedup();
 
-    let axioms = if let Some(a) = audit {
+    // Fast path for plain `--json` without `--receipt-out` or `--check-axioms-of`:
+    // skip target hashing (`CanonicalExprHasher`) and skip building `name_to_decls`
+    // unless `sorryAx` actually exists in non-lazy / tracked scope.
+    if !opts.include_targets && check_axioms_of.is_empty() && mode != RunMode::OleanAndKProof {
+        let axioms = if let Some(a) = audit {
+            a.used_axioms.clone()
+        } else {
+            collect_all_arena_axioms(arena, lazy_axioms)
+        };
+        let sorry_declarations = if opts.skip_sorry_scan
+            || arena.lookup_name_path(&["sorryAx"]).is_none()
+        {
+            Vec::new()
+        } else {
+            let name_to_decls = build_name_to_decls(arena);
+            let scope_roots: Vec<usize> = (0..arena.decls.len()).collect();
+            collect_sorry_declarations_with_lazy(
+                arena,
+                &name_to_decls,
+                &scope_roots,
+                lazy_axioms,
+                extra_theorems,
+            )
+        };
+        return ReceiptData {
+            targets: Vec::new(),
+            axioms,
+            sorry_declarations,
+        };
+    }
+
+    let name_to_decls = build_name_to_decls(arena);
+    let (axiom_roots, _) = resolve_scope_roots(
+        arena,
+        mode,
+        &name_to_decls,
+        kproof_root_names,
+        delta_decl_start,
+        upgraded_indices,
+        check_axioms_of,
+    );
+
+    let axioms = if let Some(a) = audit.filter(|a| {
+        mode != RunMode::OleanAndKProof && a.checked_axiom_roots == axiom_roots.len()
+    }) {
         a.used_axioms.clone()
     } else {
         collect_transitive_axioms_with_lazy(
@@ -1680,52 +1835,107 @@ fn collect_receipt_data(
             extra_theorems,
         )
     };
-    let sorry_declarations = collect_sorry_declarations_with_lazy(
-        arena,
-        &name_to_decls,
-        &axiom_roots,
-        lazy_axioms,
-        extra_theorems,
-    );
+    let sorry_declarations = if opts.skip_sorry_scan {
+        Vec::new()
+    } else {
+        collect_sorry_declarations_with_lazy(
+            arena,
+            &name_to_decls,
+            &axiom_roots,
+            lazy_axioms,
+            extra_theorems,
+        )
+    };
 
-    let mut target_roots = if !check_axioms_of.is_empty() {
-        axiom_roots.clone()
-    } else if mode == RunMode::OleanAndKProof {
-        let mut r = Vec::new();
-        for &name in kproof_root_names {
-            if let Some(indices) = name_to_decls.get(&name) {
-                r.extend_from_slice(indices);
+    let targets = if opts.include_targets {
+        // Soundness invariant: `target_roots ⊆ axiom_roots` in every mode so no
+        // target can be attested in `receipt.targets` without full axiom/sorry auditing.
+        let target_roots = &axiom_roots;
+        let mut hasher = CanonicalExprHasher::new();
+        let mut out = Vec::with_capacity(target_roots.len());
+        for &idx in target_roots {
+            if let Some(decl) = arena.decls.get(idx) {
+                out.push(ReceiptTarget {
+                    name: arena.format_name(decl.name()),
+                    type_sha256: hasher.decl_type_sha256(arena, decl),
+                });
             }
         }
-        if let Some(start) = delta_decl_start {
-            r.extend(start..arena.decls.len());
-        }
-        r.extend_from_slice(upgraded_indices);
-        r
+        out.sort();
+        out.dedup();
+        out
     } else {
-        (0..arena.decls.len()).collect()
+        Vec::new()
     };
-    target_roots.sort_unstable();
-    target_roots.dedup();
-
-    let mut hasher = CanonicalExprHasher::new();
-    let mut targets = Vec::with_capacity(target_roots.len());
-    for idx in target_roots {
-        if let Some(decl) = arena.decls.get(idx) {
-            targets.push(ReceiptTarget {
-                name: arena.format_name(decl.name()),
-                type_sha256: hasher.decl_type_sha256(arena, decl),
-            });
-        }
-    }
-    targets.sort();
-    targets.dedup();
 
     ReceiptData {
         targets,
         axioms,
         sorry_declarations,
     }
+}
+
+fn canonical_olean_input_path(mod_name: &str, ext: &str) -> String {
+    format!("{}.{ext}", mod_name.replace('.', "/"))
+}
+
+fn normalize_slash_path(path: &Path) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut is_abs = false;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => {
+                let s = p.as_os_str().to_string_lossy();
+                let stripped = s
+                    .strip_prefix(r"\\?\UNC\")
+                    .map(|rest| format!("//{rest}"))
+                    .or_else(|| s.strip_prefix(r"\\?\").map(str::to_string))
+                    .unwrap_or_else(|| s.into_owned());
+                parts.push(stripped.replace('\\', "/"));
+            }
+            Component::RootDir => is_abs = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if parts.last().is_some_and(|p| p != "..") {
+                    parts.pop();
+                } else if !is_abs {
+                    parts.push("..".to_string());
+                }
+            }
+            Component::Normal(seg) => {
+                parts.push(seg.to_string_lossy().into_owned());
+            }
+        }
+    }
+    let mut out = if is_abs {
+        if parts.first().is_some_and(|p| p.ends_with(':')) {
+            format!("{}/{}", parts[0], parts[1..].join("/"))
+        } else {
+            format!("/{}", parts.join("/"))
+        }
+    } else {
+        parts.join("/")
+    };
+    if out.is_empty() {
+        out.push('.');
+    }
+    out
+}
+
+fn canonical_input_file_path(raw: &str) -> String {
+    let p = Path::new(raw);
+    if let (Ok(cwd), Ok(canon)) = (
+        env::current_dir().and_then(fs::canonicalize),
+        fs::canonicalize(p),
+    ) {
+        if let Ok(rel) = canon.strip_prefix(&cwd) {
+            let norm = normalize_slash_path(rel);
+            if !norm.is_empty() && norm != "." {
+                return norm;
+            }
+        }
+    }
+    normalize_slash_path(p)
 }
 
 fn collect_olean_inputs(
@@ -1742,16 +1952,18 @@ fn collect_olean_inputs(
         let Ok(pub_path) = search.resolve(mod_name) else {
             continue;
         };
-        if let Ok((bytes, sha256)) = hash_file_streaming(&pub_path) {
-            out.push(ReceiptInput {
-                kind: "olean".to_string(),
-                path: pub_path.display().to_string(),
-                bytes,
-                sha256,
-            });
+        if let Ok(file) = File::open(&pub_path) {
+            if let Ok((bytes, sha256)) = hash_file_handle(file) {
+                out.push(ReceiptInput {
+                    kind: "olean".to_string(),
+                    path: canonical_olean_input_path(mod_name, "olean"),
+                    bytes,
+                    sha256,
+                });
+            }
         }
         if include_private {
-            let pub_parent = pub_path.parent().map(Path::to_path_buf);
+            let pub_parent = pub_path.parent().and_then(|p| fs::canonicalize(p).ok());
             for (ext, kind) in [
                 ("olean.private", "olean_private"),
                 ("olean.server", "olean_server"),
@@ -1760,19 +1972,18 @@ fn collect_olean_inputs(
                 let Ok(canon) = fs::canonicalize(&sib) else {
                     continue;
                 };
-                if canon.parent().map(Path::to_path_buf) != pub_parent {
+                if pub_parent.is_none() || canon.parent().map(Path::to_path_buf) != pub_parent {
                     continue;
                 }
-                if !fs::metadata(&canon).is_ok_and(|m| m.is_file()) {
-                    continue;
-                }
-                if let Ok((bytes, sha256)) = hash_file_streaming(&canon) {
-                    out.push(ReceiptInput {
-                        kind: kind.to_string(),
-                        path: sib.display().to_string(),
-                        bytes,
-                        sha256,
-                    });
+                if let Ok(file) = File::open(&canon) {
+                    if let Ok((bytes, sha256)) = hash_file_handle(file) {
+                        out.push(ReceiptInput {
+                            kind: kind.to_string(),
+                            path: canonical_olean_input_path(mod_name, ext),
+                            bytes,
+                            sha256,
+                        });
+                    }
                 }
             }
         }
@@ -1783,35 +1994,57 @@ fn record_kproof_input(path: &str, out: &mut Vec<ReceiptInput>) {
     if let Ok((bytes, sha256)) = hash_file_streaming(Path::new(path)) {
         out.push(ReceiptInput {
             kind: "kproof".to_string(),
-            path: path.to_string(),
+            path: canonical_input_file_path(path),
             bytes,
             sha256,
         });
     }
 }
 
+fn loader_error_outcome(err: KernelError) -> KernelOutcome {
+    if matches!(err.code, "kproof_io" | "olean_io") {
+        KernelOutcome::Declined(err.to_string())
+    } else {
+        KernelOutcome::Rejected(err)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn enforce_kproof_compiler_axiom_gate(
     arena: &GlobalArena,
+    name_to_decls: &FxHashMap<NameId, Vec<usize>>,
     kproof_root_names: &[NameId],
+    delta_decl_start: Option<usize>,
+    upgraded_indices: &[usize],
     lazy_axioms: Option<&LazyAxiomTracker>,
     extra_theorems: &[Decl],
     outcome: &mut KernelOutcome,
 ) {
-    if !matches!(outcome, KernelOutcome::Accepted) || kproof_root_names.is_empty() {
+    if !matches!(outcome, KernelOutcome::Accepted)
+        || (kproof_root_names.is_empty()
+            && delta_decl_start.is_none_or(|start| start >= arena.decls.len())
+            && upgraded_indices.is_empty())
+    {
         return;
     }
-    let name_to_decls = build_name_to_decls(arena);
     let mut roots = Vec::new();
     for &name in kproof_root_names {
         if let Some(indices) = name_to_decls.get(&name) {
             roots.extend_from_slice(indices);
         }
     }
+    if let Some(start) = delta_decl_start {
+        roots.extend(start..arena.decls.len());
+    }
+    roots.extend_from_slice(upgraded_indices);
     roots.sort_unstable();
     roots.dedup();
+    if roots.is_empty() {
+        return;
+    }
     let used = collect_transitive_axioms_with_lazy(
         arena,
-        &name_to_decls,
+        name_to_decls,
         &roots,
         lazy_axioms,
         extra_theorems,
@@ -1850,10 +2083,13 @@ fn audit_axioms(
         arena,
         mode,
         kproof_root_names,
+        None,
+        &[],
         allowed,
         check_axioms_of,
         None,
         &[],
+        None,
         outcome,
     )
 }
@@ -1863,37 +2099,41 @@ fn audit_axioms_with_lazy(
     arena: &GlobalArena,
     mode: RunMode,
     kproof_root_names: &[NameId],
+    delta_decl_start: Option<usize>,
+    upgraded_indices: &[usize],
     allowed: Option<&[String]>,
     check_axioms_of: &[String],
     lazy_axioms: Option<&LazyAxiomTracker>,
     extra_theorems: &[Decl],
+    precomputed_name_to_decls: Option<&FxHashMap<NameId, Vec<usize>>>,
     outcome: &mut KernelOutcome,
 ) -> Option<AxiomAuditReport> {
     if allowed.is_none() && check_axioms_of.is_empty() {
         return None;
     }
 
-    let name_to_decls = build_name_to_decls(arena);
-    let (mut roots, missing_roots) = if !check_axioms_of.is_empty() {
-        resolve_explicit_roots(arena, &name_to_decls, check_axioms_of)
-    } else if mode == RunMode::OleanAndKProof {
-        let mut r = Vec::new();
-        for &name in kproof_root_names {
-            if let Some(indices) = name_to_decls.get(&name) {
-                r.extend_from_slice(indices);
-            }
+    let owned_map;
+    let name_to_decls = match precomputed_name_to_decls {
+        Some(map) => map,
+        None => {
+            owned_map = build_name_to_decls(arena);
+            &owned_map
         }
-        (r, Vec::new())
-    } else {
-        ((0..arena.decls.len()).collect(), Vec::new())
     };
-    roots.sort_unstable();
-    roots.dedup();
+    let (roots, missing_roots) = resolve_scope_roots(
+        arena,
+        mode,
+        name_to_decls,
+        kproof_root_names,
+        delta_decl_start,
+        upgraded_indices,
+        check_axioms_of,
+    );
     let checked_axiom_roots = roots.len();
 
     let used_axioms = collect_transitive_axioms_with_lazy(
         arena,
-        &name_to_decls,
+        name_to_decls,
         &roots,
         lazy_axioms,
         extra_theorems,
@@ -1976,23 +2216,29 @@ fn fail_loaded_arena(
     allowed: Option<&[String]>,
     check_axioms_of: &[String],
     extra_theorems: &[Decl],
-    receipt_needed: bool,
+    receipt_summary_needed: bool,
+    receipt_opts: ReceiptCollectOpts,
     err: KernelError,
 ) -> (KernelOutcome, CheckStats, Option<AxiomAuditReport>, ReceiptData) {
     let stats = CheckStats {
         total_decls: arena.num_decls(),
         ..CheckStats::default()
     };
-    let mut outcome = KernelOutcome::Rejected(err);
-    let audit = audit_axioms(
+    let mut outcome = loader_error_outcome(err);
+    let audit = audit_axioms_with_lazy(
         arena,
         mode,
         kproof_root_names,
+        delta_decl_start,
+        upgraded_indices,
         allowed,
         check_axioms_of,
+        None,
+        extra_theorems,
+        None,
         &mut outcome,
     );
-    let receipt_data = if receipt_needed {
+    let receipt_data = if receipt_summary_needed {
         collect_receipt_data(
             arena,
             mode,
@@ -2003,6 +2249,7 @@ fn fail_loaded_arena(
             None,
             extra_theorems,
             audit.as_ref(),
+            receipt_opts,
         )
     } else {
         ReceiptData::default()
@@ -2024,7 +2271,15 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
     } else {
         CheckPolicy::OleanLibrary
     });
-    let receipt_needed = cli.json || cli.receipt_out.is_some();
+    let full_receipt = cli.receipt_out.is_some();
+    let receipt_summary_needed = full_receipt || cli.json;
+    let target_hashing_needed = full_receipt || !cli.check_axioms_of.is_empty();
+    let track_theorem_val_deps =
+        full_receipt || !cli.check_axioms_of.is_empty() || !cli.kproof_files.is_empty();
+    let receipt_opts = ReceiptCollectOpts {
+        include_targets: target_hashing_needed,
+        skip_sorry_scan: cli.lazy_proofs && !track_theorem_val_deps,
+    };
     let verifier_flags = build_verifier_flags(cli, mode);
     let wall_start = Instant::now();
 
@@ -2034,10 +2289,15 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
     let mut kproof_modules = Vec::with_capacity(cli.kproof_files.len());
     let mut kproof_parse_ms = 0.0f64;
     let mut receipt_inputs: Vec<ReceiptInput> = Vec::new();
+    let olean_search = (!cli.olean_modules.is_empty()).then(|| build_search_path(&cli.lean_paths));
+    let mut olean_modules_for_receipt: Vec<String> = Vec::new();
+    let mut attempted_kproof_paths: Vec<&str> = Vec::new();
 
-    let (outcome, stats, audit, receipt_data) = (|| {
+    let (outcome, stats, audit, receipt_data, total_wall) = (|| {
         if cli.lazy_proofs {
-            let search = build_search_path(&cli.lean_paths);
+            let search = olean_search
+                .as_ref()
+                .expect("lazy_proofs requires --olean");
             let wave_budget_mib = cli.wave_budget_mib.unwrap_or(DEFAULT_LAZY_WAVE_BUDGET_MIB);
             let lazy_opts = LazyLoadOptions {
                 base: LoadOptions::default(),
@@ -2051,10 +2311,9 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             };
             let mut session = StreamingOleanSession::new(config);
             let audit_needed = cli.allowed_axioms.is_some() || !cli.check_axioms_of.is_empty();
-            let track_theorem_val_deps =
-                receipt_needed || !cli.check_axioms_of.is_empty() || !cli.kproof_files.is_empty();
-            let mut axiom_tracker = (receipt_needed || audit_needed || !cli.kproof_files.is_empty())
-                .then(|| LazyAxiomTracker::new(track_theorem_val_deps));
+            let mut axiom_tracker =
+                (receipt_summary_needed || audit_needed || !cli.kproof_files.is_empty())
+                    .then(|| LazyAxiomTracker::new(track_theorem_val_deps));
             let mut hook_outcome: Option<KernelOutcome> = None;
             let mut loaded_modules: Vec<String> = Vec::new();
             let mut partial_waves = 0usize;
@@ -2065,7 +2324,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             let mut partial_reclaimed_exprs = 0usize;
 
             let lazy_res = load_closure_lazy_with_two_phase_hooks(
-                &search,
+                search,
                 &cli.olean_modules,
                 &lazy_opts,
                 req_threads,
@@ -2073,7 +2332,9 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                     LazyWaveStage::Durable(dctx) => {
                         partial_waves = dctx.wave_index + 1;
                         partial_modules += dctx.module_names.len();
-                        loaded_modules.extend(dctx.module_names.iter().cloned());
+                        if full_receipt {
+                            loaded_modules.extend(dctx.module_names.iter().cloned());
+                        }
                         partial_retained_exprs = wave_arena.num_exprs();
                         partial_peak_exprs = partial_peak_exprs.max(partial_retained_exprs);
 
@@ -2116,10 +2377,6 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 },
             );
 
-            if receipt_needed {
-                collect_olean_inputs(&search, &loaded_modules, true, &mut receipt_inputs);
-            }
-
             match lazy_res {
                 Ok((loaded, sum)) => {
                     arena = loaded;
@@ -2137,6 +2394,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                     });
                 }
                 Err(err) => {
+                    let total_wall = wall_start.elapsed();
                     let stats = session.stats();
                     lazy_stats = Some(LazyRunStats {
                         modules: partial_modules,
@@ -2148,18 +2406,25 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                         retained_exprs: partial_retained_exprs,
                         peak_exprs: partial_peak_exprs,
                         discovery_time: Duration::ZERO,
-                        loading_time: wall_start
-                            .elapsed()
+                        loading_time: total_wall
                             .saturating_sub(stats.dag_time + stats.check_time),
                     });
-                    let outcome = hook_outcome.unwrap_or(KernelOutcome::Rejected(err));
+                    if full_receipt {
+                        olean_modules_for_receipt = loaded_modules;
+                    }
+                    let outcome = hook_outcome.unwrap_or_else(|| loader_error_outcome(err));
                     return (
                         outcome,
                         stats,
                         empty_audit_report(cli.allowed_axioms.as_deref(), &cli.check_axioms_of),
                         ReceiptData::default(),
+                        total_wall,
                     );
                 }
+            }
+
+            if full_receipt {
+                olean_modules_for_receipt = loaded_modules;
             }
 
             let delta_decl_start = arena.num_decls();
@@ -2168,9 +2433,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             let mut extra_theorems = Vec::new();
             let mut outcome = KernelOutcome::Accepted;
             for path in &cli.kproof_files {
-                if receipt_needed {
-                    record_kproof_input(path, &mut receipt_inputs);
-                }
+                attempted_kproof_paths.push(path.as_str());
                 let kproof_start = arena.num_decls();
                 let (kp_stats, merge_delta) = match load_kproof_overlay_daemon(
                     Path::new(path),
@@ -2179,7 +2442,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 ) {
                     Ok(loaded) => loaded,
                     Err(err) => {
-                        outcome = KernelOutcome::Rejected(err);
+                        outcome = loader_error_outcome(err);
                         break;
                     }
                 };
@@ -2195,11 +2458,9 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                         all_upgraded_indices.push(u);
                     }
                 }
-                if let Err(err) = topo_sort_arena_range_with_upgrades(
-                    &mut arena,
-                    kproof_start,
-                    &upgraded_indices,
-                ) {
+                if let Err(err) =
+                    topo_sort_arena_range_with_upgrades(&mut arena, kproof_start, &upgraded_indices)
+                {
                     outcome = KernelOutcome::Rejected(err);
                     break;
                 }
@@ -2217,24 +2478,39 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 }
             }
 
+            let need_name_map = !kproof_root_names.is_empty()
+                || delta_decl_start < arena.num_decls()
+                || !all_upgraded_indices.is_empty()
+                || cli.allowed_axioms.is_some()
+                || !cli.check_axioms_of.is_empty();
+            let name_to_decls = need_name_map.then(|| build_name_to_decls(&arena));
+            if let Some(ref map) = name_to_decls {
+                enforce_kproof_compiler_axiom_gate(
+                    &arena,
+                    map,
+                    &kproof_root_names,
+                    Some(delta_decl_start),
+                    &all_upgraded_indices,
+                    axiom_tracker.as_ref(),
+                    &extra_theorems,
+                    &mut outcome,
+                );
+            }
             let audit = audit_axioms_with_lazy(
                 &arena,
                 mode,
                 &kproof_root_names,
+                Some(delta_decl_start),
+                &all_upgraded_indices,
                 cli.allowed_axioms.as_deref(),
                 &cli.check_axioms_of,
                 axiom_tracker.as_ref(),
                 &extra_theorems,
+                name_to_decls.as_ref(),
                 &mut outcome,
             );
-            enforce_kproof_compiler_axiom_gate(
-                &arena,
-                &kproof_root_names,
-                axiom_tracker.as_ref(),
-                &extra_theorems,
-                &mut outcome,
-            );
-            let receipt_data = if receipt_needed {
+            let total_wall = wall_start.elapsed();
+            let receipt_data = if receipt_summary_needed {
                 collect_receipt_data(
                     &arena,
                     mode,
@@ -2245,26 +2521,26 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                     axiom_tracker.as_ref(),
                     &extra_theorems,
                     audit.as_ref(),
+                    receipt_opts,
                 )
             } else {
                 ReceiptData::default()
             };
-            return (outcome, session.stats(), audit, receipt_data);
+            return (outcome, session.stats(), audit, receipt_data, total_wall);
         }
 
-        if !cli.olean_modules.is_empty() {
-            let search = build_search_path(&cli.lean_paths);
+        if let Some(search) = olean_search.as_ref() {
             let load_res: Result<(GlobalArena, ModuleClosureSummary), KernelError> =
                 if cli.public_only {
                     load_module_closure_parallel(
-                        &search,
+                        search,
                         &cli.olean_modules,
                         LoadOptions::default(),
                         req_threads,
                     )
                 } else {
                     load_module_closure_with_private(
-                        &search,
+                        search,
                         &cli.olean_modules,
                         LoadOptions::default(),
                         req_threads,
@@ -2273,23 +2549,20 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 };
             match load_res {
                 Ok((loaded, summary)) => {
-                    if receipt_needed {
-                        collect_olean_inputs(
-                            &search,
-                            &summary.load_order,
-                            !cli.public_only,
-                            &mut receipt_inputs,
-                        );
+                    if full_receipt {
+                        olean_modules_for_receipt = summary.load_order.clone();
                     }
                     arena = loaded;
                     load_summary = Some(summary);
                 }
                 Err(err) => {
+                    let total_wall = wall_start.elapsed();
                     return (
-                        KernelOutcome::Rejected(err),
+                        loader_error_outcome(err),
                         CheckStats::default(),
                         empty_audit_report(cli.allowed_axioms.as_deref(), &cli.check_axioms_of),
                         ReceiptData::default(),
+                        total_wall,
                     );
                 }
             }
@@ -2301,7 +2574,8 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             // then strictly verify every untrusted `.kproof` delta declaration and upgraded base
             // theorem under `CheckPolicy::StrictArena`.
             if let Err(err) = topo_sort_olean_arena(&mut arena) {
-                return fail_loaded_arena(
+                let total_wall = wall_start.elapsed();
+                let (outcome, stats, audit, receipt_data) = fail_loaded_arena(
                     &arena,
                     mode,
                     &kproof_root_names,
@@ -2310,9 +2584,11 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                     cli.allowed_axioms.as_deref(),
                     &cli.check_axioms_of,
                     &[],
-                    receipt_needed,
+                    receipt_summary_needed,
+                    receipt_opts,
                     err,
                 );
+                return (outcome, stats, audit, receipt_data, total_wall);
             }
             let base_config = CheckConfig {
                 num_threads: req_threads,
@@ -2331,7 +2607,8 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                         &cli.check_axioms_of,
                         &mut base_outcome,
                     );
-                    let receipt_data = if receipt_needed {
+                    let total_wall = wall_start.elapsed();
+                    let receipt_data = if receipt_summary_needed {
                         collect_receipt_data(
                             &arena,
                             mode,
@@ -2342,11 +2619,12 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                             None,
                             &[],
                             audit.as_ref(),
+                            receipt_opts,
                         )
                     } else {
                         ReceiptData::default()
                     };
-                    return (base_outcome, base_stats, audit, receipt_data);
+                    return (base_outcome, base_stats, audit, receipt_data, total_wall);
                 }
             };
 
@@ -2354,9 +2632,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             let mut all_upgraded_indices: Vec<usize> = Vec::new();
             let mut all_extra_theorems: Vec<Decl> = Vec::new();
             for path in &cli.kproof_files {
-                if receipt_needed {
-                    record_kproof_input(path, &mut receipt_inputs);
-                }
+                attempted_kproof_paths.push(path.as_str());
                 match load_kproof_overlay_daemon(
                     Path::new(path),
                     &mut arena,
@@ -2373,7 +2649,8 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                         all_extra_theorems.extend(merge_delta.extra_theorems);
                     }
                     Err(err) => {
-                        return fail_loaded_arena(
+                        let total_wall = wall_start.elapsed();
+                        let (outcome, stats, audit, receipt_data) = fail_loaded_arena(
                             &arena,
                             mode,
                             &kproof_root_names,
@@ -2382,9 +2659,11 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                             cli.allowed_axioms.as_deref(),
                             &cli.check_axioms_of,
                             &all_extra_theorems,
-                            receipt_needed,
+                            receipt_summary_needed,
+                            receipt_opts,
                             err,
                         );
+                        return (outcome, stats, audit, receipt_data, total_wall);
                     }
                 }
             }
@@ -2394,7 +2673,8 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 base_decl_len,
                 &all_upgraded_indices,
             ) {
-                return fail_loaded_arena(
+                let total_wall = wall_start.elapsed();
+                let (outcome, stats, audit, receipt_data) = fail_loaded_arena(
                     &arena,
                     mode,
                     &kproof_root_names,
@@ -2403,9 +2683,11 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                     cli.allowed_axioms.as_deref(),
                     &cli.check_axioms_of,
                     &all_extra_theorems,
-                    receipt_needed,
+                    receipt_summary_needed,
+                    receipt_opts,
                     err,
                 );
+                return (outcome, stats, audit, receipt_data, total_wall);
             }
 
             let (mut outcome, delta_stats) = session.check_delta_with_policy(
@@ -2430,24 +2712,32 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 check_time: base_stats.check_time + delta_stats.check_time,
                 cache_stats: session.cache_stats(),
             };
+            let name_to_decls = build_name_to_decls(&arena);
+            enforce_kproof_compiler_axiom_gate(
+                &arena,
+                &name_to_decls,
+                &kproof_root_names,
+                Some(base_decl_len),
+                &all_upgraded_indices,
+                None,
+                &all_extra_theorems,
+                &mut outcome,
+            );
             let audit = audit_axioms_with_lazy(
                 &arena,
                 mode,
                 &kproof_root_names,
+                Some(base_decl_len),
+                &all_upgraded_indices,
                 cli.allowed_axioms.as_deref(),
                 &cli.check_axioms_of,
                 None,
                 &all_extra_theorems,
+                Some(&name_to_decls),
                 &mut outcome,
             );
-            enforce_kproof_compiler_axiom_gate(
-                &arena,
-                &kproof_root_names,
-                None,
-                &all_extra_theorems,
-                &mut outcome,
-            );
-            let receipt_data = if receipt_needed {
+            let total_wall = wall_start.elapsed();
+            let receipt_data = if receipt_summary_needed {
                 collect_receipt_data(
                     &arena,
                     mode,
@@ -2458,24 +2748,24 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                     None,
                     &all_extra_theorems,
                     audit.as_ref(),
+                    receipt_opts,
                 )
             } else {
                 ReceiptData::default()
             };
-            return (outcome, stats, audit, receipt_data);
+            return (outcome, stats, audit, receipt_data, total_wall);
         }
 
         for path in &cli.kproof_files {
-            if receipt_needed {
-                record_kproof_input(path, &mut receipt_inputs);
-            }
+            attempted_kproof_paths.push(path.as_str());
             match load_kproof_overlay(Path::new(path), &mut arena, &mut kproof_root_names) {
                 Ok(kp_stats) => {
                     kproof_modules.push(kp_stats.header.module_name);
                     kproof_parse_ms += kp_stats.parse_ms;
                 }
                 Err(err) => {
-                    return fail_loaded_arena(
+                    let total_wall = wall_start.elapsed();
+                    let (outcome, stats, audit, receipt_data) = fail_loaded_arena(
                         &arena,
                         mode,
                         &kproof_root_names,
@@ -2484,15 +2774,18 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                         cli.allowed_axioms.as_deref(),
                         &cli.check_axioms_of,
                         &[],
-                        receipt_needed,
+                        receipt_summary_needed,
+                        receipt_opts,
                         err,
                     );
+                    return (outcome, stats, audit, receipt_data, total_wall);
                 }
             }
         }
 
         if let Err(err) = topo_sort_olean_arena(&mut arena) {
-            return fail_loaded_arena(
+            let total_wall = wall_start.elapsed();
+            let (outcome, stats, audit, receipt_data) = fail_loaded_arena(
                 &arena,
                 mode,
                 &kproof_root_names,
@@ -2501,9 +2794,11 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 cli.allowed_axioms.as_deref(),
                 &cli.check_axioms_of,
                 &[],
-                receipt_needed,
+                receipt_summary_needed,
+                receipt_opts,
                 err,
             );
+            return (outcome, stats, audit, receipt_data, total_wall);
         }
 
         let config = CheckConfig {
@@ -2520,7 +2815,8 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             &cli.check_axioms_of,
             &mut outcome,
         );
-        let receipt_data = if receipt_needed {
+        let total_wall = wall_start.elapsed();
+        let receipt_data = if receipt_summary_needed {
             collect_receipt_data(
                 &arena,
                 mode,
@@ -2531,12 +2827,27 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 None,
                 &[],
                 audit.as_ref(),
+                receipt_opts,
             )
         } else {
             ReceiptData::default()
         };
-        (outcome, stats, audit, receipt_data)
+        (outcome, stats, audit, receipt_data, total_wall)
     })();
+
+    if full_receipt {
+        if let Some(search) = olean_search.as_ref() {
+            collect_olean_inputs(
+                search,
+                &olean_modules_for_receipt,
+                cli.lazy_proofs || !cli.public_only,
+                &mut receipt_inputs,
+            );
+        }
+        for path in attempted_kproof_paths {
+            record_kproof_input(path, &mut receipt_inputs);
+        }
+    }
 
     let label = build_run_label(mode, &cli.olean_modules, &cli.kproof_files, &kproof_modules);
     let report = RunReport {
@@ -2554,7 +2865,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
         load_summary: load_summary.as_ref(),
         lazy_stats: lazy_stats.as_ref(),
         stats: &stats,
-        total_wall: wall_start.elapsed(),
+        total_wall,
         rss_mib: peak_rss_mib(),
         outcome: &outcome,
         allowed_axioms: cli.allowed_axioms.as_deref(),
@@ -2574,8 +2885,16 @@ fn check_ndjson_bytes_for_audit(
     config: CheckConfig,
     allowed: Option<&[String]>,
     check_axioms_of: &[String],
-    receipt_needed: bool,
-) -> (KernelOutcome, CheckStats, Option<AxiomAuditReport>, ReceiptData) {
+    receipt_summary_needed: bool,
+    receipt_opts: ReceiptCollectOpts,
+    wall_start: Option<Instant>,
+) -> (
+    KernelOutcome,
+    CheckStats,
+    Option<AxiomAuditReport>,
+    ReceiptData,
+    Duration,
+) {
     if bytes
         .iter()
         .all(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
@@ -2585,6 +2904,7 @@ fn check_ndjson_bytes_for_audit(
             CheckStats::default(),
             empty_audit_report(allowed, check_axioms_of),
             ReceiptData::default(),
+            wall_start.map_or(Duration::ZERO, |t| t.elapsed()),
         );
     }
     match parse_ndjson(bytes) {
@@ -2598,7 +2918,8 @@ fn check_ndjson_bytes_for_audit(
                 check_axioms_of,
                 &mut outcome,
             );
-            let receipt_data = if receipt_needed {
+            let total_wall = wall_start.map_or(Duration::ZERO, |t| t.elapsed());
+            let receipt_data = if receipt_summary_needed {
                 collect_receipt_data(
                     &arena,
                     RunMode::Ndjson,
@@ -2609,39 +2930,47 @@ fn check_ndjson_bytes_for_audit(
                     None,
                     &[],
                     audit.as_ref(),
+                    receipt_opts,
                 )
             } else {
                 ReceiptData::default()
             };
-            (outcome, stats, audit, receipt_data)
+            (outcome, stats, audit, receipt_data, total_wall)
         }
         Err(e) if e.code == "UNIMPLEMENTED" => (
             KernelOutcome::Declined(e.detail),
             CheckStats::default(),
             empty_audit_report(allowed, check_axioms_of),
             ReceiptData::default(),
+            wall_start.map_or(Duration::ZERO, |t| t.elapsed()),
         ),
         Err(e) => (
             KernelOutcome::Rejected(e),
             CheckStats::default(),
             empty_audit_report(allowed, check_axioms_of),
             ReceiptData::default(),
+            wall_start.map_or(Duration::ZERO, |t| t.elapsed()),
         ),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_ndjson_file_for_audit(
     path: &str,
     config: CheckConfig,
     allowed: Option<&[String]>,
     check_axioms_of: &[String],
-    receipt_needed: bool,
+    receipt_summary_needed: bool,
+    include_inputs: bool,
+    receipt_opts: ReceiptCollectOpts,
+    wall_start: Instant,
 ) -> (
     KernelOutcome,
     CheckStats,
     Option<AxiomAuditReport>,
     Vec<ReceiptInput>,
     ReceiptData,
+    Duration,
 ) {
     let file = match File::open(path) {
         Ok(f) => f,
@@ -2652,6 +2981,7 @@ fn check_ndjson_file_for_audit(
                 empty_audit_report(allowed, check_axioms_of),
                 Vec::new(),
                 ReceiptData::default(),
+                wall_start.elapsed(),
             );
         }
     };
@@ -2664,14 +2994,16 @@ fn check_ndjson_file_for_audit(
                 empty_audit_report(allowed, check_axioms_of),
                 Vec::new(),
                 ReceiptData::default(),
+                wall_start.elapsed(),
             );
         }
     };
     if meta.len() == 0 {
-        let inputs = if receipt_needed {
+        let total_wall = wall_start.elapsed();
+        let inputs = if include_inputs {
             vec![ReceiptInput {
                 kind: "ndjson".to_string(),
-                path: path.to_string(),
+                path: canonical_input_file_path(path),
                 bytes: 0,
                 sha256: sha256_hex(b""),
             }]
@@ -2684,6 +3016,7 @@ fn check_ndjson_file_for_audit(
             empty_audit_report(allowed, check_axioms_of),
             inputs,
             ReceiptData::default(),
+            total_wall,
         );
     }
     let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
@@ -2694,21 +3027,29 @@ fn check_ndjson_file_for_audit(
             empty_audit_report(allowed, check_axioms_of),
             Vec::new(),
             ReceiptData::default(),
+            wall_start.elapsed(),
         );
     }
-    let inputs = if receipt_needed {
+    let (outcome, stats, audit, receipt_data, total_wall) = check_ndjson_bytes_for_audit(
+        &bytes,
+        config,
+        allowed,
+        check_axioms_of,
+        receipt_summary_needed,
+        receipt_opts,
+        Some(wall_start),
+    );
+    let inputs = if include_inputs {
         vec![ReceiptInput {
             kind: "ndjson".to_string(),
-            path: path.to_string(),
+            path: canonical_input_file_path(path),
             bytes: bytes.len() as u64,
             sha256: sha256_hex(&bytes),
         }]
     } else {
         Vec::new()
     };
-    let (outcome, stats, audit, receipt_data) =
-        check_ndjson_bytes_for_audit(&bytes, config, allowed, check_axioms_of, receipt_needed);
-    (outcome, stats, audit, inputs, receipt_data)
+    (outcome, stats, audit, inputs, receipt_data, total_wall)
 }
 
 fn name_needs_formatted_fallback(arena: &GlobalArena, mut nid: NameId) -> bool {
@@ -2729,6 +3070,140 @@ fn name_needs_formatted_fallback(arena: &GlobalArena, mut nid: NameId) -> bool {
     }
 }
 
+const SANITIZED_KPROOF_IO_ERROR: &str = "kproof_io: failed to access kproof file";
+
+fn canonicalize_kproof_roots(raw_roots: &[String]) -> Result<Vec<PathBuf>, String> {
+    let mut canonical = Vec::with_capacity(raw_roots.len());
+    for raw in raw_roots {
+        if raw.is_empty() || raw.trim().is_empty() || raw.as_bytes().contains(&0) {
+            return Err("--kproof-root requires a non-empty directory path".to_string());
+        }
+        let canon = std::fs::canonicalize(Path::new(raw))
+            .map_err(|e| format!("invalid --kproof-root {raw:?}: {e}"))?;
+        let meta =
+            std::fs::metadata(&canon).map_err(|e| format!("invalid --kproof-root {raw:?}: {e}"))?;
+        if !meta.is_dir() {
+            return Err(format!("--kproof-root is not a directory: {raw:?}"));
+        }
+        if !canonical.iter().any(|existing| existing == &canon) {
+            canonical.push(canon);
+        }
+    }
+    Ok(canonical)
+}
+
+#[cfg(windows)]
+fn windows_prefixes_equal(a: std::path::Prefix<'_>, b: std::path::Prefix<'_>) -> bool {
+    use std::path::Prefix;
+    match (a, b) {
+        (Prefix::Disk(x) | Prefix::VerbatimDisk(x), Prefix::Disk(y) | Prefix::VerbatimDisk(y)) => {
+            x.eq_ignore_ascii_case(&y)
+        }
+        (
+            Prefix::UNC(s1, sh1) | Prefix::VerbatimUNC(s1, sh1),
+            Prefix::UNC(s2, sh2) | Prefix::VerbatimUNC(s2, sh2),
+        ) => {
+            s1.to_string_lossy()
+                .eq_ignore_ascii_case(&s2.to_string_lossy())
+                && sh1
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&sh2.to_string_lossy())
+        }
+        _ => a == b,
+    }
+}
+
+/// Check whether `canon_path` is strictly contained within `canon_root` (never equal to
+/// `canon_root` itself and immune to sibling prefix collisions such as `/root_evil`).
+/// Handles Windows `\\?\` verbatim disk/UNC prefixes returned by `std::fs::canonicalize`.
+fn canonical_path_within_root(canon_path: &Path, canon_root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let mut p_it = canon_path.components();
+        let mut r_it = canon_root.components();
+        for r_comp in r_it.by_ref() {
+            let Some(p_comp) = p_it.next() else {
+                return false;
+            };
+            let matched = match (p_comp, r_comp) {
+                (Component::Prefix(p1), Component::Prefix(p2)) => {
+                    windows_prefixes_equal(p1.kind(), p2.kind())
+                }
+                _ => p_comp == r_comp,
+            };
+            if !matched {
+                return false;
+            }
+        }
+        p_it.next().is_some()
+    }
+    #[cfg(not(windows))]
+    {
+        canon_path.starts_with(canon_root) && canon_path != canon_root
+    }
+}
+
+fn resolve_daemon_kproof_path(
+    raw: &str,
+    kproof_roots: &[PathBuf],
+) -> Result<PathBuf, &'static str> {
+    if raw.is_empty() || raw.as_bytes().contains(&0) {
+        return Err(SANITIZED_KPROOF_IO_ERROR);
+    }
+    let req_path = Path::new(raw);
+    if kproof_roots.is_empty() {
+        return Ok(req_path.to_path_buf());
+    }
+
+    let mut has_prefix_or_root = false;
+    for comp in req_path.components() {
+        match comp {
+            Component::ParentDir => return Err(SANITIZED_KPROOF_IO_ERROR),
+            Component::Prefix(_) | Component::RootDir => has_prefix_or_root = true,
+            Component::CurDir | Component::Normal(_) => {}
+        }
+    }
+
+    if req_path.is_absolute() {
+        let canon = std::fs::canonicalize(req_path).map_err(|_| SANITIZED_KPROOF_IO_ERROR)?;
+        if kproof_roots
+            .iter()
+            .any(|root| canonical_path_within_root(&canon, root))
+            && std::fs::metadata(&canon).is_ok_and(|m| m.is_file())
+        {
+            return Ok(canon);
+        }
+        return Err(SANITIZED_KPROOF_IO_ERROR);
+    }
+
+    if has_prefix_or_root {
+        return Err(SANITIZED_KPROOF_IO_ERROR);
+    }
+
+    for root in kproof_roots {
+        let candidate = root.join(req_path);
+        if let Ok(canon) = std::fs::canonicalize(&candidate) {
+            if canonical_path_within_root(&canon, root)
+                && std::fs::metadata(&canon).is_ok_and(|m| m.is_file())
+            {
+                return Ok(canon);
+            }
+        }
+    }
+
+    if let Ok(canon) = std::fs::canonicalize(req_path) {
+        if kproof_roots
+            .iter()
+            .any(|root| canonical_path_within_root(&canon, root))
+            && std::fs::metadata(&canon).is_ok_and(|m| m.is_file())
+        {
+            return Ok(canon);
+        }
+    }
+
+    Err(SANITIZED_KPROOF_IO_ERROR)
+}
+
 fn clamp_daemon_request_threads(requested: Option<usize>, ceiling: usize) -> usize {
     let max_threads = ceiling.max(1);
     requested.unwrap_or(max_threads).clamp(1, max_threads)
@@ -2741,8 +3216,10 @@ struct KProofDaemonBackend {
     default_threads: usize,
     default_allowed_axioms: Option<Vec<String>>,
     default_check_axioms_of: Vec<String>,
+    kproof_roots: Vec<PathBuf>,
     base_name_to_decls: FxHashMap<NameId, Vec<usize>>,
     base_special_formatted_names: FxHashMap<String, Vec<usize>>,
+    base_extra_theorems_by_name: FxHashMap<NameId, Vec<(ExprId, ExprId)>>,
     visited_decl_gen: Vec<u32>,
     visited_expr_gen: Vec<u32>,
     audit_gen: u32,
@@ -2756,6 +3233,7 @@ impl KProofDaemonBackend {
         default_threads: usize,
         default_allowed_axioms: Option<Vec<String>>,
         default_check_axioms_of: Vec<String>,
+        kproof_roots: Vec<PathBuf>,
     ) -> Self {
         let base_ckpt = arena.checkpoint();
         let base_name_to_decls = build_name_to_decls(&arena);
@@ -2769,6 +3247,16 @@ impl KProofDaemonBackend {
                     .push(idx);
             }
         }
+        let mut base_extra_theorems_by_name: FxHashMap<NameId, Vec<(ExprId, ExprId)>> =
+            FxHashMap::default();
+        for extra in &arena.extra_theorems {
+            if let Decl::Theorem { name, ty, val, .. } = extra {
+                base_extra_theorems_by_name
+                    .entry(*name)
+                    .or_default()
+                    .push((*ty, *val));
+            }
+        }
         let visited_decl_gen = vec![0u32; arena.decls.len()];
         let visited_expr_gen = vec![0u32; arena.expr_hot.len()];
         Self {
@@ -2778,8 +3266,10 @@ impl KProofDaemonBackend {
             default_threads,
             default_allowed_axioms,
             default_check_axioms_of,
+            kproof_roots,
             base_name_to_decls,
             base_special_formatted_names,
+            base_extra_theorems_by_name,
             visited_decl_gen,
             visited_expr_gen,
             audit_gen: 0,
@@ -2853,6 +3343,46 @@ impl KProofDaemonBackend {
         (roots, missing)
     }
 
+    fn collect_incremental_axioms(
+        &mut self,
+        wk: &WellKnownNames,
+        delta_name_to_decls: &FxHashMap<NameId, Vec<usize>>,
+        delta_extra_theorems_by_name: &FxHashMap<NameId, Vec<(ExprId, ExprId)>>,
+        roots: &[usize],
+    ) -> Vec<String> {
+        let gen = self.next_audit_gen();
+        let arena = &self.arena;
+        let base_map = &self.base_name_to_decls;
+        let base_extras = &self.base_extra_theorems_by_name;
+        collect_transitive_axioms_core(
+            arena,
+            wk,
+            roots,
+            None,
+            &mut self.visited_decl_gen,
+            &mut self.visited_expr_gen,
+            gen,
+            |name, push| {
+                for map in [base_map, delta_name_to_decls] {
+                    if let Some(indices) = map.get(&name) {
+                        for &idx in indices {
+                            push(idx);
+                        }
+                    }
+                }
+            },
+            |name, push| {
+                for map in [base_extras, delta_extra_theorems_by_name] {
+                    if let Some(extras) = map.get(&name) {
+                        for &(extra_ty, extra_val) in extras {
+                            push(extra_ty, extra_val);
+                        }
+                    }
+                }
+            },
+        )
+    }
+
     fn audit_daemon_axioms(
         &mut self,
         kproof_root_names: &[NameId],
@@ -2878,16 +3408,11 @@ impl KProofDaemonBackend {
             }
         }
 
-        let mut extra_theorems_by_name: FxHashMap<NameId, Vec<(ExprId, ExprId)>> =
+        let mut delta_extra_theorems_by_name: FxHashMap<NameId, Vec<(ExprId, ExprId)>> =
             FxHashMap::default();
-        for extra in self
-            .arena
-            .extra_theorems
-            .iter()
-            .chain(extra_theorems.iter())
-        {
+        for extra in extra_theorems {
             if let Decl::Theorem { name, ty, val, .. } = extra {
-                extra_theorems_by_name
+                delta_extra_theorems_by_name
                     .entry(*name)
                     .or_default()
                     .push((*ty, *val));
@@ -2904,232 +3429,103 @@ impl KProofDaemonBackend {
             return (Vec::new(), Vec::new());
         }
 
-        let (mut roots, mut missing_roots) = if !self.default_check_axioms_of.is_empty() {
-            // Server CLI `--check-axioms-of` targets are mandatory and cannot be dropped by client
-            // `req.roots`; non-empty client roots are unioned on top of server-mandated targets.
-            let defaults = self.default_check_axioms_of.clone();
-            let (mut r, mut m) = self.resolve_daemon_roots(
-                &delta_name_to_decls,
-                &delta_special_formatted_names,
-                &defaults,
-            );
-            if let Some(explicit) = req_roots {
-                let (er, em) = self.resolve_daemon_roots(
+        let mut kproof_roots = Vec::new();
+        let mut seen_kproof_names = HashSet::with_capacity(kproof_root_names.len());
+        for &nid in kproof_root_names {
+            if seen_kproof_names.insert(nid) {
+                self.lookup_decls_by_name(&delta_name_to_decls, nid, &mut kproof_roots);
+            }
+        }
+        kproof_roots.sort_unstable();
+        kproof_roots.dedup();
+
+        let (mut roots, mut missing_roots, roots_cover_all_kproof) =
+            if self.default_allowed_axioms.is_some() {
+                // Server `--allowed-axioms` is a mandatory ceiling: ALWAYS audit
+                // `kproof_root_names ∪ default_check_axioms_of`. Client `req.roots` may only
+                // extend (union) this set for additional inspection — never replace or narrow it.
+                let mut r = kproof_roots.clone();
+                let mut m = Vec::new();
+                if !self.default_check_axioms_of.is_empty() {
+                    let defaults = self.default_check_axioms_of.clone();
+                    let (dr, dm) = self.resolve_daemon_roots(
+                        &delta_name_to_decls,
+                        &delta_special_formatted_names,
+                        &defaults,
+                    );
+                    r.extend(dr);
+                    m.extend(dm);
+                }
+                if let Some(explicit) = req_roots {
+                    let (er, em) = self.resolve_daemon_roots(
+                        &delta_name_to_decls,
+                        &delta_special_formatted_names,
+                        explicit,
+                    );
+                    r.extend(er);
+                    m.extend(em);
+                }
+                (r, m, true)
+            } else if !self.default_check_axioms_of.is_empty() {
+                // Server CLI `--check-axioms-of` targets are mandatory and cannot be dropped by
+                // client `req.roots`; non-empty client roots are unioned on top.
+                let defaults = self.default_check_axioms_of.clone();
+                let (mut r, mut m) = self.resolve_daemon_roots(
+                    &delta_name_to_decls,
+                    &delta_special_formatted_names,
+                    &defaults,
+                );
+                if let Some(explicit) = req_roots {
+                    let (er, em) = self.resolve_daemon_roots(
+                        &delta_name_to_decls,
+                        &delta_special_formatted_names,
+                        explicit,
+                    );
+                    r.extend(er);
+                    m.extend(em);
+                }
+                (r, m, false)
+            } else if let Some(explicit) = req_roots {
+                let (r, m) = self.resolve_daemon_roots(
                     &delta_name_to_decls,
                     &delta_special_formatted_names,
                     explicit,
                 );
-                r.extend(er);
-                m.extend(em);
-            }
-            (r, m)
-        } else if let Some(explicit) = req_roots {
-            self.resolve_daemon_roots(
-                &delta_name_to_decls,
-                &delta_special_formatted_names,
-                explicit,
-            )
-        } else {
-            let mut r = Vec::new();
-            let mut seen_names = HashSet::with_capacity(kproof_root_names.len());
-            for &nid in kproof_root_names {
-                if seen_names.insert(nid) {
-                    self.lookup_decls_by_name(&delta_name_to_decls, nid, &mut r);
-                }
-            }
-            (r, Vec::new())
-        };
+                (r, m, false)
+            } else {
+                (kproof_roots.clone(), Vec::new(), true)
+            };
         missing_roots.sort();
         missing_roots.dedup();
-
         roots.sort_unstable();
         roots.dedup();
 
-        let gen = self.next_audit_gen();
-        let mut decl_stack = Vec::with_capacity(roots.len());
-        let mut expr_stack = Vec::new();
-        let mut used_axioms = Vec::new();
-        let mut seen_axiom_names = HashSet::new();
-
-        for &root in &roots {
-            if let Some(slot) = self.visited_decl_gen.get_mut(root) {
-                if *slot != gen {
-                    *slot = gen;
-                    decl_stack.push(root);
-                }
-            }
-        }
-
-        let enqueue_name = |name: NameId,
-                            base_map: &FxHashMap<NameId, Vec<usize>>,
-                            delta_map: &FxHashMap<NameId, Vec<usize>>,
-                            visited_decl: &mut [u32],
-                            stack: &mut Vec<usize>| {
-            for map in [base_map, delta_map] {
-                if let Some(indices) = map.get(&name) {
-                    for &idx in indices {
-                        if let Some(slot) = visited_decl.get_mut(idx) {
-                            if *slot != gen {
-                                *slot = gen;
-                                stack.push(idx);
-                            }
-                        }
-                    }
-                }
-            }
-        };
-
-        let push_expr = |eid: ExprId, visited_expr: &mut [u32], stack: &mut Vec<ExprId>| {
-            if let Some(slot) = visited_expr.get_mut(eid.0 as usize) {
-                if *slot != gen {
-                    *slot = gen;
-                    stack.push(eid);
-                }
-            }
-        };
-
-        loop {
-            while let Some(eid) = expr_stack.pop() {
-                let hot = self.arena.get_expr(eid);
-                match hot.tag {
-                    ExprTag::Const => {
-                        enqueue_name(
-                            NameId(hot.a),
-                            &self.base_name_to_decls,
-                            &delta_name_to_decls,
-                            &mut self.visited_decl_gen,
-                            &mut decl_stack,
-                        );
-                    }
-                    ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
-                        push_expr(ExprId(hot.a), &mut self.visited_expr_gen, &mut expr_stack);
-                        push_expr(ExprId(hot.b), &mut self.visited_expr_gen, &mut expr_stack);
-                    }
-                    ExprTag::LetE => {
-                        push_expr(ExprId(hot.a), &mut self.visited_expr_gen, &mut expr_stack);
-                        push_expr(ExprId(hot.b), &mut self.visited_expr_gen, &mut expr_stack);
-                        push_expr(ExprId(hot.c), &mut self.visited_expr_gen, &mut expr_stack);
-                    }
-                    ExprTag::Proj => {
-                        enqueue_name(
-                            NameId(hot.a),
-                            &self.base_name_to_decls,
-                            &delta_name_to_decls,
-                            &mut self.visited_decl_gen,
-                            &mut decl_stack,
-                        );
-                        push_expr(ExprId(hot.c), &mut self.visited_expr_gen, &mut expr_stack);
-                    }
-                    ExprTag::MData => {
-                        push_expr(ExprId(hot.a), &mut self.visited_expr_gen, &mut expr_stack);
-                    }
-                    ExprTag::BVar
-                    | ExprTag::Sort
-                    | ExprTag::LitNat
-                    | ExprTag::LitStr
-                    | ExprTag::FVar => {}
-                }
-            }
-
-            let Some(decl_idx) = decl_stack.pop() else {
-                break;
-            };
-            match &self.arena.decls[decl_idx] {
-                Decl::Axiom { name, ty, .. } => {
-                    let formatted = self.arena.format_name(*name);
-                    if seen_axiom_names.insert(formatted.clone()) {
-                        used_axioms.push(formatted);
-                    }
-                    push_expr(*ty, &mut self.visited_expr_gen, &mut expr_stack);
-                }
-                Decl::Theorem { name, ty, val, .. } => {
-                    push_expr(*ty, &mut self.visited_expr_gen, &mut expr_stack);
-                    push_expr(*val, &mut self.visited_expr_gen, &mut expr_stack);
-                    if let Some(extras) = extra_theorems_by_name.get(name) {
-                        for &(extra_ty, extra_val) in extras {
-                            push_expr(extra_ty, &mut self.visited_expr_gen, &mut expr_stack);
-                            push_expr(extra_val, &mut self.visited_expr_gen, &mut expr_stack);
-                        }
-                    }
-                }
-                Decl::Definition { ty, val, .. } | Decl::Opaque { ty, val, .. } => {
-                    push_expr(*ty, &mut self.visited_expr_gen, &mut expr_stack);
-                    push_expr(*val, &mut self.visited_expr_gen, &mut expr_stack);
-                }
-                Decl::Quot { ty, .. } => {
-                    push_expr(*ty, &mut self.visited_expr_gen, &mut expr_stack);
-                }
-                Decl::Inductive(info) => {
-                    push_expr(info.ty, &mut self.visited_expr_gen, &mut expr_stack);
-                    for &sibling_name in &info.all {
-                        enqueue_name(
-                            sibling_name,
-                            &self.base_name_to_decls,
-                            &delta_name_to_decls,
-                            &mut self.visited_decl_gen,
-                            &mut decl_stack,
-                        );
-                    }
-                    for &ctor_name in &info.ctors {
-                        enqueue_name(
-                            ctor_name,
-                            &self.base_name_to_decls,
-                            &delta_name_to_decls,
-                            &mut self.visited_decl_gen,
-                            &mut decl_stack,
-                        );
-                    }
-                }
-                Decl::Constructor(info) => {
-                    push_expr(info.ty, &mut self.visited_expr_gen, &mut expr_stack);
-                    enqueue_name(
-                        info.indep_ind,
-                        &self.base_name_to_decls,
-                        &delta_name_to_decls,
-                        &mut self.visited_decl_gen,
-                        &mut decl_stack,
-                    );
-                }
-                Decl::Recursor(info) => {
-                    push_expr(info.ty, &mut self.visited_expr_gen, &mut expr_stack);
-                    for &ind_name in &info.all {
-                        enqueue_name(
-                            ind_name,
-                            &self.base_name_to_decls,
-                            &delta_name_to_decls,
-                            &mut self.visited_decl_gen,
-                            &mut decl_stack,
-                        );
-                    }
-                    for rule in &info.rules {
-                        push_expr(rule.rhs, &mut self.visited_expr_gen, &mut expr_stack);
-                    }
-                }
-            }
-        }
-
-        used_axioms.sort();
+        let wk = WellKnownNames::from_arena(&self.arena);
+        let used_axioms = self.collect_incremental_axioms(
+            &wk,
+            &delta_name_to_decls,
+            &delta_extra_theorems_by_name,
+            &roots,
+        );
 
         // Server CLI `--allowed-axioms` is an un-widenable security ceiling: client requests may
         // only narrow (intersect) it, never add axioms outside the server whitelist.
-        let effective_allowed: Option<Vec<String>> = match (
-            self.default_allowed_axioms.as_deref(),
-            req_allowed,
-        ) {
-            (Some(server), Some(client)) => {
-                let server_set: HashSet<&str> = server.iter().map(String::as_str).collect();
-                Some(
-                    client
-                        .iter()
-                        .filter(|ax| server_set.contains(ax.as_str()))
-                        .cloned()
-                        .collect(),
-                )
-            }
-            (Some(server), None) => Some(server.to_vec()),
-            (None, Some(client)) => Some(client.to_vec()),
-            (None, None) => None,
-        };
+        let effective_allowed: Option<Vec<String>> =
+            match (self.default_allowed_axioms.as_deref(), req_allowed) {
+                (Some(server), Some(client)) => {
+                    let server_set: HashSet<&str> = server.iter().map(String::as_str).collect();
+                    Some(
+                        client
+                            .iter()
+                            .filter(|ax| server_set.contains(ax.as_str()))
+                            .cloned()
+                            .collect(),
+                    )
+                }
+                (Some(server), None) => Some(server.to_vec()),
+                (None, Some(client)) => Some(client.to_vec()),
+                (None, None) => None,
+            };
         let disallowed_axioms = effective_allowed
             .as_deref()
             .map(|allowed_list| {
@@ -3142,11 +3538,46 @@ impl KProofDaemonBackend {
             })
             .unwrap_or_default();
 
+        // Incremental O(delta) compiler-trust axiom gate: ensure no unaudited `.kproof`
+        // declaration can smuggle `Lean.trustCompiler` / `Lean.ofReduceBool` / `Lean.ofReduceNat`
+        // (even when `req.roots` selects a clean base declaration) without scanning the base arena.
+        // Compiler axioms reachable ONLY from non-kproof extra roots (`req.roots` /
+        // `default_check_axioms_of`) must NOT pre-empt `UNKNOWN_DECL` / `DISALLOWED_AXIOM`,
+        // matching one-shot CLI `enforce_kproof_compiler_axiom_gate`.
         if matches!(outcome, KernelOutcome::Accepted) {
-            if !missing_roots.is_empty() {
+            let roots_eq_kproof = roots == kproof_roots;
+            let kproof_compiler_ax = if kproof_roots.is_empty() {
+                None
+            } else if roots_eq_kproof {
+                used_axioms
+                    .iter()
+                    .find(|a| is_compiler_trust_axiom_name(a))
+                    .cloned()
+            } else if roots_cover_all_kproof
+                && !used_axioms.iter().any(|a| is_compiler_trust_axiom_name(a))
+            {
+                None
+            } else {
+                let kp_used = self.collect_incremental_axioms(
+                    &wk,
+                    &delta_name_to_decls,
+                    &delta_extra_theorems_by_name,
+                    &kproof_roots,
+                );
+                kp_used
+                    .iter()
+                    .find(|a| is_compiler_trust_axiom_name(a))
+                    .cloned()
+            };
+
+            if let Some(ax) = kproof_compiler_ax {
+                *outcome = KernelOutcome::Declined(format!("unsupported compiler axiom: {ax}"));
+            } else if !missing_roots.is_empty() {
                 *outcome = unknown_decl_roots_error(&missing_roots);
             } else if !disallowed_axioms.is_empty() {
                 *outcome = disallowed_axioms_error(&disallowed_axioms);
+            } else if let Some(ax) = used_axioms.iter().find(|a| is_compiler_trust_axiom_name(a)) {
+                *outcome = KernelOutcome::Declined(format!("unsupported compiler axiom: {ax}"));
             }
         }
 
@@ -3157,19 +3588,43 @@ impl KProofDaemonBackend {
 impl DaemonBackend for KProofDaemonBackend {
     fn check_kproof(&mut self, req: &CheckRequest) -> CheckResponse {
         let started = Instant::now();
+        let resolved_path = match resolve_daemon_kproof_path(&req.kproof, &self.kproof_roots) {
+            Ok(p) => p,
+            Err(sanitized) => {
+                let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                return CheckResponse {
+                    outcome: CheckOutcome::Error,
+                    decls: 0,
+                    elapsed_ms,
+                    parse_ms: 0,
+                    used_axioms: Vec::new(),
+                    disallowed_axioms: Vec::new(),
+                    error: Some(sanitized.to_string()),
+                };
+            }
+        };
+
         let mut kproof_root_names = Vec::new();
         let (kp_stats, merge_delta) = match load_kproof_overlay_daemon(
-            Path::new(&req.kproof),
+            &resolved_path,
             &mut self.arena,
             &mut kproof_root_names,
         ) {
             Ok(loaded) => loaded,
             Err(err) => {
                 let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-                let outcome = if err.code == "kproof_io" {
-                    CheckOutcome::Error
+                let (outcome, error_msg) = if err.code == "kproof_io" {
+                    (CheckOutcome::Error, SANITIZED_KPROOF_IO_ERROR.to_string())
+                } else if err.code == "kproof_limit"
+                    && !self.kproof_roots.is_empty()
+                    && (err.detail.contains("file size") || err.detail.contains("file grew"))
+                {
+                    (
+                        CheckOutcome::Rejected,
+                        "kproof_limit: kproof file exceeds maximum size limit".to_string(),
+                    )
                 } else {
-                    CheckOutcome::Rejected
+                    (CheckOutcome::Rejected, err.to_string())
                 };
                 return CheckResponse {
                     outcome,
@@ -3178,7 +3633,7 @@ impl DaemonBackend for KProofDaemonBackend {
                     parse_ms: 0,
                     used_axioms: Vec::new(),
                     disallowed_axioms: Vec::new(),
-                    error: Some(err.to_string()),
+                    error: Some(error_msg),
                 };
             }
         };
@@ -3226,20 +3681,6 @@ impl DaemonBackend for KProofDaemonBackend {
             &extra_theorems,
             &mut kernel_outcome,
         );
-        if matches!(kernel_outcome, KernelOutcome::Accepted) {
-            if let Some(ax) = used_axioms.iter().find(|a| is_compiler_trust_axiom_name(a)) {
-                kernel_outcome = KernelOutcome::Declined(format!("unsupported compiler axiom: {ax}"));
-            } else if req.roots.is_some() || !self.default_check_axioms_of.is_empty() {
-                // Also ensure no unaudited delta declaration smuggles a compiler-trust axiom.
-                enforce_kproof_compiler_axiom_gate(
-                    &self.arena,
-                    &kproof_root_names,
-                    None,
-                    &extra_theorems,
-                    &mut kernel_outcome,
-                );
-            }
-        }
 
         let (outcome, error) = match kernel_outcome {
             KernelOutcome::Accepted => (CheckOutcome::Accepted, None),
@@ -3269,11 +3710,19 @@ impl DaemonBackend for KProofDaemonBackend {
         self.arena.rollback(self.base_ckpt);
         self.visited_decl_gen.truncate(self.base_ckpt.decls_len);
         self.visited_expr_gen.truncate(self.base_ckpt.exprs_len);
-        let max_decl_cap = self.base_ckpt.decls_len.saturating_mul(2).saturating_add(65_536);
+        let max_decl_cap = self
+            .base_ckpt
+            .decls_len
+            .saturating_mul(2)
+            .saturating_add(65_536);
         if self.visited_decl_gen.capacity() > max_decl_cap {
             self.visited_decl_gen.shrink_to(self.base_ckpt.decls_len);
         }
-        let max_expr_cap = self.base_ckpt.exprs_len.saturating_mul(2).saturating_add(65_536);
+        let max_expr_cap = self
+            .base_ckpt
+            .exprs_len
+            .saturating_mul(2)
+            .saturating_add(65_536);
         if self.visited_expr_gen.capacity() > max_expr_cap {
             self.visited_expr_gen.shrink_to(self.base_ckpt.exprs_len);
         }
@@ -3281,6 +3730,13 @@ impl DaemonBackend for KProofDaemonBackend {
 }
 
 fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
+    let kproof_roots = match canonicalize_kproof_roots(&cli.kproof_roots) {
+        Ok(roots) => roots,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            process::exit(2);
+        }
+    };
     let hw_threads = effective_thread_count(0).max(1);
     let eff_threads = effective_thread_count(cli.threads.unwrap_or(0)).clamp(1, hw_threads);
     let policy = cli.policy.unwrap_or(if cli.olean_modules.is_empty() {
@@ -3294,7 +3750,8 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
     let mut load_summary: Option<ModuleClosureSummary> = None;
     if !cli.olean_modules.is_empty() {
         let search = build_search_path(&cli.lean_paths);
-        let load_res: Result<(GlobalArena, ModuleClosureSummary), KernelError> = if cli.public_only {
+        let load_res: Result<(GlobalArena, ModuleClosureSummary), KernelError> = if cli.public_only
+        {
             load_module_closure_parallel(
                 &search,
                 &cli.olean_modules,
@@ -3316,7 +3773,7 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
                 load_summary = Some(summary);
             }
             Err(err) => {
-                exit_for_outcome(&KernelOutcome::Rejected(err));
+                exit_for_outcome(&loader_error_outcome(err));
             }
         }
     }
@@ -3363,6 +3820,7 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
         eff_threads,
         cli.allowed_axioms.clone(),
         cli.check_axioms_of.clone(),
+        kproof_roots,
     );
 
     let stdin = io::stdin();
@@ -3391,6 +3849,122 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
             eprintln!("I/O error in --serve-kproof: {err}");
             process::exit(2);
         }
+    }
+}
+
+struct NdjsonReadOutcome {
+    outcome: KernelOutcome,
+    stats: CheckStats,
+    audit: Option<AxiomAuditReport>,
+    inputs: Vec<ReceiptInput>,
+    receipt_data: ReceiptData,
+    total_wall: Duration,
+}
+
+fn read_ndjson_from_reader<R: Read>(
+    reader: &mut R,
+    config: CheckConfig,
+    audit_needed: bool,
+    allowed: Option<&[String]>,
+    check_axioms_of: &[String],
+) -> (KernelOutcome, CheckStats, Option<AxiomAuditReport>) {
+    let mut buf = Vec::new();
+    if let Err(e) = reader.read_to_end(&mut buf) {
+        return (
+            KernelOutcome::Declined(format!("I/O error reading stdin: {e}")),
+            CheckStats::default(),
+            empty_audit_report(allowed, check_axioms_of),
+        );
+    }
+    if audit_needed {
+        let (outcome, stats, audit, _, _) = check_ndjson_bytes_for_audit(
+            &buf,
+            config,
+            allowed,
+            check_axioms_of,
+            false,
+            ReceiptCollectOpts::default(),
+            None,
+        );
+        (outcome, stats, audit)
+    } else {
+        let (outcome, stats) = check_ndjson_bytes_with_config(&buf, config);
+        (outcome, stats, None)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_ndjson_from_reader_for_receipt<R: Read>(
+    reader: &mut R,
+    config: CheckConfig,
+    audit_needed: bool,
+    allowed: Option<&[String]>,
+    check_axioms_of: &[String],
+    receipt_summary_needed: bool,
+    include_inputs: bool,
+    receipt_opts: ReceiptCollectOpts,
+    wall_start: Instant,
+) -> NdjsonReadOutcome {
+    if !receipt_summary_needed && !include_inputs {
+        let (outcome, stats, audit) =
+            read_ndjson_from_reader(reader, config, audit_needed, allowed, check_axioms_of);
+        return NdjsonReadOutcome {
+            outcome,
+            stats,
+            audit,
+            inputs: Vec::new(),
+            receipt_data: ReceiptData::default(),
+            total_wall: wall_start.elapsed(),
+        };
+    }
+    let mut buf = Vec::new();
+    if let Err(e) = reader.read_to_end(&mut buf) {
+        return NdjsonReadOutcome {
+            outcome: KernelOutcome::Declined(format!("I/O error reading stdin: {e}")),
+            stats: CheckStats::default(),
+            audit: empty_audit_report(allowed, check_axioms_of),
+            inputs: Vec::new(),
+            receipt_data: ReceiptData::default(),
+            total_wall: wall_start.elapsed(),
+        };
+    }
+    let (outcome, stats, audit, receipt_data, total_wall) =
+        if audit_needed || receipt_summary_needed {
+            check_ndjson_bytes_for_audit(
+                &buf,
+                config,
+                allowed,
+                check_axioms_of,
+                receipt_summary_needed,
+                receipt_opts,
+                Some(wall_start),
+            )
+        } else {
+            let (outcome, stats) = check_ndjson_bytes_with_config(&buf, config);
+            (
+                outcome,
+                stats,
+                None,
+                ReceiptData::default(),
+                wall_start.elapsed(),
+            )
+        };
+    let mut inputs = Vec::new();
+    if include_inputs {
+        inputs.push(ReceiptInput {
+            kind: "ndjson_stdin".to_string(),
+            path: "<stdin>".to_string(),
+            bytes: buf.len() as u64,
+            sha256: sha256_hex(&buf),
+        });
+    }
+    NdjsonReadOutcome {
+        outcome,
+        stats,
+        audit,
+        inputs,
+        receipt_data,
+        total_wall,
     }
 }
 
@@ -3445,19 +4019,28 @@ fn main() {
     };
 
     let audit_needed = cli.allowed_axioms.is_some() || !cli.check_axioms_of.is_empty();
-    let receipt_needed = cli.json || cli.receipt_out.is_some();
+    let full_receipt = cli.receipt_out.is_some();
+    let receipt_summary_needed = cli.json || full_receipt;
+    let target_hashing_needed = full_receipt || !cli.check_axioms_of.is_empty();
+    let receipt_opts = ReceiptCollectOpts {
+        include_targets: target_hashing_needed,
+        skip_sorry_scan: !receipt_summary_needed,
+    };
     let verifier_flags = build_verifier_flags(&cli, RunMode::Ndjson);
     let wall_start = Instant::now();
-    let (label, outcome, stats, audit, receipt_inputs, receipt_data) =
+    let (label, outcome, stats, audit, receipt_inputs, receipt_data, total_wall) =
         if let Some(path) = cli.input_file.as_deref() {
-            if audit_needed || receipt_needed {
-                let (outcome, stats, audit, receipt_inputs, receipt_data) =
+            if audit_needed || receipt_summary_needed {
+                let (outcome, stats, audit, receipt_inputs, receipt_data, total_wall) =
                     check_ndjson_file_for_audit(
                         path,
                         config,
                         cli.allowed_axioms.as_deref(),
                         &cli.check_axioms_of,
-                        receipt_needed,
+                        receipt_summary_needed,
+                        full_receipt,
+                        receipt_opts,
+                        wall_start,
                     );
                 (
                     path.to_string(),
@@ -3466,6 +4049,7 @@ fn main() {
                     audit,
                     receipt_inputs,
                     receipt_data,
+                    total_wall,
                 )
             } else {
                 let (outcome, stats) = check_file_with_config(path, config);
@@ -3476,17 +4060,21 @@ fn main() {
                     None,
                     Vec::new(),
                     ReceiptData::default(),
+                    wall_start.elapsed(),
                 )
             }
         } else if let Ok(in_path) = env::var("IN") {
-            if audit_needed || receipt_needed {
-                let (outcome, stats, audit, receipt_inputs, receipt_data) =
+            if audit_needed || receipt_summary_needed {
+                let (outcome, stats, audit, receipt_inputs, receipt_data, total_wall) =
                     check_ndjson_file_for_audit(
                         &in_path,
                         config,
                         cli.allowed_axioms.as_deref(),
                         &cli.check_axioms_of,
-                        receipt_needed,
+                        receipt_summary_needed,
+                        full_receipt,
+                        receipt_opts,
+                        wall_start,
                     );
                 (
                     in_path,
@@ -3495,6 +4083,7 @@ fn main() {
                     audit,
                     receipt_inputs,
                     receipt_data,
+                    total_wall,
                 )
             } else {
                 let (outcome, stats) = check_file_with_config(&in_path, config);
@@ -3505,50 +4094,31 @@ fn main() {
                     None,
                     Vec::new(),
                     ReceiptData::default(),
+                    wall_start.elapsed(),
                 )
             }
         } else {
-            let mut buf = Vec::new();
-            if let Err(e) = io::stdin().read_to_end(&mut buf) {
-                eprintln!("I/O error reading stdin: {e}");
-                process::abort();
-            }
-            let mut receipt_inputs = Vec::new();
-            if receipt_needed {
-                receipt_inputs.push(ReceiptInput {
-                    kind: "ndjson_stdin".to_string(),
-                    path: "<stdin>".to_string(),
-                    bytes: buf.len() as u64,
-                    sha256: sha256_hex(&buf),
-                });
-            }
-            if audit_needed || receipt_needed {
-                let (outcome, stats, audit, receipt_data) = check_ndjson_bytes_for_audit(
-                    &buf,
-                    config,
-                    cli.allowed_axioms.as_deref(),
-                    &cli.check_axioms_of,
-                    receipt_needed,
-                );
-                (
-                    "<stdin>".to_string(),
-                    outcome,
-                    stats,
-                    audit,
-                    receipt_inputs,
-                    receipt_data,
-                )
-            } else {
-                let (outcome, stats) = check_ndjson_bytes_with_config(&buf, config);
-                (
-                    "<stdin>".to_string(),
-                    outcome,
-                    stats,
-                    None,
-                    receipt_inputs,
-                    ReceiptData::default(),
-                )
-            }
+            let mut stdin = io::stdin();
+            let res = read_ndjson_from_reader_for_receipt(
+                &mut stdin,
+                config,
+                audit_needed,
+                cli.allowed_axioms.as_deref(),
+                &cli.check_axioms_of,
+                receipt_summary_needed,
+                full_receipt,
+                receipt_opts,
+                wall_start,
+            );
+            (
+                "<stdin>".to_string(),
+                res.outcome,
+                res.stats,
+                res.audit,
+                res.inputs,
+                res.receipt_data,
+                res.total_wall,
+            )
         };
     let report = RunReport {
         mode: RunMode::Ndjson,
@@ -3565,7 +4135,7 @@ fn main() {
         load_summary: None,
         lazy_stats: None,
         stats: &stats,
-        total_wall: wall_start.elapsed(),
+        total_wall,
         rss_mib: peak_rss_mib(),
         outcome: &outcome,
         allowed_axioms: cli.allowed_axioms.as_deref(),
@@ -4167,6 +4737,7 @@ mod tests {
             vec!["--diff-receipt", "a.json", "b.json", "--receipt-out", "r.json"],
             vec!["--diff-receipt", "a.json", "b.json", "--timing-sidecar-out", "t.json"],
             vec!["--diff-receipt", "a.json", "b.json", "--olean", "Init"],
+            vec!["--diff-receipt", "a.json", "b.json", "--kproof-root", "/srv"],
             vec!["--diff-receipt", "a.json", "b.json", "file.ndjson"],
             vec!["--serve-kproof", "--receipt-out", "r.json"],
             vec!["--serve-kproof", "--timing-sidecar-out", "t.json"],
@@ -4176,6 +4747,37 @@ mod tests {
             assert!(
                 parse_args_from(bad.iter().map(|s| s.to_string())).is_err(),
                 "expected invalid receipt CLI combination to fail: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_args_validates_kproof_root_options() {
+        let ok = parse_args_from(
+            [
+                "--serve-kproof",
+                "--kproof-root",
+                "/srv/kproofs",
+                "--kproof-root=/srv/more",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .expect("valid --kproof-root");
+        assert_eq!(ok.kproof_roots, vec!["/srv/kproofs", "/srv/more"]);
+
+        for bad in [
+            vec!["--kproof-root", "/srv/kproofs"],
+            vec!["--kproof", "a.kproof", "--kproof-root", "/srv/kproofs"],
+            vec!["--serve-kproof", "--kproof-root"],
+            vec!["--serve-kproof", "--kproof-root", ""],
+            vec!["--serve-kproof", "--kproof-root", "   "],
+            vec!["--serve-kproof", "--kproof-root", "/srv/bad\0root"],
+            vec!["--serve-kproof", "--kproof-root="],
+        ] {
+            assert!(
+                parse_args_from(bad.iter().map(|s| s.to_string())).is_err(),
+                "expected invalid --kproof-root args to fail: {bad:?}"
             );
         }
     }
@@ -4272,14 +4874,28 @@ mod tests {
         assert_eq!(io_receipt.verdict, Verdict::ToolError);
         assert_eq!(io_receipt.failure_kind, Some(FailureKind::IoError));
 
-        let declined = KernelOutcome::Declined("cannot open proof.ndjson: not found".to_string());
-        let declined_io_report = RunReport {
-            outcome: &declined,
-            ..clean_report
-        };
-        let (declined_io_receipt, _) = build_receipt_and_sidecar(&declined_io_report);
-        assert_eq!(declined_io_receipt.verdict, Verdict::ToolError);
-        assert_eq!(declined_io_receipt.failure_kind, Some(FailureKind::IoError));
+        for msg in [
+            "cannot open proof.ndjson: not found",
+            "[kproof_io] missing overlay",
+            "[olean_io] failed to open .olean",
+        ] {
+            let declined = KernelOutcome::Declined(msg.to_string());
+            let declined_io_report = RunReport {
+                outcome: &declined,
+                ..clean_report
+            };
+            let (declined_io_receipt, _) = build_receipt_and_sidecar(&declined_io_report);
+            assert_eq!(
+                declined_io_receipt.verdict,
+                Verdict::ToolError,
+                "expected ToolError for {msg}"
+            );
+            assert_eq!(
+                declined_io_receipt.failure_kind,
+                Some(FailureKind::IoError),
+                "expected IoError for {msg}"
+            );
+        }
 
         let parse_err = KernelOutcome::Rejected(KernelError::new("PARSE_ERROR", "bad json"));
         let parse_report = RunReport {
@@ -4289,5 +4905,204 @@ mod tests {
         let (parse_receipt, _) = build_receipt_and_sidecar(&parse_report);
         assert_eq!(parse_receipt.verdict, Verdict::Rejected);
         assert_eq!(parse_receipt.failure_kind, Some(FailureKind::ParseError));
+    }
+
+    #[test]
+    fn canonicalize_kproof_roots_preserves_leading_space_and_rejects_blank_or_nul() {
+        assert!(canonicalize_kproof_roots(&["".to_string()]).is_err());
+        assert!(canonicalize_kproof_roots(&["   ".to_string()]).is_err());
+        assert!(canonicalize_kproof_roots(&["foo\0bar".to_string()]).is_err());
+
+        let base =
+            std::env::temp_dir().join(format!("flk-kproof-root-lead-space-{}", std::process::id()));
+        let spaced = base.join(" leading_space_dir");
+        std::fs::create_dir_all(&spaced).expect("create spaced dir");
+        // Verify verbatim path with a leading space in the final component resolves cleanly
+        // (would fail if `canonicalize_kproof_roots` trimmed whitespace).
+        let raw_with_leading_space = spaced.to_string_lossy().into_owned();
+        let resolved = canonicalize_kproof_roots(&[raw_with_leading_space])
+            .expect("leading-space directory path must not be trimmed");
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0], std::fs::canonicalize(&spaced).unwrap());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn canonical_path_within_root_rejects_sibling_prefix_and_root_equality() {
+        #[cfg(windows)]
+        {
+            let root = Path::new(r"\\?\C:\srv\kproofs");
+            assert!(canonical_path_within_root(
+                Path::new(r"\\?\C:\srv\kproofs\a.kproof"),
+                root
+            ));
+            assert!(canonical_path_within_root(
+                Path::new(r"\\?\c:\srv\kproofs\sub\b.kproof"),
+                root
+            ));
+            assert!(canonical_path_within_root(
+                Path::new(r"C:\srv\kproofs\a.kproof"),
+                root
+            ));
+            assert!(!canonical_path_within_root(root, root));
+            assert!(!canonical_path_within_root(
+                Path::new(r"\\?\C:\srv\kproofs_evil\a.kproof"),
+                root
+            ));
+            assert!(!canonical_path_within_root(
+                Path::new(r"\\?\D:\srv\kproofs\a.kproof"),
+                root
+            ));
+        }
+        #[cfg(not(windows))]
+        {
+            let root = Path::new("/srv/kproofs");
+            assert!(canonical_path_within_root(
+                Path::new("/srv/kproofs/a.kproof"),
+                root
+            ));
+            assert!(!canonical_path_within_root(root, root));
+            assert!(!canonical_path_within_root(
+                Path::new("/srv/kproofs_evil/a.kproof"),
+                root
+            ));
+        }
+    }
+
+    #[test]
+    fn read_ndjson_from_reader_declines_cleanly_on_io_error() {
+        struct FailingReader;
+        impl Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "simulated stdin failure",
+                ))
+            }
+        }
+
+        let mut reader = FailingReader;
+        let (outcome, _stats, audit) = read_ndjson_from_reader(
+            &mut reader,
+            CheckConfig::default(),
+            true,
+            Some(&["propext".to_string()]),
+            &[],
+        );
+        assert_eq!(outcome_exit_code(&outcome), 2);
+        assert!(matches!(outcome, KernelOutcome::Declined(ref msg) if msg.contains("stdin")));
+        assert!(audit.is_some());
+
+        let mut reader2 = FailingReader;
+        let res = read_ndjson_from_reader_for_receipt(
+            &mut reader2,
+            CheckConfig::default(),
+            true,
+            Some(&["propext".to_string()]),
+            &[],
+            true,
+            true,
+            ReceiptCollectOpts {
+                include_targets: true,
+                skip_sorry_scan: false,
+            },
+            Instant::now(),
+        );
+        assert_eq!(outcome_exit_code(&res.outcome), 2);
+        assert!(matches!(res.outcome, KernelOutcome::Declined(ref msg) if msg.contains("stdin")));
+        assert!(res.audit.is_some());
+        assert!(res.inputs.is_empty());
+    }
+
+    #[test]
+    fn daemon_roots_audit_and_compiler_gate_stay_incremental_without_base_scan() {
+        use fast_lean_kernel::types::{BinderInfo, LevelId};
+
+        let mut arena = GlobalArena::new();
+        let e_prop = arena.intern_sort(LevelId::ZERO);
+        let n_p = arena.intern_name_str(NameId::ANONYMOUS, "P");
+        let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+        let eb0 = arena.intern_bvar(0);
+        let eb1 = arena.intern_bvar(1);
+        let e_p_to_p = arena.intern_forall(n_x, eb0, eb1, BinderInfo::Default);
+        let e_poly_id_ty = arena.intern_forall(n_p, e_prop, e_p_to_p, BinderInfo::Default);
+        let e_lam_x = arena.intern_lam(n_x, eb0, eb0, BinderInfo::Default);
+        let e_poly_id_val = arena.intern_lam(n_p, e_prop, e_lam_x, BinderInfo::Default);
+
+        // Preload 20,000 clean base declarations + `True` + `Lean.trustCompiler`.
+        let n_true = arena.intern_name_str(NameId::ANONYMOUS, "True");
+        arena.push_decl(Decl::Theorem {
+            name: n_true,
+            level_params: Box::default(),
+            ty: e_poly_id_ty,
+            val: e_poly_id_val,
+            all: vec![n_true].into(),
+        });
+        let n_lean = arena.intern_name_str(NameId::ANONYMOUS, "Lean");
+        let n_tc = arena.intern_name_str(n_lean, "trustCompiler");
+        arena.push_decl(Decl::Axiom {
+            name: n_tc,
+            level_params: Box::default(),
+            ty: e_prop,
+            is_unsafe: false,
+        });
+        let n_bulk = arena.intern_name_str(NameId::ANONYMOUS, "BulkBase");
+        for i in 0..20_000u64 {
+            let nm = arena.intern_name_num(n_bulk, i);
+            arena.push_decl(Decl::Axiom {
+                name: nm,
+                level_params: Box::default(),
+                ty: e_prop,
+                is_unsafe: false,
+            });
+        }
+
+        let (session_res, _) = IncrementalCheckSession::new(
+            &arena,
+            CheckConfig {
+                num_threads: 1,
+                policy: CheckPolicy::OleanLibrary,
+                ..CheckConfig::default()
+            },
+        );
+        let session = session_res.expect("base session");
+        let mut backend = KProofDaemonBackend::new(arena, session, 1, None, Vec::new(), Vec::new());
+
+        // Append a 1-decl delta referencing `Lean.trustCompiler`.
+        let n_delta = backend
+            .arena
+            .intern_name_str(NameId::ANONYMOUS, "DeltaGoal");
+        let e_tc = backend.arena.intern_const(n_tc, &[]);
+        let e_tc_imp = backend
+            .arena
+            .intern_forall(n_x, e_tc, e_tc, BinderInfo::Default);
+        let e_tc_val = backend
+            .arena
+            .intern_lam(n_x, e_tc, eb0, BinderInfo::Default);
+        backend.arena.push_decl(Decl::Theorem {
+            name: n_delta,
+            level_params: Box::default(),
+            ty: e_tc_imp,
+            val: e_tc_val,
+            all: vec![n_delta].into(),
+        });
+
+        // Client requests `roots: ["True"]` trying to dodge the compiler-axiom gate.
+        let mut outcome = KernelOutcome::Accepted;
+        let roots_req = vec!["True".to_string()];
+        let _ = backend.audit_daemon_axioms(&[n_delta], None, Some(&roots_req), &[], &mut outcome);
+        assert!(
+            matches!(outcome, KernelOutcome::Declined(ref msg) if msg.contains("Lean.trustCompiler")),
+            "expected Declined for smuggled Lean.trustCompiler, got {outcome:?}"
+        );
+
+        // Mathematical proof of O(delta): out of 20,002 base decls, ONLY the tiny reachable set
+        // (`True`, `DeltaGoal`, `Lean.trustCompiler`) was touched in `visited_decl_gen`!
+        let touched = backend.visited_decl_gen.iter().filter(|&&g| g != 0).count();
+        assert!(
+            touched <= 8,
+            "daemon req.roots audit must stay O(delta), not scan base: touched {touched} of {}",
+            backend.visited_decl_gen.len()
+        );
     }
 }

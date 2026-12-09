@@ -1,0 +1,269 @@
+{
+  "kernel": "leanchecker",
+  "wall_source": "external process wall",
+  "started_utc": "2026-12-08T19:38:20+00:00",
+  "cpu_model": "12th Gen Intel(R) Core(TM) i5-12400",
+  "platform": "Windows-11-10.0.26300-SP0",
+  "binary_sha256": "51f6b4098bb0d5b4a4de5c5f8501fac0c53d7236137b3f32d56b7e2717d05853",
+  "binary_version": "Lean 4.36.0 Windows x86-64",
+  "arguments": "--fresh MODULE",
+  "constants_source": "unreported (successful leanchecker --fresh emits no counts)",
+  "library": "Lean 4.36.0 Windows x86-64; LEAN_PATH unset; LEAN_SYSROOT selects the toolchain; FLK --lean-path points to its lib/lean",
+  "target_module_file_sha256": {
+    "Init/Core.olean": "3443384b9163d62486aebc4933c07926b951a8f428fc4a9ce925945b0d5eb113",
+    "Init/Core.olean.private": "2475af966d50087a245904b513d81d89120293a64d1991523c87086b20966f24",
+    "Init/Core.olean.server": "829e72c17e2b8fd4a57eeb72b384b4f8ea6d03d6b0dcea1e2f127b997f99904d",
+    "Init/Data/List/Basic.olean": "942c5eaa5e59fe326dc3d6530f49dc7c6780f3e4a9e7c6b96d567b07a2641608",
+    "Init/Data/List/Basic.olean.private": "51cf9d56f6691fef69e29862788613fd130c172c53d35f0113c9341ebcf8c74a",
+    "Init/Data/List/Basic.olean.server": "1029d0e5b845ed3bcc4d96c8fae99799f6b085ccd0ccce76d6ae009972c8c88e",
+    "Init/Data/Nat/Basic.olean": "8232099aa5abe38414e5b78f757f79c42b9fde7534680c170ad337a0dbec1806",
+    "Init/Data/Nat/Basic.olean.private": "9ea5200d32382ae25b371c8607eaa52b757e65f1dfe9c7d4500aca6be981d8ca",
+    "Init/Data/Nat/Basic.olean.server": "3ac1ee88387d200b1f87247de88203fe08447ba1033f72c608b5c6bd367225d5",
+    "Init/Prelude.olean": "55b2c984cd2ec4e3b4a9f45afb0f05e110abc9c036444db4a780878d507f1ddf",
+    "Init/Prelude.olean.private": "d3ed78462585be34b995ee9442ca4a041c6330c08c9a5b92df9752542a2da4ee",
+    "Init/Prelude.olean.server": "ef109da310c5febfa2096317b7128982c047d463e686f7fa7cc25736ac7cdd65"
+  },
+  "method": "LEAN_NUM_THREADS=1 and inherited affinity to one logical CPU, queried on each child. Each invocation is a fresh process. Per module: round 0 warm-up excluded; rounds 1..4 alternate first checker, no OS cache flushing. wall_s = median external perf_counter_ns from before Popen to wait completion. peak_rss_mib = max Windows GetProcessMemoryInfo.PeakWorkingSetSize on retained process handle / 2^20.",
+  "runs": [
+    {
+      "module": "Init.Prelude",
+      "threads": 1,
+      "constants": null,
+      "ok": true,
+      "wall_s": 0.73221785,
+      "peak_rss_mib": 51.30859375,
+      "observations": [
+        {
+          "round": 0,
+          "position_in_pair": 2,
+          "exit_code": 0,
+          "wall_ns": 758676600,
+          "peak_working_set_bytes": 53772288,
+          "cpu_affinity": [
+            0
+          ]
+        },
+        {
+          "round": 1,
+          "position_in_pair": 1,
+          "exit_code": 0,
+          "wall_ns": 680519800,
+          "peak_working_set_bytes": 53796864,
+          "cpu_affinity": [
+            0
+          ]
+        },
+        {
+          "round": 2,
+          "position_in_pair": 2,
+          "exit_code": 0,
+          "wall_ns": 735650900,
+          "peak_working_set_bytes": 53776384,
+          "cpu_affinity": [
+            0
+          ]
+        },
+        {
+          "round": 3,
+          "position_in_pair": 1,
+          "exit_code": 0,
+          "wall_ns": 763628200,
+          "peak_working_set_bytes": 53800960,
+          "cpu_affinity": [
+            0
+          ]
+        },
+        {
+          "round": 4,
+          "position_in_pair": 2,
+          "exit_code": 0,
+          "wall_ns": 728784800,
+          "peak_working_set_bytes": 53792768,
+          "cpu_affinity": [
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "module": "Init.Core",
+      "threads": 1,
+      "constants": null,
+      "ok": true,
+      "wall_s": 0.9882268,
+      "peak_rss_mib": 57.99609375,
+      "observations": [
+        {
+          "round": 0,
+          "position_in_pair": 1,
+          "exit_code": 0,
+          "wall_ns": 935088500,
+          "peak_working_set_bytes": 60801024,
+          "cpu_affinity": [
+            0
+          ]
+        },
+        {
+          "round": 1,
+          "position_in_pair": 2,
+          "exit_code": 0,
+          "wall_ns": 1026810400,
+          "peak_working_set_bytes": 60809216,
+          "cpu_affinity": [
+            0
+          ]
+        },
+        {
+          "round": 2,
+          "position_in_pair": 1,
+          "exit_code": 0,
+          "wall_ns": 949643200,
+          "peak_working_set_bytes": 60805120,
+          "cpu_affinity": [
+            0
+          ]
+        },
+        {
+          "round": 3,
+          "position_in_pair": 2,
+          "exit_code": 0,
+          "wall_ns": 936974500,
+          "peak_working_set_bytes": 60813312,
+          "cpu_affinity": [
+            0
+          ]
+        },
+        {
+          "round": 4,
+          "position_in_pair": 1,
+          "exit_code": 0,
+          "wall_ns": 1110901900,
+          "peak_working_set_bytes": 60657664,
+          "cpu_affinity": [
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "module": "Init.Data.Nat.Basic",
+      "threads": 1,
+      "constants": null,
+      "ok": true,
+      "wall_s": 1.1091416,
+      "peak_rss_mib": 60.33203125,
+      "observations": [
+        {
+          "round": 0,
+          "position_in_pair": 2,
+          "exit_code": 0,
+          "wall_ns": 1134576800,
+          "peak_working_set_bytes": 63180800,
+          "cpu_affinity": [
+            0
+          ]
+        },
+        {
+          "round": 1,
+          "position_in_pair": 1,
+          "exit_code": 0,
+          "wall_ns": 1064339800,
+          "peak_working_set_bytes": 63111168,
+          "cpu_affinity": [
+            0
+          ]
+        },
+        {
+          "round": 2,
+          "position_in_pair": 2,
+          "exit_code": 0,
+          "wall_ns": 1082228100,
+          "peak_working_set_bytes": 63262720,
+          "cpu_affinity": [
+            0
+          ]
+        },
+        {
+          "round": 3,
+          "position_in_pair": 1,
+          "exit_code": 0,
+          "wall_ns": 1419286100,
+          "peak_working_set_bytes": 63225856,
+          "cpu_affinity": [
+            0
+          ]
+        },
+        {
+          "round": 4,
+          "position_in_pair": 2,
+          "exit_code": 0,
+          "wall_ns": 1136055100,
+          "peak_working_set_bytes": 63123456,
+          "cpu_affinity": [
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "module": "Init.Data.List.Basic",
+      "threads": 1,
+      "constants": null,
+      "ok": true,
+      "wall_s": 1.2720793,
+      "peak_rss_mib": 62.796875,
+      "observations": [
+        {
+          "round": 0,
+          "position_in_pair": 1,
+          "exit_code": 0,
+          "wall_ns": 1466609400,
+          "peak_working_set_bytes": 65794048,
+          "cpu_affinity": [
+            0
+          ]
+        },
+        {
+          "round": 1,
+          "position_in_pair": 2,
+          "exit_code": 0,
+          "wall_ns": 1234719900,
+          "peak_working_set_bytes": 65835008,
+          "cpu_affinity": [
+            0
+          ]
+        },
+        {
+          "round": 2,
+          "position_in_pair": 1,
+          "exit_code": 0,
+          "wall_ns": 1271949100,
+          "peak_working_set_bytes": 65847296,
+          "cpu_affinity": [
+            0
+          ]
+        },
+        {
+          "round": 3,
+          "position_in_pair": 2,
+          "exit_code": 0,
+          "wall_ns": 1463880300,
+          "peak_working_set_bytes": 65835008,
+          "cpu_affinity": [
+            0
+          ]
+        },
+        {
+          "round": 4,
+          "position_in_pair": 1,
+          "exit_code": 0,
+          "wall_ns": 1272209500,
+          "peak_working_set_bytes": 65839104,
+          "cpu_affinity": [
+            0
+          ]
+        }
+      ]
+    }
+  ]
+}

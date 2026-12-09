@@ -1070,11 +1070,35 @@ pub(super) fn load_and_merge_ranges<J: Send>(
         }
     };
 
+    struct WorkerPanicGuard<'a, J> {
+        pool: &'a Mutex<Pool<J>>,
+        cv: &'a Condvar,
+        in_task: bool,
+        armed: bool,
+    }
+    impl<J> Drop for WorkerPanicGuard<'_, J> {
+        fn drop(&mut self) {
+            if self.armed {
+                let mut p = match self.pool.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                if self.in_task {
+                    p.active_workers = p.active_workers.saturating_sub(1);
+                }
+                p.aborted = true;
+                self.cv.notify_all();
+            }
+        }
+    }
+
     let finish_task = |slot_idx: usize,
                        end_idx: usize,
-                       res: std::result::Result<Box<RangeArena>, (usize, KernelError)>| {
+                       res: std::result::Result<Box<RangeArena>, (usize, KernelError)>,
+                       task_guard: &mut WorkerPanicGuard<'_, J>| {
         let mut p = pool.lock().expect("merge pool");
         p.active_workers -= 1;
+        task_guard.armed = false;
         match res {
             Ok(range) => {
                 p.slots[slot_idx] = Slot::Ready(end_idx, range);
@@ -1089,23 +1113,32 @@ pub(super) fn load_and_merge_ranges<J: Send>(
         cv.notify_all();
     };
 
-    let run_task = |task: WorkerTask<J>, buf: &mut RemapBuf| match task {
-        WorkerTask::Decode {
-            chunk_idx,
-            first_module,
-            jobs,
-        } => {
-            let res = build_chunk(first_module, jobs, chunk_idx == 0, &decode, buf).map(Box::new);
-            finish_task(chunk_idx, chunk_idx + 1, res);
-        }
-        WorkerTask::Reduce {
-            left_idx,
-            end_idx,
-            mut left,
-            right,
-        } => {
-            let res = left.merge_range(false, *right, buf).map(|()| left);
-            finish_task(left_idx, end_idx, res);
+    let run_task = |task: WorkerTask<J>, buf: &mut RemapBuf| {
+        let mut task_guard = WorkerPanicGuard {
+            pool: &pool,
+            cv: &cv,
+            in_task: true,
+            armed: true,
+        };
+        match task {
+            WorkerTask::Decode {
+                chunk_idx,
+                first_module,
+                jobs,
+            } => {
+                let res =
+                    build_chunk(first_module, jobs, chunk_idx == 0, &decode, buf).map(Box::new);
+                finish_task(chunk_idx, chunk_idx + 1, res, &mut task_guard);
+            }
+            WorkerTask::Reduce {
+                left_idx,
+                end_idx,
+                mut left,
+                right,
+            } => {
+                let res = left.merge_range(false, *right, buf).map(|()| left);
+                finish_task(left_idx, end_idx, res, &mut task_guard);
+            }
         }
     };
 
@@ -1117,20 +1150,34 @@ pub(super) fn load_and_merge_ranges<J: Send>(
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
             match thread::Builder::new().spawn_scoped(scope, || {
+                let mut worker_guard = WorkerPanicGuard {
+                    pool: &pool,
+                    cv: &cv,
+                    in_task: false,
+                    armed: true,
+                };
                 let mut buf = RemapBuf::new();
                 while let Some(task) = take_work(true, true) {
                     run_task(task, &mut buf);
                 }
+                worker_guard.armed = false;
             }) {
                 Ok(h) => handles.push(h),
                 Err(_) => break,
             }
         }
 
+        let mut main_guard = WorkerPanicGuard {
+            pool: &pool,
+            cv: &cv,
+            in_task: false,
+            armed: true,
+        };
         let merge_result: Result<()> = (|| {
             loop {
                 enum Next {
                     Done,
+                    Aborted,
                     Ready(Box<RangeArena>),
                     Failed(usize, KernelError),
                     Steal,
@@ -1138,6 +1185,9 @@ pub(super) fn load_and_merge_ranges<J: Send>(
                 let next = {
                     let mut p = pool.lock().expect("merge pool");
                     loop {
+                        if p.aborted {
+                            break Next::Aborted;
+                        }
                         if p.next_merge >= num_chunks {
                             break Next::Done;
                         }
@@ -1166,7 +1216,7 @@ pub(super) fn load_and_merge_ranges<J: Send>(
                     }
                 };
                 match next {
-                    Next::Done => break,
+                    Next::Done | Next::Aborted => break,
                     Next::Failed(mod_idx, err) => return Err(context(&load_order[mod_idx], err)),
                     Next::Steal => {
                         if let Some(task) = take_work(false, false) {
@@ -1192,6 +1242,7 @@ pub(super) fn load_and_merge_ranges<J: Send>(
             }
             Ok(())
         })();
+        main_guard.armed = false;
 
         {
             let mut p = pool.lock().expect("merge pool");
@@ -1376,5 +1427,49 @@ mod tests {
             postorder(&files, &["Root"], LoadOptions::default()).unwrap(),
             ["Leaf", "A", "B", "Root"]
         );
+    }
+
+    #[test]
+    fn issue269_load_and_merge_ranges_worker_panic_does_not_deadlock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let load_order: Vec<String> = (0..6).map(|i| format!("Mod{i}")).collect();
+                let jobs: Vec<usize> = (0..6).collect();
+                let _ = load_and_merge_ranges(
+                    &load_order,
+                    jobs,
+                    3,
+                    |_| 4096,
+                    |idx, _job| {
+                        if idx == 1 {
+                            panic!("simulated decode worker panic");
+                        }
+                        Ok(DecodedShard {
+                            arena: GlobalArena::new(),
+                            bytes: 64,
+                            constants: 0,
+                            upgrades: 0,
+                            has_private: false,
+                        })
+                    },
+                    |_| (16, 16, 16, 16),
+                );
+            }));
+            let _ = tx.send(res.is_err());
+        });
+
+        match rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(panicked) => {
+                handle.join().expect("wrapper thread joined");
+                assert!(panicked, "worker panic must propagate instead of succeeding");
+            }
+            Err(_) => {
+                panic!("load_and_merge_ranges deadlocked when a worker thread panicked");
+            }
+        }
     }
 }

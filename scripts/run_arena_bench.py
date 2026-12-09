@@ -37,7 +37,7 @@ def run_one(bin_path: str, file_path: Path, expected: str, timeout_s: float, thr
     return (expected, str(file_path), status, rc, dt, err)
 
 
-def _print_summary(tasks, bad_files, good_files, wall, jobs, summary, unsound, false_rej, crashes):
+def _print_summary(tasks, bad_files, good_files, wall, jobs, summary, unsound, false_rej, declined, crashes):
     print(f"=== Arena Local Bench ({len(tasks)} tests in {wall:.2f}s, jobs={jobs}) ===")
     print(f"  BAD  ({len(bad_files):3d}): {summary['bad']}")
     print(f"  GOOD ({len(good_files):3d}): {summary['good']}")
@@ -48,6 +48,10 @@ def _print_summary(tasks, bad_files, good_files, wall, jobs, summary, unsound, f
     if false_rej:
         print(f"  [FALSE REJECTS] {len(false_rej)} (first 5):")
         for fp, err in false_rej[:5]:
+            print(f"    - {fp}: {err}")
+    if declined:
+        print(f"  [DECLINED] {len(declined)} (first 5):")
+        for fp, err in declined[:5]:
             print(f"    - {fp}: {err}")
     if crashes:
         print(f"  [CRASHES/TIMEOUTS] {len(crashes)} (first 5):")
@@ -73,8 +77,7 @@ def self_test():
             encoding="utf-8",
         )
         checker.chmod(0o755)
-        for rel, body in (("bad/pass.ndjson", "1"), ("bad/declined.ndjson", "2"),
-                          ("good/pass.ndjson", "req_t:4"), ("good/reject.ndjson", "1"), ("good/declined.ndjson", "2")):
+        for rel, body in (("bad/pass.ndjson", "1"), ("good/pass.ndjson", "req_t:4")):
             p = root / rel
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(body, encoding="utf-8")
@@ -87,12 +90,30 @@ def self_test():
 
         out_json = root / "out.json"
         rc, stdout = run_cli(["--bin", str(checker), "--tests", str(root), "--jobs", "2", "--threads", "4", "--json", "--out-json", str(out_json)])
-        assert rc == 0, f"expected rc 0, got {rc}"
+        assert rc == 0, f"expected rc 0 on all-PASS, got {rc}"
         data = json.loads(stdout)
         assert data == json.loads(out_json.read_text(encoding="utf-8"))
-        assert data["summary"]["bad"] == {"PASS": 1, "DECLINED": 1}
-        assert data["summary"]["good"] == {"PASS": 1, "FALSE_REJECT": 1, "DECLINED": 1}
+        assert data["summary"]["bad"] == {"PASS": 1}
+        assert data["summary"]["good"] == {"PASS": 1}
         assert data["unsound"] == [] and data["meta"] == {"threads": 4, "jobs": 2, "timeout": 30}
+
+        # FALSE_REJECT must fail with exit 1
+        reject_case = root / "good/reject.ndjson"
+        reject_case.write_text("1", encoding="utf-8")
+        rc, stdout = run_cli(["--bin", str(checker), "--tests", str(root), "--jobs", "2", "--threads", "4", "--json"])
+        assert rc == 1, f"expected rc 1 on FALSE_REJECT, got {rc}"
+        assert json.loads(stdout)["summary"]["good"]["FALSE_REJECT"] == 1
+        reject_case.unlink()
+
+        # DECLINED on good/ or bad/ must fail with exit 1
+        for rel in ("good/declined.ndjson", "bad/declined.ndjson"):
+            dec_case = root / rel
+            dec_case.write_text("2", encoding="utf-8")
+            rc, stdout = run_cli(["--bin", str(checker), "--tests", str(root), "--jobs", "2", "--threads", "4", "--json"])
+            assert rc == 1, f"expected rc 1 on DECLINED ({rel}), got {rc}"
+            suite = rel.split("/")[0]
+            assert json.loads(stdout)["summary"][suite]["DECLINED"] == 1
+            dec_case.unlink()
 
         unsound_case = root / "bad/unsound.ndjson"
         unsound_case.write_text("0", encoding="utf-8")
@@ -156,13 +177,15 @@ def main(argv=None) -> int:
     wall = time.perf_counter() - t_start
 
     summary = {"bad": {}, "good": {}, "total_wall_s": round(wall, 3), "total_tests": len(tasks)}
-    unsound, false_rej, crashes = [], [], []
+    unsound, false_rej, declined, crashes = [], [], [], []
     for exp, fp, st, rc, dt, err in results:
         summary[exp][st] = summary[exp].get(st, 0) + 1
         if st == "UNSOUND_FALSE_ACCEPT":
             unsound.append(fp)
         elif st == "FALSE_REJECT":
             false_rej.append((fp, err))
+        elif st == "DECLINED":
+            declined.append((fp, err))
         elif st.startswith("CRASH") or st == "TIMEOUT":
             crashes.append((fp, st, err))
 
@@ -175,10 +198,10 @@ def main(argv=None) -> int:
     if args.json:
         print(payload_json)
     else:
-        _print_summary(tasks, bad_files, good_files, wall, args.jobs, summary, unsound, false_rej, crashes)
+        _print_summary(tasks, bad_files, good_files, wall, args.jobs, summary, unsound, false_rej, declined, crashes)
     if args.out_json:
         Path(args.out_json).resolve().write_text(payload_json + "\n", encoding="utf-8")
-    return 1 if (unsound or crashes) else 0
+    return 1 if (unsound or crashes or false_rej or declined) else 0
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile scripts/*.py and check local script/document paths in docs/**/*.md."""
+"""Compile scripts/*.py, check scripts/*.sh syntax, and check local script/document paths in README.md and docs/**/*.md."""
 
 import argparse
 from collections import defaultdict
@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 import py_compile
 import re
+import shutil
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
@@ -71,8 +73,14 @@ def check(root):
     if not scripts_dir.is_dir() or not docs_dir.is_dir():
         raise ValueError(f"expected scripts/ and docs/ under {root}")
     docs = sorted(docs_dir.rglob("*.md"))
-    scripts = sorted(scripts_dir.glob("*.py"))
+    readme = root / "README.md"
+    if readme.is_file():
+        docs = [readme, *docs]
+    py_scripts = sorted(scripts_dir.glob("*.py"))
+    sh_scripts = sorted(scripts_dir.glob("*.sh"))
     by_name = defaultdict(list)
+    if readme.is_file():
+        by_name[readme.name].append(readme)
     for directory in (scripts_dir, docs_dir):
         for path in directory.rglob("*"):
             if path.suffix.lower() in SUFFIXES and path.is_file():
@@ -80,11 +88,21 @@ def check(root):
 
     errors = []
     with TemporaryDirectory() as temp:
-        for script in scripts:
+        for script in py_scripts:
             try:
                 py_compile.compile(str(script), cfile=str(Path(temp) / "check.pyc"), doraise=True)
             except py_compile.PyCompileError as exc:
                 errors.append({"script": script.relative_to(root).as_posix(), "error": str(exc)})
+    bash_bin = shutil.which("bash")
+    if bash_bin is not None:
+        for script in sh_scripts:
+            proc = subprocess.run(
+                [bash_bin, "-n", str(script)],
+                shell=False, capture_output=True, text=True, errors="replace",
+            )
+            if proc.returncode != 0:
+                msg = (proc.stderr or proc.stdout or "bash -n failed").strip()
+                errors.append({"script": script.relative_to(root).as_posix(), "error": msg})
 
     present, missing = [], []
     for doc in docs:
@@ -95,12 +113,24 @@ def check(root):
                 missing.append(item)
             else:
                 present.append({**item, "resolved": resolved})
-    return {"scripts_checked": len(scripts), "docs_checked": len(docs), "syntax_errors": errors,
-            "present": present, "missing": missing, "healthy": not (errors or missing)}
+    return {
+        "scripts_checked": len(py_scripts) + len(sh_scripts),
+        "python_scripts_checked": len(py_scripts),
+        "shell_scripts_checked": len(sh_scripts),
+        "docs_checked": len(docs),
+        "syntax_errors": errors,
+        "present": present,
+        "missing": missing,
+        "healthy": not (errors or missing),
+    }
 
 
 def render(report):
-    print(f"{report['scripts_checked']} Python scripts, {len(report['syntax_errors'])} syntax errors")
+    print(
+        f"{report['scripts_checked']} scripts "
+        f"({report['python_scripts_checked']} Python, {report['shell_scripts_checked']} shell), "
+        f"{len(report['syntax_errors'])} syntax errors"
+    )
     print(f"{report['docs_checked']} documents, {len(report['present'])} resolved references, "
           f"{len(report['missing'])} missing references")
     for entry in report["syntax_errors"]:
@@ -117,19 +147,31 @@ def self_test():
         docs.mkdir()
         script = scripts / "check.py"
         script.write_text("raise RuntimeError('must never execute')\n", encoding="utf-8")
+        sh_script = scripts / "helper.sh"
+        sh_script.write_text("#!/usr/bin/env bash\nset -euo pipefail\necho ok\n", encoding="utf-8")
         (docs / "guide one.md").touch()
         doc = docs / "index.md"
         doc.write_text('`python scripts/check.py` and `./guide one.md#intro`\n'
                        '`https://example.org/remote.md` and `scripts/*.py`\n'
                        '```text\n`missing-example.md`\n```\n', encoding="utf-8")
+        readme = root / "README.md"
+        readme.write_text("See `docs/index.md` and `scripts/helper.sh`.\n", encoding="utf-8")
         report = check(root)
-        assert report["healthy"] and len(report["present"]) == 2
+        assert report["healthy"] and len(report["present"]) == 4 and report["docs_checked"] == 3
+        assert report["python_scripts_checked"] == 1 and report["shell_scripts_checked"] == 1
         assert not list(root.rglob("*.pyc"))
         script.write_text("if :\n", encoding="utf-8")
+        sh_script.write_text("#!/usr/bin/env bash\nif [ 1 -eq 1 ; then\n", encoding="utf-8")
         doc.write_text("`docs/absent.md`\n", encoding="utf-8")
+        readme.write_text("Broken `docs/ghost.md`\n", encoding="utf-8")
         report = check(root)
-        assert not report["healthy"] and report["syntax_errors"][0]["script"] == "scripts/check.py"
-        assert report["missing"] == [{"doc": "docs/index.md", "line": 1, "target": "docs/absent.md"}]
+        assert not report["healthy"]
+        err_scripts = {e["script"] for e in report["syntax_errors"]}
+        assert "scripts/check.py" in err_scripts
+        if shutil.which("bash") is not None:
+            assert "scripts/helper.sh" in err_scripts
+        assert {"doc": "docs/index.md", "line": 1, "target": "docs/absent.md"} in report["missing"]
+        assert {"doc": "README.md", "line": 1, "target": "docs/ghost.md"} in report["missing"]
     print("self-test passed")
 
 

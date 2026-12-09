@@ -57,18 +57,21 @@ jobs:
             python3 scripts/audit_repo_hygiene.py --self-test
           fi
 
-      - name: Cargo clippy (all targets)
-        run: cargo clippy --all-targets
+      # Note: full-repo `cargo fmt --all -- --check` is deferred to a standalone
+      # `[Style]` formatting PR once currently open PRs converge (41 pre-existing
+      # `.rs` files predate rustfmt enforcement).
+      - name: Cargo clippy (all targets, warnings denied)
+        run: cargo clippy --all-targets --locked -- -D warnings
 
-      - name: Cargo test (release)
-        run: cargo test --release
+      - name: Cargo test (release, locked)
+        run: cargo test --release --locked
 
       - name: Build release binary & CLI smoke gate
         run: |
           cargo build --release --locked
           ./target/release/fast-lean-kernel --help
 
-      - name: Check pinned Arena samples with 1 and 4 threads
+      - name: Check pinned Arena corpus (all 71 bad + core good) with 1 and 4 threads
         id: arena_mt
         env:
           ARENA_ROUND: round-2026-09
@@ -84,17 +87,45 @@ jobs:
           curl --fail --location --silent --show-error --retry 3 --output tests.tar.gz \
             "https://github.com/leanprover/lean-kernel-arena/releases/download/$ARENA_ROUND/lean-arena-${ARENA_ROUND}-tests.tar.gz"
           echo '98a69742b538296c5f413d0527dfeef8c4d1815fe64b12c8623cd33de63bee0d  tests.tar.gz' | sha256sum --check --strict
-          tar -xzf tests.tar.gz bad/tutorial/002_badDef.ndjson good/perf/app-lam.ndjson
+          tar -xzf tests.tar.gz \
+            bad \
+            good/tutorial \
+            good/corner-cases \
+            good/other \
+            good/perf/app-lam.ndjson \
+            good/perf/beta-ladder.ndjson
           sha256sum --check --strict <<'CHECKSUMS'
           d1342aceb5741fc040523d3b4bd5e1ae3160dc17213d1dc0f6d766559a93a227  bad/tutorial/002_badDef.ndjson
           3f7b7a595dc29b0e289c9031c4edaef42d0e12b8aee3cbb48cf15cb715adc09a  good/perf/app-lam.ndjson
           CHECKSUMS
+          bad_count="$(find bad -type f -name '*.ndjson' | wc -l)"
+          good_count="$(find good -type f -name '*.ndjson' | wc -l)"
+          test "$bad_count" -eq 71
+          test "$good_count" -eq 102
 
           cd "$GITHUB_WORKSPACE"
           python3 scripts/run_mt_arena_matrix.py --bin ./target/release/fast-lean-kernel \
             --assets "$assets" --threads 1,4 --jobs 1 --timeout 60 --strict --out "$evidence/arena-mt.json"
-          jq -e '.ok and .cases == 2 and .threads == [1,4] and
-            all(.tiers[]; .bad_pass == 1 and .good_pass == 1)' "$evidence/arena-mt.json"
+          jq -e '
+            .ok and
+            .cases == 173 and
+            .threads == [1,4] and
+            (.unsound | length == 0) and
+            (.divergences | length == 0) and
+            all(.tiers[];
+              .bad == 71 and
+              .bad_pass == 71 and
+              .good == 102 and
+              .good_pass == 102 and
+              .false_accepts == 0 and
+              .all_pass and
+              ((.counts.UNSOUND_FALSE_ACCEPT // 0) == 0) and
+              ((.counts.FALSE_REJECT // 0) == 0) and
+              ((.counts.DECLINED // 0) == 0) and
+              ((.counts.TIMEOUT // 0) == 0) and
+              (([.counts | keys[] | select(startswith("CRASH"))] | length) == 0)
+            )
+          ' "$evidence/arena-mt.json"
 
       - name: Upload Arena matrix and input provenance
         if: ${{ always() && steps.arena_mt.outcome != 'skipped' }}
@@ -103,3 +134,97 @@ jobs:
           name: arena-mt
           path: ${{ runner.temp }}/arena-mt/
           if-no-files-found: error
+
+  guard-mutation-filter:
+    name: Guard-Mutation Diff Filter
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+        if: ${{ github.event_name == 'pull_request' }}
+        with:
+          fetch-depth: 0
+
+      - name: Determine whether Guard-Mutation matrix should run
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request" ] || [ -z "$BASE_REF" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! changed="$(git diff --name-only "origin/${BASE_REF}...HEAD")"; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if grep -Eq '^(src/|tests/|Cargo\.|\.cargo/|scripts/check_guard_mutation\.py$|\.github/workflows/ci\.yml$)' <<< "$changed"; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  guard-mutation:
+    name: Guard-Mutation CI (shard ${{ matrix.shard }}/4)
+    needs: guard-mutation-filter
+    if: ${{ needs.guard-mutation-filter.outputs.run == 'true' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts for guard-mutation
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-guard-mutation-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+            ${{ runner.os }}-cargo-
+
+      - name: Run Guard-Mutation gate
+        id: guard_mut
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          out_json="$RUNNER_TEMP/guard-mutation-shard-${{ matrix.shard }}.json"
+          args=(
+            scripts/check_guard_mutation.py
+            --shard "${{ matrix.shard }}"
+            --num-shards 4
+            --jobs 2
+            --strict
+            --out "$out_json"
+          )
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_REF" ]; then
+            args+=(--diff-base "origin/${BASE_REF}")
+          fi
+          python3 "${args[@]}"
+
+      - name: Upload Guard-Mutation report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: guard-mutation-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/guard-mutation-shard-${{ matrix.shard }}.json
+          if-no-files-found: ignore

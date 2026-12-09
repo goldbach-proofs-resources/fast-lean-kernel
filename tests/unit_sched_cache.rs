@@ -415,7 +415,7 @@ fn incremental_session_rejects_different_arena_with_same_length() {
 }
 
 #[test]
-fn incremental_compiler_partials_see_base_partials_only_in_body_phase() {
+fn incremental_compiler_partials_keep_signature_and_body_visibility_isolated() {
     use fast_lean_kernel::{
         arena::intern::ExprInput,
         kernel::{
@@ -522,8 +522,9 @@ fn incremental_compiler_partials_see_base_partials_only_in_body_phase() {
     session.rollback_delta(None);
     arena.rollback(base_ckpt);
 
-    // 3. Phase 1 (signature): delta compiler partial whose TYPE references base compiler partial
-    //    MUST still be rejected.
+    // 3. A compiler-only signature can reference another compiler implementation,
+    // as Mathlib.Util.CompileInductive's generated csimp equality signatures do.
+    // Its visibility must remain confined to the isolated compiler phase.
     let n_pred = arena.intern_name_str(NameId::ANONYMOUS, "Pred");
     let e_pred_ty = arena.intern_expr(ExprInput::ForallE {
         binder_name: n_x,
@@ -560,12 +561,68 @@ fn incremental_compiler_partials_see_base_partials_only_in_body_phase() {
         safety: DefinitionSafety::Partial,
         all: vec![n_bad_sig_rec].into(),
     });
-    let (rej_sig, _) = session.check_delta(&arena, 2, &[], &[]);
+    let (ok_sig, _) = session.check_delta(&arena, 2, &[], &[]);
     assert!(
-        matches!(rej_sig, KernelOutcome::Rejected(_)),
-        "delta compiler partial type signature must not see base compiler partial, got {rej_sig:?}"
+        matches!(ok_sig, KernelOutcome::Accepted),
+        "compiler-only signature referencing base implementation should verify, got {ok_sig:?}"
     );
     session.rollback_delta(None);
+
+    // Re-export checks execute AFTER compiler checking. Neither the temporary
+    // signatures nor their inferred results may escape through environment/cache
+    // state into that later logical phase, even with the session cache enabled.
+    let signatures_ckpt = arena.checkpoint();
+    let n_escape = arena.intern_name_str(NameId::ANONYMOUS, "CompilerSignatureEscape");
+    let e_id_p = arena.intern_expr(ExprInput::Lam {
+        binder_name: n_x,
+        domain_ty: e_p,
+        body: e_b0,
+        binder_info: BinderInfo::Default,
+    });
+    arena.push_decl(Decl::Theorem {
+        name: n_escape,
+        level_params: Box::default(),
+        ty: e_p_to_p,
+        val: e_id_p,
+        all: vec![n_escape].into(),
+    });
+    let e_escape_val = arena.intern_expr(ExprInput::LetE {
+        binder_name: n_x,
+        ty: e_bad_sig_ty,
+        value: e_bad_sig_const,
+        body: e_id_p,
+        non_dep: false,
+    });
+    let extra = Decl::Theorem {
+        name: n_escape,
+        level_params: Box::default(),
+        ty: e_p_to_p,
+        val: e_escape_val,
+        all: vec![n_escape].into(),
+    };
+    let (rej_extra, _) = session.check_delta(&arena, 2, &[extra], &[]);
+    assert!(matches!(rej_extra, KernelOutcome::Rejected(ref err) if err.code == "UNKNOWN_CONST"),
+        "post-compiler logical checking must not see compiler signatures, got {rej_extra:?}");
+    session.rollback_delta(None);
+    arena.rollback(signatures_ckpt);
+
+    for safety in [DefinitionSafety::Safe, DefinitionSafety::Partial] {
+        let n_escape = arena.intern_name_str(NameId::ANONYMOUS, "LogicalHeaderEscape");
+        arena.push_decl(Decl::Definition {
+            name: n_escape,
+            level_params: Box::default(),
+            ty: e_bad_sig_ty,
+            val: e_prop, // Nonrecursive: this Partial is a logical declaration.
+            hints: ReducibilityHints::Opaque,
+            safety,
+            all: vec![n_escape].into(),
+        });
+        let (rej_header, _) = session.check_delta(&arena, 2, &[], &[]);
+        assert!(matches!(rej_header, KernelOutcome::Rejected(ref err) if err.code == "UNKNOWN_CONST"),
+            "{safety:?} logical signature must not see compiler partials, got {rej_header:?}");
+        session.rollback_delta(None);
+        arena.rollback(signatures_ckpt);
+    }
     arena.rollback(base_ckpt);
 }
 
