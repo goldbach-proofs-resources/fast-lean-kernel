@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -16,9 +17,25 @@ except ModuleNotFoundError:
     tomllib = None
 
 
-CHECKS = ("Cargo dependencies", "Rust unsafe", "Secret patterns", "Python scripts")
+CHECKS = ("Cargo dependencies", "Rust unsafe", "Secret patterns", "Python scripts", "Shell scripts")
 IGNORED = {".git", "target", "__pycache__"}
-SECRET = re.compile(r"-{5}BEGIN [^\r\n]*?PRIVATE KEY-{5}|AKID[A-Za-z0-9]{20,}")
+SECRET = re.compile(
+    r"-{5}BEGIN [^\r\n]*?PRIVATE KEY-{5}"
+    r"|AKID[A-Za-z0-9]{20,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|gh[pousr]_[A-Za-z0-9]{20,}"
+    r"|(?<![A-Za-z0-9_-])sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}"
+    r"|(?:~|/root|/home/[^/\s\"'`]+|/Users/[^/\s\"'`]+)/[^\s\"'`]*\.pe" r"m\b"
+    r"|[^\s\"'`]*/\.ssh/[^\s\"'`]*\.pe" r"m\b"
+)
+BASH_LINE_RE = re.compile(r"line (\d+):")
+SCAN_TARGETS = (
+    ("src", {".rs"}),
+    ("tests", {".rs"}),
+    ("scripts", {".py", ".sh"}),
+    (".github/workflows", {".yml", ".yaml"}),
+    ("docs", {".md"}),
+)
 DEP_TABLES = {"dependencies", "dev-dependencies", "build-dependencies",
               "dev_dependencies", "build_dependencies"}
 BANNED = {"serde", "serde_json"}
@@ -118,14 +135,31 @@ def python_findings(source):
                 yield node.lineno, "shell=True"
 
 
+def shell_findings(file_path):
+    bash_bin = shutil.which("bash")
+    if bash_bin is None:
+        return
+    proc = subprocess.run(
+        [bash_bin, "-n", str(file_path)],
+        shell=False, capture_output=True, text=True, errors="replace",
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "invalid bash syntax").strip()
+        first = err.splitlines()[0] if err else "invalid bash syntax"
+        m = BASH_LINE_RE.search(first)
+        lineno = int(m.group(1)) if m else 1
+        yield lineno, f"invalid bash syntax: {first}"
+
+
 def files(root):
     def unreadable(error):
         raise error
 
-    manifest = root / "Cargo.toml"
-    if manifest.resolve() == manifest and manifest.is_file():
-        yield manifest
-    for folder, suffix in (("src", ".rs"), ("tests", ".rs"), ("scripts", ".py")):
+    for top_name in ("Cargo.toml", "README.md"):
+        top = root / top_name
+        if top.resolve() == top and top.is_file():
+            yield top
+    for folder, suffixes in SCAN_TARGETS:
         start = root / folder
         if start.resolve() != start or not start.is_dir():
             continue
@@ -135,7 +169,7 @@ def files(root):
                              (base / d).resolve() == base / d)
             for name in sorted(names):
                 path = base / name
-                if path.suffix == suffix and path.resolve() == path and path.is_file():
+                if path.suffix in suffixes and path.resolve() == path and path.is_file():
                     yield path
 
 
@@ -150,8 +184,10 @@ def audit(root, allowed):
             checks.append((CHECKS[0], cargo_findings(source)))
         elif path.startswith("src/") and path not in allowed:
             checks.append((CHECKS[1], rust_findings(source, path)))
-        elif path.startswith("scripts/"):
+        elif path.startswith("scripts/") and path.endswith(".py"):
             checks.append((CHECKS[3], python_findings(source)))
+        elif path.startswith("scripts/") and path.endswith(".sh"):
+            checks.append((CHECKS[4], shell_findings(file.resolve())))
         for check, hits in checks:
             violations.extend(dict(check=check, path=path, line=n, reason=r) for n, r in hits)
     summary = []
@@ -167,19 +203,29 @@ def self_test():
         kernel = root / "src/kernel"
         kernel.mkdir(parents=True)
         (kernel / "decl.rs").write_text("let m = unsafe { Mmap::map(&file) };", encoding="utf-8")
-        cases = [(None, "", 0), ("Cargo.toml", '[dependencies]\nserde="1"', 1),
-                 ("src/lib.rs", "unsafe fn example() {}", 1),
-                 ("tests/test.rs", "// " + "-" * 5 + "BEGIN PRIVATE KEY-----", 1),
-                 ("scripts/job.py", "run(shell=True)", 1), ("scripts/job.py", "def (", 1)]
+        cases = [
+            (None, "", 0),
+            ("Cargo.toml", '[dependencies]\nserde="1"', 1),
+            ("src/lib.rs", "unsafe fn example() {}", 1),
+            ("tests/test.rs", "// " + "-" * 5 + "BEGIN PRIVATE KEY-----", 1),
+            ("scripts/job.py", "run(shell=True)", 1),
+            ("scripts/job.py", "def (", 1),
+            ("scripts/ok.sh", "#!/usr/bin/env bash\nset -euo pipefail\necho ok\n", 0),
+            ("scripts/bad.sh", "#!/usr/bin/env bash\nif [ 1 -eq 1 ; then\n", 1),
+            ("scripts/leak.sh", "KEY=\"/root/.ssh/" + "spot.pe" + "m\"\n", 1),
+            (".github/workflows/ci.yml", "env:\n  AWS_KEY: " + "AKIA" + "0123456789ABCDEF\n", 1),
+            ("docs/leak_gh.md", "token: " + "ghp_" + "A" * 36 + "\n", 1),
+            ("docs/leak_sk.md", "api_key=" + "sk-" + "a" * 24 + "\n", 1),
+        ]
+        cmd = [sys.executable, __file__, "--strict", "--json", "--root"]
         for name, sample, expected in cases:
             if name:
                 file = root / name
-                file.parent.mkdir(exist_ok=True)
+                file.parent.mkdir(parents=True, exist_ok=True)
                 file.write_text(sample, encoding="utf-8")
-            cmd = [sys.executable, __file__, "--strict", "--json", "--root"]
             result = subprocess.run([*cmd, tmp], capture_output=True)
             if result.returncode != expected or json.loads(result.stdout)["ok"] != (expected == 0):
-                raise RuntimeError(f"self-test failed for {name}")
+                raise RuntimeError(f"self-test failed for {name}: rc={result.returncode}, out={result.stdout}")
             if name:
                 file.unlink()
         if subprocess.run([*cmd, root / "missing"], capture_output=True).returncode != 2:

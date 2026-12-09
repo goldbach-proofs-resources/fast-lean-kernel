@@ -2785,7 +2785,7 @@ pub fn validate_recursor_metadata(
 ///    - At target field `i == field_idx`:
 ///      - If `is_prop_struct && !oracle.is_prop_type(dom)?` => REJECT (`PropProjNonPropField`)!
 ///        (Blocks `090_projProp2`, `092_projProp4`, `proj-of-imax-prop`, `proj-of-param-prop`,
-///         `proj-of-stuck-prop`, `proj-of-subst-prop`, `other/proj-of-prop`!)
+///        `proj-of-stuck-prop`, `proj-of-subst-prop`, `other/proj-of-prop`!)
 #[allow(clippy::too_many_arguments)]
 pub fn validate_proj_safety<O: ProjOracle>(
     arena: &GlobalArena,
@@ -2906,13 +2906,20 @@ pub fn validate_proj_safety<O: ProjOracle>(
     let mut pending_lowers: u32 = 0;
     for i in 0..field_idx {
         let (mut dom, mut body) = {
-            let store = ProjOracleStore(arena, oracle);
-            let c_clean = strip_mdata_in(&store, cur)
-                .map_err(|e| ProjError::OracleError(e.to_string()))?;
-            match store.get_expr(c_clean) {
-                Some(node) if node.tag == ExprTag::ForallE => (ExprId(node.a), ExprId(node.b)),
-                _ => {
-                    drop(store);
+            let direct = {
+                let store = ProjOracleStore(arena, oracle);
+                let c_clean = strip_mdata_in(&store, cur)
+                    .map_err(|e| ProjError::OracleError(e.to_string()))?;
+                match store.get_expr(c_clean) {
+                    Some(node) if node.tag == ExprTag::ForallE => {
+                        Some((ExprId(node.a), ExprId(node.b)))
+                    }
+                    _ => None,
+                }
+            };
+            match direct {
+                Some(pair) => pair,
+                None => {
                     if pending_lowers > 0 {
                         cur = oracle
                             .lower_bvars(cur, pending_lowers, pending_lowers)
@@ -2991,29 +2998,33 @@ pub fn validate_proj_safety<O: ProjOracle>(
             .map_err(|e| ProjError::OracleError(e.to_string()))?;
     }
     let target_dom = {
-        let store = ProjOracleStore(arena, oracle);
-        let c_clean = strip_mdata_in(&store, cur)
-            .map_err(|e| ProjError::OracleError(e.to_string()))?;
-        match store.get_expr(c_clean) {
-            Some(node) if node.tag == ExprTag::ForallE => ExprId(node.a),
-            _ => {
-                drop(store);
-                let w = oracle.whnf(cur);
-                let store = ProjOracleStore(arena, oracle);
-                let w_clean = strip_mdata_in(&store, w)
-                    .map_err(|e| ProjError::OracleError(e.to_string()))?;
-                let node = store.get_expr(w_clean).ok_or_else(|| {
-                    ProjError::OracleError("target field out of bounds".into())
-                })?;
-                if node.tag != ExprTag::ForallE {
-                    return Err(ProjError::CtorTelescopeTooShort {
-                        ind: struct_name,
-                        ctor: ctor.name,
-                        required: field_idx + 1,
-                    });
-                }
-                ExprId(node.a)
+        let direct = {
+            let store = ProjOracleStore(arena, oracle);
+            let c_clean = strip_mdata_in(&store, cur)
+                .map_err(|e| ProjError::OracleError(e.to_string()))?;
+            match store.get_expr(c_clean) {
+                Some(node) if node.tag == ExprTag::ForallE => Some(ExprId(node.a)),
+                _ => None,
             }
+        };
+        if let Some(dom) = direct {
+            dom
+        } else {
+            let w = oracle.whnf(cur);
+            let store = ProjOracleStore(arena, oracle);
+            let w_clean = strip_mdata_in(&store, w)
+                .map_err(|e| ProjError::OracleError(e.to_string()))?;
+            let node = store
+                .get_expr(w_clean)
+                .ok_or_else(|| ProjError::OracleError("target field out of bounds".into()))?;
+            if node.tag != ExprTag::ForallE {
+                return Err(ProjError::CtorTelescopeTooShort {
+                    ind: struct_name,
+                    ctor: ctor.name,
+                    required: field_idx + 1,
+                });
+            }
+            ExprId(node.a)
         }
     };
     if is_prop_struct {
@@ -4296,6 +4307,8 @@ fn is_param_pos_in_field<O: InductiveOracle>(
     Ok(true)
 }
 
+type RecBinderDomains = (Vec<ExprId>, Vec<ExprId>, Vec<ExprId>);
+
 /// Extract `(param_domains, motive_types, minor_types)` from a synthesized recursor type `rec_ty`
 /// (which has exact telescope `params(N) -> motives(M) -> minors(K) -> ...`) for `rule.rhs` synthesis.
 fn extract_rec_binder_domains(
@@ -4304,7 +4317,7 @@ fn extract_rec_binder_domains(
     n_params: usize,
     n_motives: usize,
     n_minors: usize,
-) -> Result<(Vec<ExprId>, Vec<ExprId>, Vec<ExprId>), PositivityError> {
+) -> Result<RecBinderDomains, PositivityError> {
     let mut params = Vec::with_capacity(n_params);
     let mut motives = Vec::with_capacity(n_motives);
     let mut minors = Vec::with_capacity(n_minors);
@@ -5382,7 +5395,7 @@ fn check_inductive_block_stages_3_to_6<'a>(
             return Err(err);
         }
     }
-    for (_, (ih_doms, _)) in ih_info_map.iter_mut() {
+    for (ih_doms, _) in ih_info_map.values_mut() {
         for dom in ih_doms.iter_mut() {
             *dom = verified_anns.strip(&mut tc.pool, *dom);
         }
@@ -5508,6 +5521,8 @@ fn check_inductive_block_stages_3_to_6<'a>(
     })
 }
 
+type IhInfoMap = FxHashMap<(usize, usize), (Vec<ExprId>, Vec<ExprId>)>;
+
 #[allow(clippy::too_many_arguments)]
 fn synthesize_expected_rec_ty_with_ih(
     pool: &mut ExprPool<'_>,
@@ -5516,7 +5531,7 @@ fn synthesize_expected_rec_ty_with_ih(
     u_elim_lvl: LevelId,
     all_ext: &[ExtIndTarget],
     ext_ctors: &[ExtCtorRecord],
-    ih_info_map: &FxHashMap<(usize, usize), (Vec<ExprId>, Vec<ExprId>)>,
+    ih_info_map: &IhInfoMap,
     target_ext_idx: usize,
 ) -> ExprId {
     let n = param_domains_bvar.len() as u32;
@@ -5673,7 +5688,7 @@ fn synthesize_expected_rule_rhs_with_ih(
     rec_names_by_ext: &[NameId],
     rec_lvl_args: &[LevelId],
     ext_ctors: &[ExtCtorRecord],
-    ih_info_map: &FxHashMap<(usize, usize), (Vec<ExprId>, Vec<ExprId>)>,
+    ih_info_map: &IhInfoMap,
     c_idx: usize,
 ) -> ExprId {
     let n = param_domains_bvar.len() as u32;
@@ -6387,11 +6402,11 @@ mod tests {
         assert!(!compute_is_k(&ab.arena, l0, 1, 0, &[]));
 
         // `True / Eq : Prop` (1 ctor, 0 fields): large-elim = true, is_k = true
-        assert!(can_elim_to_type(&ab.arena, l0, 1, 0, &[empty_ctor.clone()]));
+        assert!(can_elim_to_type(&ab.arena, l0, 1, 0, std::slice::from_ref(&empty_ctor)));
         assert!(compute_is_k(&ab.arena, l0, 1, 0, &[0]));
 
         // `PUnit.{u} : Sort u` (1 ctor, 0 fields): large-elim = true, is_k = FALSE!
-        assert!(can_elim_to_type(&ab.arena, lu, 1, 0, &[empty_ctor.clone()]));
+        assert!(can_elim_to_type(&ab.arena, lu, 1, 0, std::slice::from_ref(&empty_ctor)));
         assert!(!compute_is_k(&ab.arena, lu, 1, 0, &[0]));
 
         // `And / Acc : Prop` (1 ctor, Prop fields, >0 fields): large-elim = true, is_k = false
@@ -7406,7 +7421,11 @@ mod tests {
         };
         let err = validate_inductive_block_structure(
             &ab.arena,
-            &InductiveBlockRef { types: &[false_ind.clone()], ctors: &[orphan_ctor], recs: &[] },
+            &InductiveBlockRef {
+                types: std::slice::from_ref(&false_ind),
+                ctors: &[orphan_ctor],
+                recs: &[],
+            },
             |_| false,
         )
         .expect_err("orphan ctor must be rejected");
@@ -7474,7 +7493,7 @@ mod tests {
         let err = validate_inductive_block_structure(
             &ab.arena,
             &InductiveBlockRef {
-                types: &[dup_ind.clone()],
+                types: std::slice::from_ref(&dup_ind),
                 ctors: &[colliding_ctor],
                 recs: &[colliding_rec],
             },
@@ -7826,14 +7845,13 @@ mod tests {
         // `Shadow.mk : Cov Shadow -> Shadow`
         let shadow_mk_ty = ab.forall(cov_shadow, shadow_c);
 
-        let aux_ind_n = NameId(AUX_IND_NAME_BIT | 0);
-        let aux_ctor_n = NameId(AUX_CTOR_NAME_BIT | 0);
+        let aux_ind_n = NameId(AUX_IND_NAME_BIT);
+        let aux_ctor_n = NameId(AUX_CTOR_NAME_BIT);
 
         let mut pool = ExprPool::new(&ab.arena);
         // Instantiate `Cov.mk` at `α = Shadow` and replace `Cov Shadow` -> `aux_ind_n`
-        let c_body = match pool.get_expr(cov_mk_ty).unwrap() {
-            ExprHot { b, .. } => pool.instantiate_bvar0(ExprId(b), shadow_c),
-        };
+        let ExprHot { b, .. } = pool.get_expr(cov_mk_ty).unwrap();
+        let c_body = pool.instantiate_bvar0(ExprId(b), shadow_c);
         let replaced = replace_nested_app_in_expr(
             &mut pool,
             c_body,
@@ -8161,8 +8179,8 @@ mod tests {
         let box_mk = ab.name(&["Box", "mk"]);
 
         let foo_c = ab.cnst(foo_n, &[]);
-        let aux_0 = NameId(AUX_IND_NAME_BIT | 0);
-        let aux_0_ctor = NameId(AUX_CTOR_NAME_BIT | 0);
+        let aux_0 = NameId(AUX_IND_NAME_BIT);
+        let aux_0_ctor = NameId(AUX_CTOR_NAME_BIT);
         let aux_1 = NameId(AUX_IND_NAME_BIT | 1);
         let aux_1_ctor = NameId(AUX_CTOR_NAME_BIT | 1);
 

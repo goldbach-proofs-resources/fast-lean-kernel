@@ -66,10 +66,10 @@ fn invalid_addresses_cycles_and_lengths() {
     assert!(parse_olean_bytes(&bad).is_err());
 }
 #[test]
+#[ignore = "requires LEAN_OLEAN_FIXTURE"]
 fn installed_prelude() {
-    let Some(path) = std::env::var_os("LEAN_OLEAN_FIXTURE") else {
-        return;
-    };
+    let path = std::env::var_os("LEAN_OLEAN_FIXTURE")
+        .expect("LEAN_OLEAN_FIXTURE must be set when running ignored installed_prelude test");
     let bytes = std::fs::read(path).unwrap();
     let mut arena = GlobalArena::new();
     let start = std::time::Instant::now();

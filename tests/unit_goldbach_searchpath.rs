@@ -2115,13 +2115,12 @@ fn collect_real_mathlib_roots() -> Option<Vec<PathBuf>> {
 #[test]
 #[ignore = "requires /root/AI4S/workspace/{toolchain,goldbach-proofs} or FLK_MATHLIB_ROOTS; discovery/load/topo_sort only (avoids #158 OOM)"]
 fn real_mathlib_and_batteries_multi_root_discovery_and_toposort() {
-    let Some(roots) = collect_real_mathlib_roots() else {
-        eprintln!(
-            "skipping real_mathlib_and_batteries_multi_root_discovery_and_toposort: \
-             neither FLK_MATHLIB_ROOTS nor /root/AI4S/workspace roots are present"
-        );
-        return;
-    };
+    let roots = collect_real_mathlib_roots().unwrap_or_else(|| {
+        panic!(
+            "real_mathlib_and_batteries_multi_root_discovery_and_toposort requires \
+             FLK_MATHLIB_ROOTS or /root/AI4S/workspace/{{toolchain,goldbach-proofs}} roots"
+        )
+    });
 
     let search = OleanSearchPath::new(&roots);
     let target = if search.resolve("Mathlib.Init").is_ok() {
