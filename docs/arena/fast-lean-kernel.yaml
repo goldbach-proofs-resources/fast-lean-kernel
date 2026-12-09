@@ -34,7 +34,7 @@ language: rust
 url: https://github.com/goldbach-proofs-resources/fast-lean-kernel
 ref: main
 # Update `rev` to the target 40-char release commit SHA before submitting the upstream PR.
-rev: d88854f5fcf53efa684eb5e90d1f965b5e60ff80
+rev: 33a5b6d717488dd4a20bebd224b11878c0d2539e
 # Reserve 4 CPU slots in the Arena parallel runner to match `-j 4` in `run`
 # (mirrors `gruszka`, `nano-lean`, and `con-ron` to avoid oversubscribing CI hosts).
 threads: 4
