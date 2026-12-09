@@ -9,6 +9,10 @@ use std::io::{self, BufRead, Write};
 use std::time::Instant;
 
 pub const MAX_REQUEST_LINE_BYTES: usize = 1024 * 1024;
+/// Maximum number of non-newline bytes drained for an oversized line before
+/// aborting the stream with `io::ErrorKind::InvalidData` (prevents infinite-loop
+/// CPU DoS on unbounded no-newline streams while still draining multi-MiB frames).
+pub const MAX_OVERSIZED_LINE_DISCARD_BYTES: usize = 8 * MAX_REQUEST_LINE_BYTES;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckRequest {
@@ -188,6 +192,16 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn consume_null(&mut self) -> bool {
+        self.whitespace();
+        if self.input[self.offset..].starts_with("null") {
+            self.offset += 4;
+            true
+        } else {
+            false
+        }
+    }
+
     fn hex_quad(&mut self) -> ParseResult<u32> {
         let mut value = 0;
         for _ in 0..4 {
@@ -317,9 +331,21 @@ impl<'a> Parser<'a> {
                     "cmd" => cmd = Some(self.string()?),
                     "id" => request.id = Some(self.string()?),
                     "kproof" => request.kproof = self.string()?,
-                    "allowed_axioms" => request.allowed_axioms = Some(self.strings()?),
-                    "roots" => request.roots = Some(self.strings()?),
-                    "threads" => request.threads = Some(self.threads()?),
+                    "allowed_axioms" => {
+                        if !self.consume_null() {
+                            request.allowed_axioms = Some(self.strings()?);
+                        }
+                    }
+                    "roots" => {
+                        if !self.consume_null() {
+                            request.roots = Some(self.strings()?);
+                        }
+                    }
+                    "threads" => {
+                        if !self.consume_null() {
+                            request.threads = Some(self.threads()?);
+                        }
+                    }
                     _ => unreachable!(),
                 }
                 if self.consume(b'}') {
@@ -332,10 +358,35 @@ impl<'a> Parser<'a> {
         if self.offset != self.input.len() {
             return Err("trailing JSON data");
         }
+        const CONTROL_ALLOWED_FIELDS: u8 = 1 | 2; // "cmd" | "id"
         match cmd.as_deref() {
-            Some("ping") => Ok(Request::Ping(request.id)),
-            Some("stats") => Ok(Request::Stats(request.id)),
-            Some("shutdown") => Ok(Request::Shutdown(request.id)),
+            Some("ping") => {
+                if seen & !CONTROL_ALLOWED_FIELDS != 0 {
+                    return Ok(Request::Invalid(
+                        request.id,
+                        "unexpected field for ping command",
+                    ));
+                }
+                Ok(Request::Ping(request.id))
+            }
+            Some("stats") => {
+                if seen & !CONTROL_ALLOWED_FIELDS != 0 {
+                    return Ok(Request::Invalid(
+                        request.id,
+                        "unexpected field for stats command",
+                    ));
+                }
+                Ok(Request::Stats(request.id))
+            }
+            Some("shutdown") => {
+                if seen & !CONTROL_ALLOWED_FIELDS != 0 {
+                    return Ok(Request::Invalid(
+                        request.id,
+                        "unexpected field for shutdown command",
+                    ));
+                }
+                Ok(Request::Shutdown(request.id))
+            }
             Some("check") | None => {
                 if request.kproof.is_empty() {
                     return Ok(Request::Invalid(
@@ -352,6 +403,7 @@ impl<'a> Parser<'a> {
 
 fn read_line<R: BufRead>(reader: &mut R, line: &mut Vec<u8>) -> io::Result<bool> {
     line.clear();
+    let mut total_read = 0usize;
     loop {
         let buffer = match reader.fill_buf() {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -360,13 +412,23 @@ fn read_line<R: BufRead>(reader: &mut R, line: &mut Vec<u8>) -> io::Result<bool>
         if buffer.is_empty() {
             return Ok(!line.is_empty());
         }
-        let newline = buffer.iter().position(|&byte| byte == b'\n');
-        let length = newline.unwrap_or(buffer.len());
+        let remaining = MAX_OVERSIZED_LINE_DISCARD_BYTES.saturating_sub(total_read);
+        let scan_len = buffer.len().min(remaining.saturating_add(1));
+        let window = &buffer[..scan_len];
+        let newline = window.iter().position(|&byte| byte == b'\n');
+        let length = newline.unwrap_or(window.len());
         let keep = length.min((MAX_REQUEST_LINE_BYTES + 1).saturating_sub(line.len()));
-        line.extend_from_slice(&buffer[..keep]);
+        line.extend_from_slice(&window[..keep]);
         reader.consume(length + usize::from(newline.is_some()));
+        total_read = total_read.saturating_add(length);
         if newline.is_some() {
             return Ok(true);
+        }
+        if total_read > MAX_OVERSIZED_LINE_DISCARD_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "request line without newline exceeds maximum discard limit",
+            ));
         }
     }
 }
@@ -453,4 +515,116 @@ pub fn serve_stdio<R: BufRead, W: Write, B: DaemonBackend>(
     }
     summary.uptime_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
     Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufReader, Cursor};
+
+    #[derive(Default)]
+    struct DummyBackend {
+        seen: Vec<CheckRequest>,
+    }
+
+    impl DaemonBackend for DummyBackend {
+        fn check_kproof(&mut self, req: &CheckRequest) -> CheckResponse {
+            self.seen.push(req.clone());
+            CheckResponse {
+                outcome: CheckOutcome::Accepted,
+                decls: 1,
+                elapsed_ms: 0,
+                parse_ms: 0,
+                used_axioms: Vec::new(),
+                disallowed_axioms: Vec::new(),
+                error: None,
+            }
+        }
+        fn rollback_after_check(&mut self) {}
+    }
+
+    #[test]
+    fn control_commands_reject_extraneous_fields_and_preserve_id() {
+        for (cmd, field) in [
+            ("ping", "\"kproof\":\"a.kproof\""),
+            ("ping", "\"roots\":null"),
+            ("stats", "\"threads\":1"),
+            ("stats", "\"allowed_axioms\":[]"),
+            ("shutdown", "\"kproof\":\"a.kproof\""),
+            ("shutdown", "\"roots\":[\"True\"]"),
+        ] {
+            let input =
+                format!("{{\"cmd\":\"{cmd}\",\"id\":\"req1\",{field}}}\n{{\"cmd\":\"ping\"}}\n");
+            let mut out = Vec::new();
+            let mut backend = DummyBackend::default();
+            let summary = serve_stdio(Cursor::new(input.as_bytes()), &mut out, &mut backend)
+                .expect("serve_stdio");
+            assert_eq!(summary.requests, 2, "cmd={cmd} field={field}");
+            assert_eq!(summary.errors, 1, "cmd={cmd} field={field}");
+            assert!(backend.seen.is_empty());
+            let text = String::from_utf8(out).unwrap();
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(lines.len(), 2, "cmd={cmd} field={field} out={text}");
+            assert!(lines[0].contains("\"outcome\":\"error\""));
+            assert!(lines[0].contains("\"id\":\"req1\""));
+            assert!(lines[1].contains("\"cmd\":\"ping\""));
+        }
+    }
+
+    #[test]
+    fn explicit_null_accepted_for_optional_check_fields() {
+        let input = br#"{"id":"n1","kproof":"ok.kproof","allowed_axioms":null,"roots":null,"threads":null}"#;
+        let mut out = Vec::new();
+        let mut backend = DummyBackend::default();
+        let summary = serve_stdio(Cursor::new(&input[..]), &mut out, &mut backend).unwrap();
+        assert_eq!(summary.accepted, 1);
+        assert_eq!(backend.seen.len(), 1);
+        assert_eq!(
+            backend.seen[0],
+            CheckRequest {
+                id: Some("n1".into()),
+                kproof: "ok.kproof".into(),
+                allowed_axioms: None,
+                roots: None,
+                threads: None,
+            }
+        );
+        // Trailing characters after `null` must still be rejected.
+        let mut out2 = Vec::new();
+        let mut backend2 = DummyBackend::default();
+        let bad = serve_stdio(
+            Cursor::new(br#"{"kproof":"ok.kproof","roots":nullx}"#.as_slice()),
+            &mut out2,
+            &mut backend2,
+        )
+        .unwrap();
+        assert_eq!(bad.errors, 1);
+        assert!(backend2.seen.is_empty());
+    }
+
+    #[test]
+    fn unbounded_no_newline_stream_stops_at_discard_cap() {
+        // Truly infinite stream of 'x' with zero newlines must terminate promptly!
+        let mut out = Vec::new();
+        let mut backend = DummyBackend::default();
+        let reader = BufReader::with_capacity(4096, io::repeat(b'x'));
+        let err = serve_stdio(reader, &mut out, &mut backend)
+            .expect_err("unbounded stream must return InvalidData");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(backend.seen.is_empty());
+        assert!(out.is_empty());
+
+        // Exact boundary: `MAX_OVERSIZED_LINE_DISCARD_BYTES` non-newline bytes followed by LF
+        // still drains cleanly and recovers for the next valid request.
+        let mut exact = vec![b'x'; MAX_OVERSIZED_LINE_DISCARD_BYTES];
+        exact.extend_from_slice(b"\n{\"cmd\":\"ping\"}\n");
+        let mut out_ok = Vec::new();
+        let summary = serve_stdio(
+            BufReader::with_capacity(8192, Cursor::new(exact)),
+            &mut out_ok,
+            &mut backend,
+        )
+        .expect("exact discard boundary should recover");
+        assert_eq!((summary.requests, summary.errors), (2, 1));
+    }
 }
