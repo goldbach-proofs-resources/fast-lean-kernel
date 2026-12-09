@@ -199,6 +199,9 @@ def cargo_lock_findings(source, root_pkg_name):
 # Match literals before interpreting their contents as Rust punctuation or keywords.
 RUST = re.compile(r'''//[^\n]*|/\*|\b(?:br|cr|r)(?P<h>\#*)".*?"(?P=h)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'|\bunsafe\b''', re.S)
 DELIMITER = re.compile(r"/\*|\*/")
+SANDBOX_SYSCALL = re.compile(
+    r"\s+(?:fn\s+raw_syscall6\s*\(|\{\s*raw_syscall6\s*\([^}]*\}\s*;?)"
+)
 
 
 def rust_findings(source, path):
@@ -215,7 +218,8 @@ def rust_findings(source, path):
             else:
                 break
         elif match[0] == "unsafe":
-            yield source.count("\n", 0, match.start()) + 1, "unregistered unsafe"
+            if path != "src/sandbox_linux.rs" or not SANDBOX_SYSCALL.match(source, pos):
+                yield source.count("\n", 0, match.start()) + 1, "unregistered unsafe"
 
 
 def python_findings(source):
@@ -366,6 +370,8 @@ def self_test():
             ("build.rs", "fn main() {}\n", 1),
             ("src/kernel/decl.rs", "let m = unsafe { Mmap::map(&file) };\n", 1),
             ("src/lib.rs", "unsafe fn example() {}\n", 1),
+            ("src/sandbox_linux.rs", "unsafe fn raw_syscall6(nr: usize) -> isize { 0 }\nfn call() { let _ = unsafe { raw_syscall6(0) }; }\n", 0),
+            ("src/sandbox_linux.rs", "unsafe fn arbitrary_evil() {}\n", 1),
             ("tests/test.rs", "// " + "-" * 5 + "BEGIN PRIVATE KEY-----\n", 1),
             ("scripts/job.py", "run(shell=True)\n", 1),
             ("scripts/job.py", "def (\n", 1),

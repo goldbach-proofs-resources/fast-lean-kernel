@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 use fast_lean_kernel::arena::intern::{ArenaCheckpoint, GlobalArena, WellKnownNames};
 use fast_lean_kernel::daemon::{
@@ -32,6 +32,8 @@ use fast_lean_kernel::receipt::{
 use fast_lean_kernel::types::{
     Decl, ExprId, ExprTag, KernelError, KernelOutcome, NameId, NameNode,
 };
+mod sandbox_linux;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::HashSet;
 use std::env;
@@ -48,6 +50,7 @@ struct CliArgs {
     olean_modules: Vec<String>,
     kproof_files: Vec<String>,
     kproof_roots: Vec<String>,
+    sandbox_dir: Option<String>,
     lean_paths: Vec<String>,
     allowed_axioms: Option<Vec<String>>,
     check_axioms_of: Vec<String>,
@@ -101,6 +104,7 @@ fn print_usage() {
          \x20 -j, --threads <N>        Worker threads (0 = all cores; default 1 for NDJSON, 0 for --olean/--kproof)\n\
          \x20 --lean-path <Dir>        Search path for .olean lookup (repeatable, ':'/';'-separated; fallback: LEAN_PATH, LEAN_INIT_LIB)\n\
          \x20 --kproof-root <Dir>      Sandbox root directory for --serve-kproof requests (repeatable)\n\
+         \x20 --sandbox-dir <Dir>      Linux PureKernel self-sandbox directory (Landlock + seccomp, --serve-kproof)\n\
          \x20 --public-only            Load public .olean only (skip .olean.private proof bodies)\n\
          \x20 --lazy-proofs            Stream .olean waves, verify theorem proofs, and immediately reclaim proof terms\n\
          \x20 --wave-budget-mib <N>    Target byte budget per --lazy-proofs wave in MiB (default: 32, >= 1)\n\
@@ -163,6 +167,7 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
         olean_modules: Vec::new(),
         kproof_files: Vec::new(),
         kproof_roots: Vec::new(),
+        sandbox_dir: None,
         lean_paths: Vec::new(),
         allowed_axioms: None,
         check_axioms_of: Vec::new(),
@@ -298,6 +303,18 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
                 }
                 cli.kproof_roots.push(val);
             }
+            "--sandbox-dir" => {
+                if cli.sandbox_dir.is_some() {
+                    return Err("--sandbox-dir can only be specified once".to_string());
+                }
+                let val = it
+                    .next()
+                    .ok_or_else(|| "--sandbox-dir requires a directory path".to_string())?;
+                if val.is_empty() || val.trim().is_empty() || val.as_bytes().contains(&0) {
+                    return Err("--sandbox-dir requires a non-empty directory path".to_string());
+                }
+                cli.sandbox_dir = Some(val);
+            }
             "--allowed-axioms" => {
                 let val = it.next().ok_or_else(|| {
                     "--allowed-axioms requires a comma-separated axiom list".to_string()
@@ -333,6 +350,16 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
                     return Err("--kproof-root requires a non-empty directory path".to_string());
                 }
                 cli.kproof_roots.push(val.to_string());
+            }
+            s if s.starts_with("--sandbox-dir=") => {
+                if cli.sandbox_dir.is_some() {
+                    return Err("--sandbox-dir can only be specified once".to_string());
+                }
+                let val = &s["--sandbox-dir=".len()..];
+                if val.is_empty() || val.trim().is_empty() || val.as_bytes().contains(&0) {
+                    return Err("--sandbox-dir requires a non-empty directory path".to_string());
+                }
+                cli.sandbox_dir = Some(val.to_string());
             }
             s if s.starts_with("--allowed-axioms=") => {
                 push_allowed_axioms(&mut cli.allowed_axioms, &s["--allowed-axioms=".len()..]);
@@ -377,6 +404,7 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
         && (!cli.olean_modules.is_empty()
             || !cli.kproof_files.is_empty()
             || !cli.kproof_roots.is_empty()
+            || cli.sandbox_dir.is_some()
             || cli.input_file.is_some()
             || cli.serve_kproof
             || cli.public_only
@@ -413,6 +441,9 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
     }
     if !cli.kproof_roots.is_empty() && !cli.serve_kproof {
         return Err("--kproof-root requires --serve-kproof".to_string());
+    }
+    if cli.sandbox_dir.is_some() && !cli.serve_kproof {
+        return Err("--sandbox-dir requires --serve-kproof".to_string());
     }
     if cli.wave_budget_mib.is_some() && !cli.lazy_proofs {
         return Err("--wave-budget-mib requires --lazy-proofs".to_string());
@@ -3769,6 +3800,16 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
             process::exit(2);
         }
     };
+    let sandbox_dir = match cli.sandbox_dir.as_deref() {
+        Some(raw) => match sandbox_linux::validate_sandbox_dir(raw) {
+            Ok(dir) => Some(dir),
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                process::exit(2);
+            }
+        },
+        None => None,
+    };
     let hw_threads = effective_thread_count(0).max(1);
     let eff_threads = effective_thread_count(cli.threads.unwrap_or(0)).clamp(1, hw_threads);
     let policy = cli.policy.unwrap_or(if cli.olean_modules.is_empty() {
@@ -3830,6 +3871,25 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
         }
     }
 
+    let ready_rss_mib = if cli.stats { peak_rss_mib() } else { 0.0 };
+
+    let mut backend = KProofDaemonBackend::new(
+        arena,
+        session,
+        eff_threads,
+        cli.allowed_axioms.clone(),
+        cli.check_axioms_of.clone(),
+        cli.verify_builtins,
+        kproof_roots,
+    );
+
+    if let Some(dir) = sandbox_dir.as_deref() {
+        if let Err(msg) = sandbox_linux::apply_sandbox(dir) {
+            eprintln!("error: {msg}");
+            process::exit(2);
+        }
+    }
+
     if cli.stats {
         eprintln!(
             "[fast-lean-kernel] daemon ready | base_modules=[{}] base_decls={} policy={:?} threads={} preload={:.3}s rss={:.1}MiB",
@@ -3838,7 +3898,7 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
             policy,
             eff_threads,
             preload_start.elapsed().as_secs_f64(),
-            peak_rss_mib(),
+            ready_rss_mib,
         );
         if let Some(load) = &load_summary {
             eprintln!(
@@ -3850,16 +3910,6 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
             );
         }
     }
-
-    let mut backend = KProofDaemonBackend::new(
-        arena,
-        session,
-        eff_threads,
-        cli.allowed_axioms.clone(),
-        cli.check_axioms_of.clone(),
-        cli.verify_builtins,
-        kproof_roots,
-    );
 
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -4842,7 +4892,22 @@ mod tests {
         .expect("valid --kproof-root");
         assert_eq!(ok.kproof_roots, vec!["/srv/kproofs", "/srv/more"]);
 
+        let sb_ok = parse_args_from(["--serve-kproof", "--sandbox-dir", "/srv/sandbox"].into_iter().map(String::from))
+            .expect("valid --sandbox-dir");
+        assert_eq!(sb_ok.sandbox_dir.as_deref(), Some("/srv/sandbox"));
+        let sb_eq = parse_args_from(["--serve-kproof", "--sandbox-dir=/srv/sandbox"].into_iter().map(String::from))
+            .expect("valid --sandbox-dir=");
+        assert_eq!(sb_eq.sandbox_dir.as_deref(), Some("/srv/sandbox"));
+
         for bad in [
+            vec!["--sandbox-dir", "/srv/sandbox"],
+            vec!["--serve-kproof", "--sandbox-dir"],
+            vec!["--serve-kproof", "--sandbox-dir", ""],
+            vec!["--serve-kproof", "--sandbox-dir", "   "],
+            vec!["--serve-kproof", "--sandbox-dir", "/srv/bad\0sb"],
+            vec!["--serve-kproof", "--sandbox-dir="],
+            vec!["--serve-kproof", "--sandbox-dir", "/srv/a", "--sandbox-dir", "/srv/b"],
+            vec!["--diff-receipt", "a.json", "b.json", "--sandbox-dir", "/srv/a"],
             vec!["--kproof-root", "/srv/kproofs"],
             vec!["--kproof", "a.kproof", "--kproof-root", "/srv/kproofs"],
             vec!["--serve-kproof", "--kproof-root"],

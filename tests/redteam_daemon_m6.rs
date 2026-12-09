@@ -5855,3 +5855,271 @@ fn redteam_issue268_kproof_root_preserves_leading_whitespace_in_dir_path() {
     assert_eq!(lines.len(), 2);
     assert_accepted(&lines[0], "kproof inside leading-space --kproof-root");
 }
+
+
+fn build_multi_decl_pure_kproof(mod_name: &str, count: usize) -> Vec<u8> {
+    let mut b = KProofBuilder::new();
+    let n_mod = b.name_path(&[mod_name]);
+    let n_p = b.name_path(&["P"]);
+    let n_h = b.name_path(&["h"]);
+    let e_b0 = b.expr_bvar(0);
+    let e_b1 = b.expr_bvar(1);
+    let e_prop = b.expr_sort(0);
+    let e_p2p = b.expr_forall(n_h, e_b0, e_b1, 0);
+    let e_ty = b.expr_forall(n_p, e_prop, e_p2p, 0);
+    let e_lam_h = b.expr_lam(n_h, e_b0, e_b0, 0);
+    let e_val = b.expr_lam(n_p, e_prop, e_lam_h, 0);
+    let mut extras = Vec::with_capacity(count);
+    for i in 0..count {
+        let thm_name = format!("thm_{i}");
+        let n_thm = b.name_path(&[mod_name, &thm_name]);
+        b.decl_thm(n_thm, &[], e_ty, e_val, &[n_thm]);
+        extras.push(n_thm);
+    }
+    b.finish(n_mod, &extras)
+}
+
+#[test]
+fn redteam_issue250_sandbox_dir_cli_validation() {
+    let dir = TempDir::new("issue250-sandbox-cli");
+    let sb = dir.path().join("sb");
+    fs::create_dir_all(&sb).unwrap();
+    let ok_kp = dir.write_file("sb/ok.kproof", &build_pure_kproof("CliSb250", "ok"));
+
+    let no_serve = run_bin(&["--sandbox-dir", sb.to_str().unwrap()], None);
+    assert_eq!(no_serve.status.code(), Some(2));
+
+    let empty = run_bin(&["--serve-kproof", "--sandbox-dir="], None);
+    assert_eq!(empty.status.code(), Some(2));
+
+    let blank = run_bin(&["--serve-kproof", "--sandbox-dir", "   "], None);
+    assert_eq!(blank.status.code(), Some(2));
+
+    let dup = run_bin(
+        &[
+            "--serve-kproof",
+            "--sandbox-dir",
+            sb.to_str().unwrap(),
+            "--sandbox-dir",
+            sb.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(dup.status.code(), Some(2));
+
+    let missing = run_bin(
+        &[
+            "--serve-kproof",
+            "--sandbox-dir",
+            dir.path().join("missing_sb").to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(missing.status.code(), Some(2));
+
+    let file_as_dir = run_bin(&["--serve-kproof", "--sandbox-dir", ok_kp.to_str().unwrap()], None);
+    assert_eq!(file_as_dir.status.code(), Some(2));
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let non_linux = run_bin(&["--serve-kproof", "--sandbox-dir", sb.to_str().unwrap()], None);
+        assert_eq!(non_linux.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&non_linux.stderr);
+        assert!(
+            stderr.contains("--sandbox-dir is only supported on Linux"),
+            "unexpected non-Linux stderr: {stderr}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn redteam_issue250_linux_sandbox_dir_landlock_and_seccomp_enforced() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new("issue250-linux-sandbox");
+    let sandbox_dir = dir.path().join("sandbox");
+    let outside_dir = dir.path().join("outside");
+    let lib_dir = dir.path().join("lib");
+    fs::create_dir_all(&sandbox_dir).unwrap();
+    fs::create_dir_all(&outside_dir).unwrap();
+
+    // Base `.olean` lives OUTSIDE `sandbox_dir` to verify `.olean` preload happens before
+    // Landlock + seccomp confinement takes effect.
+    let mut ob = OleanBuilder::new();
+    let e_prop = ob.expr_sort_prop();
+    let n_propext = ob.name(["propext"]);
+    let d_propext = ob.axiom_decl(n_propext, e_prop);
+    write_olean_bytes(&lib_dir, "Sandbox250.Base", &ob.finish_module(&[(n_propext, d_propext)]));
+
+    let multi_kp = dir.write_file(
+        "sandbox/multi.kproof",
+        &build_multi_decl_pure_kproof("Sandbox250Multi", 8),
+    );
+    let dep_kp = dir.write_file(
+        "sandbox/dep.kproof",
+        &build_base_ax_dep_kproof("Sandbox250Dep", "thm", &["propext"], false),
+    );
+    let outside_kp = dir.write_file(
+        "outside/secret.kproof",
+        &build_pure_kproof("Outside250", "secret"),
+    );
+    let escape_link = sandbox_dir.join("escape_link.kproof");
+    symlink(&outside_kp, &escape_link).expect("create escape symlink");
+
+    let q_multi = json_quote_path(&multi_kp);
+    let q_dep = json_quote_path(&dep_kp);
+    let q_outside = json_quote_path(&outside_kp);
+    let q_link = json_quote_path(&escape_link);
+    let q_missing_out = json_quote_path(&outside_dir.join("nonexistent_250.kproof"));
+
+    // Verify WITHOUT `--kproof-root` at both `-j 1` and `-j 4` so kernel Landlock + seccomp
+    // enforcement (not userspace path filtering) is proved end-to-end.
+    for threads in ["1", "4"] {
+        let mut cmd = Command::new(BIN);
+        cmd.args([
+            "--serve-kproof",
+            "--olean",
+            "Sandbox250.Base",
+            "--lean-path",
+            lib_dir.to_str().unwrap(),
+            "--sandbox-dir",
+            sandbox_dir.to_str().unwrap(),
+            "-j",
+            threads,
+        ])
+        .env_remove("IN")
+        .env_remove("LEAN_PATH")
+        .env_remove("LEAN_INIT_LIB")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+        let mut child = cmd.spawn().expect("spawn sandboxed daemon");
+        let child_pid = child.id();
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let mut stdout_reader = BufReader::new(child.stdout.take().expect("piped stdout"));
+
+        // Wait for `ping` round-trip so sandbox setup has finished before reading `/proc/<pid>/status`.
+        writeln!(stdin, "{{\"cmd\":\"ping\",\"id\":\"ready\"}}").unwrap();
+        stdin.flush().unwrap();
+        let mut ping_line = String::new();
+        stdout_reader.read_line(&mut ping_line).unwrap();
+        let ping_json = parse_json(ping_line.trim_end_matches('\n'));
+        assert_eq!(ping_json.get("cmd").and_then(JsonVal::as_str), Some("ping"));
+
+        let proc_status = fs::read_to_string(format!("/proc/{child_pid}/status"))
+            .expect("read child /proc/<pid>/status");
+        assert!(
+            proc_status.contains("NoNewPrivs:\t1"),
+            "NoNewPrivs must be enabled (-j {threads}):\n{proc_status}"
+        );
+        assert!(
+            proc_status.contains("Seccomp:\t2"),
+            "Seccomp filter mode (2) must be active (-j {threads}):\n{proc_status}"
+        );
+        assert!(
+            proc_status.lines().any(|l| l.starts_with("Seccomp_filters:") && !l.ends_with("\t0")),
+            "Seccomp_filters must be >= 1 (-j {threads}):\n{proc_status}"
+        );
+
+        let proc_limits = fs::read_to_string(format!("/proc/{child_pid}/limits"))
+            .expect("read child /proc/<pid>/limits");
+        assert!(
+            proc_limits.lines().any(|l| {
+                l.starts_with("Max core file size") && l.split_whitespace().collect::<Vec<_>>()[4..6] == ["0", "0"]
+            }),
+            "RLIMIT_CORE must be 0 (-j {threads}):\n{proc_limits}"
+        );
+
+        let mut reqs = format!(
+            "{{\"id\":\"in-multi\",\"kproof\":{q_multi},\"threads\":{threads}}}\n\
+             {{\"id\":\"in-dep\",\"kproof\":{q_dep},\"threads\":{threads}}}\n\
+             {{\"id\":\"out-kp\",\"kproof\":{q_outside}}}\n\
+             {{\"id\":\"out-link\",\"kproof\":{q_link}}}\n\
+             {{\"id\":\"out-missing\",\"kproof\":{q_missing_out}}}\n"
+        );
+        let has_etc_hostname = Path::new("/etc/hostname").is_file();
+        if has_etc_hostname {
+            reqs.push_str("{\"id\":\"etc-hostname\",\"kproof\":\"/etc/hostname\"}\n");
+        }
+        reqs.push_str("{\"cmd\":\"shutdown\"}\n");
+        stdin.write_all(reqs.as_bytes()).unwrap();
+        stdin.flush().unwrap();
+        drop(stdin);
+
+        let mut resp_lines = Vec::new();
+        for line in stdout_reader.lines() {
+            let line = line.unwrap();
+            if !line.is_empty() {
+                resp_lines.push(parse_json(&line));
+            }
+        }
+        let status = child.wait().expect("wait sandboxed daemon");
+        assert_eq!(status.code(), Some(0), "daemon exited abnormally at -j {threads}");
+
+        let expected_len = if has_etc_hostname { 7 } else { 6 };
+        assert_eq!(resp_lines.len(), expected_len, "lines={resp_lines:?}");
+        assert_accepted(&resp_lines[0], &format!("in-multi (-j {threads})"));
+        assert_eq!(resp_lines[0].get("decls").and_then(JsonVal::as_u64), Some(8));
+        assert_accepted(&resp_lines[1], &format!("in-dep (-j {threads})"));
+        assert_error(&resp_lines[2], &format!("outside valid .kproof (-j {threads})"));
+        assert_error(&resp_lines[3], &format!("outside symlink (-j {threads})"));
+        assert_error(&resp_lines[4], &format!("outside missing (-j {threads})"));
+        assert_eq!(
+            resp_lines[2].get("error").and_then(JsonVal::as_str),
+            resp_lines[4].get("error").and_then(JsonVal::as_str),
+            "sanitized error must not leak outside file existence"
+        );
+        if has_etc_hostname {
+            assert_error(&resp_lines[5], &format!("/etc/hostname (-j {threads})"));
+        }
+    }
+
+    // Combined `--sandbox-dir` + `--kproof-root` + leading-whitespace directory path.
+    let spaced_sb = dir.path().join(" lead_sandbox");
+    fs::create_dir_all(&spaced_sb).unwrap();
+    fs::write(spaced_sb.join("ok.kproof"), build_pure_kproof("LeadSb250", "ok")).unwrap();
+    let combo_script = format!(
+        "{{\"id\":\"rel-ok\",\"kproof\":\"ok.kproof\",\"threads\":4}}\n\
+         {{\"id\":\"out-deny\",\"kproof\":{q_outside}}}\n\
+         {{\"cmd\":\"shutdown\"}}\n"
+    );
+    let mut combo_cmd = Command::new(BIN);
+    combo_cmd
+        .current_dir(dir.path())
+        .args([
+            "--serve-kproof",
+            "--sandbox-dir",
+            " lead_sandbox",
+            "--kproof-root",
+            " lead_sandbox",
+            "-j",
+            "4",
+        ])
+        .env_remove("IN")
+        .env_remove("LEAN_PATH")
+        .env_remove("LEAN_INIT_LIB")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut combo_child = combo_cmd.spawn().expect("spawn combo sandboxed daemon");
+    combo_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(combo_script.as_bytes())
+        .unwrap();
+    let combo_out = combo_child.wait_with_output().unwrap();
+    assert_eq!(
+        combo_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&combo_out.stderr)
+    );
+    let combo_lines = parse_jsonl(&combo_out);
+    assert_eq!(combo_lines.len(), 3);
+    assert_accepted(&combo_lines[0], "combined --sandbox-dir + --kproof-root");
+    assert_error(&combo_lines[1], "combined --sandbox-dir + --kproof-root outside denial");
+}
