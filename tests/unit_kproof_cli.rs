@@ -3087,3 +3087,509 @@ fn cli_check_axioms_of_resolves_colliding_normal_and_numeric_root_names() {
         Some(vec!["Coll.1"]),
     );
 }
+
+#[test]
+fn e2e_kproof_receipt_standard_vs_extra_vs_sorry_axioms_and_determinism() {
+    let dir = TempDir::new("kp-receipt-axioms");
+    let pure_kp = dir.write_file("pure.kproof", &build_axiom_free_kproof());
+    let propext_kp = dir.write_file("propext_id.kproof", &build_propext_id_kproof());
+    let cheating_kp = dir.write_file("cheating.kproof", &build_disallowed_axioms_kproof());
+
+    let pure_r1 = dir.path().join("pure_r1.json");
+    let pure_r2 = dir.path().join("pure_r2.json");
+    let pure_sidecar = dir.path().join("pure_sidecar.json");
+
+    // Clean kproof with -j 1 vs -j 2 produces byte-for-byte identical verified receipt.
+    let out1 = run_bin(
+        &[
+            "--strict-arena",
+            "-j",
+            "1",
+            "--kproof",
+            pure_kp.to_str().unwrap(),
+            "--receipt-out",
+            pure_r1.to_str().unwrap(),
+            "--timing-sidecar-out",
+            pure_sidecar.to_str().unwrap(),
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(
+        out1.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let (_root1, run1) = parse_first_run(&out1);
+    assert_eq!(run1.get("verdict").and_then(JsonVal::as_str), Some("verified"));
+    assert_eq!(run1.get("tainted").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(
+        run1.get("taint_reasons").and_then(JsonVal::as_str_vec),
+        Some(vec![])
+    );
+
+    let out2 = run_bin(
+        &[
+            "--strict-arena",
+            "-j",
+            "2",
+            "--kproof",
+            pure_kp.to_str().unwrap(),
+            "--receipt-out",
+            pure_r2.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(out2.status.code(), Some(0));
+    assert_eq!(
+        std::fs::read(&pure_r1).unwrap(),
+        std::fs::read(&pure_r2).unwrap(),
+        ".kproof receipt must be deterministic across thread counts"
+    );
+
+    // Standard Lean axiom `propext` does NOT trigger PermittedExtraAxioms taint.
+    let out_propext = run_bin(
+        &[
+            "--strict-arena",
+            "--kproof",
+            propext_kp.to_str().unwrap(),
+            "--allowed-axioms",
+            "propext",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(out_propext.status.code(), Some(0));
+    let (_r_p, run_propext) = parse_first_run(&out_propext);
+    assert_eq!(
+        run_propext.get("verdict").and_then(JsonVal::as_str),
+        Some("verified")
+    );
+    assert_eq!(
+        run_propext.get("tainted").and_then(JsonVal::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        run_propext
+            .get("taint_reasons")
+            .and_then(JsonVal::as_str_vec),
+        Some(vec![])
+    );
+    assert_eq!(
+        run_propext.get("axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["propext"])
+    );
+
+    // Extra custom axiom + sorryAx permitted via --allowed-axioms produces tainted_verified
+    // with sorry_declarations populated and both taints recorded.
+    let out_cheat = run_bin(
+        &[
+            "--strict-arena",
+            "--kproof",
+            cheating_kp.to_str().unwrap(),
+            "--allowed-axioms",
+            "propext,Evil.axiom,sorryAx",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(
+        out_cheat.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out_cheat.stderr)
+    );
+    let (_r_c, run_cheat) = parse_first_run(&out_cheat);
+    assert_eq!(
+        run_cheat.get("verdict").and_then(JsonVal::as_str),
+        Some("tainted_verified")
+    );
+    assert_eq!(
+        run_cheat.get("tainted").and_then(JsonVal::as_bool),
+        Some(true)
+    );
+    let reasons = run_cheat
+        .get("taint_reasons")
+        .and_then(JsonVal::as_str_vec)
+        .unwrap();
+    assert!(reasons.contains(&"sorry_axioms_present"), "reasons={reasons:?}");
+    assert!(
+        reasons.contains(&"permitted_extra_axioms"),
+        "reasons={reasons:?}"
+    );
+    // In `build_disallowed_axioms_kproof()`, `Cheating.Mod.thm` references `Evil.axiom`
+    // while `sorryAx` sits in the module axioms list without a theorem parent.
+    assert_eq!(
+        run_cheat
+            .get("sorry_declarations")
+            .and_then(JsonVal::as_str_vec),
+        Some(vec![])
+    );
+
+    // Build a theorem whose proof term transitively references `sorryAx` while proving `∀ Q : Prop, Q -> Q`.
+    let mut sb = KProofBuilder::new();
+    let s_mod = sb.name_path(&["SorryDep"]);
+    let s_ax = sb.name_path(&["sorryAx"]);
+    let s_thm = sb.name_path(&["SorryDep", "UsesSorry"]);
+    let s_unused = sb.name_path(&["_unused"]);
+    let s_q = sb.name_path(&["Q"]);
+    let s_x = sb.name_path(&["x"]);
+    let s_prop = sb.expr_sort(0);
+    let sb0 = sb.expr_bvar(0);
+    let sb1 = sb.expr_bvar(1);
+    let s_ax_const = sb.expr_const(s_ax, &[]);
+    let s_q2q = sb.expr_forall(s_x, sb0, sb1, 0);
+    let s_ty = sb.expr_forall(s_q, s_prop, s_q2q, 0);
+    let s_lamx = sb.expr_lam(s_x, sb0, sb0, 0);
+    let s_id_val = sb.expr_lam(s_q, s_prop, s_lamx, 0);
+    let s_abs = sb.expr_lam(s_unused, s_prop, s_id_val, 0);
+    let s_val = sb.expr_app(s_abs, s_ax_const);
+    sb.decl_axiom(s_ax, &[], s_prop, false);
+    sb.decl_thm(s_thm, &[], s_ty, s_val, &[s_thm]);
+    let sorry_kp = dir.write_file("sorry_thm.kproof", &sb.finish(s_mod, &[s_thm]));
+
+    let out_sorry_thm = run_bin(
+        &[
+            "--strict-arena",
+            "--kproof",
+            sorry_kp.to_str().unwrap(),
+            "--allowed-axioms",
+            "sorryAx",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(
+        out_sorry_thm.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out_sorry_thm.stderr)
+    );
+    let (_r_s, run_sorry_thm) = parse_first_run(&out_sorry_thm);
+    assert_eq!(
+        run_sorry_thm.get("verdict").and_then(JsonVal::as_str),
+        Some("tainted_verified")
+    );
+    assert_eq!(
+        run_sorry_thm
+            .get("taint_reasons")
+            .and_then(JsonVal::as_str_vec),
+        Some(vec!["sorry_axioms_present"])
+    );
+    assert_eq!(
+        run_sorry_thm
+            .get("sorry_declarations")
+            .and_then(JsonVal::as_str_vec),
+        Some(vec!["SorryDep.UsesSorry"])
+    );
+
+    // Without --allowed-axioms allowing Evil.axiom/sorryAx, kernel rejects with axiom_policy_violation.
+    let cheat_receipt = dir.path().join("cheat_rej.json");
+    let out_cheat_rej = run_bin(
+        &[
+            "--strict-arena",
+            "--kproof",
+            cheating_kp.to_str().unwrap(),
+            "--allowed-axioms",
+            "propext",
+            "--receipt-out",
+            cheat_receipt.to_str().unwrap(),
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(out_cheat_rej.status.code(), Some(1));
+    let cheat_rej_json = parse_json(&std::fs::read_to_string(&cheat_receipt).unwrap());
+    assert_eq!(
+        cheat_rej_json.get("verdict").and_then(JsonVal::as_str),
+        Some("rejected")
+    );
+    assert_eq!(
+        cheat_rej_json.get("failure_kind").and_then(JsonVal::as_str),
+        Some("axiom_policy_violation")
+    );
+}
+
+#[test]
+fn e2e_olean_policy_public_only_lazy_proofs_taint_monoid_and_diff_gates() {
+    let dir = TempDir::new("olean-receipt-taint");
+    let lib = dir.path().join("lib");
+
+    let mut ob = OleanBuilder::new();
+    let e_prop = ob.expr_sort_prop();
+    let n_q = ob.name(["Q"]);
+    let n_x = ob.name(["x"]);
+    let eb0 = ob.expr_bvar(0);
+    let eb1 = ob.expr_bvar(1);
+    let e_q_to_q = ob.expr_forall0(n_x, eb0, eb1);
+    let e_poly_id_ty = ob.expr_forall0(n_q, e_prop, e_q_to_q);
+    let e_lam_x = ob.expr_lam0(n_x, eb0, eb0);
+    let e_poly_id_val = ob.expr_lam0(n_q, e_prop, e_lam_x);
+    let n_thm = ob.name(["ReceiptMod", "CleanThm"]);
+    let d_thm = ob.thm_decl(n_thm, e_poly_id_ty, e_poly_id_val);
+    write_olean_bytes(&lib, "ReceiptMod.Clean", &ob.finish_module(&[(n_thm, d_thm)]));
+
+    // 1. Default --olean uses OleanLibrary -> tainted_verified(olean_library_unsafe_skipped).
+    let out_def = run_bin(
+        &[
+            "--olean",
+            "ReceiptMod.Clean",
+            "--lean-path",
+            lib.to_str().unwrap(),
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(out_def.status.code(), Some(0));
+    let (_r0, run_def) = parse_first_run(&out_def);
+    assert_eq!(
+        run_def.get("verdict").and_then(JsonVal::as_str),
+        Some("tainted_verified")
+    );
+    assert_eq!(
+        run_def.get("taint_reasons").and_then(JsonVal::as_str_vec),
+        Some(vec!["olean_library_unsafe_skipped"])
+    );
+
+    // 2. --strict-arena -> verified, empty taint_reasons.
+    let out_strict = run_bin(
+        &[
+            "--strict-arena",
+            "--olean",
+            "ReceiptMod.Clean",
+            "--lean-path",
+            lib.to_str().unwrap(),
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(out_strict.status.code(), Some(0));
+    let (_r1, run_strict) = parse_first_run(&out_strict);
+    assert_eq!(
+        run_strict.get("verdict").and_then(JsonVal::as_str),
+        Some("verified")
+    );
+    assert_eq!(
+        run_strict.get("taint_reasons").and_then(JsonVal::as_str_vec),
+        Some(vec![])
+    );
+
+    // 3. --strict-arena --public-only (even with no .olean.private present) -> tainted_verified.
+    let out_pub = run_bin(
+        &[
+            "--strict-arena",
+            "--public-only",
+            "--olean",
+            "ReceiptMod.Clean",
+            "--lean-path",
+            lib.to_str().unwrap(),
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(out_pub.status.code(), Some(0));
+    let (_r2, run_pub) = parse_first_run(&out_pub);
+    assert_eq!(
+        run_pub.get("verdict").and_then(JsonVal::as_str),
+        Some("tainted_verified")
+    );
+    assert_eq!(
+        run_pub.get("taint_reasons").and_then(JsonVal::as_str_vec),
+        Some(vec!["public_only_skipped_private"])
+    );
+
+    // 4. --strict-arena --lazy-proofs -> tainted_verified(lazy_proofs_partial), target preserved.
+    let out_lazy = run_bin(
+        &[
+            "--strict-arena",
+            "--lazy-proofs",
+            "--olean",
+            "ReceiptMod.Clean",
+            "--lean-path",
+            lib.to_str().unwrap(),
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(out_lazy.status.code(), Some(0));
+    let (root_lazy, run_lazy) = parse_first_run(&out_lazy);
+    assert_eq!(
+        run_lazy.get("verdict").and_then(JsonVal::as_str),
+        Some("tainted_verified")
+    );
+    assert_eq!(
+        run_lazy.get("taint_reasons").and_then(JsonVal::as_str_vec),
+        Some(vec!["lazy_proofs_partial"])
+    );
+    assert_eq!(
+        run_lazy.get("axioms").and_then(JsonVal::as_str_vec),
+        Some(vec![])
+    );
+    let lazy_receipt = root_lazy.get("receipt").unwrap();
+    let lazy_targets = lazy_receipt
+        .get("targets")
+        .and_then(JsonVal::as_array)
+        .unwrap();
+    assert!(
+        lazy_targets
+            .iter()
+            .any(|t| t.get("name").and_then(JsonVal::as_str) == Some("ReceiptMod.CleanThm")),
+        "lazy-proofs receipt must retain stripped theorem targets"
+    );
+
+    // 5. E2E --diff-receipt Tier B (alpha-renamed binder -> different .kproof bytes, identical type_sha256)
+    //    and Tier C (added theorem) vs Tier A (removed theorem, weakened policy).
+    let build_single_thm_kp = |file: &str, binder_q: &str, binder_x: &str, include_second: bool| {
+        let mut kb = KProofBuilder::new();
+        let n_mod = kb.name_path(&["DiffGate"]);
+        let k_thm_a = kb.name_path(&["Thm", "A"]);
+        let k_q = kb.name_path(&[binder_q]);
+        let k_x = kb.name_path(&[binder_x]);
+        let k_prop = kb.expr_sort(0);
+        let kb0 = kb.expr_bvar(0);
+        let kb1 = kb.expr_bvar(1);
+        let k_q2q = kb.expr_forall(k_x, kb0, kb1, 0);
+        let k_ty = kb.expr_forall(k_q, k_prop, k_q2q, 0);
+        let k_lamx = kb.expr_lam(k_x, kb0, kb0, 0);
+        let k_val = kb.expr_lam(k_q, k_prop, k_lamx, 0);
+        kb.decl_thm(k_thm_a, &[], k_ty, k_val, &[k_thm_a]);
+        let mut roots = vec![k_thm_a];
+        if include_second {
+            let k_thm_b = kb.name_path(&["Thm", "B"]);
+            kb.decl_thm(k_thm_b, &[], k_ty, k_val, &[k_thm_b]);
+            roots.push(k_thm_b);
+        }
+        dir.write_file(file, &kb.finish(n_mod, &roots))
+    };
+
+    let kp_base = build_single_thm_kp("base.kproof", "Q", "x", false);
+    let kp_alpha = build_single_thm_kp("alpha.kproof", "AlphaP", "AlphaY", false);
+    let kp_ext = build_single_thm_kp("ext.kproof", "Q", "x", true);
+
+    let r_base = dir.path().join("r_base.json");
+    let r_alpha = dir.path().join("r_alpha.json");
+    let r_ext = dir.path().join("r_ext.json");
+    let r_weak = dir.path().join("r_weak.json");
+
+    for (policy_flag, kp, rout) in [
+        ("--strict-arena", &kp_base, &r_base),
+        ("--strict-arena", &kp_alpha, &r_alpha),
+        ("--strict-arena", &kp_ext, &r_ext),
+        ("--allow-unsafe", &kp_base, &r_weak),
+    ] {
+        let out = run_bin(
+            &[
+                policy_flag,
+                "--kproof",
+                kp.to_str().unwrap(),
+                "--receipt-out",
+                rout.to_str().unwrap(),
+            ],
+            None,
+        );
+        assert_eq!(out.status.code(), Some(0));
+    }
+
+    // Alpha-renamed binder changes input file sha256 while preserving canonical type_sha256 -> Tier B pass.
+    let diff_alpha = run_bin(
+        &[
+            "--diff-receipt",
+            r_base.to_str().unwrap(),
+            r_alpha.to_str().unwrap(),
+            "--no-regressions",
+        ],
+        None,
+    );
+    assert_eq!(
+        diff_alpha.status.code(),
+        Some(0),
+        "alpha-equivalent binder change must be Tier B (pass): {}",
+        String::from_utf8_lossy(&diff_alpha.stdout)
+    );
+
+    // Added theorem Thm.B -> Tier C (pass under --no-regressions).
+    let diff_add = run_bin(
+        &[
+            "--diff-receipt",
+            r_base.to_str().unwrap(),
+            r_ext.to_str().unwrap(),
+            "--no-regressions",
+        ],
+        None,
+    );
+    assert_eq!(diff_add.status.code(), Some(0));
+
+    // Removed theorem Thm.B -> Tier A regression (exit 1 under --no-regressions).
+    let diff_remove = run_bin(
+        &[
+            "--diff-receipt",
+            r_ext.to_str().unwrap(),
+            r_base.to_str().unwrap(),
+            "--no-regressions",
+        ],
+        None,
+    );
+    assert_eq!(diff_remove.status.code(), Some(1));
+
+    // Weakened policy (--strict-arena -> --allow-unsafe) -> Tier A regression (exit 1).
+    let diff_weak = run_bin(
+        &[
+            "--diff-receipt",
+            r_base.to_str().unwrap(),
+            r_weak.to_str().unwrap(),
+            "--no-regressions",
+        ],
+        None,
+    );
+    assert_eq!(diff_weak.status.code(), Some(1));
+
+    // Added axiom + sorryAx on identical target DiffGate.Thm.A -> Tier A regression (exit 1).
+    let kp_sorry = {
+        let mut kb = KProofBuilder::new();
+        let n_mod = kb.name_path(&["DiffGate"]);
+        let k_ax = kb.name_path(&["sorryAx"]);
+        let k_thm_a = kb.name_path(&["Thm", "A"]);
+        let k_unused = kb.name_path(&["_unused"]);
+        let k_q = kb.name_path(&["Q"]);
+        let k_x = kb.name_path(&["x"]);
+        let k_prop = kb.expr_sort(0);
+        let kb0 = kb.expr_bvar(0);
+        let kb1 = kb.expr_bvar(1);
+        let k_ax_const = kb.expr_const(k_ax, &[]);
+        let k_q2q = kb.expr_forall(k_x, kb0, kb1, 0);
+        let k_ty = kb.expr_forall(k_q, k_prop, k_q2q, 0);
+        let k_lamx = kb.expr_lam(k_x, kb0, kb0, 0);
+        let k_id = kb.expr_lam(k_q, k_prop, k_lamx, 0);
+        let k_abs = kb.expr_lam(k_unused, k_prop, k_id, 0);
+        let k_val = kb.expr_app(k_abs, k_ax_const);
+        kb.decl_axiom(k_ax, &[], k_prop, false);
+        kb.decl_thm(k_thm_a, &[], k_ty, k_val, &[k_thm_a]);
+        dir.write_file("sorry_diff.kproof", &kb.finish(n_mod, &[k_thm_a]))
+    };
+    let r_sorry = dir.path().join("r_sorry.json");
+    let out_sorry = run_bin(
+        &[
+            "--strict-arena",
+            "--kproof",
+            kp_sorry.to_str().unwrap(),
+            "--allowed-axioms",
+            "sorryAx",
+            "--receipt-out",
+            r_sorry.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(out_sorry.status.code(), Some(0));
+    let diff_sorry = run_bin(
+        &[
+            "--diff-receipt",
+            r_base.to_str().unwrap(),
+            r_sorry.to_str().unwrap(),
+            "--no-regressions",
+        ],
+        None,
+    );
+    assert_eq!(diff_sorry.status.code(), Some(1));
+}
+

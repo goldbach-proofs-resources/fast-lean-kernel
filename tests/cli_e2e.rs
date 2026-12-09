@@ -793,3 +793,451 @@ fn olean_multiple_modules_json_lists_all_modules_and_policy() {
         Some(&[JsonVal::Str("ModOne".into()), JsonVal::Str("ModTwo".into())][..])
     );
 }
+
+#[test]
+fn e2e_receipt_ndjson_strict_vs_tainted_determinism_sidecar_and_preclean() {
+    const AXIOM_FREE_NDJSON: &[u8] = br#"{"meta":{"format":{"version":"3.1.0"}}}
+{"in":1,"str":{"pre":0,"str":"myDef"}}
+{"il":1,"succ":0}
+{"ie":0,"sort":0}
+{"ie":1,"sort":1}
+{"def":{"name":1,"levelParams":[],"type":1,"value":0,"hints":"abbrev","safety":"safe","all":[1]}}
+"#;
+
+    let dir = TempDir::new("e2e-receipt-ndjson");
+    let clean_path = dir.path().join("clean.ndjson");
+    let valid_path = dir.path().join("valid.ndjson");
+    let invalid_path = dir.path().join("invalid.ndjson");
+    let trust_path = dir.path().join("trust.ndjson");
+    let receipt1_path = dir.path().join("sub").join("receipt1.json");
+    let receipt2_path = dir.path().join("receipt2.json");
+    let sidecar_path = dir.path().join("sub").join("sidecar.json");
+    let unsafe_receipt_path = dir.path().join("unsafe_receipt.json");
+
+    std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+    std::fs::write(&clean_path, AXIOM_FREE_NDJSON).unwrap();
+    std::fs::write(&valid_path, VALID_NDJSON).unwrap();
+    std::fs::write(&invalid_path, INVALID_TYPE_MISMATCH_NDJSON).unwrap();
+    std::fs::write(&trust_path, TRUST_COMPILER_NDJSON).unwrap();
+
+    // Missing output parent directory must fail cleanly with exit 2 before verification.
+    let no_parent_out = run_bin(
+        &[
+            "--receipt-out",
+            dir.path()
+                .join("missing_parent")
+                .join("r.json")
+                .to_str()
+                .unwrap(),
+            clean_path.to_str().unwrap(),
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(no_parent_out.status.code(), Some(2));
+
+    // 1. Clean axiom-free --strict-arena NDJSON run with -j 1 + --receipt-out + --timing-sidecar-out + --json.
+    let out1 = run_bin(
+        &[
+            "--strict-arena",
+            "-j",
+            "1",
+            "--receipt-out",
+            receipt1_path.to_str().unwrap(),
+            "--timing-sidecar-out",
+            sidecar_path.to_str().unwrap(),
+            "--json",
+            clean_path.to_str().unwrap(),
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(
+        out1.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let json1 = JsonParser::parse(std::str::from_utf8(&out1.stdout).unwrap()).unwrap();
+    let run1 = &json1.get("runs").and_then(JsonVal::as_array).unwrap()[0];
+    assert_eq!(
+        json1.get("schema_version").and_then(JsonVal::as_f64),
+        Some(1.0)
+    );
+    assert_eq!(
+        run1.get("verdict").and_then(JsonVal::as_str),
+        Some("verified")
+    );
+    assert_eq!(run1.get("tainted").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(
+        run1.get("taint_reasons").and_then(JsonVal::as_array),
+        Some(&[][..])
+    );
+    assert_eq!(
+        run1.get("axioms").and_then(JsonVal::as_array),
+        Some(&[][..])
+    );
+    assert_eq!(
+        run1.get("sorry_declarations").and_then(JsonVal::as_array),
+        Some(&[][..])
+    );
+    assert!(json1.get("receipt").is_some());
+
+    // Timing sidecar has timing telemetry separated out from the deterministic receipt.
+    let sidecar_str = std::fs::read_to_string(&sidecar_path).unwrap();
+    let sidecar = JsonParser::parse(&sidecar_str).unwrap();
+    assert_eq!(sidecar.get("threads").and_then(JsonVal::as_f64), Some(1.0));
+    assert!(sidecar.get("wall_s").and_then(JsonVal::as_f64).unwrap() > 0.0);
+    assert!(sidecar.get("elapsed_ms").and_then(JsonVal::as_f64).unwrap() >= 0.0);
+    assert!(sidecar.get("peak_rss_mib").and_then(JsonVal::as_f64).unwrap() >= 0.0);
+
+    // 2. Determinism: -j 2 produces byte-for-byte identical receipt (zero wall/RSS/thread noise).
+    let out2 = run_bin(
+        &[
+            "--strict-arena",
+            "-j",
+            "2",
+            "--receipt-out",
+            receipt2_path.to_str().unwrap(),
+            clean_path.to_str().unwrap(),
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(out2.status.code(), Some(0));
+    let receipt1_bytes = std::fs::read(&receipt1_path).unwrap();
+    let receipt2_bytes = std::fs::read(&receipt2_path).unwrap();
+    assert_eq!(
+        receipt1_bytes, receipt2_bytes,
+        "deterministic receipt must be byte-for-byte identical across -j 1 and -j 2"
+    );
+
+    let receipt1_json =
+        JsonParser::parse(std::str::from_utf8(&receipt1_bytes).unwrap()).unwrap();
+    assert_eq!(
+        receipt1_json.get("verdict").and_then(JsonVal::as_str),
+        Some("verified")
+    );
+    let targets = receipt1_json
+        .get("targets")
+        .and_then(JsonVal::as_array)
+        .unwrap();
+    assert!(!targets.is_empty());
+    let first_sha = targets[0].get("type_sha256").and_then(JsonVal::as_str).unwrap();
+    assert_eq!(first_sha.len(), 64);
+
+    // VALID_NDJSON declares non-standard `axiom myProp`, so even under --strict-arena it is tainted.
+    let out_custom_ax = run_bin(
+        &["--strict-arena", "--json", valid_path.to_str().unwrap()],
+        &[],
+        None,
+    );
+    assert_eq!(out_custom_ax.status.code(), Some(0));
+    let json_custom_ax =
+        JsonParser::parse(std::str::from_utf8(&out_custom_ax.stdout).unwrap()).unwrap();
+    let run_custom_ax = &json_custom_ax.get("runs").and_then(JsonVal::as_array).unwrap()[0];
+    assert_eq!(
+        run_custom_ax.get("verdict").and_then(JsonVal::as_str),
+        Some("tainted_verified")
+    );
+    assert_eq!(
+        run_custom_ax.get("axioms").and_then(JsonVal::as_array),
+        Some(&[JsonVal::Str("myProp".into())][..])
+    );
+    assert_eq!(
+        run_custom_ax.get("taint_reasons").and_then(JsonVal::as_array),
+        Some(&[JsonVal::Str("permitted_extra_axioms".into())][..])
+    );
+
+    // 3. --allow-unsafe on zero-unsafe axiom-free NDJSON still taints verdict as tainted_verified.
+    let out_unsafe = run_bin(
+        &[
+            "--allow-unsafe",
+            "--receipt-out",
+            unsafe_receipt_path.to_str().unwrap(),
+            "--json",
+            clean_path.to_str().unwrap(),
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(out_unsafe.status.code(), Some(0));
+    let json_unsafe =
+        JsonParser::parse(std::str::from_utf8(&out_unsafe.stdout).unwrap()).unwrap();
+    let run_unsafe = &json_unsafe.get("runs").and_then(JsonVal::as_array).unwrap()[0];
+    assert_eq!(
+        run_unsafe.get("verdict").and_then(JsonVal::as_str),
+        Some("tainted_verified")
+    );
+    assert_eq!(
+        run_unsafe.get("tainted").and_then(JsonVal::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        run_unsafe.get("taint_reasons").and_then(JsonVal::as_array),
+        Some(&[JsonVal::Str("olean_library_unsafe_skipped".into())][..])
+    );
+
+    // 4. --allow-unsafe + TRUST_COMPILER_NDJSON joins both taints.
+    let out_trust = run_bin(
+        &["--allow-unsafe", "--json", trust_path.to_str().unwrap()],
+        &[],
+        None,
+    );
+    assert_eq!(out_trust.status.code(), Some(0));
+    let json_trust = JsonParser::parse(std::str::from_utf8(&out_trust.stdout).unwrap()).unwrap();
+    let run_trust = &json_trust.get("runs").and_then(JsonVal::as_array).unwrap()[0];
+    assert_eq!(
+        run_trust.get("verdict").and_then(JsonVal::as_str),
+        Some("tainted_verified")
+    );
+    let trust_reasons = run_trust
+        .get("taint_reasons")
+        .and_then(JsonVal::as_array)
+        .unwrap();
+    assert!(trust_reasons.contains(&JsonVal::Str("olean_library_unsafe_skipped".into())));
+    assert!(trust_reasons.contains(&JsonVal::Str("trust_compiler_axioms_present".into())));
+
+    // 5. Fail-closed pre-clean / overwrite: stale green receipt must NEVER survive rejected run.
+    let overwrite_rejected = dir.path().join("overwrite_rejected.json");
+    std::fs::write(&overwrite_rejected, &receipt1_bytes).unwrap();
+    let out_rej = run_bin(
+        &[
+            "--receipt-out",
+            overwrite_rejected.to_str().unwrap(),
+            "--json",
+            invalid_path.to_str().unwrap(),
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(out_rej.status.code(), Some(1));
+    let rej_receipt_str = std::fs::read_to_string(&overwrite_rejected).unwrap();
+    let rej_receipt = JsonParser::parse(&rej_receipt_str).unwrap();
+    assert_eq!(
+        rej_receipt.get("verdict").and_then(JsonVal::as_str),
+        Some("rejected")
+    );
+    assert_eq!(
+        rej_receipt.get("failure_kind").and_then(JsonVal::as_str),
+        Some("type_error")
+    );
+
+    // 6. Missing input file produces tool_error receipt instead of leaving stale green receipt.
+    let overwrite_missing = dir.path().join("overwrite_missing.json");
+    std::fs::write(&overwrite_missing, &receipt1_bytes).unwrap();
+    let missing_in = dir.path().join("does_not_exist.ndjson");
+    let out_miss = run_bin(
+        &[
+            "--receipt-out",
+            overwrite_missing.to_str().unwrap(),
+            "--json",
+            missing_in.to_str().unwrap(),
+        ],
+        &[],
+        None,
+    );
+    assert_ne!(out_miss.status.code(), Some(0));
+    let miss_receipt_str = std::fs::read_to_string(&overwrite_missing).unwrap();
+    let miss_receipt = JsonParser::parse(&miss_receipt_str).unwrap();
+    assert_eq!(
+        miss_receipt.get("verdict").and_then(JsonVal::as_str),
+        Some("tool_error")
+    );
+    assert_eq!(
+        miss_receipt.get("failure_kind").and_then(JsonVal::as_str),
+        Some("io_error")
+    );
+}
+
+#[test]
+fn e2e_receipt_diff_gate_and_corruption_handling() {
+    let dir = TempDir::new("e2e-receipt-diff");
+    let valid_path = dir.path().join("valid.ndjson");
+    let ws_valid_path = dir.path().join("ws_valid.ndjson");
+    let base_receipt = dir.path().join("base.json");
+    let tier_b_receipt = dir.path().join("tier_b.json");
+    let tainted_receipt = dir.path().join("tainted.json");
+
+    std::fs::write(&valid_path, VALID_NDJSON).unwrap();
+    // Adding trailing blank line changes input bytes SHA-256 (Tier B) with zero target change.
+    let mut ws_valid_bytes = VALID_NDJSON.to_vec();
+    ws_valid_bytes.extend_from_slice(b"\n\n");
+    std::fs::write(&ws_valid_path, &ws_valid_bytes).unwrap();
+
+    assert_eq!(
+        run_bin(
+            &[
+                "--strict-arena",
+                "--receipt-out",
+                base_receipt.to_str().unwrap(),
+                valid_path.to_str().unwrap(),
+            ],
+            &[],
+            None,
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_bin(
+            &[
+                "--strict-arena",
+                "--receipt-out",
+                tier_b_receipt.to_str().unwrap(),
+                ws_valid_path.to_str().unwrap(),
+            ],
+            &[],
+            None,
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_bin(
+            &[
+                "--allow-unsafe",
+                "--receipt-out",
+                tainted_receipt.to_str().unwrap(),
+                valid_path.to_str().unwrap(),
+            ],
+            &[],
+            None,
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+
+    // Identical and Tier B diffs exit 0 under --no-regressions.
+    let diff_same = run_bin(
+        &[
+            "--diff-receipt",
+            base_receipt.to_str().unwrap(),
+            base_receipt.to_str().unwrap(),
+            "--no-regressions",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(diff_same.status.code(), Some(0));
+
+    let diff_b = run_bin(
+        &[
+            "--diff-receipt",
+            base_receipt.to_str().unwrap(),
+            tier_b_receipt.to_str().unwrap(),
+            "--no-regressions",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(
+        diff_b.status.code(),
+        Some(0),
+        "Tier B input-hash change must pass --no-regressions: stdout={} stderr={}",
+        String::from_utf8_lossy(&diff_b.stdout),
+        String::from_utf8_lossy(&diff_b.stderr)
+    );
+
+    // Added taint / weakened policy triggers Tier A regression (exit 1 with --no-regressions).
+    let diff_taint_gate = run_bin(
+        &[
+            "--diff-receipt",
+            base_receipt.to_str().unwrap(),
+            tainted_receipt.to_str().unwrap(),
+            "--no-regressions",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(diff_taint_gate.status.code(), Some(1));
+
+    // Without --no-regressions, --diff-receipt reports differences and exits 0.
+    let diff_taint_report = run_bin(
+        &[
+            "--diff-receipt",
+            base_receipt.to_str().unwrap(),
+            tainted_receipt.to_str().unwrap(),
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(diff_taint_report.status.code(), Some(0));
+
+    // Tampered target type_sha256 fails --no-regressions with exit 1.
+    let base_text = std::fs::read_to_string(&base_receipt).unwrap();
+    let parsed_base = JsonParser::parse(&base_text).unwrap();
+    let orig_sha = parsed_base
+        .get("targets")
+        .and_then(JsonVal::as_array)
+        .unwrap()[0]
+        .get("type_sha256")
+        .and_then(JsonVal::as_str)
+        .unwrap();
+    let flipped_char = if orig_sha.starts_with('0') { '1' } else { '0' };
+    let mut forged_sha = String::with_capacity(64);
+    forged_sha.push(flipped_char);
+    forged_sha.push_str(&orig_sha[1..]);
+    let forged_type_path = dir.path().join("forged_type.json");
+    std::fs::write(&forged_type_path, base_text.replacen(orig_sha, &forged_sha, 1)).unwrap();
+    let diff_forged_type = run_bin(
+        &[
+            "--diff-receipt",
+            base_receipt.to_str().unwrap(),
+            forged_type_path.to_str().unwrap(),
+            "--no-regressions",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(diff_forged_type.status.code(), Some(1));
+
+    // Malformed / duplicate key / unknown field receipts exit 2.
+    let dup_key_path = dir.path().join("dup_key.json");
+    std::fs::write(
+        &dup_key_path,
+        base_text.replacen("\"schema_version\":", "\"schema_version\": 1, \"schema_version\":", 1),
+    )
+    .unwrap();
+    assert_eq!(
+        run_bin(
+            &[
+                "--diff-receipt",
+                base_receipt.to_str().unwrap(),
+                dup_key_path.to_str().unwrap(),
+                "--no-regressions",
+            ],
+            &[],
+            None,
+        )
+        .status
+        .code(),
+        Some(2)
+    );
+
+    let unknown_field_path = dir.path().join("unknown_field.json");
+    std::fs::write(
+        &unknown_field_path,
+        base_text.replacen("\"schema_version\":", "\"rogue_field\": true, \"schema_version\":", 1),
+    )
+    .unwrap();
+    assert_eq!(
+        run_bin(
+            &[
+                "--diff-receipt",
+                base_receipt.to_str().unwrap(),
+                unknown_field_path.to_str().unwrap(),
+                "--no-regressions",
+            ],
+            &[],
+            None,
+        )
+        .status
+        .code(),
+        Some(2)
+    );
+}
+

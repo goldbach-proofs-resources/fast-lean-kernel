@@ -1013,8 +1013,13 @@ fn cli_lazy_proofs_e2e_stats_json_axioms_and_flag_validation() {
         "whole_stdout={whole_stdout}"
     );
     assert!(
-        !whole_stdout.contains("clean_thm") && !whole_stdout.contains("sorry_thm"),
+        whole_stdout.contains("\"used_axioms\": [\"AxP\", \"sorryAx\"]")
+            && whole_stdout.contains("\"axioms\": [\"AxP\", \"sorryAx\"]"),
         "demoted theorems must never be reported as axioms: {whole_stdout}"
+    );
+    assert!(
+        whole_stdout.contains("\"sorry_declarations\": [\"AxMod.sorry_thm\"]"),
+        "expected sorry_declarations to identify AxMod.sorry_thm without clean_thm: {whole_stdout}"
     );
 
     // 4. Incompatible CLI flags return exit code 2.
