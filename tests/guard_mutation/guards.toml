@@ -1,0 +1,927 @@
+# Single-guard soundness & security regression catalog for Issue #247.
+# Every guard requires BOTH:
+#   1. positive_test: must pass cleanly under the mutation (proves mutant compiles and is non-degenerate)
+#   2. negative_test: must fail cleanly via assertion failure (NO panics/crashes/timeouts/pseudo-kills)
+
+# ============================================================================
+# 1. Level Algebra, Prefix Visibility & Nat Arithmetic
+# ============================================================================
+
+[[guards]]
+id = "level_is_zero_param_false"
+category = "level"
+file = "src/kernel/level.rs"
+description = "Universe level parameter u must NOT be assumed equal to 0"
+anchor = '''            match self.get(cur) {
+                LevelNode::Zero => match stack.pop() {
+                    Some(next) => cur = next,
+                    None => return true,
+                },
+                LevelNode::Succ(_) | LevelNode::Param(_) => return false,'''
+replacement = '''            match self.get(cur) {
+                LevelNode::Zero | LevelNode::Param(_) => match stack.pop() {
+                    Some(next) => cur = next,
+                    None => return true,
+                },
+                LevelNode::Succ(_) => return false,'''
+target = "lib"
+positive_test = "kernel::level::tests::test_03_normalize_max_commutativity_and_associativity"
+negative_test = "kernel::level::tests::test_01_zero_and_nonzero_basics"
+
+[[guards]]
+id = "level_is_nonzero_param_false"
+category = "level"
+file = "src/kernel/level.rs"
+description = "Universe level parameter u must NOT be assumed nonzero (could instantiate to 0)"
+anchor = '''            match self.get(cur) {
+                LevelNode::Succ(_) => return true,
+                LevelNode::Zero | LevelNode::Param(_) => match stack.pop() {'''
+replacement = '''            match self.get(cur) {
+                LevelNode::Succ(_) | LevelNode::Param(_) => return true,
+                LevelNode::Zero => match stack.pop() {'''
+target = "lib"
+positive_test = "kernel::level::tests::test_03_normalize_max_commutativity_and_associativity"
+negative_test = "kernel::level::tests::test_01_zero_and_nonzero_basics"
+
+[[guards]]
+id = "level_imax_split"
+category = "level"
+file = "src/kernel/level.rs"
+description = "Level::is_geq imax case-splitting on universe parameter completeness guard"
+anchor = '''            let split_param = self
+                .find_imax_param(b)
+                .or_else(|| self.find_imax_param(a));'''
+replacement = "            let split_param: Option<NameId> = None;"
+target = "lib"
+positive_test = "kernel::level::tests::test_06_normalize_imax_basic_identities"
+negative_test = "kernel::level::tests::test_08_imax_leq_max_core_split"
+
+[[guards]]
+id = "level_branch_dominates_zero_vs_param"
+category = "level"
+file = "src/kernel/level.rs"
+description = "A Param atom offset u + off must not falsely dominate a larger concrete constant offset kb when b0 == ZERO"
+anchor = '''                LevelNode::Param(_) => {
+                    if (b0 == LevelId::ZERO || base == b0) && off >= kb {
+                        return true;
+                    }
+                }'''
+replacement = '''                LevelNode::Param(_) => {
+                    if (b0 == LevelId::ZERO || base == b0) && (b0 == LevelId::ZERO || off >= kb) {
+                        let _ = off >= kb;
+                        return true;
+                    }
+                }'''
+target = "lib"
+positive_test = "kernel::level::tests::test_02_normalize_max_zero_and_idempotency"
+negative_test = "kernel::level::tests::test_05_normalize_constant_subsumption"
+
+[[guards]]
+id = "level_is_equiv_antisymmetry"
+category = "level"
+file = "src/kernel/level.rs"
+description = "Level equivalence requires mutual >= (not one-sided >=)"
+anchor = "        self.is_geq(n1, n2) && self.is_geq(n2, n1)"
+replacement = "        self.is_geq(n1, n2) || self.is_geq(n2, n1)"
+target = "lib"
+positive_test = "kernel::level::tests::test_06_normalize_imax_basic_identities"
+negative_test = "kernel::level::tests::test_08_imax_leq_max_core_split"
+
+[[guards]]
+id = "nat_div_by_zero_total"
+category = "nat_fast"
+file = "src/kernel/nat_fast.rs"
+description = "Lean total semantics: Nat.div n 0 must evaluate to 0"
+anchor = "            (Self::Small(_), Self::Small(0)) | (Self::Big(_), Self::Small(0)) => Self::ZERO,"
+replacement = "            (Self::Small(_), Self::Small(0)) | (Self::Big(_), Self::Small(0)) => Self::ONE,"
+target = "lib"
+positive_test = "kernel::nat_fast::tests::test_08_div_and_mod_euclidean_identity"
+negative_test = "kernel::nat_fast::tests::test_06_div_by_zero_returns_zero"
+
+[[guards]]
+id = "nat_mod_by_zero_total"
+category = "nat_fast"
+file = "src/kernel/nat_fast.rs"
+description = "Lean total semantics: Nat.mod n 0 must return n"
+anchor = '''            (Self::Small(a), Self::Small(0)) => Self::Small(*a),
+            (Self::Big(a), Self::Small(0)) => Self::Big(a.clone()),'''
+replacement = '''            (Self::Small(_), Self::Small(0)) => Self::ZERO,
+            (Self::Big(_), Self::Small(0)) => Self::ZERO,'''
+target = "lib"
+positive_test = "kernel::nat_fast::tests::test_10_gcd_small_mixed_and_big"
+negative_test = "kernel::nat_fast::tests::test_07_mod_by_zero_returns_dividend"
+
+[[guards]]
+id = "mod_parallel_env_decl_cutoff"
+category = "decl"
+file = "src/kernel/mod.rs"
+description = "ParallelEnv prefix visibility must reject declarations at or after decl_cutoff"
+anchor = '''        if raw < cutoff {
+            Some(DeclId(raw))
+        } else {'''
+replacement = '''        if raw != u32::MAX {
+            let _ = cutoff;
+            Some(DeclId(raw))
+        } else {'''
+target = "lib"
+positive_test = "kernel::tests::sequential_dense_kernel_env_handles_oob_resize_and_duplicates"
+negative_test = "kernel::tests::parallel_env_dense_index_cutoff_unsafe_skip_dup_and_oob"
+
+# ============================================================================
+# 2. Type Inference & Context Isolation (src/kernel/infer.rs)
+# ============================================================================
+
+[[guards]]
+id = "infer_ensure_sort_reject_non_sort"
+category = "infer"
+file = "src/kernel/infer.rs"
+description = "ensure_sort must reject stuck or non-Sort types instead of forging Prop"
+anchor = '''        Some(hot) if hot.tag == ExprTag::Sort => Ok(LevelId(hot.a)),
+        Some(hot) => Err(KernelError::new(
+            "TYPE_EXPECTED",
+            format!("expected Sort, got {:?}", hot.tag),
+        )),'''
+replacement = '''        Some(hot) if hot.tag == ExprTag::Sort => Ok(LevelId(hot.a)),
+        Some(_hot) => Ok(LevelId::ZERO),'''
+target = "redteam_soundness_m4"
+positive_test = "m4_genuine_out_and_opt_param_accepted"
+negative_test = "m4_is_prop_and_ensure_sort_reject_stuck_sort_14807"
+
+[[guards]]
+id = "infer_check_level_allowed_undeclared"
+category = "infer"
+file = "src/kernel/infer.rs"
+description = "Undeclared universe level parameters in declarations must be rejected"
+anchor = '''        match pool.get(root) {
+            LevelNode::Zero => return Ok(()),
+            LevelNode::Param(p) => {
+                if !allowed.contains(&p) {
+                    return Err(KernelError::new(
+                        "UNDECLARED_LEVEL_PARAM",'''
+replacement = '''        match pool.get(root) {
+            LevelNode::Zero => return Ok(()),
+            LevelNode::Param(p) => {
+                if false && !allowed.contains(&p) {
+                    return Err(KernelError::new(
+                        "UNDECLARED_LEVEL_PARAM",'''
+target = "lib"
+positive_test = "kernel::infer::tests::infer_literal_prerequisites_and_deep_lam_telescope"
+negative_test = "kernel::infer::tests::infer_rejects_loose_bvar_and_undeclared_level_param_and_const_arity"
+
+[[guards]]
+id = "infer_const_level_arity"
+category = "infer"
+file = "src/kernel/infer.rs"
+description = "Constant universe application must match declared level_params arity"
+anchor = '''            if ls_len != lps.len() {
+                return Err(KernelError::new(
+                    "CONST_LEVEL_ARITY",'''
+replacement = '''            if false && ls_len != lps.len() {
+                return Err(KernelError::new(
+                    "CONST_LEVEL_ARITY",'''
+target = "lib"
+positive_test = "kernel::infer::tests::infer_literal_prerequisites_and_deep_lam_telescope"
+negative_test = "kernel::infer::tests::infer_rejects_loose_bvar_and_undeclared_level_param_and_const_arity"
+
+[[guards]]
+id = "infer_app_arg_type_mismatch"
+category = "infer"
+file = "src/kernel/infer.rs"
+description = "Function application argument type must be definitionally equal to parameter domain"
+anchor = "                        if !defeq::is_def_eq(env, tc, ret_ty, inst_dom)? {"
+replacement = "                        if false && !defeq::is_def_eq(env, tc, ret_ty, inst_dom)? {"
+target = "lib"
+positive_test = "kernel::infer::tests::infer_nested_dependent_lam_let_proj_under_bvar_env"
+negative_test = "kernel::infer::tests::infer_batch_app_spine_dependent_nondep_mdata_whnf_and_reject"
+
+[[guards]]
+id = "infer_function_expected"
+category = "infer"
+file = "src/kernel/infer.rs"
+description = "Applying an argument to a non-ForallE head must fail with FUNCTION_EXPECTED"
+anchor = '''        if fn_hot.tag != ExprTag::ForallE {
+            return_spine_vec(spine_pool, spine_rev);
+            return_pending_vec(pending_pool, pending_args);
+            return Err(KernelError::new(
+                "FUNCTION_EXPECTED",'''
+replacement = '''        if fn_hot.tag != ExprTag::ForallE {
+            return_spine_vec(spine_pool, spine_rev);
+            return_pending_vec(pending_pool, pending_args);
+            return Ok(InferState::Return(clean_ty));
+        }
+        if false {
+            return Err(KernelError::new(
+                "FUNCTION_EXPECTED",'''
+target = "lib"
+positive_test = "kernel::infer::tests::infer_nested_dependent_lam_let_proj_under_bvar_env"
+negative_test = "kernel::infer::tests::infer_batch_app_spine_dependent_nondep_mdata_whnf_and_reject"
+
+[[guards]]
+id = "infer_session_cache_temp_inds_guard"
+category = "infer"
+file = "src/kernel/infer.rs"
+description = "Do not publish infer_type results into MonotonicSessionCache while temp_inds is non-empty (Issue #239)"
+anchor = '''        if tc.temp_inds.is_empty() {
+            if let Some(sc) = env.session_cache {'''
+replacement = '''        if true || tc.temp_inds.is_empty() {
+            if let Some(sc) = env.session_cache {'''
+target = "lib"
+positive_test = "kernel::infer::tests::infer_shared_dag_and_eager_to_lazy_transition_soundness"
+negative_test = "kernel::infer::tests::issue239_infer_type_does_not_publish_session_cache_while_temp_inds_non_empty"
+
+[[guards]]
+id = "infer_is_prop_defense2_stuck_sort"
+category = "infer"
+file = "src/kernel/infer.rs"
+description = "is_prop must propagate Err(TYPE_EXPECTED) on stuck sorts instead of returning Ok(false) (Lean #14807 Defense #2)"
+anchor = '''    let sort_ty = infer_type(env, tc, ty)?;
+    let lvl = ensure_sort(env, tc, sort_ty)?;
+    Ok(tc.pool.levels.is_zero(lvl))'''
+replacement = '''    let sort_ty = infer_type(env, tc, ty)?;
+    let Ok(lvl) = ensure_sort(env, tc, sort_ty) else {
+        return Ok(false);
+    };
+    Ok(tc.pool.levels.is_zero(lvl))'''
+target = "lib"
+positive_test = "kernel::infer::tests::infer_literal_prerequisites_and_deep_lam_telescope"
+negative_test = "kernel::infer::tests::infer_is_prop_rejects_stuck_sort_defense_2"
+
+# ============================================================================
+# 3. Definitional Equality, Proof Irrelevance & Cache Hygiene (src/kernel/defeq.rs)
+# ============================================================================
+
+[[guards]]
+id = "defeq_closed_no_level_param_session_cache"
+category = "defeq"
+file = "src/kernel/defeq.rs"
+description = "Do not publish HAS_LEVEL_PARAM terms into MonotonicSessionCache defeq table (Issue #239)"
+anchor = '''    if (arena.get_expr(id).flags & expr_flags::HAS_LEVEL_PARAM) == 0 {
+        Some(ce)
+    } else {
+        None
+    }'''
+replacement = '''    if true || (arena.get_expr(id).flags & expr_flags::HAS_LEVEL_PARAM) == 0 {
+        Some(ce)
+    } else {
+        None
+    }'''
+target = "lib"
+positive_test = "kernel::defeq::tests::defeq_deep_church_chain_no_stack_overflow"
+negative_test = "kernel::defeq::tests::issue239_defeq_session_cache_guards_has_level_param"
+
+[[guards]]
+id = "defeq_sort_levels_equiv"
+category = "defeq"
+file = "src/kernel/defeq.rs"
+description = "Definitional equality on Sort u =?= Sort v must require level equivalence"
+anchor = '''        (ExprTag::Sort, ExprTag::Sort) => Ok(Some(DefEqState::Return(
+            tc.pool.levels.is_equiv(LevelId(h1.a), LevelId(h2.a)),
+        ))),'''
+replacement = '''        (ExprTag::Sort, ExprTag::Sort) => Ok(Some(DefEqState::Return({
+            let _ = tc.pool.levels.is_equiv(LevelId(h1.a), LevelId(h2.a));
+            true
+        }))),'''
+target = "redteam_soundness_m4"
+positive_test = "m4_genuine_out_and_opt_param_accepted"
+negative_test = "m4_defeq_closure_level_subst_distinction"
+
+[[guards]]
+id = "defeq_proof_irrel_prop_check"
+category = "defeq"
+file = "src/kernel/defeq.rs"
+description = "Proof irrelevance must ONLY collapse equal-typed terms when their type is Prop (Sort 0)"
+anchor = '''                if is_prop_cached(env, tc, ty1, &mut ds.prop_cache)? {
+                    let ty2 = if let Some(&c) = tc.scratch.infer_cache.get(&t2.0) {
+                        ExprId(c)
+                    } else if w2 != t2 {
+                        if let Some(&c) = tc.scratch.infer_cache.get(&w2.0) {
+                            ExprId(c)
+                        } else {
+                            infer::infer_type(env, tc, w2)?
+                        }
+                    } else {
+                        infer::infer_type(env, tc, w2)?
+                    };
+                    if is_prop_cached(env, tc, ty2, &mut ds.prop_cache)? {
+                        state = DefEqState::CheckPair { t1: ty1, t2: ty2 };
+                        continue;
+                    }
+                }'''
+replacement = '''                let _p1 = is_prop_cached(env, tc, ty1, &mut ds.prop_cache)?;
+                if true {
+                    let ty2 = if let Some(&c) = tc.scratch.infer_cache.get(&t2.0) {
+                        ExprId(c)
+                    } else if w2 != t2 {
+                        if let Some(&c) = tc.scratch.infer_cache.get(&w2.0) {
+                            ExprId(c)
+                        } else {
+                            infer::infer_type(env, tc, w2)?
+                        }
+                    } else {
+                        infer::infer_type(env, tc, w2)?
+                    };
+                    let _p2 = is_prop_cached(env, tc, ty2, &mut ds.prop_cache)?;
+                    if true {
+                        state = DefEqState::CheckPair { t1: ty1, t2: ty2 };
+                        continue;
+                    }
+                }'''
+target = "redteam_soundness_m4"
+positive_test = "m4_genuine_out_and_opt_param_accepted"
+negative_test = "m4_defeq_proof_irrelevance_prop_accepted_type0_rejected"
+
+# ============================================================================
+# 4. WHNF, K-Reduction, Quotient & Fast Beta (src/kernel/whnf.rs)
+# ============================================================================
+
+[[guards]]
+id = "whnf_is_already_whnf_fast_nat_succ"
+category = "whnf"
+file = "src/kernel/whnf.rs"
+description = "is_already_whnf_fast must NOT short-circuit reducible Nat.succ n expressions"
+anchor = '''                tc.pool.get_const_levels(cur)?;
+                let name = NameId(hot.a);
+                if hot.c == 0
+                    && Some(name) == env.well_known.nat_succ
+                    && spine_len >= 1
+                    && env.is_registered(tc.decl_cutoff, name)
+                {
+                    return None;
+                }'''
+replacement = '''                tc.pool.get_const_levels(cur)?;
+                let name = NameId(hot.a);
+                if false
+                    && hot.c == 0
+                    && Some(name) == env.well_known.nat_succ
+                    && spine_len >= 1
+                    && env.is_registered(tc.decl_cutoff, name)
+                {
+                    return None;
+                }'''
+target = "lib"
+positive_test = "kernel::whnf::tests::whnf_quot_and_utf8_litstr_expansion"
+negative_test = "kernel::whnf::tests::whnf_nat_1_plus_14_and_excludes_log2_pred"
+
+[[guards]]
+id = "whnf_k_like_index_defeq"
+category = "whnf"
+file = "src/kernel/whnf.rs"
+description = "K-like reduction must verify all major premise indices are defeq to constructor indices"
+anchor = '''    for r in np..m_len {
+        let ma = tc.scratch.expr_buf[m_mark + r];
+        let ca = tc.scratch.expr_buf[c_mark + r];
+        if !defeq::is_def_eq(env, tc, ma, ca)? {
+            return Ok(false);
+        }
+    }'''
+replacement = '''    for r in np..m_len {
+        let ma = tc.scratch.expr_buf[m_mark + r];
+        let ca = tc.scratch.expr_buf[c_mark + r];
+        if false && !defeq::is_def_eq(env, tc, ma, ca)? {
+            return Ok(false);
+        }
+    }'''
+target = "redteam_soundness_m4"
+positive_test = "m4_genuine_out_and_opt_param_accepted"
+negative_test = "m4_k_like_index_strictness_and_non_k_guards"
+
+[[guards]]
+id = "whnf_is_already_whnf_fast_let_fvar"
+category = "whnf"
+file = "src/kernel/whnf.rs"
+description = "is_already_whnf_fast must NOT skip zeta reduction for let-bound FVars"
+anchor = '''            ExprTag::FVar => {
+                return if tc
+                    .local_ctx
+                    .get(FVarId(hot.a))
+                    .is_none_or(|d| d.val.is_none())
+                {
+                    Some(clean)
+                } else {
+                    None
+                };
+            }'''
+replacement = '''            ExprTag::FVar => {
+                let _ = tc.local_ctx.get(FVarId(hot.a));
+                return Some(clean);
+            }'''
+target = "lib"
+positive_test = "kernel::whnf::tests::whnf_nat_1_plus_14_and_excludes_log2_pred"
+negative_test = "kernel::whnf::tests::whnf_let_fvar_and_open_bvar_and_closure_level_subst"
+
+[[guards]]
+id = "whnf_quot_ctor_gate"
+category = "whnf"
+file = "src/kernel/whnf.rs"
+description = "Quot.lift / Quot.ind reduction must match registered Quot.mk constructor head"
+anchor = "    if Some(q_name) == env.quot_ctor(tc.decl_cutoff) {"
+replacement = "    if false && Some(q_name) == env.quot_ctor(tc.decl_cutoff) {"
+target = "lib"
+positive_test = "kernel::whnf::tests::whnf_nat_1_plus_14_and_excludes_log2_pred"
+negative_test = "kernel::whnf::tests::whnf_quot_and_utf8_litstr_expansion"
+
+# ============================================================================
+# 5. Inductive Positivity, Recursor Synthesis, Eta & Projections (src/kernel/inductive.rs)
+# ============================================================================
+
+[[guards]]
+id = "inductive_block_all_bijection"
+category = "inductive"
+file = "src/kernel/inductive.rs"
+description = "Inductive block must reject forged or split `all` lists"
+anchor = '''        if ind.all.as_ref() != block_names.as_ref() {
+            return Err(PositivityError::ForgedOrMismatchedAll {'''
+replacement = '''        if false && ind.all.as_ref() != block_names.as_ref() {
+            return Err(PositivityError::ForgedOrMismatchedAll {'''
+target = "redteam_soundness_m4"
+positive_test = "m4_genuine_out_and_opt_param_accepted"
+negative_test = "m4_inductive_orphan_ctor_rec_and_forged_split_all"
+
+[[guards]]
+id = "inductive_positivity_dom_occ_check"
+category = "inductive"
+file = "src/kernel/inductive.rs"
+description = "Strict positivity must reject negative occurrences inside arrow domains"
+anchor = '''                if has_const_occ_in(&OracleStore(arena, oracle), dom, ctx.all_inds) {
+                    return Err(PositivityError::NegativeOccurrence {'''
+replacement = '''                if false && has_const_occ_in(&OracleStore(arena, oracle), dom, ctx.all_inds) {
+                    return Err(PositivityError::NegativeOccurrence {'''
+target = "redteam_soundness_m4"
+positive_test = "m4_genuine_out_and_opt_param_accepted"
+negative_test = "m4_positivity_negative_occurrence_hidden_behind_reducible_def"
+
+[[guards]]
+id = "inductive_field_universe_constraint"
+category = "inductive"
+file = "src/kernel/inductive.rs"
+description = "Non-Prop inductive constructor fields must fit within the inductive result universe"
+anchor = '''    if oracle.is_level_leq(arena, field_level, ind_level) {
+        Ok(())'''
+replacement = '''    let _ = (oracle, arena, field_level, ind_level);
+    if true {
+        Ok(())'''
+target = "lib"
+positive_test = "kernel::inductive::tests::level_zero_and_not_zero_semantics"
+negative_test = "kernel::inductive::tests::ctor_result_checks_051_052_053_055_056_and_061"
+
+[[guards]]
+id = "inductive_can_elim_to_type_ctor_check"
+category = "inductive"
+file = "src/kernel/inductive.rs"
+description = "Singleton elimination out of Prop must forbid multi-ctor or data-field inductives"
+anchor = '''        [single_ctor] => single_ctor
+            .fields
+            .iter()
+            .all(|f| f.is_prop || f.appears_directly_as_index),'''
+replacement = "        [_single_ctor] => true,"
+target = "lib"
+positive_test = "kernel::inductive::tests::level_zero_and_not_zero_semantics"
+negative_test = "kernel::inductive::tests::large_elim_and_is_k_exact_matrix"
+
+[[guards]]
+id = "inductive_structure_eta_prop_gate"
+category = "inductive"
+file = "src/kernel/inductive.rs"
+description = "Structure eta eligibility must forbid Prop structures (Sort 0)"
+anchor = '''        && !computed_is_rec
+        && !level_is_zero_in(store, result_level);'''
+replacement = '''        && !computed_is_rec;
+    let _ = (store, result_level);'''
+target = "lib"
+positive_test = "kernel::inductive::tests::level_zero_and_not_zero_semantics"
+negative_test = "kernel::inductive::tests::structure_eta_eligibility_blocks_indexed_recursive_and_prop"
+
+[[guards]]
+id = "inductive_structure_eta_indexed_rec_gate"
+category = "inductive"
+file = "src/kernel/inductive.rs"
+description = "Structure eta eligibility must forbid indexed and recursive structures"
+anchor = '''        && ind.num_indices == 0
+        && !computed_is_rec'''
+replacement = '''        && !level_is_zero_in(store, result_level)'''
+target = "lib"
+positive_test = "kernel::inductive::tests::level_zero_and_not_zero_semantics"
+negative_test = "kernel::inductive::tests::structure_eta_eligibility_blocks_indexed_recursive_and_prop"
+
+[[guards]]
+id = "inductive_compute_is_k_zero_level"
+category = "inductive"
+file = "src/kernel/inductive.rs"
+description = "Only Sort 0 (Prop) single-ctor 0-field inductives may set is_k = true"
+anchor = '''    level_is_zero_in(store, ind_level)
+        && num_types_in_block == 1'''
+replacement = '''    true
+        && num_types_in_block == 1'''
+target = "redteam_soundness_m4"
+positive_test = "m4_genuine_out_and_opt_param_accepted"
+negative_test = "m4_inductive_forged_is_k_rejected"
+
+[[guards]]
+id = "inductive_validate_rec_level_params"
+category = "inductive"
+file = "src/kernel/inductive.rs"
+description = "Recursor level_params must match inductive level_params plus optional elim param"
+anchor = "    } else if rec.level_params.as_ref() != ind_meta.level_params.as_ref() {"
+replacement = "    } else if false && rec.level_params.as_ref() != ind_meta.level_params.as_ref() {"
+target = "lib"
+positive_test = "kernel::inductive::tests::strict_alpha_eq_catches_proof_irrel_poisoning_and_ignores_mdata"
+negative_test = "kernel::inductive::tests::recursor_metadata_blocks_k_lie_large_elim_lie_and_nfields_lie"
+
+[[guards]]
+id = "inductive_validate_rec_k_flag"
+category = "inductive"
+file = "src/kernel/inductive.rs"
+description = "Recursor rec.k flag must match computed ind_meta.is_k"
+anchor = '''    if rec.k != expected_k {
+        return Err(PositivityError::MetadataMismatch {'''
+replacement = '''    if false && rec.k != expected_k {
+        return Err(PositivityError::MetadataMismatch {'''
+target = "redteam_soundness_m4"
+positive_test = "m4_genuine_out_and_opt_param_accepted"
+negative_test = "m4_inductive_forged_is_k_rejected"
+
+[[guards]]
+id = "inductive_validate_rec_rule_nfields"
+category = "inductive"
+file = "src/kernel/inductive.rs"
+description = "Recursor rule.nfields must match constructor num_fields"
+anchor = '''        if rule.nfields != exp_nf {
+            return Err(PositivityError::RecursorRuleMismatch {'''
+replacement = '''        if false && rule.nfields != exp_nf {
+            return Err(PositivityError::RecursorRuleMismatch {'''
+target = "lib"
+positive_test = "kernel::inductive::tests::strict_alpha_eq_catches_proof_irrel_poisoning_and_ignores_mdata"
+negative_test = "kernel::inductive::tests::recursor_metadata_blocks_k_lie_large_elim_lie_and_nfields_lie"
+
+[[guards]]
+id = "inductive_strict_alpha_eq_rule_rhs"
+category = "inductive"
+file = "src/kernel/inductive.rs"
+description = "Recursor rule RHS must pass strict syntactic alpha-eq (no proof-irrel poisoning)"
+anchor = "            if !expr_strict_alpha_eq_with_levels(&mut tc.pool, rule.rhs, restored_rhs) {"
+replacement = "            if false && !expr_strict_alpha_eq_with_levels(&mut tc.pool, rule.rhs, restored_rhs) {"
+target = "redteam_soundness_m4"
+positive_test = "m4_genuine_out_and_opt_param_accepted"
+negative_test = "m4_inductive_forged_nfields_ctor_fields_and_rule_proof_irrel_rejected"
+
+[[guards]]
+id = "inductive_proj_no_indices"
+category = "inductive"
+file = "src/kernel/inductive.rs"
+description = "Projection is forbidden on indexed inductive families"
+anchor = '''    if ind_meta.num_indices != 0 {
+        return Err(ProjError::NotStructureHasIndices {'''
+replacement = '''    if false && ind_meta.num_indices != 0 {
+        return Err(ProjError::NotStructureHasIndices {'''
+target = "redteam_soundness_m4"
+positive_test = "m4_proj_matrix_089_091_valid_prop_projs_accepted"
+negative_test = "m4_proj_indexed_mutual_and_recursive_rejected"
+
+[[guards]]
+id = "inductive_proj_prop_double_lock"
+category = "inductive"
+file = "src/kernel/inductive.rs"
+description = "Prop-projection safety must lock both runtime Prop instantiation and ind_meta.is_prop"
+anchor = "    let is_prop_struct = runtime_is_prop || ind_meta.is_prop;"
+replacement = "    let _ = runtime_is_prop;\n    let is_prop_struct = false;"
+target = "redteam_soundness_m4"
+positive_test = "m4_proj_matrix_089_091_valid_prop_projs_accepted"
+negative_test = "m4_proj_matrix_090_092_093_094_invalid_prop_projs_rejected"
+
+[[guards]]
+id = "inductive_proj_prop_dep_prior_field"
+category = "inductive"
+file = "src/kernel/inductive.rs"
+description = "Prop-structure projection must reject dependence on any prior non-Prop field"
+anchor = '''                if !dom_is_prop {
+                    return Err(ProjError::PropProjDependsOnNonPropField {'''
+replacement = '''                if false && !dom_is_prop {
+                    return Err(ProjError::PropProjDependsOnNonPropField {'''
+target = "redteam_soundness_m4"
+positive_test = "m4_proj_matrix_089_091_valid_prop_projs_accepted"
+negative_test = "m4_proj_matrix_090_092_093_094_invalid_prop_projs_rejected"
+
+[[guards]]
+id = "inductive_proj_prop_target_field"
+category = "inductive"
+file = "src/kernel/inductive.rs"
+description = "Projection from a Prop structure must have a Prop-typed target field"
+anchor = '''        if !target_is_prop {
+            return Err(ProjError::PropProjNonPropField {'''
+replacement = '''        if false && !target_is_prop {
+            return Err(ProjError::PropProjNonPropField {'''
+target = "redteam_soundness_m4"
+positive_test = "m4_proj_matrix_089_091_valid_prop_projs_accepted"
+negative_test = "m4_proj_matrix_090_092_093_094_invalid_prop_projs_rejected"
+
+# ============================================================================
+# 6. Quotient Primitive Gates (src/kernel/quot.rs)
+# ============================================================================
+
+[[guards]]
+id = "quot_validate_eq_prereq_type_shape"
+category = "quot"
+file = "src/kernel/quot.rs"
+description = "Eq prerequisite for Quot must enforce Eq telescope structure"
+anchor = '    let (dom_alpha, rest1) = expect_forall(arena, eq_ind.ty, "Eq α binder")?;'
+replacement = '    let Ok((dom_alpha, rest1)) = expect_forall(arena, eq_ind.ty, "Eq α binder") else { return Ok(()); };'
+target = "lib"
+positive_test = "kernel::quot::tests::valid_full_quot_suite_and_mdata"
+negative_test = "kernel::quot::tests::reject_forged_eq_prereq"
+
+[[guards]]
+id = "quot_validate_missing_eq_prereq"
+category = "quot"
+file = "src/kernel/quot.rs"
+description = "Quot declaration requires Eq to already be registered"
+anchor = '''            if state.eq_name.is_none() {
+                return Err(KernelError::new(
+                    "QUOT_MISSING_EQ",'''
+replacement = '''            if false && state.eq_name.is_none() {
+                return Err(KernelError::new(
+                    "QUOT_MISSING_EQ",'''
+target = "lib"
+positive_test = "kernel::quot::tests::valid_full_quot_suite_and_mdata"
+negative_test = "kernel::quot::tests::reject_missing_prerequisites"
+
+[[guards]]
+id = "quot_validate_duplicate_check"
+category = "quot"
+file = "src/kernel/quot.rs"
+description = "Each Quot primitive kind may only be registered once"
+anchor = '''    if slot.is_some() {
+        return Err(KernelError::new(
+            "QUOT_DUPLICATE",'''
+replacement = '''    if false && slot.is_some() {
+        return Err(KernelError::new(
+            "QUOT_DUPLICATE",'''
+target = "lib"
+positive_test = "kernel::quot::tests::valid_full_quot_suite_and_mdata"
+negative_test = "kernel::quot::tests::reject_wrong_name_and_level_arity_and_duplicates"
+
+[[guards]]
+id = "quot_signature_dup_level_param"
+category = "quot"
+file = "src/kernel/quot.rs"
+description = "Quot.lift must reject duplicate universe level parameter names"
+anchor = '''    if level_params.len() == 2 && level_params[0] == level_params[1] {
+        return Err(KernelError::new('''
+replacement = '''    if false && (level_params.len() == 2 && level_params[0] == level_params[1]) {
+        return Err(KernelError::new('''
+target = "lib"
+positive_test = "kernel::quot::tests::valid_full_quot_suite_and_mdata"
+negative_test = "kernel::quot::tests::reject_wrong_name_and_level_arity_and_duplicates"
+
+[[guards]]
+id = "quot_ind_motive_prop_only"
+category = "quot"
+file = "src/kernel/quot.rs"
+description = "Quot.ind elimination motive must return Sort 0 (Prop), forbidding large elim"
+anchor = '''        expect_sort_zero(arena, beta_body, "Quot.ind β codomain Sort 0 (Prop)")?;'''
+replacement = '''        let _ = (arena, beta_body);'''
+target = "lib"
+positive_test = "kernel::quot::tests::valid_full_quot_suite_and_mdata"
+negative_test = "kernel::quot::tests::reject_quot_ind_large_elim_motive"
+
+# ============================================================================
+# 7. Declaration Policies, Header Hygiene & Parallel Cutoff (src/kernel/decl.rs)
+# ============================================================================
+
+[[guards]]
+id = "decl_strict_arena_unsafe_partial_def_seq"
+category = "decl"
+file = "src/kernel/decl.rs"
+description = "StrictArena sequential check must reject Unsafe and Partial definitions"
+anchor = '''            if *safety != DefinitionSafety::Safe {
+                return Err(KernelOutcome::Rejected(KernelError::new(
+                    "UNSAFE_DEF",
+                    format!(
+                        "non-safe definition {} ({safety:?})",
+                        quot::name_to_string(arena, *name)
+                    ),
+                )));
+            }'''
+replacement = '''            if *safety != DefinitionSafety::Safe {
+                env.registered.insert(*name, decl_id);
+                return Ok(());
+            }'''
+target = "unit_parallel_kernel"
+positive_test = "valid_rich_arena_equivalent_across_1_4_8_threads"
+negative_test = "adversarial_unsafe_partial_and_trust_axioms_strict_arena"
+
+[[guards]]
+id = "decl_strict_arena_unsafe_partial_def_par"
+category = "decl"
+file = "src/kernel/decl.rs"
+description = "StrictArena parallel check must reject Unsafe and Partial definitions"
+anchor = '''            (CheckPolicy::StrictArena, DefinitionSafety::Unsafe | DefinitionSafety::Partial) => {
+                Err(KernelOutcome::Rejected(KernelError::new(
+                    "UNSAFE_DEF",
+                    format!(
+                        "non-safe definition {} ({safety:?})",
+                        quot::name_to_string(arena, *name)
+                    ),
+                )))
+            }'''
+replacement = '''            (CheckPolicy::StrictArena, DefinitionSafety::Unsafe | DefinitionSafety::Partial) => Ok(()),'''
+target = "unit_parallel_kernel"
+positive_test = "valid_rich_arena_equivalent_across_1_4_8_threads"
+negative_test = "adversarial_unsafe_partial_and_trust_axioms_strict_arena"
+
+[[guards]]
+id = "decl_strict_arena_decline_axiom_par"
+category = "decl"
+file = "src/kernel/decl.rs"
+description = "StrictArena must decline Lean.trustCompiler/ofReduceBool/ofReduceNat compiler axioms"
+anchor = '''            if policy == CheckPolicy::StrictArena {
+                if env.well_known.is_decline_axiom(*name) {
+                    return Err(KernelOutcome::Declined(format!('''
+replacement = '''            if policy == CheckPolicy::StrictArena {
+                if false && env.well_known.is_decline_axiom(*name) {
+                    return Err(KernelOutcome::Declined(format!('''
+target = "unit_parallel_kernel"
+positive_test = "valid_rich_arena_equivalent_across_1_4_8_threads"
+negative_test = "adversarial_unsafe_partial_and_trust_axioms_strict_arena"
+
+[[guards]]
+id = "decl_common_header_dup_decl"
+category = "decl"
+file = "src/kernel/decl.rs"
+description = "Declaration environment must reject duplicate constant names (even same name twice)"
+anchor = '''    if env.is_registered(tc_cutoff, name) {
+        return Err(KernelError::new(
+            "DUP_DECL",'''
+replacement = '''    if false && env.is_registered(tc_cutoff, name) {
+        return Err(KernelError::new(
+            "DUP_DECL",'''
+target = "unit_parallel_kernel"
+positive_test = "valid_rich_arena_equivalent_across_1_4_8_threads"
+negative_test = "adversarial_duplicate_name_and_decline_precedence"
+
+[[guards]]
+id = "decl_header_dup_level_param"
+category = "decl"
+file = "src/kernel/decl.rs"
+description = "Declaration header must reject duplicate universe level parameter names"
+anchor = '''            for (i, &lp) in level_params.iter().enumerate() {
+                if level_params[..i].contains(&lp) {
+                    return Err(KernelError::new(
+                        "DUP_LEVEL_PARAM",'''
+replacement = '''            for (i, &lp) in level_params.iter().enumerate() {
+                if false && level_params[..i].contains(&lp) {
+                    return Err(KernelError::new(
+                        "DUP_LEVEL_PARAM",'''
+target = "redteam_soundness_m4"
+positive_test = "m4_genuine_out_and_opt_param_accepted"
+negative_test = "m4_header_duplicate_level_params_rejected"
+
+[[guards]]
+id = "decl_strict_arena_unsafe_axiom_par"
+category = "decl"
+file = "src/kernel/decl.rs"
+description = "StrictArena parallel check must reject unsafe axioms"
+anchor = '''                if *is_unsafe {
+                    return Err(KernelOutcome::Rejected(KernelError::new(
+                        "UNSAFE_AXIOM",'''
+replacement = '''                if false && *is_unsafe {
+                    return Err(KernelOutcome::Rejected(KernelError::new(
+                        "UNSAFE_AXIOM",'''
+target = "unit_parallel_kernel"
+positive_test = "valid_rich_arena_equivalent_across_1_4_8_threads"
+negative_test = "adversarial_unsafe_partial_and_trust_axioms_strict_arena"
+
+[[guards]]
+id = "decl_strict_arena_unsafe_inductive_span"
+category = "decl"
+file = "src/kernel/decl.rs"
+description = "StrictArena inductive block span check must reject unsafe inductives/constructors/recursors"
+anchor = '''        if policy == CheckPolicy::StrictArena {
+            let decl_name = quot::name_to_string(arena, name);
+            return Err((KernelError::new(code, format!("unsafe {label}: {decl_name}")), name));
+        }'''
+replacement = '''        if false && policy == CheckPolicy::StrictArena {
+            let decl_name = quot::name_to_string(arena, name);
+            return Err((KernelError::new(code, format!("unsafe {label}: {decl_name}")), name));
+        }
+        let _ = (code, label, name);'''
+target = "unit_parallel_kernel"
+positive_test = "valid_rich_arena_equivalent_across_1_4_8_threads"
+negative_test = "adversarial_unsafe_partial_and_trust_axioms_strict_arena"
+
+[[guards]]
+id = "decl_theorem_require_prop"
+category = "decl"
+file = "src/kernel/decl.rs"
+description = "Theorem type must live in Prop (Sort 0), forbidding non-Prop theorems"
+anchor = '''        if !infer::is_prop(env, tc, ty)? {
+            return Err(KernelError::new('''
+replacement = '''        if false && !infer::is_prop(env, tc, ty)? {
+            return Err(KernelError::new('''
+target = "unit_parallel_kernel"
+positive_test = "valid_rich_arena_equivalent_across_1_4_8_threads"
+negative_test = "adversarial_ill_typed_and_non_prop_theorems_rejected_parallel"
+
+[[guards]]
+id = "decl_check_typed_value_defeq"
+category = "decl"
+file = "src/kernel/decl.rs"
+description = "Declaration proof/definition body type must be defeq to claimed declaration type"
+anchor = '''    if !defeq::is_def_eq(env, tc, val_ty, ty)? {
+        let lhs_head = describe_whnf_head(env, tc, val_ty);'''
+replacement = '''    if false && !defeq::is_def_eq(env, tc, val_ty, ty)? {
+        let lhs_head = describe_whnf_head(env, tc, val_ty);'''
+target = "unit_parallel_kernel"
+positive_test = "valid_rich_arena_equivalent_across_1_4_8_threads"
+negative_test = "adversarial_ill_typed_and_non_prop_theorems_rejected_parallel"
+
+# ============================================================================
+# 8. Binary Parsing & CLI Trusted-Axiom Gates (src/parse/, src/main.rs)
+# ============================================================================
+
+[[guards]]
+id = "main_allowed_axioms_whitelist"
+category = "cli"
+file = "src/main.rs"
+description = "--allowed-axioms whitelist must reject sorryAx and unlisted axioms"
+anchor = '''            if !disallowed.is_empty() {
+                *outcome = disallowed_axioms_error(disallowed);'''
+replacement = '''            if false && !disallowed.is_empty() {
+                let _ = disallowed;
+                *outcome = disallowed_axioms_error(&[]);'''
+target = "unit_kproof_cli"
+positive_test = "valid_kproof_with_propext_and_id_thm_passes_and_emits_json"
+negative_test = "disallowed_axiom_sorry_or_evil_is_rejected_with_diagnostic_and_json"
+
+[[guards]]
+id = "main_check_axioms_missing_root"
+category = "cli"
+file = "src/main.rs"
+description = "--check-axioms-of must reject missing declaration roots cleanly instead of passing"
+anchor = '''        if !missing_roots.is_empty() {
+            *outcome = unknown_decl_roots_error(&missing_roots);'''
+replacement = '''        if false && !missing_roots.is_empty() {
+            let _ = &missing_roots;
+            *outcome = unknown_decl_roots_error(&[]);'''
+target = "unit_kproof_cli"
+positive_test = "valid_kproof_with_propext_and_id_thm_passes_and_emits_json"
+negative_test = "check_axioms_of_missing_decl_returns_clean_reject_exit_one"
+
+[[guards]]
+id = "main_transitive_axiom_closure_let"
+category = "cli"
+file = "src/main.rs"
+description = "Transitive axiom closure must traverse ExprTag::LetE value/type/body so axioms cannot hide in let bindings"
+anchor = '''            ExprTag::LetE => {
+                push(ExprId(hot.a), expr_stack);
+                push(ExprId(hot.b), expr_stack);
+                push(ExprId(hot.c), expr_stack);
+            }'''
+replacement = '''            ExprTag::LetE => {
+                let _ = hot;
+            }'''
+target = "bin"
+positive_test = "tests::format_json_report_includes_policy_modules_and_safe_floats"
+negative_test = "tests::transitive_axiom_closure_handles_cycles_proj_let_mdata_and_recursor_rules"
+
+[[guards]]
+id = "olean_header_flags"
+category = "parse"
+file = "src/parse/olean.rs"
+description = ".olean v2 parser must validate header flags (b[6] & !1 == 0)"
+anchor = "            Some(2) if b.len() >= 88 && b[6] & !1 == 0 => ("
+replacement = "            Some(2) if b.len() >= 88 => ("
+target = "unit_olean"
+positive_test = "empty_modules_and_truncation"
+negative_test = "invalid_addresses_cycles_and_lengths"
+
+[[guards]]
+id = "kproof_magic_check"
+category = "parse"
+file = "src/parse/kproof.rs"
+description = "KProof wire parser must reject bad KPRF\\x01 magic headers"
+anchor = '''    if bytes.len() < KPROOF_MAGIC.len() || &bytes[..KPROOF_MAGIC.len()] != KPROOF_MAGIC {
+        return Err(KernelError::new('''
+replacement = '''    if bytes.len() < KPROOF_MAGIC.len() {
+        return Err(KernelError::new('''
+target = "lib"
+positive_test = "parse::kproof::tests::kernel_accepts_valid_self_contained_kproof_module"
+negative_test = "parse::kproof::tests::rejects_bad_magic_and_truncated_streams"
+
+[[guards]]
+id = "kproof_reject_fvar_mvar_expr_tags"
+category = "parse"
+file = "src/parse/kproof.rs"
+description = "KProof parser must reject open FVar/MVar expression node tags"
+anchor = '''            _ => {
+                return Err(cursor.err(
+                    "kproof_format",
+                    format!("invalid or unsupported expr tag {tag} (fvar/mvar/mdata rejected)"),
+                ));
+            }'''
+replacement = '''            _ => {
+                let _ = tag;
+                arena.intern_sort(LevelId::ZERO)
+            }'''
+target = "lib"
+positive_test = "parse::kproof::tests::kernel_accepts_valid_self_contained_kproof_module"
+negative_test = "parse::kproof::tests::rejects_quot_info_fvar_mvar_trailing_bytes_and_malformed_nodes"
