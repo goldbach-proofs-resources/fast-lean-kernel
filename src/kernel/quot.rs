@@ -10,7 +10,7 @@
 
 use rustc_hash::FxHashMap;
 
-use crate::arena::intern::GlobalArena;
+use crate::arena::intern::{GlobalArena, InductiveBlockSpan};
 use crate::types::{
     ConstructorInfo, Decl, ExprHot, ExprId, ExprTag, InductiveInfo, KernelError, LevelId,
     LevelNode, NameId, NameNode, QuotKind,
@@ -122,59 +122,117 @@ pub fn name_matches_str_path(arena: &GlobalArena, name: NameId, path: &[&str]) -
     matches!(arena.names.get(cur.0 as usize), Some(NameNode::Anonymous))
 }
 
-/// Locates the `Decl::Constructor` for `Eq.refl` belonging to `eq_ind`.
+/// Returns `true` iff any declaration (inductive, constructor, or recursor) inside `span`
+/// is marked `is_unsafe` (matching `decl::scan_inductive_span_safety`) or `span` is malformed.
+fn span_has_unsafe_decl(arena: &GlobalArena, span: InductiveBlockSpan) -> bool {
+    let start = span.types_start as usize;
+    let end = span.recs_end as usize;
+    let Some(slice) = arena.decls.get(start..end) else {
+        return true;
+    };
+    slice.iter().any(|decl| match decl {
+        Decl::Inductive(i) => i.is_unsafe,
+        Decl::Constructor(c) => c.is_unsafe,
+        Decl::Recursor(r) => r.is_unsafe,
+        _ => true,
+    })
+}
+
+/// Extracts the safe `Decl::Constructor` named `ctor_name` from `span`'s constructor range.
+fn find_safe_ctor_in_span(
+    arena: &GlobalArena,
+    span: InductiveBlockSpan,
+    ctor_name: NameId,
+) -> Option<&ConstructorInfo> {
+    let slice = arena
+        .decls
+        .get(span.ctors_start as usize..span.ctors_end as usize)?;
+    for decl in slice {
+        if let Decl::Constructor(c) = decl {
+            if c.name == ctor_name && !c.is_unsafe {
+                return Some(c);
+            }
+        }
+    }
+    None
+}
+
+/// Locates the safe `Decl::Constructor` for `Eq.refl` belonging to `eq_ind`.
 fn find_eq_refl_ctor<'a>(
     arena: &'a GlobalArena,
     eq_ind: &InductiveInfo,
     ctor_name: NameId,
 ) -> Option<&'a ConstructorInfo> {
-    // Prefer the exact inductive block containing `eq_ind` so an earlier skipped
-    // unsafe declaration with the same name in `OleanLibrary` mode cannot shadow it.
-    for span in &arena.inductive_blocks {
+    // Pass 1: exact pointer identity against `arena.decls` when the caller passed a direct
+    // reference into `arena`, guarding against any unsafe decl inside the block.
+    for &span in &arena.inductive_blocks {
         if span.types_end.saturating_sub(span.types_start) != 1 {
             continue;
         }
         let Some(Decl::Inductive(ind)) = arena.decls.get(span.types_start as usize) else {
             continue;
         };
-        if ind.name == eq_ind.name
-            && ind.ty == eq_ind.ty
-            && ind.is_unsafe == eq_ind.is_unsafe
-            && ind.level_params == eq_ind.level_params
-            && ind.ctors == eq_ind.ctors
-        {
-            let ctors_start = span.ctors_start as usize;
-            let ctors_end = span.ctors_end as usize;
-            if let Some(slice) = arena.decls.get(ctors_start..ctors_end) {
-                for decl in slice {
-                    if let Decl::Constructor(c) = decl {
-                        if c.name == ctor_name {
-                            return Some(c);
-                        }
-                    }
+        if std::ptr::eq(ind, eq_ind) {
+            if span_has_unsafe_decl(arena, span) {
+                return None;
+            }
+            return find_safe_ctor_in_span(arena, span, ctor_name);
+        }
+    }
+
+    // Pass 2: for cloned `InductiveInfo` (e.g. `decl.rs` scratch buffers), skip EVERY block
+    // containing any unsafe inductive/constructor/recursor (so an earlier skipped unsafe block
+    // in `OleanLibrary` mode can never shadow a later safe `Eq` block), and require uniqueness
+    // among safe `Eq` blocks so duplicate safe blocks cannot race or cross-shadow.
+    if !arena.inductive_blocks.is_empty() {
+        let mut matched_span: Option<InductiveBlockSpan> = None;
+        for &span in &arena.inductive_blocks {
+            if span.types_end.saturating_sub(span.types_start) != 1 {
+                continue;
+            }
+            if span_has_unsafe_decl(arena, span) {
+                continue;
+            }
+            let Some(Decl::Inductive(ind)) = arena.decls.get(span.types_start as usize) else {
+                continue;
+            };
+            if ind.name == eq_ind.name {
+                if matched_span.is_some() {
+                    // Ambiguous duplicate safe `Eq` blocks in arena.
+                    return None;
+                }
+                if ind.ty == eq_ind.ty
+                    && !ind.is_unsafe
+                    && ind.num_nested == 0
+                    && ind.level_params == eq_ind.level_params
+                    && ind.ctors == eq_ind.ctors
+                {
+                    matched_span = Some(span);
+                } else {
+                    return None;
                 }
             }
-            return None;
+        }
+        return matched_span.and_then(|span| find_safe_ctor_in_span(arena, span, ctor_name));
+    }
+
+    // Fallback for standalone unit tests that push `Decl::Constructor` without `push_inductive_block`.
+    if let Some(&did) = arena.decl_by_name.get(&ctor_name) {
+        if let Some(Decl::Constructor(c)) = arena.decls.get(did.0 as usize) {
+            if c.name == ctor_name && !c.is_unsafe {
+                return Some(c);
+            }
         }
     }
-    // Fallback for standalone tests that push `Decl::Constructor` without `push_inductive_block`.
-    let did = arena.decl_by_name.get(&ctor_name)?;
-    match arena.decls.get(did.0 as usize) {
-        Some(Decl::Constructor(c))
-            if c.name == ctor_name && c.is_unsafe == eq_ind.is_unsafe =>
-        {
-            Some(c)
-        }
-        _ => None,
-    }
+    None
 }
 
 /// Validates that `eq_ind` is the authentic Lean 4 `Eq` inductive type required by `Quot`:
-/// - Name is exactly `Eq`
+/// - Name is exactly `Eq`, `!is_unsafe`, `num_nested == 0`
 /// - `level_params = [u]` (1 universe param)
 /// - `num_params == 2`, `num_indices == 1`
 /// - Type is structurally `∀ (α : Sort u) (a : #0) (b : #1), Sort 0` (transparent to `MData`)
-/// - Exactly 1 constructor `Eq.refl` with `level_params == eq_ind.level_params`,
+/// - Exactly 1 safe constructor `Eq.refl` with `level_params == eq_ind.level_params`,
 ///   `num_params == 2`, `num_fields == 0`, and type structurally
 ///   `∀ (α : Sort u) (a : #0), Eq.{u} #1 #0 #0` (transparent to `MData`).
 pub fn validate_eq_prereq(arena: &GlobalArena, eq_ind: &InductiveInfo) -> Result<(), KernelError> {
@@ -182,6 +240,15 @@ pub fn validate_eq_prereq(arena: &GlobalArena, eq_ind: &InductiveInfo) -> Result
         return Err(KernelError::new(
             "QUOT_BAD_EQ_PREREQ",
             format!("expected Eq declaration, got {}", name_to_string(arena, eq_ind.name)),
+        ));
+    }
+    if eq_ind.is_unsafe || eq_ind.num_nested != 0 {
+        return Err(KernelError::new(
+            "QUOT_BAD_EQ_PREREQ",
+            format!(
+                "Eq must be safe and non-nested, got is_unsafe={}, num_nested={}",
+                eq_ind.is_unsafe, eq_ind.num_nested
+            ),
         ));
     }
     if eq_ind.level_params.len() != 1 {
@@ -209,7 +276,7 @@ pub fn validate_eq_prereq(arena: &GlobalArena, eq_ind: &InductiveInfo) -> Result
     expect_bvar(arena, dom_b, 1, "Eq b : #1")?;
     expect_sort_zero(arena, body, "Eq result : Sort 0")?;
 
-    // Strict constructor check: `Eq` MUST have exactly one constructor `Eq.refl`.
+    // Strict constructor check: `Eq` MUST have exactly one safe constructor `Eq.refl`.
     if eq_ind.ctors.len() != 1 {
         return Err(KernelError::new(
             "QUOT_BAD_EQ_PREREQ",
@@ -235,7 +302,8 @@ pub fn validate_eq_prereq(arena: &GlobalArena, eq_ind: &InductiveInfo) -> Result
             "Eq.refl constructor declaration missing from arena",
         ));
     };
-    if ctor.indep_ind != eq_ind.name
+    if ctor.is_unsafe
+        || ctor.indep_ind != eq_ind.name
         || ctor.level_params.as_ref() != eq_ind.level_params.as_ref()
         || ctor.num_params != 2
         || ctor.num_fields != 0
@@ -244,7 +312,8 @@ pub fn validate_eq_prereq(arena: &GlobalArena, eq_ind: &InductiveInfo) -> Result
         return Err(KernelError::new(
             "QUOT_BAD_EQ_PREREQ",
             format!(
-                "Eq.refl metadata mismatch: num_params={}, num_fields={}, cidx={}, level_params={}",
+                "Eq.refl metadata mismatch: is_unsafe={}, num_params={}, num_fields={}, cidx={}, level_params={}",
+                ctor.is_unsafe,
                 ctor.num_params,
                 ctor.num_fields,
                 ctor.cidx,

@@ -11,8 +11,8 @@ use crate::kernel::level::LevelPool;
 use crate::kernel::{defeq, whnf, ExprStore, KernelEnv, TcState};
 use crate::sched::ClosedExprId;
 use crate::types::{
-    expr_flags, BinderInfo, ColdBinder, Decl, ExprHot, ExprId, ExprTag, FVarId, KernelError,
-    LevelId, LevelNode, NameId,
+    expr_flags, BinderInfo, ColdBinder, Decl, DefinitionSafety, ExprHot, ExprId, ExprTag, FVarId,
+    KernelError, LevelId, LevelNode, NameId,
 };
 
 /// Ensure `ty` reduces in WHNF to `Sort(lvl)`, returning `lvl`.
@@ -295,10 +295,7 @@ pub fn check_level_allowed(
                 }
             }
             LevelNode::Max(a, b) | LevelNode::IMax(a, b) => {
-                for next in [a, b] {
-                    if next == b && a == b {
-                        continue;
-                    }
+                let mut push_level = |next: LevelId| {
                     if let Some(ref mut s) = stack_spill {
                         s.push(next);
                     } else if sp < stack.len() {
@@ -309,6 +306,10 @@ pub fn check_level_allowed(
                         s.push(next);
                         stack_spill = Some(s);
                     }
+                };
+                push_level(a);
+                if b != a {
+                    push_level(b);
                 }
             }
         }
@@ -990,7 +991,9 @@ fn validate_nat_lit_prereq(
             "Nat literal requires Nat to be a registered inductive type",
         ));
     };
-    if !ind.level_params.is_empty()
+    if ind.is_unsafe
+        || ind.num_nested != 0
+        || !ind.level_params.is_empty()
         || ind.num_params != 0
         || ind.num_indices != 0
         || ind.all.as_ref() != [nat_name]
@@ -998,7 +1001,7 @@ fn validate_nat_lit_prereq(
     {
         return Err(KernelError::new(
             "INVALID_NAT_DECL",
-            "Nat literal requires `inductive Nat : Type 0` with no parameters or indices",
+            "Nat literal requires safe non-nested `inductive Nat : Type 0` with no parameters or indices",
         ));
     }
     let (Some(zero_name), Some(succ_name)) = (env.well_known.nat_zero, env.well_known.nat_succ)
@@ -1026,7 +1029,8 @@ fn validate_nat_lit_prereq(
             "Nat.zero must be a registered constructor",
         ));
     };
-    if c_zero.indep_ind != nat_name
+    if c_zero.is_unsafe
+        || c_zero.indep_ind != nat_name
         || !c_zero.level_params.is_empty()
         || c_zero.num_params != 0
         || c_zero.num_fields != 0
@@ -1035,7 +1039,7 @@ fn validate_nat_lit_prereq(
     {
         return Err(KernelError::new(
             "INVALID_NAT_DECL",
-            "Nat.zero must have signature `Nat.zero : Nat`",
+            "Nat.zero must have safe signature `Nat.zero : Nat`",
         ));
     }
     let Some(succ_did) = env.get_registered(tc.decl_cutoff, succ_name) else {
@@ -1050,7 +1054,8 @@ fn validate_nat_lit_prereq(
             "Nat.succ must be a registered constructor",
         ));
     };
-    if c_succ.indep_ind != nat_name
+    if c_succ.is_unsafe
+        || c_succ.indep_ind != nat_name
         || !c_succ.level_params.is_empty()
         || c_succ.num_params != 0
         || c_succ.num_fields != 1
@@ -1058,7 +1063,7 @@ fn validate_nat_lit_prereq(
     {
         return Err(KernelError::new(
             "INVALID_NAT_DECL",
-            "Nat.succ must have signature `Nat.succ : Nat -> Nat`",
+            "Nat.succ must have safe signature `Nat.succ : Nat -> Nat`",
         ));
     }
     let succ_ty_clean = tc.pool.strip_mdata(c_succ.ty);
@@ -1080,6 +1085,73 @@ fn validate_nat_lit_prereq(
     Ok(())
 }
 
+/// Validates that a `String` prerequisite type (`List`, `Char`, `ByteArray`, `ByteArray.IsValidUTF8`)
+/// is registered and safe; if it is an inductive, enforces `!is_unsafe`, `num_nested == 0`,
+/// and that every declared constructor is registered and safe.
+fn validate_safe_str_dep(
+    env: &KernelEnv<'_>,
+    cutoff: u32,
+    dep_name: NameId,
+    label: &str,
+) -> Result<bool, KernelError> {
+    let Some(did) = env.get_registered(cutoff, dep_name) else {
+        return Err(KernelError::new(
+            "INVALID_STRING_DECL",
+            format!("{label} must be registered before String literals"),
+        ));
+    };
+    match env.arena.get_decl(did) {
+        Decl::Inductive(d) => {
+            if d.is_unsafe || d.num_nested != 0 {
+                return Err(KernelError::new(
+                    "INVALID_STRING_DECL",
+                    format!("{label} inductive must be safe and non-nested"),
+                ));
+            }
+            for &c_name in &d.ctors {
+                let Some(c_did) = env.get_registered(cutoff, c_name) else {
+                    return Err(KernelError::new(
+                        "INVALID_STRING_DECL",
+                        format!("{label} constructor missing from environment"),
+                    ));
+                };
+                match env.arena.get_decl(c_did) {
+                    Decl::Constructor(c) if c.indep_ind == dep_name && !c.is_unsafe => {}
+                    _ => {
+                        return Err(KernelError::new(
+                            "INVALID_STRING_DECL",
+                            format!("{label} constructor must be safe"),
+                        ));
+                    }
+                }
+            }
+            Ok(true)
+        }
+        Decl::Axiom { is_unsafe, .. } | Decl::Opaque { is_unsafe, .. } => {
+            if *is_unsafe {
+                return Err(KernelError::new(
+                    "INVALID_STRING_DECL",
+                    format!("{label} must not be unsafe"),
+                ));
+            }
+            Ok(false)
+        }
+        Decl::Definition { safety, .. } => {
+            if *safety != DefinitionSafety::Safe {
+                return Err(KernelError::new(
+                    "INVALID_STRING_DECL",
+                    format!("{label} definition must be safe"),
+                ));
+            }
+            Ok(false)
+        }
+        _ => Err(KernelError::new(
+            "INVALID_STRING_DECL",
+            format!("{label} must be a safe type declaration"),
+        )),
+    }
+}
+
 fn validate_str_lit_prereq(
     env: &KernelEnv<'_>,
     tc: &mut TcState<'_>,
@@ -1097,7 +1169,9 @@ fn validate_str_lit_prereq(
             "String literal requires String to be a registered inductive type",
         ));
     };
-    if !ind.level_params.is_empty()
+    if ind.is_unsafe
+        || ind.num_nested != 0
+        || !ind.level_params.is_empty()
         || ind.num_params != 0
         || ind.num_indices != 0
         || ind.all.as_ref() != [str_name]
@@ -1105,7 +1179,7 @@ fn validate_str_lit_prereq(
     {
         return Err(KernelError::new(
             "INVALID_STRING_DECL",
-            "String literal requires `inductive String : Type 0` with no parameters or indices",
+            "String literal requires safe non-nested `inductive String : Type 0` with no parameters or indices",
         ));
     }
     if ind.ctors.len() != 1 {
@@ -1130,14 +1204,15 @@ fn validate_str_lit_prereq(
             "String constructor must be a registered constructor",
         ));
     };
-    if ctor.indep_ind != str_name
+    if ctor.is_unsafe
+        || ctor.indep_ind != str_name
         || !ctor.level_params.is_empty()
         || ctor.num_params != 0
         || ctor.cidx != 0
     {
         return Err(KernelError::new(
             "INVALID_STRING_DECL",
-            "String constructor has invalid metadata",
+            "String constructor has invalid or unsafe metadata",
         ));
     }
 
@@ -1151,47 +1226,61 @@ fn validate_str_lit_prereq(
         if let Some(h1) = tc.pool.get_expr(cty).filter(|h| h.tag == ExprTag::ForallE) {
             let dom0 = tc.pool.strip_mdata(ExprId(h1.a));
             let rest = tc.pool.strip_mdata(ExprId(h1.b));
-            let dom0_ok = matches!(
-                tc.pool.get_expr(dom0),
-                Some(dh)
-                    if dh.tag == ExprTag::Const
-                        && dh.c == 0
-                        && crate::kernel::quot::name_matches_str_path(
-                            env.arena,
-                            NameId(dh.a),
-                            &["ByteArray"],
-                        )
-            );
-            if dom0_ok {
+            let ba_name = tc.pool.get_expr(dom0).and_then(|dh| {
+                (dh.tag == ExprTag::Const
+                    && dh.c == 0
+                    && crate::kernel::quot::name_matches_str_path(
+                        env.arena,
+                        NameId(dh.a),
+                        &["ByteArray"],
+                    ))
+                .then_some(NameId(dh.a))
+            });
+            if let Some(ba_n) = ba_name {
                 if let Some(h2) = tc.pool.get_expr(rest).filter(|h| h.tag == ExprTag::ForallE) {
                     let dom1 = tc.pool.strip_mdata(ExprId(h2.a));
                     let body = ExprId(h2.b);
-                    let dom1_ok = if let Some(ah) =
-                        tc.pool.get_expr(dom1).filter(|h| h.tag == ExprTag::App)
-                    {
-                        let pred = tc.pool.strip_mdata(ExprId(ah.a));
-                        let arg = tc.pool.strip_mdata(ExprId(ah.b));
-                        let pred_ok = matches!(
-                            tc.pool.get_expr(pred),
-                            Some(ph)
-                                if ph.tag == ExprTag::Const
+                    let valid_name = tc
+                        .pool
+                        .get_expr(dom1)
+                        .filter(|h| h.tag == ExprTag::App)
+                        .and_then(|ah| {
+                            let pred = tc.pool.strip_mdata(ExprId(ah.a));
+                            let arg = tc.pool.strip_mdata(ExprId(ah.b));
+                            let arg_ok = matches!(
+                                tc.pool.get_expr(arg),
+                                Some(bh) if bh.tag == ExprTag::BVar && bh.a == 0
+                            );
+                            if !arg_ok {
+                                return None;
+                            }
+                            tc.pool.get_expr(pred).and_then(|ph| {
+                                (ph.tag == ExprTag::Const
                                     && ph.c == 0
                                     && crate::kernel::quot::name_matches_str_path(
                                         env.arena,
                                         NameId(ph.a),
                                         &["ByteArray", "IsValidUTF8"],
-                                    )
-                        );
-                        let arg_ok = matches!(
-                            tc.pool.get_expr(arg),
-                            Some(bh) if bh.tag == ExprTag::BVar && bh.a == 0
-                        );
-                        pred_ok && arg_ok
-                    } else {
-                        false
-                    };
-                    if dom1_ok && is_const_with_no_levels(&tc.pool, body, str_name) {
-                        return Ok(());
+                                    ))
+                                .then_some(NameId(ph.a))
+                            })
+                        });
+                    if let Some(valid_n) = valid_name {
+                        if is_const_with_no_levels(&tc.pool, body, str_name) {
+                            validate_safe_str_dep(env, tc.decl_cutoff, ba_n, "ByteArray")?;
+                            validate_safe_str_dep(
+                                env,
+                                tc.decl_cutoff,
+                                valid_n,
+                                "ByteArray.IsValidUTF8",
+                            )?;
+                            if let Some(nat_n) = env.well_known.nat {
+                                if env.is_registered(tc.decl_cutoff, nat_n) {
+                                    validate_nat_lit_prereq(env, tc, nat_n)?;
+                                }
+                            }
+                            return Ok(());
+                        }
                     }
                 }
             }
@@ -1226,6 +1315,14 @@ fn validate_str_lit_prereq(
                             _ => false,
                         };
                         if list_ok && is_const_with_no_levels(&tc.pool, char_arg, char_n) {
+                            validate_safe_str_dep(env, tc.decl_cutoff, list_n, "List")?;
+                            let char_is_ind =
+                                validate_safe_str_dep(env, tc.decl_cutoff, char_n, "Char")?;
+                            if let Some(nat_n) = env.well_known.nat {
+                                if char_is_ind || env.is_registered(tc.decl_cutoff, nat_n) {
+                                    validate_nat_lit_prereq(env, tc, nat_n)?;
+                                }
+                            }
                             return Ok(());
                         }
                     }

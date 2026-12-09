@@ -6501,3 +6501,642 @@ fn m4_issue266_quot_20_layer_shared_max_zero_dag_accepted() {
         "20-layer shared Max(0,0) DAG in Eq + Quot must be accepted across all thread counts",
     );
 }
+
+#[test]
+fn m4_issue266_check_level_allowed_max_imax_equal_operands_rejected() {
+    use fast_lean_kernel::kernel::{infer, KernelEnv, TcState};
+    use fast_lean_kernel::types::{ExprHot, ExprTag};
+
+    let mut arena = GlobalArena::new();
+    let u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+    let lu = arena.intern_level(LevelNode::Param(u));
+    let max_uu = arena.intern_level(LevelNode::Max(lu, lu));
+    let imax_uu = arena.intern_level(LevelNode::IMax(lu, lu));
+    let sort_max_uu = arena.intern_sort(max_uu);
+    let sort_imax_uu = arena.intern_sort(imax_uu);
+
+    // Also build `Max(oob, oob)` and `IMax(oob, oob)` with out-of-bounds LevelId.
+    let oob = LevelId(999_999);
+    let max_oob = LevelId(arena.levels.len() as u32);
+    arena.levels.push(LevelNode::Max(oob, oob));
+    arena.level_has_param.push(false);
+    let imax_oob = LevelId(arena.levels.len() as u32);
+    arena.levels.push(LevelNode::IMax(oob, oob));
+    arena.level_has_param.push(false);
+    let sort_max_oob = ExprId(arena.expr_hot.len() as u32);
+    arena.expr_hot.push(ExprHot {
+        tag: ExprTag::Sort,
+        flags: 0,
+        loose_bvar_range: 0,
+        a: max_oob.0,
+        b: 0,
+        c: 0,
+    });
+    let sort_imax_oob = ExprId(arena.expr_hot.len() as u32);
+    arena.expr_hot.push(ExprHot {
+        tag: ExprTag::Sort,
+        flags: 0,
+        loose_bvar_range: 0,
+        a: imax_oob.0,
+        b: 0,
+        c: 0,
+    });
+
+    let env = KernelEnv::new(&arena);
+    let mut tc = TcState::new(&arena);
+
+    // 1. Undeclared `u` inside `Max(u, u)` / `IMax(u, u)` MUST NOT be skipped!
+    assert_eq!(
+        infer::check_level_allowed(&tc.pool.levels, max_uu, &[])
+            .unwrap_err()
+            .code,
+        "UNDECLARED_LEVEL_PARAM"
+    );
+    assert_eq!(
+        infer::check_level_allowed(&tc.pool.levels, imax_uu, &[])
+            .unwrap_err()
+            .code,
+        "UNDECLARED_LEVEL_PARAM"
+    );
+    assert_eq!(
+        infer::infer_type(&env, &mut tc, sort_max_uu)
+            .unwrap_err()
+            .code,
+        "UNDECLARED_LEVEL_PARAM"
+    );
+    assert_eq!(
+        infer::infer_type(&env, &mut tc, sort_imax_uu)
+            .unwrap_err()
+            .code,
+        "UNDECLARED_LEVEL_PARAM"
+    );
+    assert_eq!(
+        infer::is_prop(&env, &mut tc, sort_max_uu).unwrap_err().code,
+        "UNDECLARED_LEVEL_PARAM"
+    );
+    assert_eq!(
+        infer::is_prop(&env, &mut tc, sort_imax_uu)
+            .unwrap_err()
+            .code,
+        "UNDECLARED_LEVEL_PARAM"
+    );
+
+    // 2. OOB `LevelId` inside `Max(oob, oob)` / `IMax(oob, oob)` MUST return Err("INVALID_LEVEL")!
+    assert_eq!(
+        infer::check_level_allowed(&tc.pool.levels, max_oob, &[])
+            .unwrap_err()
+            .code,
+        "INVALID_LEVEL"
+    );
+    assert_eq!(
+        infer::check_level_allowed(&tc.pool.levels, imax_oob, &[])
+            .unwrap_err()
+            .code,
+        "INVALID_LEVEL"
+    );
+    assert_eq!(
+        infer::infer_type(&env, &mut tc, sort_max_oob)
+            .unwrap_err()
+            .code,
+        "INVALID_LEVEL"
+    );
+    assert_eq!(
+        infer::is_prop(&env, &mut tc, sort_imax_oob)
+            .unwrap_err()
+            .code,
+        "INVALID_LEVEL"
+    );
+
+    // 3. Once `u` is allowed, `Max(u, u)` and `IMax(u, u)` succeed cleanly.
+    tc.allowed_level_params.push(u);
+    infer::check_level_allowed(&tc.pool.levels, max_uu, &tc.allowed_level_params).unwrap();
+    infer::check_level_allowed(&tc.pool.levels, imax_uu, &tc.allowed_level_params).unwrap();
+    assert!(!infer::is_prop(&env, &mut tc, sort_max_uu).unwrap());
+    assert!(!infer::is_prop(&env, &mut tc, sort_imax_uu).unwrap());
+}
+
+#[test]
+fn m4_issue266_unsafe_and_nested_prereqs_rejected() {
+    use fast_lean_kernel::kernel::{infer, quot, KernelEnv, TcState};
+    use fast_lean_kernel::types::DeclId;
+
+    fn setup<'a>(arena: &'a GlobalArena) -> (KernelEnv<'a>, TcState<'a>) {
+        let mut env = KernelEnv::new(arena);
+        for (i, d) in arena.decls.iter().enumerate() {
+            env.registered.insert(d.name(), DeclId(i as u32));
+        }
+        (env, TcState::new(arena))
+    }
+
+    // 1. Nat: unsafe inductive, num_nested != 0, unsafe Nat.zero, unsafe Nat.succ must all reject LitNat.
+    for (ind_unsafe, ind_nested, zero_unsafe, succ_unsafe, label) in [
+        (true, 0, false, false, "unsafe Nat"),
+        (false, 1, false, false, "nested Nat"),
+        (false, 0, true, false, "unsafe Nat.zero"),
+        (false, 0, false, true, "unsafe Nat.succ"),
+    ] {
+        let mut arena = GlobalArena::new();
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let sort1 = arena.intern_sort(l1);
+        let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let n_zero = arena.intern_name_str(n_nat, "zero");
+        let n_succ = arena.intern_name_str(n_nat, "succ");
+        let nat_c = arena.intern_const(n_nat, &[]);
+        let succ_ty = arena.intern_forall(NameId::ANONYMOUS, nat_c, nat_c, BinderInfo::Default);
+        arena.push_decl(Decl::Inductive(InductiveInfo {
+            name: n_nat,
+            level_params: Box::new([]),
+            ty: sort1,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([n_nat]),
+            ctors: Box::new([n_zero, n_succ]),
+            num_nested: ind_nested,
+            is_rec: true,
+            is_unsafe: ind_unsafe,
+            is_reflexive: false,
+        }));
+        arena.push_decl(Decl::Constructor(ConstructorInfo {
+            name: n_zero,
+            level_params: Box::new([]),
+            ty: nat_c,
+            indep_ind: n_nat,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 0,
+            is_unsafe: zero_unsafe,
+        }));
+        arena.push_decl(Decl::Constructor(ConstructorInfo {
+            name: n_succ,
+            level_params: Box::new([]),
+            ty: succ_ty,
+            indep_ind: n_nat,
+            cidx: 1,
+            num_params: 0,
+            num_fields: 1,
+            is_unsafe: succ_unsafe,
+        }));
+        let (env, mut tc) = setup(&arena);
+        let lit0 = tc.pool.mk_nat_u64(0);
+        let err = infer::infer_type(&env, &mut tc, lit0)
+            .expect_err(&format!("{label} must reject LitNat"));
+        assert_eq!(err.code, "INVALID_NAT_DECL", "{label}");
+    }
+
+    // 2. String: unsafe/nested String, List, Char, unsafe String.mk/List.nil/Char.mk, or forged Nat under Char.
+    #[derive(Clone, Copy)]
+    enum StrPoison {
+        UnsafeString,
+        NestedString,
+        UnsafeStringMk,
+        UnsafeList,
+        NestedList,
+        UnsafeListNil,
+        UnsafeChar,
+        NestedChar,
+        UnsafeCharMk,
+        ForgedNatUnderChar,
+    }
+    for poison in [
+        StrPoison::UnsafeString,
+        StrPoison::NestedString,
+        StrPoison::UnsafeStringMk,
+        StrPoison::UnsafeList,
+        StrPoison::NestedList,
+        StrPoison::UnsafeListNil,
+        StrPoison::UnsafeChar,
+        StrPoison::NestedChar,
+        StrPoison::UnsafeCharMk,
+        StrPoison::ForgedNatUnderChar,
+    ] {
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let sort1 = arena.intern_sort(l1);
+        let nu = arena.intern_name_str(NameId::ANONYMOUS, "u");
+        let lu = arena.intern_level(LevelNode::Param(nu));
+        let lu1 = arena.intern_level(LevelNode::Succ(lu));
+        let sort_u1 = arena.intern_sort(lu1);
+        let b0 = arena.intern_bvar(0);
+        let b1 = arena.intern_bvar(1);
+        let b2 = arena.intern_bvar(2);
+
+        let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let n_nat_zero = arena.intern_name_str(n_nat, "zero");
+        let n_nat_succ = arena.intern_name_str(n_nat, "succ");
+        let n_char = arena.intern_name_str(NameId::ANONYMOUS, "Char");
+        let n_char_mk = arena.intern_name_str(n_char, "mk");
+        let n_list = arena.intern_name_str(NameId::ANONYMOUS, "List");
+        let n_list_nil = arena.intern_name_str(n_list, "nil");
+        let n_list_cons = arena.intern_name_str(n_list, "cons");
+        let n_str = arena.intern_name_str(NameId::ANONYMOUS, "String");
+        let n_str_mk = arena.intern_name_str(n_str, "mk");
+
+        let nat_c = arena.intern_const(n_nat, &[]);
+        let char_c = arena.intern_const(n_char, &[]);
+        let list_u = arena.intern_const(n_list, &[lu]);
+        let list0 = arena.intern_const(n_list, &[LevelId::ZERO]);
+        let str_c = arena.intern_const(n_str, &[]);
+
+        if matches!(poison, StrPoison::ForgedNatUnderChar) {
+            arena.push_decl(Decl::Axiom {
+                name: n_nat,
+                level_params: Box::new([]),
+                ty: prop,
+                is_unsafe: false,
+            });
+        } else {
+            let succ_ty = arena.intern_forall(NameId::ANONYMOUS, nat_c, nat_c, BinderInfo::Default);
+            arena.push_decl(Decl::Inductive(InductiveInfo {
+                name: n_nat,
+                level_params: Box::new([]),
+                ty: sort1,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([n_nat]),
+                ctors: Box::new([n_nat_zero, n_nat_succ]),
+                num_nested: 0,
+                is_rec: true,
+                is_unsafe: false,
+                is_reflexive: false,
+            }));
+            arena.push_decl(Decl::Constructor(ConstructorInfo {
+                name: n_nat_zero,
+                level_params: Box::new([]),
+                ty: nat_c,
+                indep_ind: n_nat,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            }));
+            arena.push_decl(Decl::Constructor(ConstructorInfo {
+                name: n_nat_succ,
+                level_params: Box::new([]),
+                ty: succ_ty,
+                indep_ind: n_nat,
+                cidx: 1,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            }));
+        }
+
+        let char_mk_ty = arena.intern_forall(NameId::ANONYMOUS, nat_c, char_c, BinderInfo::Default);
+        arena.push_decl(Decl::Inductive(InductiveInfo {
+            name: n_char,
+            level_params: Box::new([]),
+            ty: sort1,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([n_char]),
+            ctors: Box::new([n_char_mk]),
+            num_nested: u32::from(matches!(poison, StrPoison::NestedChar)),
+            is_rec: false,
+            is_unsafe: matches!(poison, StrPoison::UnsafeChar),
+            is_reflexive: false,
+        }));
+        arena.push_decl(Decl::Constructor(ConstructorInfo {
+            name: n_char_mk,
+            level_params: Box::new([]),
+            ty: char_mk_ty,
+            indep_ind: n_char,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 1,
+            is_unsafe: matches!(poison, StrPoison::UnsafeCharMk),
+        }));
+
+        let list_ty = arena.intern_forall(NameId::ANONYMOUS, sort_u1, sort_u1, BinderInfo::Default);
+        let list_b0 = arena.intern_app(list_u, b0);
+        let list_nil_ty =
+            arena.intern_forall(NameId::ANONYMOUS, sort_u1, list_b0, BinderInfo::Default);
+        let list_b1 = arena.intern_app(list_u, b1);
+        let list_b2 = arena.intern_app(list_u, b2);
+        let cons_t2 = arena.intern_forall(NameId::ANONYMOUS, list_b1, list_b2, BinderInfo::Default);
+        let cons_t1 = arena.intern_forall(NameId::ANONYMOUS, b0, cons_t2, BinderInfo::Default);
+        let list_cons_ty =
+            arena.intern_forall(NameId::ANONYMOUS, sort_u1, cons_t1, BinderInfo::Default);
+        arena.push_decl(Decl::Inductive(InductiveInfo {
+            name: n_list,
+            level_params: Box::new([nu]),
+            ty: list_ty,
+            num_params: 1,
+            num_indices: 0,
+            all: Box::new([n_list]),
+            ctors: Box::new([n_list_nil, n_list_cons]),
+            num_nested: u32::from(matches!(poison, StrPoison::NestedList)),
+            is_rec: true,
+            is_unsafe: matches!(poison, StrPoison::UnsafeList),
+            is_reflexive: false,
+        }));
+        arena.push_decl(Decl::Constructor(ConstructorInfo {
+            name: n_list_nil,
+            level_params: Box::new([nu]),
+            ty: list_nil_ty,
+            indep_ind: n_list,
+            cidx: 0,
+            num_params: 1,
+            num_fields: 0,
+            is_unsafe: matches!(poison, StrPoison::UnsafeListNil),
+        }));
+        arena.push_decl(Decl::Constructor(ConstructorInfo {
+            name: n_list_cons,
+            level_params: Box::new([nu]),
+            ty: list_cons_ty,
+            indep_ind: n_list,
+            cidx: 1,
+            num_params: 1,
+            num_fields: 2,
+            is_unsafe: false,
+        }));
+
+        let list_char = arena.intern_app(list0, char_c);
+        let str_mk_ty =
+            arena.intern_forall(NameId::ANONYMOUS, list_char, str_c, BinderInfo::Default);
+        arena.push_decl(Decl::Inductive(InductiveInfo {
+            name: n_str,
+            level_params: Box::new([]),
+            ty: sort1,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([n_str]),
+            ctors: Box::new([n_str_mk]),
+            num_nested: u32::from(matches!(poison, StrPoison::NestedString)),
+            is_rec: false,
+            is_unsafe: matches!(poison, StrPoison::UnsafeString),
+            is_reflexive: false,
+        }));
+        arena.push_decl(Decl::Constructor(ConstructorInfo {
+            name: n_str_mk,
+            level_params: Box::new([]),
+            ty: str_mk_ty,
+            indep_ind: n_str,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 1,
+            is_unsafe: matches!(poison, StrPoison::UnsafeStringMk),
+        }));
+
+        let (env, mut tc) = setup(&arena);
+        let lit = tc.pool.mk_str("x");
+        let err = infer::infer_type(&env, &mut tc, lit)
+            .expect_err("poisoned String prerequisite must reject LitStr");
+        let expected = if matches!(poison, StrPoison::ForgedNatUnderChar) {
+            "INVALID_NAT_DECL"
+        } else {
+            "INVALID_STRING_DECL"
+        };
+        assert_eq!(err.code, expected);
+    }
+
+    // 3. Eq: unsafe inductive, num_nested != 0, and unsafe Eq.refl must all fail validate_eq_prereq.
+    for (eq_unsafe, eq_nested, refl_unsafe) in [
+        (true, 0, false),
+        (false, 1, false),
+        (false, 0, true),
+    ] {
+        let mut arena = GlobalArena::new();
+        let eq_n = arena.intern_name_str(NameId::ANONYMOUS, "Eq");
+        let refl_n = arena.intern_name_str(eq_n, "refl");
+        let u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+        let lu = arena.intern_level(LevelNode::Param(u));
+        let sort_u = arena.intern_sort(lu);
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let b0 = arena.intern_bvar(0);
+        let b1 = arena.intern_bvar(1);
+        let eq_t3 = arena.intern_forall(NameId::ANONYMOUS, b1, prop, BinderInfo::Default);
+        let eq_t2 = arena.intern_forall(NameId::ANONYMOUS, b0, eq_t3, BinderInfo::Default);
+        let eq_ty = arena.intern_forall(NameId::ANONYMOUS, sort_u, eq_t2, BinderInfo::Default);
+        let eq_c = arena.intern_const(eq_n, &[lu]);
+        let r1 = arena.intern_app(eq_c, b1);
+        let r2 = arena.intern_app(r1, b0);
+        let r3 = arena.intern_app(r2, b0);
+        let refl_t2 = arena.intern_forall(NameId::ANONYMOUS, b0, r3, BinderInfo::Default);
+        let refl_ty = arena.intern_forall(NameId::ANONYMOUS, sort_u, refl_t2, BinderInfo::Default);
+        let eq_info = InductiveInfo {
+            name: eq_n,
+            level_params: Box::new([u]),
+            ty: eq_ty,
+            num_params: 2,
+            num_indices: 1,
+            all: Box::new([eq_n]),
+            ctors: Box::new([refl_n]),
+            num_nested: eq_nested,
+            is_rec: false,
+            is_unsafe: eq_unsafe,
+            is_reflexive: false,
+        };
+        arena.push_decl(Decl::Inductive(eq_info.clone()));
+        arena.push_decl(Decl::Constructor(ConstructorInfo {
+            name: refl_n,
+            level_params: Box::new([u]),
+            ty: refl_ty,
+            indep_ind: eq_n,
+            cidx: 0,
+            num_params: 2,
+            num_fields: 0,
+            is_unsafe: refl_unsafe,
+        }));
+        let err = quot::validate_eq_prereq(&arena, &eq_info)
+            .expect_err("unsafe or nested Eq/Eq.refl must fail validate_eq_prereq");
+        assert_eq!(err.code, "QUOT_BAD_EQ_PREREQ");
+    }
+}
+
+#[test]
+fn m4_issue266_find_eq_refl_ctor_unsafe_recursor_block_shadowing() {
+    use fast_lean_kernel::kernel::quot::validate_eq_prereq;
+
+    // Helper pushing an `Eq` inductive block where `poisoned_ctor` makes `Eq.refl : (b : α) -> Eq α a b`
+    // and `(ind_unsafe, ctor_unsafe, rec_unsafe)` independently control safety flags on each decl.
+    let push_eq_block = |b: &Builder,
+                         poisoned_ctor: bool,
+                         ind_unsafe: bool,
+                         ctor_unsafe: bool,
+                         rec_unsafe: bool|
+     -> (NameId, InductiveInfo) {
+        let eq_n = b.name(&["Eq"]);
+        let refl_n = b.name(&["Eq", "refl"]);
+        let rec_n = b.name(&["Eq", "rec"]);
+        let u = b.name(&["u"]);
+        let u1 = b.name(&["u_1"]);
+        let lu = b.l_param(u);
+        let lu1 = b.l_param(u1);
+        let sort_u = b.sort(lu);
+        let sort_u1 = b.sort(lu1);
+        let prop = b.prop();
+        let b0 = b.bvar(0);
+        let b1 = b.bvar(1);
+        let b2 = b.bvar(2);
+        let b3 = b.bvar(3);
+        let b4 = b.bvar(4);
+
+        let eq_u = b.cnst(eq_n, &[lu]);
+        let refl_u = b.cnst(refl_n, &[lu]);
+        let eq_ty = b.pi(&[sort_u, b0, b1], prop);
+        let eq_info = InductiveInfo {
+            name: eq_n,
+            level_params: Box::new([u]),
+            ty: eq_ty,
+            num_params: 2,
+            num_indices: 1,
+            all: Box::new([eq_n]),
+            ctors: Box::new([refl_n]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: ind_unsafe,
+            is_reflexive: false,
+        };
+
+        if poisoned_ctor {
+            // Forged `Eq.refl : ∀ (α : Sort u) (a : #0) (b : #1), Eq.{u} #2 #1 #0` (1 extra field)
+            let ctor_ty = b.pi(&[sort_u, b0, b1], b.app(eq_u, &[b2, b1, b0]));
+            let eq_in_mot = b.app(eq_u, &[b2, b1, b0]);
+            let mot_ty = b.pi(&[b1, eq_in_mot], sort_u1);
+            let minor_ty = b.pi(&[b2], b.app(b1, &[b0, b.app(refl_u, &[b3, b2, b0])]));
+            let eq_major = b.app(eq_u, &[b4, b3, b0]);
+            let rec_ty = b.pi(&[sort_u, b0, mot_ty, minor_ty, b3, eq_major], b.app(b3, &[b1, b0]));
+            let rhs = b.lam(&[sort_u, b0, mot_ty, minor_ty, b3], b.app(b1, &[b0]));
+            b.push_inductive_block(
+                vec![eq_info.clone()],
+                vec![ConstructorInfo {
+                    name: refl_n,
+                    level_params: Box::new([u]),
+                    ty: ctor_ty,
+                    indep_ind: eq_n,
+                    cidx: 0,
+                    num_params: 2,
+                    num_fields: 1,
+                    is_unsafe: ctor_unsafe,
+                }],
+                vec![RecursorInfo {
+                    name: rec_n,
+                    level_params: Box::new([u1, u]),
+                    ty: rec_ty,
+                    all: Box::new([eq_n]),
+                    num_params: 2,
+                    num_indices: 1,
+                    num_motives: 1,
+                    num_minors: 1,
+                    rules: Box::new([RecursorRule {
+                        ctor: refl_n,
+                        nfields: 1,
+                        rhs,
+                    }]),
+                    k: false,
+                    is_unsafe: rec_unsafe,
+                }],
+            );
+        } else {
+            let refl_ty = b.pi(&[sort_u, b0], b.app(eq_u, &[b1, b0, b0]));
+            let eq_in_mot = b.app(eq_u, &[b2, b1, b0]);
+            let mot_ty = b.pi(&[b1, eq_in_mot], sort_u1);
+            let minor_ty = b.app(b0, &[b1, b.app(refl_u, &[b2, b1])]);
+            let eq_major = b.app(eq_u, &[b4, b3, b0]);
+            let rec_ty = b.pi(&[sort_u, b0, mot_ty, minor_ty, b3, eq_major], b.app(b3, &[b1, b0]));
+            let rhs = b.lam(&[sort_u, b0, mot_ty, minor_ty], b0);
+            b.push_inductive_block(
+                vec![eq_info.clone()],
+                vec![ConstructorInfo {
+                    name: refl_n,
+                    level_params: Box::new([u]),
+                    ty: refl_ty,
+                    indep_ind: eq_n,
+                    cidx: 0,
+                    num_params: 2,
+                    num_fields: 0,
+                    is_unsafe: ctor_unsafe,
+                }],
+                vec![RecursorInfo {
+                    name: rec_n,
+                    level_params: Box::new([u1, u]),
+                    ty: rec_ty,
+                    all: Box::new([eq_n]),
+                    num_params: 2,
+                    num_indices: 1,
+                    num_motives: 1,
+                    num_minors: 1,
+                    rules: Box::new([RecursorRule {
+                        ctor: refl_n,
+                        nfields: 0,
+                        rhs,
+                    }]),
+                    k: true,
+                    is_unsafe: rec_unsafe,
+                }],
+            );
+        }
+        (eq_n, eq_info)
+    };
+
+    // Case A (Direct `validate_eq_prereq` — unsafe recursor ONLY on earlier block):
+    // Block 1 has `Inductive(Eq).is_unsafe = false` + valid `Eq.refl` + `Eq.rec.is_unsafe = true`,
+    // Block 2 has identical `Inductive(Eq)` + POISONED `Eq.refl` + safe `Eq.rec`.
+    // Both cloned `eq_info` (as `decl.rs` passes) and direct `&arena.decls[..]` MUST reject!
+    {
+        let b = Builder::new();
+        let _ = push_eq_block(&b, false, false, false, true);
+        let (_, safe_poisoned_info) = push_eq_block(&b, true, false, false, false);
+        let arena = b.finish();
+        let err_cloned = validate_eq_prereq(&arena, &safe_poisoned_info)
+            .expect_err("unsafe-recursor Block 1 must not shadow cloned poisoned Block 2");
+        assert_eq!(err_cloned.code, "QUOT_BAD_EQ_PREREQ");
+
+        let block2_start = arena.inductive_blocks[1].types_start as usize;
+        let Decl::Inductive(direct_ref) = &arena.decls[block2_start] else {
+            panic!("expected Decl::Inductive at block 2 start");
+        };
+        let err_direct = validate_eq_prereq(&arena, direct_ref)
+            .expect_err("unsafe-recursor Block 1 must not shadow direct poisoned Block 2");
+        assert_eq!(err_direct.code, "QUOT_BAD_EQ_PREREQ");
+    }
+
+    // Case B (Direct `validate_eq_prereq` — earlier unsafe-recursor block has poisoned `Eq.refl`,
+    // later safe block is authentic): BOTH cloned & direct MUST pass!
+    {
+        let b = Builder::new();
+        let _ = push_eq_block(&b, true, false, false, true);
+        let (_, safe_good_info) = push_eq_block(&b, false, false, false, false);
+        let arena = b.finish();
+        validate_eq_prereq(&arena, &safe_good_info)
+            .expect("earlier skipped unsafe-recursor block must not reject later authentic Eq (cloned)");
+        let block2_start = arena.inductive_blocks[1].types_start as usize;
+        let Decl::Inductive(direct_ref) = &arena.decls[block2_start] else {
+            panic!("expected Decl::Inductive at block 2 start");
+        };
+        validate_eq_prereq(&arena, direct_ref)
+            .expect("earlier skipped unsafe-recursor block must not reject later authentic Eq (direct)");
+    }
+
+    // Case C (Duplicate safe Eq blocks: Block 1 valid, Block 2 poisoned):
+    // - Cloned `validate_eq_prereq` rejects ambiguous duplicate safe `Eq` blocks.
+    // - Direct `&arena.decls[block2]` matches Block 2 by pointer identity and rejects poisoned `Eq.refl`.
+    // - End-to-end `OleanLibrary` rejects duplicate `Eq` blocks across all thread counts.
+    {
+        let b = Builder::new();
+        let _ = push_eq_block(&b, false, false, false, false);
+        let (eq_n, safe_poisoned_info) = push_eq_block(&b, true, false, false, false);
+        b.add_quot_suite(eq_n);
+        let arena = b.finish();
+
+        let err_cloned = validate_eq_prereq(&arena, &safe_poisoned_info)
+            .expect_err("ambiguous duplicate safe Eq blocks must fail cloned validate_eq_prereq");
+        assert_eq!(err_cloned.code, "QUOT_BAD_EQ_PREREQ");
+
+        let block2_start = arena.inductive_blocks[1].types_start as usize;
+        let Decl::Inductive(direct_ref) = &arena.decls[block2_start] else {
+            panic!("expected Decl::Inductive at block 2 start");
+        };
+        let err_direct = validate_eq_prereq(&arena, direct_ref)
+            .expect_err("direct pointer lookup must read Block 2 and reject poisoned Eq.refl");
+        assert_eq!(err_direct.code, "QUOT_BAD_EQ_PREREQ");
+
+        assert_rejected_all_threads(
+            &arena,
+            CheckPolicy::OleanLibrary,
+            None,
+            "duplicate Eq blocks with poisoned second block must never be accepted",
+        );
+    }
+}
