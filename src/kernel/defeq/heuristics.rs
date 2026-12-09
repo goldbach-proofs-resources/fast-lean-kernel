@@ -1840,34 +1840,39 @@ fn def_reaches_rec_ind_val(
     )
 }
 
+struct PureNatClosureCtx {
+    env: EnvId,
+    env_len: u32,
+    lam_binders: u32,
+}
+
 fn def_reaches_rec_ind_expr_with_env(
     env: &KernelEnv<'_>,
     tc: &mut TcState<'_>,
     name: NameId,
     did: crate::types::DeclId,
-    t_env: EnvId,
-    t_env_len: u32,
-    lam_binders: u32,
-    args_start: usize,
-    args_end: usize,
+    ctx: PureNatClosureCtx,
+    args_range: std::ops::Range<usize>,
 ) -> bool {
     let mut resolve_name = name;
-    if env.arena.get_decl_meta(did).body_head == NameId::ANONYMOUS && args_end > args_start {
+    if env.arena.get_decl_meta(did).body_head == NameId::ANONYMOUS && !args_range.is_empty() {
         if let Decl::Definition {
             val,
             safety: DefinitionSafety::Safe,
             ..
         } = env.arena.get_decl(did)
         {
-            let args_len = args_end - args_start;
+            let args_len = args_range.len();
             if let Some((field_idx, arg_pos)) = extract_proj_bvar_field(&tc.pool, *val, args_len)
             {
-                let arg_expr = tc.pool.strip_mdata(tc.scratch.expr_buf[args_start + arg_pos]);
+                let arg_expr = tc
+                    .pool
+                    .strip_mdata(tc.scratch.expr_buf[args_range.start + arg_pos]);
                 let inst_name = if let Some(ah) = tc.pool.get_expr(arg_expr) {
-                    if ah.tag == ExprTag::BVar && ah.a >= lam_binders {
-                        let env_idx = ah.a - lam_binders;
-                        if env_idx < t_env_len {
-                            unwrap_val_head_const(tc, whnf::env_lookup(tc, t_env, env_idx))
+                    if ah.tag == ExprTag::BVar && ah.a >= ctx.lam_binders {
+                        let env_idx = ah.a - ctx.lam_binders;
+                        if env_idx < ctx.env_len {
+                            unwrap_val_head_const(tc, whnf::env_lookup(tc, ctx.env, env_idx))
                         } else {
                             None
                         }
@@ -2501,11 +2506,12 @@ pub(super) fn is_val_pure_nat_lit(env: &KernelEnv<'_>, tc: &mut TcState<'_>, roo
                                                 tc,
                                                 cname,
                                                 did,
-                                                t_env,
-                                                env_len,
-                                                lam_binders,
-                                                mark,
-                                                end,
+                                                PureNatClosureCtx {
+                                                    env: t_env,
+                                                    env_len,
+                                                    lam_binders,
+                                                },
+                                                mark..end,
                                             ) {
                                                 tc.scratch.expr_buf.truncate(mark);
                                                 return false;

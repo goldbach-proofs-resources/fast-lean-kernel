@@ -48,11 +48,10 @@ pub(super) fn try_lit_nat_val_vs_val(
     if peeled {
         let pred_val = if let Some(n) = small {
             whnf::intern_val(tc, NbeVal::LitNatSmall(n))
-        } else if let Some(b) = big {
+        } else {
+            let b = big?;
             let idx = tc.scratch.alloc_big_nat(b);
             tc.nbe.alloc_val(NbeVal::LitNatBig(idx))
-        } else {
-            return None;
         };
         Some(DefEqValState::CheckPair {
             v1: pred_val,

@@ -908,6 +908,7 @@ pub(super) fn try_structure_eta_recursor<'a>(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn try_k_like_rec_step<'a, const INTERN: bool>(
     env: &KernelEnv<'a>,
     tc: &mut TcState<'a>,
