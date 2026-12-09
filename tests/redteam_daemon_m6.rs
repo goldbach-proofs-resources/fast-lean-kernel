@@ -5235,29 +5235,40 @@ fn redteam_issue268_implicit_literal_and_nat_cmp_axioms_in_daemon_and_cli() {
     let dir = TempDir::new("issue268-implicit-lit-axioms");
 
     // Build a single well-typed standalone `.kproof` with:
-    // - `Nat : Type 0`, `Nat.zero : Nat`, `Nat.succ : Nat -> Nat` (all axioms)
-    // - `Bool : Type 0`, `Bool.true : Bool`, `Bool.false : Bool` (all axioms)
+    // - Genuine inductive `Nat : Type 0 | zero : Nat | succ : Nat -> Nat` (plus `Nat.rec`)
+    // - `Bool : Type 0`, `Bool.true : Bool`, `Bool.false : Bool` (axioms)
     // - `Nat.beq : Nat -> Nat -> Bool`, `Nat.ble : Nat -> Nat -> Bool` (axioms)
-    // - `String : Type 0`, `Char : Type 0`, `List : Type 0 -> Type 0`, `sorryAx : Prop`,
-    //   `Char.ofNat : Nat -> Char`, `String.ofList : List Char -> String` (def referencing `sorryAx`!)
-    // And 4 theorems that NEVER explicitly reference `Nat.zero`/`Nat.succ`/`Bool.true`/`Bool.false`/
+    // - `Char : Type 0`, `List.{u} : Type u -> Type u`, `sorryAx : Prop`,
+    //   `Char.ofNat : Nat -> Char`, `String.raw : List.{0} Char -> String` (axioms),
+    //   genuine inductive `String : Type 0 | mk : List.{0} Char -> String` (plus `String.rec`),
+    //   and `String.ofList : List.{0} Char -> String` (def referencing `sorryAx`!)
+    // And 4 theorems that NEVER explicitly reference `Bool.true`/`Bool.false`/
     // `String.ofList`/`Char`/`sorryAx`:
-    //   1. `ThmLitNat : ∀ P : Prop, P -> P := let _n : Nat := 42 in fun P h => h`
+    //   1. `ThmLitNat : ∀ P : Prop, P -> P := let _n : Nat := 42 in fun P h => h` (clean inductive Nat!)
     //   2. `ThmLitStr : ∀ P : Prop, P -> P := let _s : String := "hi" in fun P h => h`
     //   3. `ThmNatBeq : Nat -> Nat -> Bool := fun a b => Nat.beq a b`
     //   4. `ThmNatBle : Nat -> Nat -> Bool := fun a b => Nat.ble a b`
     let kp_path = {
         let mut b = KProofBuilder::new();
         let m = b.name_path(&["Issue268", "ImplicitLit"]);
+        let n_u = b.name_path(&["u"]);
+        let n_motive = b.name_path(&["motive"]);
+        let n_zero_case = b.name_path(&["zero"]);
+        let n_succ_case = b.name_path(&["succ"]);
+        let n_mk_case = b.name_path(&["mk"]);
+        let n_t = b.name_path(&["t"]);
         let n_nat = b.name_path(&["Nat"]);
         let n_nat_zero = b.name_path(&["Nat", "zero"]);
         let n_nat_succ = b.name_path(&["Nat", "succ"]);
+        let n_nat_rec = b.name_path(&["Nat", "rec"]);
         let n_bool = b.name_path(&["Bool"]);
         let n_bool_true = b.name_path(&["Bool", "true"]);
         let n_bool_false = b.name_path(&["Bool", "false"]);
         let n_nat_beq = b.name_path(&["Nat", "beq"]);
         let n_nat_ble = b.name_path(&["Nat", "ble"]);
         let n_string = b.name_path(&["String"]);
+        let n_string_mk = b.name_path(&["String", "mk"]);
+        let n_string_rec = b.name_path(&["String", "rec"]);
         let n_char = b.name_path(&["Char"]);
         let n_list = b.name_path(&["List"]);
         let n_char_of_nat = b.name_path(&["Char", "ofNat"]);
@@ -5276,16 +5287,27 @@ fn redteam_issue268_implicit_literal_and_nat_cmp_axioms_in_daemon_and_cli() {
         let n_tmp = b.name_path(&["tmp"]);
 
         let l_one = b.level_succ(0);
+        let l_u = b.level_param(n_u);
+        let l_u_succ = b.level_succ(l_u);
         let e_prop = b.expr_sort(0);
         let e_type0 = b.expr_sort(l_one);
+        let e_sort_u = b.expr_sort(l_u);
+        let e_type_u = b.expr_sort(l_u_succ);
         let eb0 = b.expr_bvar(0);
         let eb1 = b.expr_bvar(1);
+        let eb2 = b.expr_bvar(2);
+        let eb3 = b.expr_bvar(3);
+        let eb4 = b.expr_bvar(4);
 
         let e_nat = b.expr_const(n_nat, &[]);
+        let e_nat_zero = b.expr_const(n_nat_zero, &[]);
+        let e_nat_succ = b.expr_const(n_nat_succ, &[]);
+        let e_nat_rec_u = b.expr_const(n_nat_rec, &[l_u]);
         let e_bool = b.expr_const(n_bool, &[]);
         let e_string = b.expr_const(n_string, &[]);
+        let e_string_mk = b.expr_const(n_string_mk, &[]);
         let e_char = b.expr_const(n_char, &[]);
-        let e_list = b.expr_const(n_list, &[]);
+        let e_list0 = b.expr_const(n_list, &[0]);
         let e_sorry = b.expr_const(n_sorry, &[]);
         let e_str_raw = b.expr_const(n_str_raw, &[]);
         let e_nat_beq = b.expr_const(n_nat_beq, &[]);
@@ -5294,12 +5316,54 @@ fn redteam_issue268_implicit_literal_and_nat_cmp_axioms_in_daemon_and_cli() {
         let e_nat_to_nat = b.expr_forall(n_a, e_nat, e_nat, 0);
         let e_nat_to_bool = b.expr_forall(n_b, e_nat, e_bool, 0);
         let e_nat_nat_to_bool = b.expr_forall(n_a, e_nat, e_nat_to_bool, 0);
-        let e_type_to_type = b.expr_forall(n_a, e_type0, e_type0, 0);
+        let e_typeu_to_typeu = b.expr_forall(n_a, e_type_u, e_type_u, 0);
         let e_nat_to_char = b.expr_forall(n_a, e_nat, e_char, 0);
-        let e_list_char = b.expr_app(e_list, e_char);
+        let e_list_char = b.expr_app(e_list0, e_char);
         let e_list_char_to_str = b.expr_forall(n_xs, e_list_char, e_string, 0);
 
-        // `def String.ofList : List Char -> String := fun xs => let _ : Prop := sorryAx in String.raw xs`
+        // Genuine `Nat.rec.{u}`
+        let nat_motive_ty = b.expr_forall(n_t, e_nat, e_sort_u, 0);
+        let nat_zero_minor = b.expr_app(eb0, e_nat_zero);
+        let nat_m_a = b.expr_app(eb2, eb0);
+        let nat_succ_a = b.expr_app(e_nat_succ, eb1);
+        let nat_m_succ_a = b.expr_app(eb3, nat_succ_a);
+        let nat_succ_minor_inner = b.expr_forall(n_h, nat_m_a, nat_m_succ_a, 0);
+        let nat_succ_minor = b.expr_forall(n_a, e_nat, nat_succ_minor_inner, 0);
+        let nat_rec_ret = b.expr_app(eb3, eb0);
+        let nat_rec_t3 = b.expr_forall(n_t, e_nat, nat_rec_ret, 0);
+        let nat_rec_t2 = b.expr_forall(n_succ_case, nat_succ_minor, nat_rec_t3, 0);
+        let nat_rec_t1 = b.expr_forall(n_zero_case, nat_zero_minor, nat_rec_t2, 0);
+        let nat_rec_ty = b.expr_forall(n_motive, nat_motive_ty, nat_rec_t1, 0);
+        let nat_zero_rhs_2 = b.expr_lam(n_succ_case, nat_succ_minor, eb1, 0);
+        let nat_zero_rhs_1 = b.expr_lam(n_zero_case, nat_zero_minor, nat_zero_rhs_2, 0);
+        let nat_zero_rhs = b.expr_lam(n_motive, nat_motive_ty, nat_zero_rhs_1, 0);
+        let rec_call_0 = b.expr_app(e_nat_rec_u, eb3);
+        let rec_call_1 = b.expr_app(rec_call_0, eb2);
+        let rec_call_2 = b.expr_app(rec_call_1, eb1);
+        let rec_call = b.expr_app(rec_call_2, eb0);
+        let succ_app_0 = b.expr_app(eb1, eb0);
+        let succ_app = b.expr_app(succ_app_0, rec_call);
+        let nat_succ_rhs_3 = b.expr_lam(n_a, e_nat, succ_app, 0);
+        let nat_succ_rhs_2 = b.expr_lam(n_succ_case, nat_succ_minor, nat_succ_rhs_3, 0);
+        let nat_succ_rhs_1 = b.expr_lam(n_zero_case, nat_zero_minor, nat_succ_rhs_2, 0);
+        let nat_succ_rhs = b.expr_lam(n_motive, nat_motive_ty, nat_succ_rhs_1, 0);
+
+        // Genuine `String.rec.{u}` for `inductive String : Type 0 | mk (xs : List.{0} Char) : String`
+        let str_motive_ty = b.expr_forall(n_t, e_string, e_sort_u, 0);
+        let str_mk_xs = b.expr_app(e_string_mk, eb0);
+        let str_m_mk_xs = b.expr_app(eb1, str_mk_xs);
+        let str_mk_minor = b.expr_forall(n_xs, e_list_char, str_m_mk_xs, 0);
+        let str_rec_ret = b.expr_app(eb2, eb0);
+        let str_rec_t2 = b.expr_forall(n_t, e_string, str_rec_ret, 0);
+        let str_rec_t1 = b.expr_forall(n_mk_case, str_mk_minor, str_rec_t2, 0);
+        let str_rec_ty = b.expr_forall(n_motive, str_motive_ty, str_rec_t1, 0);
+        let str_mk_body = b.expr_app(eb1, eb0);
+        let str_mk_rhs_2 = b.expr_lam(n_xs, e_list_char, str_mk_body, 0);
+        let str_mk_rhs_1 = b.expr_lam(n_mk_case, str_mk_minor, str_mk_rhs_2, 0);
+        let str_mk_rhs = b.expr_lam(n_motive, str_motive_ty, str_mk_rhs_1, 0);
+        let _ = eb4;
+
+        // `def String.ofList : List.{0} Char -> String := fun xs => let _ : Prop := sorryAx in String.raw xs`
         let e_raw_xs = b.expr_app(e_str_raw, eb1);
         let e_let_sorry = b.expr_let(n_tmp, e_prop, e_sorry, e_raw_xs, true);
         let e_str_of_list_val = b.expr_lam(n_xs, e_list_char, e_let_sorry, 0);
@@ -5326,19 +5390,72 @@ fn redteam_issue268_implicit_literal_and_nat_cmp_axioms_in_daemon_and_cli() {
         let e_ble_lam_b = b.expr_lam(n_b, e_nat, e_ble_ab, 0);
         let e_ble_val = b.expr_lam(n_a, e_nat, e_ble_lam_b, 0);
 
-        b.decl_axiom(n_nat, &[], e_type0, false);
-        b.decl_axiom(n_nat_zero, &[], e_nat, false);
-        b.decl_axiom(n_nat_succ, &[], e_nat_to_nat, false);
+        // Genuine `Nat` inductive block
+        b.decl_induct(
+            n_nat,
+            &[],
+            e_type0,
+            0,
+            0,
+            &[n_nat],
+            &[n_nat_zero, n_nat_succ],
+            0,
+            true,
+            false,
+            false,
+        );
+        b.decl_ctor(n_nat_zero, &[], e_nat, n_nat, 0, 0, 0, false);
+        b.decl_ctor(n_nat_succ, &[], e_nat_to_nat, n_nat, 1, 0, 1, false);
+        b.decl_rec(
+            n_nat_rec,
+            &[n_u],
+            nat_rec_ty,
+            &[n_nat],
+            0,
+            0,
+            1,
+            2,
+            &[(n_nat_zero, 0, nat_zero_rhs), (n_nat_succ, 1, nat_succ_rhs)],
+            false,
+            false,
+        );
         b.decl_axiom(n_bool, &[], e_type0, false);
         b.decl_axiom(n_bool_true, &[], e_bool, false);
         b.decl_axiom(n_bool_false, &[], e_bool, false);
         b.decl_axiom(n_nat_beq, &[], e_nat_nat_to_bool, false);
         b.decl_axiom(n_nat_ble, &[], e_nat_nat_to_bool, false);
-        b.decl_axiom(n_string, &[], e_type0, false);
         b.decl_axiom(n_char, &[], e_type0, false);
-        b.decl_axiom(n_list, &[], e_type_to_type, false);
+        b.decl_axiom(n_list, &[n_u], e_typeu_to_typeu, false);
         b.decl_axiom(n_char_of_nat, &[], e_nat_to_char, false);
         b.decl_axiom(n_sorry, &[], e_prop, false);
+        // Genuine `String` inductive block (`String.mk : List.{0} Char -> String`)
+        b.decl_induct(
+            n_string,
+            &[],
+            e_type0,
+            0,
+            0,
+            &[n_string],
+            &[n_string_mk],
+            0,
+            false,
+            false,
+            false,
+        );
+        b.decl_ctor(n_string_mk, &[], e_list_char_to_str, n_string, 0, 0, 1, false);
+        b.decl_rec(
+            n_string_rec,
+            &[n_u],
+            str_rec_ty,
+            &[n_string],
+            0,
+            0,
+            1,
+            1,
+            &[(n_string_mk, 1, str_mk_rhs)],
+            false,
+            false,
+        );
         b.decl_axiom(n_str_raw, &[], e_list_char_to_str, false);
         b.decl_defn_abbrev(n_str_of_list, &[], e_list_char_to_str, e_str_of_list_val);
         b.decl_thm(n_thm_nat, &[], e_poly_id_ty, e_thm_nat_val, &[n_thm_nat]);
@@ -5353,22 +5470,42 @@ fn redteam_issue268_implicit_literal_and_nat_cmp_axioms_in_daemon_and_cli() {
     };
     let kp_s = kp_path.to_str().unwrap();
 
+    // 0. Genuine inductive `Nat` gives `ThmLitNat` zero axiom dependencies in both CLI and daemon!
+    let out_nat = run_bin(
+        &[
+            "--kproof",
+            kp_s,
+            "--check-axioms-of",
+            "ThmLitNat",
+            "--allowed-axioms",
+            "",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(
+        out_nat.status.code(),
+        Some(0),
+        "CLI ThmLitNat with genuine inductive Nat must be accepted with 0 axioms, stdout={} stderr={}",
+        String::from_utf8_lossy(&out_nat.stdout),
+        String::from_utf8_lossy(&out_nat.stderr),
+    );
+
     // 1. One-shot CLI `--kproof --check-axioms-of ... --allowed-axioms ...`
     for (root, allowed, must_contain) in [
-        ("ThmLitNat", "Nat", vec!["Nat.succ", "Nat.zero"]),
         (
             "ThmLitStr",
             "String",
-            vec!["Char", "Char.ofNat", "List", "Nat", "Nat.succ", "Nat.zero", "String.raw", "sorryAx"],
+            vec!["Char", "Char.ofNat", "List", "String.raw", "sorryAx"],
         ),
         (
             "ThmNatBeq",
-            "Nat,Bool,Nat.beq",
+            "Bool,Nat.beq",
             vec!["Bool.false", "Bool.true"],
         ),
         (
             "ThmNatBle",
-            "Nat,Bool,Nat.ble",
+            "Bool,Nat.ble",
             vec!["Bool.false", "Bool.true"],
         ),
     ] {
@@ -5407,20 +5544,20 @@ fn redteam_issue268_implicit_literal_and_nat_cmp_axioms_in_daemon_and_cli() {
     // 2. Daemon `--serve-kproof` MUST catch the exact same implicit axioms!
     let q_kp = json_quote_path(&kp_path);
     let script = format!(
-        "{{\"id\":\"lit-nat\",\"kproof\":{q_kp},\"roots\":[\"ThmLitNat\"],\"allowed_axioms\":[\"Nat\"]}}\n\
+        "{{\"id\":\"lit-nat\",\"kproof\":{q_kp},\"roots\":[\"ThmLitNat\"],\"allowed_axioms\":[]}}\n\
          {{\"id\":\"lit-str\",\"kproof\":{q_kp},\"roots\":[\"ThmLitStr\"],\"allowed_axioms\":[\"String\"]}}\n\
-         {{\"id\":\"nat-beq\",\"kproof\":{q_kp},\"roots\":[\"ThmNatBeq\"],\"allowed_axioms\":[\"Nat\",\"Bool\",\"Nat.beq\"]}}\n\
-         {{\"id\":\"nat-ble\",\"kproof\":{q_kp},\"roots\":[\"ThmNatBle\"],\"allowed_axioms\":[\"Nat\",\"Bool\",\"Nat.ble\"]}}\n\
+         {{\"id\":\"nat-beq\",\"kproof\":{q_kp},\"roots\":[\"ThmNatBeq\"],\"allowed_axioms\":[\"Bool\",\"Nat.beq\"]}}\n\
+         {{\"id\":\"nat-ble\",\"kproof\":{q_kp},\"roots\":[\"ThmNatBle\"],\"allowed_axioms\":[\"Bool\",\"Nat.ble\"]}}\n\
          {{\"cmd\":\"shutdown\"}}\n"
     );
     let out = run_bin(&["--serve-kproof"], Some(script.as_bytes()));
     assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
     let lines = parse_jsonl(&out);
     assert_eq!(lines.len(), 5);
+    assert_accepted(&lines[0], "daemon lit-nat with genuine inductive Nat");
 
     for (idx, expected_axioms) in [
-        (0, vec!["Nat.succ", "Nat.zero"]),
-        (1, vec!["Char", "Char.ofNat", "List", "Nat", "String.raw", "sorryAx"]),
+        (1, vec!["Char", "Char.ofNat", "List", "String.raw", "sorryAx"]),
         (2, vec!["Bool.false", "Bool.true"]),
         (3, vec!["Bool.false", "Bool.true"]),
     ] {
