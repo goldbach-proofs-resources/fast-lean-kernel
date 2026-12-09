@@ -1060,7 +1060,7 @@ impl<'a> LevelPool<'a> {
                     base = inner;
                     k = k.saturating_add(1);
                 }
-                _ => break node,
+                LevelNode::Zero | LevelNode::Max(..) | LevelNode::IMax(..) | LevelNode::Param(_) => break node,
             }
         };
         match base_node {
@@ -1170,7 +1170,7 @@ impl<'a> LevelPool<'a> {
                     }
                 }
             }
-            _ => unreachable!("try_inst_chain_or_base only returns Max or IMax"),
+            LevelNode::Zero | LevelNode::Succ(_) | LevelNode::Param(_) => unreachable!("try_inst_chain_or_base only returns Max or IMax"),
         }
 
         // Fast path 3: pure constant `Max` / `IMax` subtrees without universe params (zero alloc).

@@ -11,7 +11,7 @@ pub(super) fn try_lit_nat_val_vs_val(
     match nat_val {
         NbeVal::LitNatSmall(n) => small = Some(n),
         NbeVal::LitNatBig(idx) => big = Some(tc.scratch.big_nats[idx as usize].clone()),
-        _ => return None,
+        NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitStr(_) | NbeVal::Thunk { .. } => return None,
     }
     let mut peeled = false;
     while let NbeVal::ConstLazy {
@@ -404,7 +404,7 @@ pub(super) fn enter_structure_eta_val<'a>(
                 }
             }
         }
-        _ => {}
+        NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::Thunk { .. } => {}
     }
 
     if let Some(ty1_v) = infer_val_type_fast(env, tc, cur1, 0)? {
@@ -474,11 +474,11 @@ pub(super) fn enter_structure_eta_val<'a>(
                             kind: QuotKind::Type | QuotKind::Ctor,
                             ..
                         } => return Ok(None),
-                        _ => {}
+                        Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Quot { .. } | Decl::Recursor(_) => {}
                     }
                 }
             }
-            _ => {}
+            ExprTag::BVar | ExprTag::App | ExprTag::Lam | ExprTag::LetE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::Proj | ExprTag::MData | ExprTag::FVar => {}
         }
     }
 

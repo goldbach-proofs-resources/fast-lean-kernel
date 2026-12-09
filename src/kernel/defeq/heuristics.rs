@@ -27,7 +27,7 @@ pub(super) fn is_large_lit_nat_val(tc: &TcState<'_>, v: ValId) -> bool {
         NbeVal::LitNatSmall(n) => n >= 16,
         NbeVal::LitNatBig(_) => true,
         NbeVal::Thunk { expr, .. } => is_large_lit_nat(&tc.pool, expr),
-        _ => false,
+        NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitStr(_) => false,
     }
 }
 
@@ -47,7 +47,7 @@ pub(super) fn peek_nat_rec_head(env: &KernelEnv<'_>, tc: &TcState<'_>, v: ValId)
             }
             unwrap_spine_head_const(&tc.pool, expr)?
         }
-        _ => return None,
+        NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) => return None,
     };
     let rec = env.get_rec(tc.decl_cutoff, rname)?;
     if rec.k || rec.all.first().copied() != env.well_known.nat {
@@ -131,7 +131,7 @@ pub(super) fn unwrap_nat_rec_val_into<'a>(
             tc.scratch.expr_buf.truncate(expr_mark);
             Ok(Some((const_ls, a_len)))
         }
-        _ => Ok(None),
+        NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) => Ok(None),
     }
 }
 
@@ -265,7 +265,7 @@ pub(super) fn is_nat_rec_app(
                 };
                 return !rec.k && rec.all.first().copied() == env.well_known.nat;
             }
-            _ => return false,
+            ExprTag::BVar | ExprTag::Sort | ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::Proj | ExprTag::MData | ExprTag::FVar => return false,
         }
     }
 }
@@ -280,7 +280,7 @@ pub(super) fn is_val_nat_rec_app(env: &KernelEnv<'_>, tc: &TcState<'_>, v: ValId
                 .is_some_and(|rec| !rec.k && rec.all.first().copied() == env.well_known.nat)
         }
         NbeVal::Thunk { expr, .. } => is_nat_rec_app(&tc.pool, env, tc.decl_cutoff, expr),
-        _ => false,
+        NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) => false,
     }
 }
 
@@ -293,7 +293,7 @@ pub(super) fn unwrap_spine_head_const(pool: &ExprPool<'_>, e: ExprId) -> Option<
         match hot.tag {
             ExprTag::App => cur = pool.strip_mdata(ExprId(hot.a)),
             ExprTag::Const => return Some(NameId(hot.a)),
-            _ => return None,
+            ExprTag::BVar | ExprTag::Sort | ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::Proj | ExprTag::MData | ExprTag::FVar => return None,
         }
     }
     None
@@ -632,7 +632,7 @@ pub(super) fn unwrap_val_head_const(tc: &TcState<'_>, v: ValId) -> Option<NameId
     match *tc.nbe.get_val(v) {
         NbeVal::ConstLazy { name, .. } | NbeVal::MemoConst { name, .. } => Some(name),
         NbeVal::Thunk { expr, .. } => unwrap_spine_head_const(&tc.pool, expr),
-        _ => None,
+        NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) => None,
     }
 }
 
@@ -654,7 +654,7 @@ pub(super) fn proj_val_may_reduce_to_struct_ctor(
                 struct_name = s;
                 sv = struct_val;
             }
-            _ => break,
+            NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) | NbeVal::Thunk { .. } => break,
         }
     }
     match *tc.nbe.get_val(sv) {
@@ -726,7 +726,7 @@ pub(super) fn proj_val_may_reduce_to_struct_ctor(
                 &mut tc.scratch.expr_buf,
             )
         }
-        _ => false,
+        NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) => false,
     }
 }
 
@@ -845,7 +845,7 @@ pub(super) fn is_ground_value(
                         }
                         break;
                     }
-                    _ => return false,
+                    ExprTag::BVar | ExprTag::Sort | ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::Proj | ExprTag::MData | ExprTag::FVar => return false,
                 }
             }
 
@@ -910,7 +910,7 @@ pub(super) fn is_ground_value(
                                     }
                                     break;
                                 }
-                                _ => return false,
+                                ExprTag::BVar | ExprTag::Sort | ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::Proj | ExprTag::MData => return false,
                             }
                         }
                     }
@@ -924,7 +924,7 @@ pub(super) fn is_ground_value(
             }
             true
         }
-        _ => false,
+        ExprTag::BVar | ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE | ExprTag::Proj | ExprTag::MData | ExprTag::FVar => false,
     }
 }
 
@@ -1047,7 +1047,7 @@ pub(super) fn def_reaches_rec_ind(
                                     safety: DefinitionSafety::Safe,
                                     ..
                                 } => Some(*tval),
-                                _ => None,
+                                Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => None,
                             })
                             .or(last_def_val);
                     } else {
@@ -1057,7 +1057,7 @@ pub(super) fn def_reaches_rec_ind(
                 name = next;
                 use_args = false;
             }
-            _ => return false,
+            Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) => return false,
         }
     }
     false
@@ -1178,7 +1178,7 @@ pub(super) fn delta_priority_for_const(
             }
             ReducibilityHints::Opaque => Some((1, 0, non_nat_op)),
         },
-        _ => None,
+        Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => None,
     }
 }
 
@@ -1247,7 +1247,7 @@ pub(super) fn wrapper_abs_eval_def(
                 expr = ExprId(hot.b);
             }
             ExprTag::Lam => return WRAPPER_ABS_UNKNOWN,
-            _ => break,
+            ExprTag::BVar | ExprTag::Sort | ExprTag::Const | ExprTag::App | ExprTag::ForallE | ExprTag::LetE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::Proj | ExprTag::FVar => break,
         }
     }
     wrapper_abs_eval_expr(env, pool, cutoff, expr, &bindings[..len], budget, depth - 1)
@@ -1357,7 +1357,7 @@ pub(super) fn wrapper_abs_eval_val(
                         delta_priority_for_const(env, cutoff, name, len),
                         Some((3, _, _))
                     ),
-                    _ => false,
+                    Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => false,
                 };
                 if !expandable {
                     return None;
@@ -1392,7 +1392,7 @@ pub(super) fn wrapper_abs_eval_val(
             };
             wrapper_abs_eval_expr_in(ctx, expr, &[], budget, depth).ctor
         }
-        _ => None,
+        NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) => None,
     }
 }
 
@@ -1493,7 +1493,7 @@ fn wrapper_abs_eval_expr_in(
                         expr = ExprId(h.b);
                     }
                     ExprTag::MData => expr = ExprId(h.a),
-                    _ => break,
+                    ExprTag::BVar | ExprTag::Sort | ExprTag::Const | ExprTag::App | ExprTag::ForallE | ExprTag::LetE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::Proj | ExprTag::FVar => break,
                 }
             }
             wrapper_abs_eval_expr_in(ctx, expr, &extended[..len], budget, depth - 1)
@@ -1517,7 +1517,7 @@ fn wrapper_abs_eval_expr_in(
                     }
                     ExprTag::MData => expr = ExprId(h.a),
                     ExprTag::App => return WRAPPER_ABS_UNKNOWN,
-                    _ => break,
+                    ExprTag::BVar | ExprTag::Sort | ExprTag::Const | ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::Proj | ExprTag::FVar => break,
                 }
             }
             args[..len].reverse();
@@ -1586,7 +1586,7 @@ fn wrapper_abs_eval_expr_in(
                         delta_priority_for_const(ctx.env, ctx.cutoff, name, len),
                         Some((3, _, _))
                     ),
-                    _ => false,
+                    Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => false,
                 };
                 if !expandable {
                     return WRAPPER_ABS_UNKNOWN;
@@ -1606,7 +1606,7 @@ fn wrapper_abs_eval_expr_in(
                 )
             }
         }
-        _ => WRAPPER_ABS_UNKNOWN,
+        ExprTag::Sort | ExprTag::ForallE | ExprTag::LetE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::Proj | ExprTag::FVar => WRAPPER_ABS_UNKNOWN,
     }
 }
 
@@ -1808,12 +1808,12 @@ pub(super) fn is_val_ground_value(env: &KernelEnv<'_>, tc: &TcState<'_>, root: V
                             return false;
                         }
                     }
-                    _ => return false,
+                    NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::Thunk { .. } => return false,
                 }
             }
             true
         }
-        _ => false,
+        NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::Thunk { .. } => false,
     }
 }
 
@@ -1937,7 +1937,7 @@ pub(super) fn is_val_cheap_or_ctor_proj(
                         spine: sp,
                         ..
                     } if sp == EMPTY_SPINE => inner = sv,
-                    _ => break,
+                    NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) | NbeVal::Thunk { .. } => break,
                 }
             }
             match *tc.nbe.get_val(inner) {
@@ -1970,10 +1970,10 @@ pub(super) fn is_val_cheap_or_ctor_proj(
                     tc.scratch.expr_buf.truncate(mark);
                     res
                 }
-                _ => false,
+                NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) | NbeVal::Thunk { .. } => false,
             }
         }
-        _ => false,
+        NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) | NbeVal::Thunk { .. } => false,
     }
 }
 
@@ -2420,7 +2420,7 @@ pub(super) fn is_val_pure_nat_lit(env: &KernelEnv<'_>, tc: &mut TcState<'_>, roo
                                     );
                                 }
                             }
-                            _ => return false,
+                            Decl::Definition { .. } | Decl::Quot { .. } | Decl::Constructor(_) => return false,
                         }
                     }
                     let mut c = spine;
@@ -2638,7 +2638,7 @@ pub(super) fn is_val_pure_nat_lit(env: &KernelEnv<'_>, tc: &mut TcState<'_>, roo
                                     );
                                 }
                             }
-                            _ => return false,
+                            Decl::Definition { .. } | Decl::Quot { .. } | Decl::Constructor(_) => return false,
                         }
                     }
                     ExprTag::App => {
@@ -2707,7 +2707,7 @@ pub(super) fn is_val_pure_nat_lit(env: &KernelEnv<'_>, tc: &mut TcState<'_>, roo
                                                 return false;
                                             }
                                         }
-                                        _ => {
+                                        Decl::Definition { .. } | Decl::Quot { .. } | Decl::Constructor(_) => {
                                             tc.scratch.expr_buf.truncate(mark);
                                             return false;
                                         }
@@ -2752,7 +2752,7 @@ pub(super) fn is_val_pure_nat_lit(env: &KernelEnv<'_>, tc: &mut TcState<'_>, roo
                                     },
                                 );
                             }
-                            _ => {
+                            ExprTag::Sort | ExprTag::ForallE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::MData => {
                                 tc.scratch.expr_buf.truncate(mark);
                                 return false;
                             }
@@ -2819,7 +2819,7 @@ pub(super) fn expr_cheapness(
                         }
                         return 5;
                     }
-                    _ => return 4,
+                    ExprTag::Sort | ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::Proj | ExprTag::MData => return 4,
                 }
             }
             5

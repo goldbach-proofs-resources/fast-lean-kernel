@@ -1020,7 +1020,7 @@ fn is_already_whnf_fast<'a>(
                             {
                                 return None;
                             }
-                            _ => {}
+                            Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => {}
                         }
                     }
                 }
@@ -1239,7 +1239,7 @@ fn is_body_head_guaranteed_whnf(
                             {
                                 return false;
                             }
-                            _ => {}
+                            Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => {}
                         }
                     }
                 }
@@ -1403,7 +1403,7 @@ fn unfold_definition_step_inner<'a>(
             safety: DefinitionSafety::Safe,
             ..
         } => (level_params.as_ref(), *val),
-        _ => return Ok(None),
+        Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => return Ok(None),
     };
 
     let ls_id = {
@@ -1542,7 +1542,7 @@ fn inst_single_level_fast(
             }
             l
         }
-        _ => pool.levels.instantiate_level_params(l, p_arr, a_arr),
+        LevelNode::Succ(_) | LevelNode::Max(..) | LevelNode::IMax(..) => pool.levels.instantiate_level_params(l, p_arr, a_arr),
     }
 }
 
@@ -1859,7 +1859,7 @@ pub(super) fn reintern_val_dag(tc: &mut TcState<'_>, root: ValId) -> ValId {
             tc.scratch.nbe_intern.mark_val_interned(root);
             return root;
         }
-        _ => {}
+        NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::Thunk { .. } => {}
     }
 
     #[derive(Clone, Copy)]
@@ -2228,7 +2228,7 @@ pub(crate) fn apply_val_to_arg_intern(
                 },
             ))
         }
-        _ => None,
+        NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) | NbeVal::Thunk { .. } => None,
     }
 }
 
@@ -2676,7 +2676,7 @@ fn canonicalize_nat_result<const INTERN: bool>(tc: &mut TcState<'_>, val: ValId)
         let v = *tc.nbe.get_val(val);
         match v {
             NbeVal::LitNatSmall(_) | NbeVal::ConstLazy { .. } => intern_val(tc, v),
-            _ => val,
+            NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) | NbeVal::Thunk { .. } => val,
         }
     } else {
         val
@@ -2696,7 +2696,7 @@ fn val_as_nat_arg(tc: &TcState<'_>, env: &KernelEnv<'_>, val: ValId) -> Option<N
         {
             Some(NatArg::Small(0))
         }
-        _ => None,
+        NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitStr(_) | NbeVal::Thunk { .. } => None,
     }
 }
 
@@ -2726,7 +2726,7 @@ fn is_manifestly_stuck_fvar(tc: &TcState<'_>, val: ValId) -> bool {
                     && tc.local_ctx.get(FVarId(h.a)).is_none_or(|d| d.val.is_none())
             )
         }
-        _ => false,
+        NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) => false,
     }
 }
 
@@ -2745,7 +2745,7 @@ fn pending_spine_args(stack: &[WhnfFrame]) -> u32 {
                 }
             }
             WhnfFrame::MemoLamNat { .. } => {}
-            _ => break,
+            WhnfFrame::ReduceProj { .. } | WhnfFrame::NatSucc { .. } | WhnfFrame::NatBinOp1 { .. } | WhnfFrame::NatBinOp2 { .. } | WhnfFrame::QuotReduce { .. } | WhnfFrame::RecursorMajor { .. } | WhnfFrame::StringExpandRec { .. } | WhnfFrame::StringExpandProj { .. } => break,
         }
     }
     total
@@ -2790,7 +2790,7 @@ fn is_manifest_ctor_thunk(tc: &TcState<'_>, val: ValId, rec: &RecursorInfo) -> b
             ExprTag::Const => {
                 return NameId(hot.a) == ctor_name && n == expected_args;
             }
-            _ => return false,
+            ExprTag::BVar | ExprTag::Sort | ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::Proj | ExprTag::MData | ExprTag::FVar => return false,
         }
     }
     false
@@ -2804,7 +2804,7 @@ fn is_already_lit_nat(tc: &TcState<'_>, val: ValId) -> bool {
             let clean = tc.pool.strip_mdata(expr);
             matches!(tc.pool.get_expr(clean), Some(h) if h.tag == ExprTag::LitNat)
         }
-        _ => false,
+        NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitStr(_) => false,
     }
 }
 
@@ -2923,7 +2923,7 @@ fn alloc_lazy_arg<const INTERN: bool>(
                 },
             )
         }
-        _ => {
+        ExprTag::BVar | ExprTag::Sort | ExprTag::Const | ExprTag::App | ExprTag::LetE | ExprTag::LitNat | ExprTag::Proj | ExprTag::MData | ExprTag::FVar => {
             let arg_env = if ah.loose_bvar_range == 0 {
                 EMPTY_ENV
             } else {

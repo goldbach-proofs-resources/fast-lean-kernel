@@ -484,7 +484,7 @@ fn whnf_core_val_cached<'a>(
         | whnf::NbeVal::LitStr(_)
         | whnf::NbeVal::NeutralFVar { .. }
         | whnf::NbeVal::NeutralBVar { .. } => return Ok(val),
-        _ => {}
+        whnf::NbeVal::ConstLazy { .. } | whnf::NbeVal::MemoConst { .. } | whnf::NbeVal::NeutralProj { .. } | whnf::NbeVal::Thunk { .. } => {}
     }
     if let Some(&cached) = ds.whnf_core_val_cache.get(&val) {
         return Ok(cached);
@@ -707,7 +707,7 @@ fn is_def_eq_val_loop<'a>(
                         lsubst: EMPTY_LEVEL_SUBST,
                         ..
                     } => Some(expr),
-                    _ => None,
+                    NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) | NbeVal::Thunk { .. } => None,
                 };
                 let orig_e2 = match *tc.nbe.get_val(v2) {
                     NbeVal::Thunk {
@@ -722,7 +722,7 @@ fn is_def_eq_val_loop<'a>(
                         lsubst: EMPTY_LEVEL_SUBST,
                         ..
                     } => Some(expr),
-                    _ => None,
+                    NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) | NbeVal::Thunk { .. } => None,
                 };
 
                 // Step 3: Value-level `whnf_core` (`DeltaMode::Off`) on both sides.

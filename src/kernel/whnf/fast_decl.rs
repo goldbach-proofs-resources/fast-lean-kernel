@@ -233,7 +233,7 @@ pub(super) fn canonicalize_val_leaf(tc: &TcState<'_>, val: ValId) -> SmallValLea
             }
             SmallValLeaf::Val(val)
         }
-        _ => SmallValLeaf::Val(val),
+        NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) => SmallValLeaf::Val(val),
     }
 }
 
@@ -253,7 +253,7 @@ pub(super) fn canonicalize_val_key(tc: &mut TcState<'_>, val: ValId) -> SmallVal
         {
             (2u8, expr, env, lsubst)
         }
-        _ => return SmallValKey::Leaf(canonicalize_val_leaf(tc, val)),
+        NbeVal::Sort(_) | NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) | NbeVal::Thunk { .. } => return SmallValKey::Leaf(canonicalize_val_leaf(tc, val)),
     };
     let Some(hot) = tc.pool.get_expr(expr) else {
         return SmallValKey::Leaf(SmallValLeaf::Val(val));
@@ -418,7 +418,7 @@ pub(super) fn body_reaches_recursive_rec(
                 }
                 return false;
             }
-            _ => return false,
+            ExprTag::BVar | ExprTag::Sort | ExprTag::Lam | ExprTag::ForallE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::MData | ExprTag::FVar => return false,
         }
     }
     false
@@ -498,7 +498,7 @@ pub(crate) fn rec_val_is_non_recursive(
                 let ok = match *tc.nbe.get_val(minor_val) {
                     NbeVal::Lam { body, .. } => minor_expr_ih_unused(&tc.pool, body, need - 1),
                     NbeVal::Thunk { expr, .. } => minor_expr_ih_unused(&tc.pool, expr, need),
-                    _ => false,
+                    NbeVal::Sort(_) | NbeVal::Pi { .. } | NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) => false,
                 };
                 if !ok {
                     return false;
@@ -1118,7 +1118,7 @@ pub(super) fn analyze_decl_prop_info(
             }
             DeclPropInfo::Unknown
         }
-        _ => DeclPropInfo::Unknown,
+        Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) => DeclPropInfo::Unknown,
     }
 }
 

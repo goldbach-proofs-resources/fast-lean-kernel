@@ -267,7 +267,7 @@ pub(super) fn dispatch_fast_rec_rule<const INTERN: bool>(
                 | NbeVal::Thunk {
                     expr, env, lsubst, ..
                 } => Some((expr, env, lsubst)),
-                _ => None,
+                NbeVal::Sort(_) | NbeVal::Pi { .. } | NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) => None,
             };
             if let Some((m_expr, m_env, m_ls)) = minor_closure {
                 if let Some(info) = get_minor_lam_info(tc, m_expr, field_count) {
@@ -678,7 +678,7 @@ pub(super) fn try_reduce_recursor_with_major<'a, const INTERN: bool>(
                     }
                 }
             }
-            _ => {}
+            NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitStr(_) | NbeVal::Thunk { .. } => {}
         }
     }
 

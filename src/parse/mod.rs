@@ -1,8 +1,12 @@
 pub mod kproof;
 pub mod ndjson;
 pub mod olean;
+#[cfg(feature = "native-io")]
 pub mod olean_loader;
+#[cfg(feature = "native-io")]
 pub mod olean_fast;
 pub mod equiv;
+#[cfg(feature = "native-io")]
 pub mod olean_private;
+#[cfg(feature = "native-io")]
 pub mod olean_lazy;

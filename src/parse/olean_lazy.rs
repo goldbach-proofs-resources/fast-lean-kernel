@@ -1210,7 +1210,7 @@ fn materialize_wave_proofs(
                         && cur_lps.as_ref() == pt.level_params.as_ref()
                         && *cur_ty == pt.ty
                 }
-                _ => false,
+                Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => false,
             };
             if !sig_and_all_ok {
                 return Err(KernelError::new(

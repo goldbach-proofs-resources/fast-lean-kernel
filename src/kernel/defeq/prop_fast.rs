@@ -102,14 +102,14 @@ pub(super) fn domain_expr_trivially_sort_checked(
                                         && m.num_indices == 0
                                 })
                     }
-                    _ => false,
+                    ExprTag::BVar | ExprTag::App | ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::Proj | ExprTag::MData | ExprTag::FVar => false,
                 };
                 if !dom_ok {
                     return false;
                 }
                 cur = tc.pool.strip_mdata(ExprId(hot.b));
             }
-            _ => return false,
+            ExprTag::BVar | ExprTag::App | ExprTag::Lam | ExprTag::LetE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::Proj | ExprTag::MData | ExprTag::FVar => return false,
         }
     }
     false
@@ -162,7 +162,7 @@ pub(super) fn decl_const_known_non_prop(
         | Decl::Opaque { level_params, .. }
         | Decl::Theorem { level_params, .. } => level_params.as_ref(),
         Decl::Recursor(rec) => rec.level_params.as_ref(),
-        _ => return false,
+        Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) => return false,
     };
     if levels.len(&tc.scratch.nbe_levels) != decl_lparams.len() {
         return false;
@@ -185,7 +185,7 @@ pub(super) fn decl_const_known_non_prop(
                 whnf::subst_level_with_id(&mut tc.pool, &tc.scratch.nbe_levels, level_expr, lsubst);
             !tc.pool.levels.is_zero(inst_l)
         }
-        _ => false,
+        whnf::DeclPropInfo::Uncomputed | whnf::DeclPropInfo::Unknown | whnf::DeclPropInfo::AlwaysPropInd { .. } => false,
     }
 }
 
@@ -322,10 +322,10 @@ pub(super) fn try_val_known_non_prop(
                     };
                     decl_const_known_non_prop(env, tc, cname, const_ls, app_args)
                 }
-                _ => false,
+                ExprTag::BVar | ExprTag::Lam | ExprTag::LetE | ExprTag::Proj | ExprTag::MData | ExprTag::FVar => false,
             }
         }
-        _ => false,
+        NbeVal::Pi { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::Thunk { .. } => false,
     }
 }
 
@@ -379,7 +379,7 @@ pub(super) fn try_const_known_prop_type_val(
                 | Decl::Theorem {
                     ty, level_params, ..
                 } => (*ty, level_params.as_ref()),
-                _ => return Ok(None),
+                Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => return Ok(None),
             };
             if levels.len(&tc.scratch.nbe_levels) != lps.len() {
                 return Ok(None);
@@ -471,7 +471,7 @@ pub(super) fn peel_pi_spine_val<'a>(
                     }
                     hot = ph;
                 }
-                _ => return Ok(None),
+                NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) | NbeVal::Thunk { .. } => return Ok(None),
             }
         }
         let body = ExprId(hot.b);
@@ -724,7 +724,7 @@ pub(super) fn infer_val_type_fast<'a>(
                 spine,
             )
         }
-        _ => Ok(None),
+        NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralBVar { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) | NbeVal::Thunk { .. } => Ok(None),
     }
 }
 
@@ -748,7 +748,7 @@ pub(super) fn val_has_sort_type_fast<'a>(
     let ty_w = whnf::eval_val_to_whnf(env, tc, ty_v, DeltaMode::Full, None, None)?;
     match *tc.nbe.get_val(ty_w) {
         NbeVal::Sort(lvl) => Ok(Some(lvl)),
-        _ => Ok(None),
+        NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) | NbeVal::Thunk { .. } => Ok(None),
     }
 }
 
@@ -799,7 +799,7 @@ pub(super) fn expr_in_env_known_sort<'a>(
             let dw = whnf::eval_val_to_whnf(env, tc, dty, DeltaMode::Full, None, None)?;
             match *tc.nbe.get_val(dw) {
                 NbeVal::Sort(lvl) => Ok(Some(lvl)),
-                _ => Ok(None),
+                NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) | NbeVal::Thunk { .. } => Ok(None),
             }
         }
         ExprTag::Const if hot.c == 0 && (hot.flags & expr_flags::HAS_LEVEL_PARAM) == 0 => {
@@ -813,7 +813,7 @@ pub(super) fn expr_in_env_known_sort<'a>(
                 Ok(None)
             }
         }
-        _ => Ok(None),
+        ExprTag::BVar | ExprTag::Const | ExprTag::App | ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::Proj | ExprTag::MData => Ok(None),
     }
 }
 
@@ -1158,7 +1158,7 @@ fn val_type_is_prop_inner<'a>(
                     None => break,
                 }
             }
-            _ => break,
+            NbeVal::Lam { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralBVar { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) | NbeVal::Thunk { .. } => break,
         }
     }
     let ty_expr = whnf::readback_val_public(env, tc, ty_w)?;
@@ -1379,7 +1379,7 @@ pub(super) fn check_val_is_prop<'a>(
                 return Ok(out);
             }
         }
-        _ => {}
+        NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralBVar { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) | NbeVal::Thunk { .. } => {}
     }
     let ty = if let Some(oe) = orig_expr.and_then(|e| tc.scratch.infer_cache.get(&e.0).copied()) {
         ExprId(oe)
@@ -1408,7 +1408,7 @@ pub(super) fn check_val_is_prop<'a>(
                     infer::infer_type_only(env, tc, expr)?
                 }
             }
-            _ => {
+            NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) | NbeVal::Thunk { .. } => {
                 let expr = whnf::readback_val_public(env, tc, val)?;
                 if let Some(&c) = tc.scratch.infer_cache.get(&expr.0) {
                     ExprId(c)

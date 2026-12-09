@@ -4,13 +4,21 @@ version = "0.1.0"
 edition = "2021"
 description = "High-performance parallel Lean 4 independent proof checker in Rust (Lazy NbE + Dual Frontend)"
 
+[features]
+default = ["native-io"]
+native-io = ["dep:crossbeam-deque"]
+
+[[bin]]
+name = "fast-lean-kernel"
+path = "src/main.rs"
+required-features = ["native-io"]
+
 [dependencies]
-memmap2 = "0.9"
 memchr = "2.7"
 rustc-hash = "2.0"
 num-bigint = "0.4"
 num-traits = "0.2"
-crossbeam-deque = "0.8"
+crossbeam-deque = { version = "0.8", optional = true }
 
 [profile.release]
 opt-level = 3

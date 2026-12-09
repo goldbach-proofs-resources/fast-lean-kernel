@@ -10,9 +10,14 @@ use crate::types::{Decl, ExprId, ExprTag, LevelId, LevelNode, NameId, NameNode};
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
+#[cfg(feature = "native-io")]
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read, Write as _};
+use std::io::{self, Read};
+#[cfg(feature = "native-io")]
+use std::io::{BufReader, Write as _};
+#[cfg(feature = "native-io")]
 use std::path::{Path, PathBuf};
+#[cfg(feature = "native-io")]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const RECEIPT_SCHEMA_VERSION: u32 = 1;
@@ -203,6 +208,7 @@ pub fn hash_reader_streaming<R: Read>(mut reader: R) -> io::Result<(u64, String)
     Ok((total, bytes_to_hex(&hasher.finalize())))
 }
 
+#[cfg(feature = "native-io")]
 pub fn hash_file_handle(file: File) -> io::Result<(u64, String)> {
     let meta = file.metadata()?;
     if !meta.is_file() {
@@ -214,6 +220,7 @@ pub fn hash_file_handle(file: File) -> io::Result<(u64, String)> {
     hash_reader_streaming(BufReader::with_capacity(64 * 1024, file))
 }
 
+#[cfg(feature = "native-io")]
 pub fn hash_file_streaming(path: &Path) -> io::Result<(u64, String)> {
     let file = File::open(path)?;
     hash_file_handle(file)
@@ -1272,6 +1279,7 @@ impl ReceiptV1 {
         Ok(receipt)
     }
 
+    #[cfg(feature = "native-io")]
     pub fn from_file(path: &Path) -> Result<Self, String> {
         let file = File::open(path)
             .map_err(|e| format!("cannot open receipt {}: {e}", path.display()))?;
@@ -2078,7 +2086,11 @@ pub fn diff_receipts(base: &ReceiptV1, head: &ReceiptV1) -> ReceiptDiff {
             diff.tier_c.push(format!("added_flag: {f}"));
         }
         for &f in base_flags.difference(&head_flags) {
-            diff.tier_c.push(format!("removed_flag: {f}"));
+            if f == "--verify-builtins" {
+                diff.tier_a.push(format!("removed_flag: {f}"));
+            } else {
+                diff.tier_c.push(format!("removed_flag: {f}"));
+            }
         }
     }
 
@@ -2089,6 +2101,7 @@ pub fn diff_receipts(base: &ReceiptV1, head: &ReceiptV1) -> ReceiptDiff {
 // Pre-clean & Atomic File Output (never leave stale green receipt on crash/fail)
 // =============================================================================
 
+#[cfg(feature = "native-io")]
 pub fn pre_clean_output_path(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() && !parent.is_dir() {
@@ -2108,6 +2121,7 @@ pub fn pre_clean_output_path(path: &Path) -> Result<(), String> {
     }
 }
 
+#[cfg(feature = "native-io")]
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let parent = match path.parent() {
@@ -2567,5 +2581,37 @@ mod tests {
         assert_eq!(loaded, r);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_classifies_removed_verify_builtins_as_tier_a_regression() {
+        let mut base = sample_clean_receipt();
+        base.verifier.flags.push("--verify-builtins".to_string());
+        let head = sample_clean_receipt();
+
+        let diff_removed = diff_receipts(&base, &head);
+        assert!(
+            diff_removed.has_regressions(),
+            "removing --verify-builtins must be a TierA trust regression: {diff_removed:?}"
+        );
+        assert!(
+            diff_removed
+                .tier_a
+                .iter()
+                .any(|s| s == "removed_flag: --verify-builtins"),
+            "expected removed_flag: --verify-builtins in TierA, got {:?}",
+            diff_removed.tier_a
+        );
+
+        let diff_added = diff_receipts(&head, &base);
+        assert!(!diff_added.has_regressions());
+        assert!(
+            diff_added
+                .tier_c
+                .iter()
+                .any(|s| s == "added_flag: --verify-builtins"),
+            "expected added_flag: --verify-builtins in TierC, got {:?}",
+            diff_added.tier_c
+        );
     }
 }

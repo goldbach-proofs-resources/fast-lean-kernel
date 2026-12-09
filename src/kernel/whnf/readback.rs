@@ -161,7 +161,7 @@ pub(super) fn readback_val<'a>(
         {
             return Ok(expr);
         }
-        _ => {}
+        NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::Thunk { .. } => {}
     }
 
     let val_mark = tc.scratch.val_buf.len();
@@ -352,7 +352,7 @@ pub(super) fn try_readback_shallow_from_memo<'a>(
                             lsubst: EMPTY_LEVEL_SUBST,
                             ..
                         } => expr,
-                        _ => unreachable!("verified ready above"),
+                        NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatBig(_) | NbeVal::Thunk { .. } => unreachable!("verified ready above"),
                     }
                 };
                 acc = tc.pool.mk_app(acc, arg_e);
@@ -360,7 +360,7 @@ pub(super) fn try_readback_shallow_from_memo<'a>(
             tc.scratch.val_buf.truncate(sp_mark);
             Some(acc)
         }
-        _ => None,
+        NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatBig(_) | NbeVal::Thunk { .. } => None,
     }
 }
 
@@ -939,7 +939,7 @@ pub(crate) fn instantiate_bvars_under_binder(
                                     stack.push(Task::Enter(c0, depth));
                                 }
                             }
-                            _ => unreachable!(),
+                            ExprTag::BVar | ExprTag::Sort | ExprTag::Const | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => unreachable!(),
                         }
                     }
                 }
@@ -1008,7 +1008,7 @@ pub(crate) fn instantiate_bvars_under_binder(
                             pool.mk_mdata(c0)
                         }
                     }
-                    _ => orig,
+                    ExprTag::BVar | ExprTag::Sort | ExprTag::Const | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => orig,
                 };
                 memo.insert((orig, depth), res);
             }

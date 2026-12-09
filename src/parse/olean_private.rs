@@ -192,7 +192,7 @@ pub(super) fn stub_signature(d: &Decl) -> Option<(ExprId, &[NameId], bool)> {
             is_unsafe,
             ..
         } => (level_params, ty, *is_unsafe),
-        _ => return None,
+        Decl::Axiom { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => return None,
     };
     Some((*ty, level_params, is_unsafe))
 }

@@ -5,6 +5,7 @@
 //! declarations encoded with LEB128 varints.
 
 use crate::arena::intern::GlobalArena;
+#[cfg(feature = "native-io")]
 use crate::parse::olean_loader::{merge_reexports, merge_reexports_daemon, ReexportMergeDelta};
 use crate::types::{
     BinderInfo, ConstructorInfo, Decl, DefinitionSafety, ExprId, InductiveInfo, KernelError,
@@ -12,8 +13,38 @@ use crate::types::{
 };
 use num_bigint::BigUint;
 use rustc_hash::{FxHashMap, FxHashSet};
+#[cfg(feature = "native-io")]
 use std::path::Path;
+#[cfg(feature = "native-io")]
 use std::time::Instant;
+
+#[derive(Clone, Copy)]
+struct ParseClock {
+    #[cfg(feature = "native-io")]
+    start: Instant,
+}
+
+impl ParseClock {
+    #[inline]
+    fn now() -> Self {
+        Self {
+            #[cfg(feature = "native-io")]
+            start: Instant::now(),
+        }
+    }
+
+    #[inline]
+    fn elapsed_ms(self) -> f64 {
+        #[cfg(feature = "native-io")]
+        {
+            self.start.elapsed().as_secs_f64() * 1000.0
+        }
+        #[cfg(not(feature = "native-io"))]
+        {
+            0.0
+        }
+    }
+}
 
 /// Exact 5-byte magic prefix for KProof v1 binary modules.
 pub const KPROOF_MAGIC: &[u8; 5] = b"KPRF\x01";
@@ -321,6 +352,7 @@ struct InductiveBlockAcc {
 
 /// Load a `.kproof` binary bundle from `path` into `arena`, enforcing that `path` is a
 /// regular file within `DEFAULT_MAX_KPROOF_FILE_BYTES`.
+#[cfg(feature = "native-io")]
 pub fn load_kproof_file(path: &Path, arena: &mut GlobalArena) -> Result<KProofStats, KernelError> {
     load_kproof_file_with_max_bytes(path, DEFAULT_MAX_KPROOF_FILE_BYTES, arena)
 }
@@ -328,6 +360,7 @@ pub fn load_kproof_file(path: &Path, arena: &mut GlobalArena) -> Result<KProofSt
 /// Load a `.kproof` binary bundle from `path` into `arena`, rejecting symlinks (`O_NOFOLLOW`),
 /// non-regular files (such as `/dev/zero`, FIFOs, sockets, or directories), and files exceeding
 /// `max_bytes`.
+#[cfg(feature = "native-io")]
 pub fn load_kproof_file_with_max_bytes(
     path: &Path,
     max_bytes: u64,
@@ -344,6 +377,7 @@ pub fn load_kproof_file_with_max_bytes(
 
 /// Append a bundle, retaining its declaration names for axiom auditing across re-export merges.
 /// Any load or re-export merge failure atomically rolls back `arena` and `root_names`.
+#[cfg(feature = "native-io")]
 pub fn load_kproof_overlay(
     path: &Path,
     arena: &mut GlobalArena,
@@ -375,6 +409,7 @@ pub fn load_kproof_overlay(
 /// Append a bundle onto a pre-verified base arena without permanently mutating base declarations,
 /// returning any extra re-exported theorems or base-axiom upgrade undo records for daemon rollback.
 /// Any load or re-export merge failure atomically rolls back `arena` and `root_names`.
+#[cfg(feature = "native-io")]
 pub fn load_kproof_overlay_daemon(
     path: &Path,
     arena: &mut GlobalArena,
@@ -414,7 +449,7 @@ pub fn load_kproof_overlay_daemon(
 /// `Name`, `Level`, and `Expr` DAG nodes via structural hash-consing, and
 /// registers `InductiveBlockSpan`s for inductive/constructor/recursor groups.
 pub fn load_kproof_bytes(bytes: &[u8], arena: &mut GlobalArena) -> Result<KProofStats, KernelError> {
-    let start = Instant::now();
+    let start = ParseClock::now();
     if bytes.len() < KPROOF_MAGIC.len() || &bytes[..KPROOF_MAGIC.len()] != KPROOF_MAGIC {
         return Err(KernelError::new(
             "kproof_magic",
@@ -464,7 +499,7 @@ fn load_kproof_into(
     n_names: usize,
     total_bytes: usize,
     arena: &mut GlobalArena,
-    start: Instant,
+    start: ParseClock,
 ) -> Result<KProofStats, KernelError> {
     if arena.num_names().checked_add(n_names).is_none_or(|n| n > u32::MAX as usize) {
         return Err(cursor.err("kproof_limit", "GlobalArena NameId space exhausted"));
@@ -827,7 +862,7 @@ fn load_kproof_into(
     let inductive_blocks = arena.inductive_blocks.len() - blocks_before;
 
     let module_name = arena.format_name(module);
-    let parse_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let parse_ms = start.elapsed_ms();
     Ok(KProofStats {
         header: KProofHeader {
             version: KPROOF_MAGIC[4],
@@ -891,7 +926,7 @@ fn append_decls_with_inductive_blocks(
                     format!("empty recursor group for {}", arena.format_name(rec.name)),
                 )
             })?,
-            _ => {
+            Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } => {
                 order.push(Ok(decl));
                 continue;
             }
@@ -914,7 +949,7 @@ fn append_decls_with_inductive_blocks(
             Decl::Inductive(ind) => block.types.push(ind),
             Decl::Constructor(ctor) => block.ctors.push(ctor),
             Decl::Recursor(rec) => block.recs.push(rec),
-            _ => unreachable!("non-inductive decl already pushed to order"),
+            Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } => unreachable!("non-inductive decl already pushed to order"),
         }
     }
 

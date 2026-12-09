@@ -1,11 +1,14 @@
 //! Declaration dependencies and scoped execution over an immutable arena.
 use crate::arena::intern::{GlobalArena, WellKnownNames};
 use crate::types::{Decl, DeclId, ExprId, ExprTag, KernelError, NameId};
+#[cfg(feature = "native-io")]
 use crossbeam_deque::{Injector, Steal, Stealer, Worker};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Reverse;
 use std::ops::Range;
+#[cfg(feature = "native-io")]
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+#[cfg(feature = "native-io")]
 use std::thread;
 
 #[derive(Debug)]
@@ -459,9 +462,11 @@ impl DeclDag {
 }
 
 pub struct ParallelDagExecutor {
+    #[cfg_attr(not(feature = "native-io"), allow(dead_code))]
     pub(super) num_threads: usize,
 }
 
+#[cfg(feature = "native-io")]
 struct Run<'a> {
     dag: &'a DeclDag,
     ready: Injector<usize>,
@@ -471,7 +476,9 @@ struct Run<'a> {
     cancelled: AtomicBool,
 }
 // If a callback unwinds, scoped peers must also leave their steal loops.
+#[cfg(feature = "native-io")]
 pub(super) struct CancelOnPanic<'a>(pub(super) &'a AtomicBool);
+#[cfg(feature = "native-io")]
 impl Drop for CancelOnPanic<'_> {
     fn drop(&mut self) {
         if thread::panicking() {
@@ -479,6 +486,7 @@ impl Drop for CancelOnPanic<'_> {
         }
     }
 }
+#[cfg(feature = "native-io")]
 impl Run<'_> {
     fn steal(&self, worker: usize) -> Option<usize> {
         if let Steal::Success(job) = self.ready.steal() {
@@ -542,6 +550,28 @@ impl ParallelDagExecutor {
         if dag.nodes.is_empty() {
             return Ok(());
         }
+        #[cfg(not(feature = "native-io"))]
+        {
+            let mut pending: Vec<u32> = dag
+                .nodes
+                .iter()
+                .map(|n| n.predecessors.len() as u32)
+                .collect();
+            let mut ready: Vec<usize> = dag.roots.iter().rev().copied().collect();
+            while let Some(i) = ready.pop() {
+                let node = &dag.nodes[i];
+                check(i, node)?;
+                for &next in &node.successors {
+                    pending[next] -= 1;
+                    if pending[next] == 0 {
+                        ready.push(next);
+                    }
+                }
+            }
+            Ok(())
+        }
+        #[cfg(feature = "native-io")]
+        {
         let threads = self.num_threads.min(dag.nodes.len());
         let workers: Vec<_> = (0..threads).map(|_| Worker::new_lifo()).collect();
         let run = Run {
@@ -584,6 +614,7 @@ impl ParallelDagExecutor {
             }
             result
         })
+        }
     }
 }
 

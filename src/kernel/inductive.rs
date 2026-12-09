@@ -326,7 +326,7 @@ impl From<PositivityError> for KernelError {
             | PositivityError::RecursorCountMismatch { .. }
             | PositivityError::RecursorUnexpectedOrMissing { .. }
             | PositivityError::RecursorRuleMismatch { .. } => "IND_BAD_RECURSOR",
-            _ => "IND_INVALID",
+            PositivityError::EmptyInductiveBlock | PositivityError::LevelParamsMismatch { .. } | PositivityError::ParamCountMismatch { .. } | PositivityError::NonSortResult { .. } | PositivityError::CtorUnknownInductive { .. } | PositivityError::CtorListMismatch { .. } | PositivityError::CtorIndexMismatch { .. } | PositivityError::CtorTooFewParams { .. } | PositivityError::CtorFieldCountMismatch { .. } | PositivityError::CtorResultWrongHead { .. } | PositivityError::CtorResultWrongLevels { .. } | PositivityError::CtorResultWrongArity { .. } | PositivityError::CtorResultWrongParam { .. } | PositivityError::InvalidArenaRef(_) => "IND_INVALID",
         };
         KernelError::new(code, err.to_string())
     }
@@ -368,7 +368,7 @@ impl From<ProjError> for KernelError {
             | ProjError::NotStructureCtorCount { .. }
             | ProjError::NotStructureHasIndices { .. }
             | ProjError::NotStructureRecursiveOrNested { .. } => "PROJ_NOT_STRUCTURE",
-            _ => "PROJ_INVALID",
+            ProjError::UnknownInductive(_) | ProjError::StructTypeMismatch { .. } | ProjError::StructTypeLevelArityMismatch { .. } | ProjError::StructTypeParamArityMismatch { .. } | ProjError::CtorTelescopeTooShort { .. } | ProjError::OracleError(_) => "PROJ_INVALID",
         };
         KernelError::new(code, err.to_string())
     }
@@ -1688,7 +1688,7 @@ pub fn validate_inductive_block_structure(
                     param,
                 }
             }
-            other => other,
+            other @ PositivityError::EmptyInductiveBlock | other @ PositivityError::DuplicateName(_) | other @ PositivityError::NameAlreadyDeclared(_) | other @ PositivityError::ForgedOrMismatchedAll { .. } | other @ PositivityError::DuplicateLevelParam { .. } | other @ PositivityError::LevelParamsMismatch { .. } | other @ PositivityError::ParamCountMismatch { .. } | other @ PositivityError::NonSortResult { .. } | other @ PositivityError::CtorUnknownInductive { .. } | other @ PositivityError::CtorListMismatch { .. } | other @ PositivityError::CtorIndexMismatch { .. } | other @ PositivityError::CtorTooFewParams { .. } | other @ PositivityError::CtorFieldCountMismatch { .. } | other @ PositivityError::CtorResultWrongHead { .. } | other @ PositivityError::CtorResultWrongLevels { .. } | other @ PositivityError::CtorResultWrongArity { .. } | other @ PositivityError::CtorResultWrongParam { .. } | other @ PositivityError::InductiveInIndex { .. } | other @ PositivityError::NegativeOccurrence { .. } | other @ PositivityError::NonPositiveOccurrence { .. } | other @ PositivityError::NestedInductiveInvalid { .. } | other @ PositivityError::NestedParamDependsOnLocal { .. } | other @ PositivityError::UniverseConstraintViolation { .. } | other @ PositivityError::MetadataMismatch { .. } | other @ PositivityError::RecursorCountMismatch { .. } | other @ PositivityError::RecursorUnexpectedOrMissing { .. } | other @ PositivityError::RecursorRuleMismatch { .. } | other @ PositivityError::InvalidArenaRef(_) => other,
         })?;
         ind_map.insert(ind.name, ind);
     }
@@ -1735,7 +1735,7 @@ pub fn validate_inductive_block_structure(
                     param,
                 }
             }
-            other => other,
+            other @ PositivityError::EmptyInductiveBlock | other @ PositivityError::DuplicateName(_) | other @ PositivityError::NameAlreadyDeclared(_) | other @ PositivityError::ForgedOrMismatchedAll { .. } | other @ PositivityError::DuplicateLevelParam { .. } | other @ PositivityError::LevelParamsMismatch { .. } | other @ PositivityError::ParamCountMismatch { .. } | other @ PositivityError::NonSortResult { .. } | other @ PositivityError::CtorUnknownInductive { .. } | other @ PositivityError::CtorListMismatch { .. } | other @ PositivityError::CtorIndexMismatch { .. } | other @ PositivityError::CtorTooFewParams { .. } | other @ PositivityError::CtorFieldCountMismatch { .. } | other @ PositivityError::CtorResultWrongHead { .. } | other @ PositivityError::CtorResultWrongLevels { .. } | other @ PositivityError::CtorResultWrongArity { .. } | other @ PositivityError::CtorResultWrongParam { .. } | other @ PositivityError::InductiveInIndex { .. } | other @ PositivityError::NegativeOccurrence { .. } | other @ PositivityError::NonPositiveOccurrence { .. } | other @ PositivityError::NestedInductiveInvalid { .. } | other @ PositivityError::NestedParamDependsOnLocal { .. } | other @ PositivityError::UniverseConstraintViolation { .. } | other @ PositivityError::MetadataMismatch { .. } | other @ PositivityError::RecursorCountMismatch { .. } | other @ PositivityError::RecursorUnexpectedOrMissing { .. } | other @ PositivityError::RecursorRuleMismatch { .. } | other @ PositivityError::InvalidArenaRef(_) => other,
         })?;
     }
 
@@ -1769,7 +1769,7 @@ pub fn validate_inductive_block_structure(
                     param,
                 }
             }
-            other => other,
+            other @ PositivityError::EmptyInductiveBlock | other @ PositivityError::DuplicateName(_) | other @ PositivityError::NameAlreadyDeclared(_) | other @ PositivityError::ForgedOrMismatchedAll { .. } | other @ PositivityError::DuplicateLevelParam { .. } | other @ PositivityError::LevelParamsMismatch { .. } | other @ PositivityError::ParamCountMismatch { .. } | other @ PositivityError::NonSortResult { .. } | other @ PositivityError::CtorUnknownInductive { .. } | other @ PositivityError::CtorListMismatch { .. } | other @ PositivityError::CtorIndexMismatch { .. } | other @ PositivityError::CtorTooFewParams { .. } | other @ PositivityError::CtorFieldCountMismatch { .. } | other @ PositivityError::CtorResultWrongHead { .. } | other @ PositivityError::CtorResultWrongLevels { .. } | other @ PositivityError::CtorResultWrongArity { .. } | other @ PositivityError::CtorResultWrongParam { .. } | other @ PositivityError::InductiveInIndex { .. } | other @ PositivityError::NegativeOccurrence { .. } | other @ PositivityError::NonPositiveOccurrence { .. } | other @ PositivityError::NestedInductiveInvalid { .. } | other @ PositivityError::NestedParamDependsOnLocal { .. } | other @ PositivityError::UniverseConstraintViolation { .. } | other @ PositivityError::MetadataMismatch { .. } | other @ PositivityError::RecursorCountMismatch { .. } | other @ PositivityError::RecursorUnexpectedOrMissing { .. } | other @ PositivityError::RecursorRuleMismatch { .. } | other @ PositivityError::InvalidArenaRef(_) => other,
         })?;
         for rule in &rec.rules {
             check_expr_level_params_closed(arena, rule.rhs, &rec.level_params).map_err(
@@ -1780,7 +1780,7 @@ pub fn validate_inductive_block_structure(
                             param,
                         }
                     }
-                    other => other,
+                    other @ PositivityError::EmptyInductiveBlock | other @ PositivityError::DuplicateName(_) | other @ PositivityError::NameAlreadyDeclared(_) | other @ PositivityError::ForgedOrMismatchedAll { .. } | other @ PositivityError::DuplicateLevelParam { .. } | other @ PositivityError::LevelParamsMismatch { .. } | other @ PositivityError::ParamCountMismatch { .. } | other @ PositivityError::NonSortResult { .. } | other @ PositivityError::CtorUnknownInductive { .. } | other @ PositivityError::CtorListMismatch { .. } | other @ PositivityError::CtorIndexMismatch { .. } | other @ PositivityError::CtorTooFewParams { .. } | other @ PositivityError::CtorFieldCountMismatch { .. } | other @ PositivityError::CtorResultWrongHead { .. } | other @ PositivityError::CtorResultWrongLevels { .. } | other @ PositivityError::CtorResultWrongArity { .. } | other @ PositivityError::CtorResultWrongParam { .. } | other @ PositivityError::InductiveInIndex { .. } | other @ PositivityError::NegativeOccurrence { .. } | other @ PositivityError::NonPositiveOccurrence { .. } | other @ PositivityError::NestedInductiveInvalid { .. } | other @ PositivityError::NestedParamDependsOnLocal { .. } | other @ PositivityError::UniverseConstraintViolation { .. } | other @ PositivityError::MetadataMismatch { .. } | other @ PositivityError::RecursorCountMismatch { .. } | other @ PositivityError::RecursorUnexpectedOrMissing { .. } | other @ PositivityError::RecursorRuleMismatch { .. } | other @ PositivityError::InvalidArenaRef(_) => other,
                 },
             )?;
         }
@@ -3516,7 +3516,7 @@ fn abstract_fvars(pool: &mut ExprPool<'_>, expr: ExprId, fvs: &[FVarId]) -> Expr
                             pool.mk_mdata(c0)
                         }
                     }
-                    _ => orig,
+                    ExprTag::BVar | ExprTag::Sort | ExprTag::Const | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => orig,
                 };
                 memo.insert((orig, depth), res);
             }
@@ -3808,7 +3808,7 @@ fn replace_nested_app_in_expr(
                             pool.mk_mdata(c0)
                         }
                     }
-                    _ => orig,
+                    ExprTag::BVar | ExprTag::Sort | ExprTag::Const | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => orig,
                 };
                 memo.insert((orig, depth), res);
             }
@@ -4067,7 +4067,7 @@ fn restore_nested_rec_with_entries(
                             pool.mk_mdata(c0)
                         }
                     }
-                    _ => orig,
+                    ExprTag::BVar | ExprTag::Sort | ExprTag::Const | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => orig,
                 };
                 memo.insert(orig, res);
             }

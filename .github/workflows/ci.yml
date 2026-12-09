@@ -24,6 +24,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
 
       - name: Cache Cargo artifacts
         uses: actions/cache@v4
@@ -60,6 +61,11 @@ jobs:
       # Note: full-repo `cargo fmt --all -- --check` is deferred to a standalone
       # `[Style]` formatting PR once currently open PRs converge (41 pre-existing
       # `.rs` files predate rustfmt enforcement).
+      - name: Pure-core zero-I/O gate (wasm32-unknown-unknown, --no-default-features)
+        run: |
+          RUSTFLAGS="-D warnings" cargo check --lib --no-default-features --target wasm32-unknown-unknown --locked
+          cargo clippy --lib --no-default-features --target wasm32-unknown-unknown --locked -- -D warnings
+
       - name: Cargo clippy (all targets, warnings denied)
         run: cargo clippy --all-targets --locked -- -D warnings
 

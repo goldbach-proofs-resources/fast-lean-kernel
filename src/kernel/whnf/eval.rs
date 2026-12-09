@@ -162,7 +162,7 @@ pub(crate) fn unfold_val_one_step_whnf_core<'a>(
             safety: DefinitionSafety::Safe,
             ..
         } => (level_params.as_ref(), *val),
-        _ => return Ok(None),
+        Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => return Ok(None),
     };
     let const_ls_len = const_ls.len(&tc.scratch.nbe_levels);
     if const_ls_len != level_params.len() {
@@ -373,7 +373,7 @@ pub(crate) fn unfold_val_one_step_whnf_core<'a>(
                 spine_len,
             }
         }
-        _ => {
+        FastDecl::Proj { .. } | FastDecl::ForwardArg { .. } | FastDecl::ForwardConst { .. } | FastDecl::PeeledBody { .. } => {
             let lsubst = if !level_params.is_empty()
                 && tc
                     .pool
@@ -1477,7 +1477,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                             NbeVal::ConstLazy { name: c_name, .. } => {
                                 env.get_ctor(tc.decl_cutoff, c_name).is_some()
                             }
-                            _ => false,
+                            NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitStr(_) | NbeVal::Thunk { .. } => false,
                         };
                         let fast_step = if immediate_major {
                             let allow_infer_eta = delta != DeltaMode::AbbrevStrict;
@@ -1625,7 +1625,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                             {
                                 Some((level_params.as_ref(), *val))
                             }
-                            _ => None,
+                            Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => None,
                         };
                         if let Some((level_params, val_expr)) = unfold_info {
                             let const_ls_len = const_ls.len(&tc.scratch.nbe_levels);
@@ -1940,7 +1940,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                     };
                                     continue;
                                 }
-                                _ => {
+                                FastDecl::Proj { .. } | FastDecl::ForwardArg { .. } | FastDecl::ForwardConst { .. } | FastDecl::PeeledBody { .. } => {
                                     // Partial application (`spine_len < arity`): evaluate unpeeled `val_expr`.
                                     let lsubst = if !level_params.is_empty()
                                         && tc.pool.get_expr(val_expr).is_some_and(|h| {
@@ -2032,7 +2032,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                     false
                                 }
                             }
-                            _ => true,
+                            NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitStr(_) | NbeVal::Thunk { .. } => true,
                         };
                         if !skip_memo && admit {
                             closed_memo.insert(closed_memo_key(expr, delta_used), ret_val);
@@ -2070,7 +2070,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                     false
                                 }
                             }
-                            _ => true,
+                            NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitStr(_) | NbeVal::Thunk { .. } => true,
                         };
                         if !skip_memo && admit && val_app_memo.generation() == gen {
                             val_app_memo.insert(key, ret_val);
@@ -2108,7 +2108,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                     false
                                 }
                             }
-                            _ => true,
+                            NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitStr(_) | NbeVal::Thunk { .. } => true,
                         };
                         if !skip_memo && admit {
                             lam_nat_memo.insert((lam_val, arg_nat), ret_val);
@@ -2231,7 +2231,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                     continue;
                                 }
                             }
-                            _ => {}
+                            NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) | NbeVal::Thunk { .. } => {}
                         }
                         let stuck = alloc_val_mode::<INTERN>(
                             tc,
