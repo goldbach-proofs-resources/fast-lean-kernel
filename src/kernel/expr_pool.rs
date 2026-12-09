@@ -1122,7 +1122,7 @@ impl<'a> ExprPool<'a> {
                     self.mk_mdata(c0)
                 }
             }
-            _ => orig,
+            ExprTag::BVar | ExprTag::Sort | ExprTag::Const | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => orig,
         }
     }
 
@@ -1726,7 +1726,7 @@ impl<'a> ExprPool<'a> {
             ExprTag::Const => {
                 return self.subst_const_levels(expr, NameId(root_hot.a), params, args);
             }
-            _ => {}
+            ExprTag::BVar | ExprTag::App | ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::Proj | ExprTag::MData | ExprTag::FVar => {}
         }
 
         let LevelWorkspace { mut memo, mut stack } = std::mem::take(&mut self.level_workspace);
@@ -1821,7 +1821,7 @@ impl<'a> ExprPool<'a> {
                             let c0 = memo[&ExprId(hot.a)];
                             self.rebuild_compound(orig, hot, c0, ExprId::INVALID, ExprId::INVALID)
                         }
-                        _ => orig,
+                        ExprTag::BVar | ExprTag::Sort | ExprTag::Const | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => orig,
                     };
                     memo.insert(orig, res);
                 }
@@ -1996,7 +1996,7 @@ fn push_children_depth(
                 stack.push(DepthTask::Enter(c0, depth));
             }
         }
-        _ => {}
+        ExprTag::BVar | ExprTag::Sort | ExprTag::Const | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => {}
     }
 }
 
@@ -2033,7 +2033,7 @@ fn finish_depth_task(
             let c0 = memo[&(ExprId(hot.a), depth)];
             pool.rebuild_compound(orig, hot, c0, ExprId::INVALID, ExprId::INVALID)
         }
-        _ => orig,
+        ExprTag::BVar | ExprTag::Sort | ExprTag::Const | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => orig,
     }
 }
 

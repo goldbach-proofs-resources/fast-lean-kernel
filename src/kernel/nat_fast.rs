@@ -727,7 +727,7 @@ fn cmp_limbs(a: &[u64], b: &[u64]) -> Ordering {
         for i in (0..al).rev() {
             match a[i].cmp(&b[i]) {
                 Ordering::Equal => continue,
-                ord => return ord,
+                ord @ Ordering::Less | ord @ Ordering::Greater => return ord,
             }
         }
         Ordering::Equal

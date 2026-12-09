@@ -292,7 +292,7 @@ impl BuiltinsPinWatchlist {
                         expr_stack.push(ExprId(hot.c));
                     }
                     ExprTag::MData => expr_stack.push(ExprId(hot.a)),
-                    _ => {}
+                    ExprTag::BVar | ExprTag::Sort | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => {}
                 }
             }
         }
@@ -2134,7 +2134,7 @@ fn populate_scoped_parallel_env_metadata(arena: &GlobalArena, penv: &ParallelEnv
             Decl::Quot { name, kind, .. } => {
                 let _ = penv.publish_quot(*kind, *name, did);
             }
-            _ => {}
+            Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Constructor(_) | Decl::Recursor(_) => {}
         }
         push_decl_exprs_and_names(
             decl,
@@ -2176,7 +2176,7 @@ fn populate_scoped_parallel_env_metadata(arena: &GlobalArena, penv: &ParallelEnv
                     expr_stack.push(ExprId(hot.c));
                 }
                 ExprTag::MData => expr_stack.push(ExprId(hot.a)),
-                _ => {}
+                ExprTag::BVar | ExprTag::Sort | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => {}
             }
         }
     }
@@ -3362,7 +3362,7 @@ fn verify_gcd_symbolic<'a>(
             };
             base_ok && step_ok
         }
-        h => {
+        h @ PairRecHarness::PSigma { .. } | h @ PairRecHarness::Curried { .. } => {
             let base_ok = match h.eval_step(env, tc, zero_c, var_b)? {
                 Some(res) => def_eq_ok(env, tc, res, var_b),
                 None => false,
@@ -3577,7 +3577,7 @@ fn verify_bitwise_symbolic<'a>(
             };
             ok1 && ok2 && ok3
         }
-        h => {
+        h @ PairRecHarness::PSigma { .. } | h @ PairRecHarness::Curried { .. } => {
             let ok1 = match h.eval_step(env, tc, zero_c, var_b)? {
                 Some(res) => check_eq1(tc, res)?,
                 None => false,

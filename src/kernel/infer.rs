@@ -1397,7 +1397,7 @@ fn infer_leaf_closed<'a>(
             tc.scratch.infer_cache.insert(e.0, ty.0);
             Ok(Some(ty))
         }
-        _ => Ok(None),
+        ExprTag::BVar | ExprTag::App | ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE | ExprTag::Proj | ExprTag::MData => Ok(None),
     }
 }
 
@@ -2412,7 +2412,7 @@ fn fmt_expr_summary(env: &KernelEnv<'_>, pool: &ExprPool<'_>, root: ExprId) -> S
                     hot.b,
                     nargs
                 ),
-                other => format!("{other:?}(args={nargs})"),
+                other @ ExprTag::Sort | other @ ExprTag::App | other @ ExprTag::Lam | other @ ExprTag::ForallE | other @ ExprTag::LetE | other @ ExprTag::LitNat | other @ ExprTag::LitStr | other @ ExprTag::MData => format!("{other:?}(args={nargs})"),
             };
         }
     }
@@ -2540,7 +2540,7 @@ fn abstract_fvar_telescope(pool: &mut ExprPool<'_>, expr: ExprId, fvars: &[FVarI
                                     stack.push(Task::Enter(c0, depth));
                                 }
                             }
-                            _ => unreachable!(),
+                            ExprTag::BVar | ExprTag::Sort | ExprTag::Const | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => unreachable!(),
                         }
                     }
                 }
@@ -2609,7 +2609,7 @@ fn abstract_fvar_telescope(pool: &mut ExprPool<'_>, expr: ExprId, fvars: &[FVarI
                             pool.mk_mdata(c0)
                         }
                     }
-                    _ => orig,
+                    ExprTag::BVar | ExprTag::Sort | ExprTag::Const | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => orig,
                 };
                 memo.insert((orig, depth), res);
             }

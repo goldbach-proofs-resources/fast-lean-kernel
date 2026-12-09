@@ -1,10 +1,13 @@
+#![forbid(unsafe_code)]
+
 use fast_lean_kernel::arena::intern::{ArenaCheckpoint, GlobalArena, WellKnownNames};
 use fast_lean_kernel::daemon::{
     serve_stdio, CheckOutcome, CheckRequest, CheckResponse, DaemonBackend,
 };
+use fast_lean_kernel::io::check_file_with_config;
 use fast_lean_kernel::kernel::builtins_pin::{verify_builtins, BuiltinsPinWatchlist};
 use fast_lean_kernel::kernel::decl::{
-    check_arena_with_config, check_file_with_config, check_ndjson_bytes_with_config,
+    check_arena_with_config, check_ndjson_bytes_with_config,
     topo_sort_arena_range_with_upgrades, topo_sort_olean_arena, CheckConfig, CheckStats,
     IncrementalCheckSession, StreamingOleanSession,
 };

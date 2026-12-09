@@ -2117,6 +2117,7 @@ impl NdjsonParser {
 /// Read an NDJSON file safely without following leaf symlinks (`O_NOFOLLOW`), without blocking
 /// on FIFOs (`O_NONBLOCK` / Linux `O_PATH | O_NOFOLLOW`), without `Mmap` concurrent-truncation
 /// `SIGBUS`, and strictly enforcing `max_bytes`.
+#[cfg(feature = "native-io")]
 pub fn read_ndjson_file_bounded(
     path: &std::path::Path,
     max_bytes: u64,
@@ -2130,6 +2131,7 @@ pub fn read_ndjson_file_bounded(
 }
 
 /// Read and parse a regular NDJSON file within `DEFAULT_MAX_NDJSON_FILE_BYTES`.
+#[cfg(feature = "native-io")]
 pub fn parse_ndjson_file(path: &std::path::Path) -> Result<GlobalArena, KernelError> {
     let bytes = read_ndjson_file_bounded(
         path,

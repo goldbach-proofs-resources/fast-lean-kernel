@@ -275,7 +275,7 @@ fn is_def_eq_iter<'a>(
             DefEqFrame::ForallDom { fvars_fwd, .. } | DefEqFrame::LamDom { fvars_fwd, .. } => {
                 tc.scratch.return_expr_vec(fvars_fwd);
             }
-            _ => {}
+            DefEqFrame::CacheResult { .. } | DefEqFrame::RestoreCtx { .. } | DefEqFrame::AndList { .. } | DefEqFrame::DefShortcutArgs { .. } | DefEqFrame::ProjShortcutArgs { .. } | DefEqFrame::RecShortcutArgs { .. } | DefEqFrame::LamEtaDom { .. } | DefEqFrame::StructEtaType { .. } | DefEqFrame::ProjArgsThen { .. } => {}
         }
     }
     tc.scratch.return_defeq_scratch(ds);
@@ -1717,7 +1717,7 @@ fn is_nat_rec_app(pool: &ExprPool<'_>, env: &KernelEnv<'_>, cutoff: u32, e: Expr
                 };
                 return !rec.k && rec.all.first().copied() == env.well_known.nat;
             }
-            _ => return false,
+            ExprTag::BVar | ExprTag::Sort | ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::Proj | ExprTag::MData | ExprTag::FVar => return false,
         }
     }
 }
@@ -1731,7 +1731,7 @@ fn unwrap_spine_head_const(pool: &ExprPool<'_>, e: ExprId) -> Option<NameId> {
         match hot.tag {
             ExprTag::App => cur = pool.strip_mdata(ExprId(hot.a)),
             ExprTag::Const => return Some(NameId(hot.a)),
-            _ => return None,
+            ExprTag::BVar | ExprTag::Sort | ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::Proj | ExprTag::MData | ExprTag::FVar => return None,
         }
     }
     None
@@ -2212,7 +2212,7 @@ fn is_ground_value(
                         }
                         break;
                     }
-                    _ => return false,
+                    ExprTag::BVar | ExprTag::Sort | ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::Proj | ExprTag::MData | ExprTag::FVar => return false,
                 }
             }
 
@@ -2277,7 +2277,7 @@ fn is_ground_value(
                                     }
                                     break;
                                 }
-                                _ => return false,
+                                ExprTag::BVar | ExprTag::Sort | ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::Proj | ExprTag::MData => return false,
                             }
                         }
                     }
@@ -2291,7 +2291,7 @@ fn is_ground_value(
             }
             true
         }
-        _ => false,
+        ExprTag::BVar | ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE | ExprTag::Proj | ExprTag::MData | ExprTag::FVar => false,
     }
 }
 
@@ -2407,7 +2407,7 @@ fn def_reaches_rec_ind(
                 name = next;
                 use_args = false;
             }
-            _ => return false,
+            Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) => return false,
         }
     }
     false
@@ -2563,7 +2563,7 @@ fn is_pure_nat_lit_expr_inner(
                             }
                         }
                     }
-                    _ => return false,
+                    Decl::Definition { .. } | Decl::Quot { .. } | Decl::Constructor(_) | Decl::Recursor(_) => return false,
                 }
             }
             ExprTag::App => {
@@ -2603,7 +2603,7 @@ fn is_pure_nat_lit_expr_inner(
                                 return false;
                             }
                         }
-                        _ => {
+                        Decl::Definition { .. } | Decl::Quot { .. } | Decl::Constructor(_) | Decl::Recursor(_) => {
                             expr_buf.truncate(mark);
                             return false;
                         }
@@ -2726,7 +2726,7 @@ fn elim_wrapper_used_mask(
                     expr = ExprId(hot.b);
                 }
                 ExprTag::Lam => return UNKNOWN,
-                _ => break,
+                ExprTag::BVar | ExprTag::Sort | ExprTag::Const | ExprTag::App | ExprTag::ForallE | ExprTag::LetE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::Proj | ExprTag::FVar => break,
             }
         }
         evaluate(env, pool, cutoff, expr, &bindings[..len], budget, depth - 1)
@@ -2762,7 +2762,7 @@ fn elim_wrapper_used_mask(
                     match h.tag {
                         ExprTag::Lam => { len += 1; expr = ExprId(h.b); }
                         ExprTag::MData => expr = ExprId(h.a),
-                        _ => break,
+                        ExprTag::BVar | ExprTag::Sort | ExprTag::Const | ExprTag::App | ExprTag::ForallE | ExprTag::LetE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::Proj | ExprTag::FVar => break,
                     }
                 }
                 evaluate(env, pool, cutoff, expr, &extended[..len], budget, depth - 1)
@@ -2781,7 +2781,7 @@ fn elim_wrapper_used_mask(
                         }
                         ExprTag::MData => expr = ExprId(h.a),
                         ExprTag::App => return UNKNOWN,
-                        _ => break,
+                        ExprTag::BVar | ExprTag::Sort | ExprTag::Const | ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::Proj | ExprTag::FVar => break,
                     }
                 }
                 args[..len].reverse();
@@ -2821,7 +2821,7 @@ fn elim_wrapper_used_mask(
                         Decl::Definition { hints: ReducibilityHints::Abbrev, .. } => true,
                         Decl::Definition { hints: ReducibilityHints::Regular(_), .. } =>
                             matches!(delta_priority(env, pool, cutoff, application), Some((3, _, _))),
-                        _ => false,
+                        Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => false,
                     };
                     if !expandable {
                         return UNKNOWN;
@@ -2833,7 +2833,7 @@ fn elim_wrapper_used_mask(
                     definition(env, pool, cutoff, did, &actual[..len], budget, depth - 1)
                 }
             }
-            _ => UNKNOWN,
+            ExprTag::Sort | ExprTag::ForallE | ExprTag::LetE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::Proj | ExprTag::FVar => UNKNOWN,
         }
     }
     let mut actual = [LOCAL; 64];
@@ -2872,7 +2872,7 @@ fn delta_priority(
                 spine_len += 1;
                 cur = pool.strip_mdata(ExprId(hot.a));
             }
-            _ => {
+            ExprTag::BVar | ExprTag::Sort | ExprTag::Const | ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::Proj | ExprTag::MData | ExprTag::FVar => {
                 head_hot = Some(hot);
                 break;
             }
@@ -2937,7 +2937,7 @@ fn delta_priority(
             }
             ReducibilityHints::Opaque => Some((1, 0, non_nat_op)),
         },
-        _ => None,
+        Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => None,
     }
 }
 
@@ -2974,7 +2974,7 @@ fn expr_cheapness(pool: &ExprPool<'_>, env: &KernelEnv<'_>, cutoff: u32, e: Expr
                         }
                         return 5;
                     }
-                    _ => return 4,
+                    ExprTag::Sort | ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::Proj | ExprTag::MData => return 4,
                 }
             }
             5
@@ -3465,11 +3465,11 @@ fn enter_structure_eta_inner<'a>(
                             kind: QuotKind::Type | QuotKind::Ctor,
                             ..
                         } => return Ok(None),
-                        _ => {}
+                        Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Quot { .. } | Decl::Recursor(_) => {}
                     }
                 }
             }
-            _ => {}
+            ExprTag::BVar | ExprTag::App | ExprTag::Lam | ExprTag::LetE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::Proj | ExprTag::MData | ExprTag::FVar => {}
         }
     }
 

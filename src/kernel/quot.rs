@@ -116,7 +116,7 @@ pub fn name_matches_str_path(arena: &GlobalArena, name: NameId, path: &[&str]) -
             NameNode::Str { parent, s } if s.as_ref() == *seg => {
                 cur = *parent;
             }
-            _ => return false,
+            NameNode::Anonymous | NameNode::Str { .. } | NameNode::Num { .. } => return false,
         }
     }
     matches!(arena.names.get(cur.0 as usize), Some(NameNode::Anonymous))
@@ -152,7 +152,7 @@ fn find_eq_refl_ctor<'a>(
             Decl::Constructor(c) => c.is_unsafe,
             Decl::Recursor(r) => r.is_unsafe,
             Decl::Axiom { is_unsafe, .. } => *is_unsafe,
-            _ => false,
+            Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } => false,
         });
         if block_has_unsafe || span.types_end.saturating_sub(span.types_start) != 1 {
             continue;

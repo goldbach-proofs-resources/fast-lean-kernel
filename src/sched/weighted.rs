@@ -1,11 +1,13 @@
 //! Expression-weighted critical paths over atomic declaration DAG nodes.
-use super::dag::{CancelOnPanic, DagNode, DeclDag, ParallelDagExecutor};
+#[cfg(feature = "native-io")]
+use super::dag::CancelOnPanic;
+use super::dag::{DagNode, DeclDag, ParallelDagExecutor};
 use crate::arena::intern::GlobalArena;
+use std::{cmp::Reverse, collections::BinaryHeap, sync::atomic::AtomicU32};
+#[cfg(feature = "native-io")]
 use std::{
-    cmp::Reverse,
-    collections::BinaryHeap,
     sync::{
-        atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Condvar, Mutex, TryLockError,
     },
     thread,
@@ -95,14 +97,18 @@ impl<'a> WeightedSchedule<'a> {
     }
 }
 
+#[cfg(feature = "native-io")]
 type Priority = (u64, Reverse<usize>);
 
+#[cfg(feature = "native-io")]
 #[repr(align(64))]
 struct ReadyHeap(Mutex<BinaryHeap<Priority>>);
 
+#[cfg(feature = "native-io")]
 #[repr(align(64))]
 struct CacheAligned<T>(T);
 
+#[cfg(feature = "native-io")]
 struct Ready {
     heaps: Vec<ReadyHeap>,
     /// Atomic bitmask of shards that currently hold ready items.
@@ -113,6 +119,7 @@ struct Ready {
     changed: Condvar,
 }
 
+#[cfg(feature = "native-io")]
 impl Ready {
     fn new(roots_by_worker: Vec<Vec<Priority>>) -> Self {
         let num_words = roots_by_worker.len().div_ceil(64);
@@ -280,13 +287,16 @@ impl Ready {
     }
 }
 
+#[cfg(feature = "native-io")]
 struct ParkedGuard<'a>(&'a AtomicUsize);
+#[cfg(feature = "native-io")]
 impl<'a> ParkedGuard<'a> {
     fn new(parked: &'a AtomicUsize) -> Self {
         parked.fetch_add(1, Ordering::SeqCst);
         Self(parked)
     }
 }
+#[cfg(feature = "native-io")]
 impl Drop for ParkedGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
@@ -294,7 +304,9 @@ impl Drop for ParkedGuard<'_> {
 }
 
 // Also wake parked peers when an unwinding callback drops CancelOnPanic.
+#[cfg(feature = "native-io")]
 struct WakeOnExit<'a>(&'a Ready);
+#[cfg(feature = "native-io")]
 impl Drop for WakeOnExit<'_> {
     fn drop(&mut self) {
         self.0.wake(true);
@@ -323,6 +335,9 @@ impl ParallelDagExecutor {
         if nodes.is_empty() {
             return Ok(());
         }
+        #[cfg(not(feature = "native-io"))]
+        let threads = 1usize;
+        #[cfg(feature = "native-io")]
         let threads = self.num_threads.min(nodes.len());
         let priority = |i: usize| (schedule.bottom_levels[i], Reverse(i));
         let roots = (0..nodes.len())
@@ -347,6 +362,12 @@ impl ParallelDagExecutor {
             return Ok(());
         }
 
+        #[cfg(not(feature = "native-io"))]
+        {
+            unreachable!("pure-core build always takes single-threaded path")
+        }
+        #[cfg(feature = "native-io")]
+        {
         let mut roots_by_worker = vec![Vec::new(); threads];
         for (j, p) in roots.enumerate() {
             roots_by_worker[j % threads].push(p);
@@ -436,6 +457,7 @@ impl ParallelDagExecutor {
         match error.into_inner().unwrap() {
             Some(e) => Err(e),
             None => Ok(()),
+        }
         }
     }
 }

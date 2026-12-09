@@ -1626,7 +1626,7 @@ impl GlobalArena {
         let hot = self.expr_hot[id.0 as usize];
         match hot.tag {
             ExprTag::Lam | ExprTag::ForallE => Some(self.cold_binders[hot.c as usize]),
-            _ => None,
+            ExprTag::BVar | ExprTag::Sort | ExprTag::Const | ExprTag::App | ExprTag::LetE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::Proj | ExprTag::MData | ExprTag::FVar => None,
         }
     }
 
@@ -1680,7 +1680,7 @@ impl GlobalArena {
     pub fn push_decl(&mut self, decl: Decl) -> DeclId {
         let meta = match &decl {
             Decl::Definition { val, .. } => self.compute_decl_meta(*val),
-            _ => DeclMeta::default(),
+            Decl::Axiom { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => DeclMeta::default(),
         };
         let id = DeclId(self.decls.len() as u32);
         let name = decl.name();
@@ -1759,7 +1759,7 @@ impl GlobalArena {
                         body_after_64 = expr;
                     }
                 }
-                _ => break,
+                ExprTag::BVar | ExprTag::Sort | ExprTag::Const | ExprTag::App | ExprTag::ForallE | ExprTag::LetE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::Proj | ExprTag::FVar => break,
             }
         }
 
@@ -1780,7 +1780,7 @@ impl GlobalArena {
                     body_head = NameId(hot.a);
                     break;
                 }
-                _ => break,
+                ExprTag::BVar | ExprTag::Sort | ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::Proj | ExprTag::FVar => break,
             }
         }
 

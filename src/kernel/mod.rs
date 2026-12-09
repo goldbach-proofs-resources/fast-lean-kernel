@@ -174,7 +174,7 @@ fn expr_mentions_const(arena: &GlobalArena, root: ExprId, target: NameId) -> boo
             ExprTag::LetE => {
                 stack.extend([ExprId(e.a), ExprId(e.b), ExprId(e.c)]);
             }
-            _ => {}
+            ExprTag::BVar | ExprTag::Sort | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => {}
         }
     }
     false
@@ -1191,7 +1191,7 @@ impl<'a> KernelEnv<'a> {
             let did = p.get_first_decl(cutoff, name)?;
             match self.arena.get_decl(did) {
                 Decl::Constructor(c) => Some(c),
-                _ => None,
+                Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Recursor(_) => None,
             }
         } else {
             self.ctors.get(&name)
@@ -1209,7 +1209,7 @@ impl<'a> KernelEnv<'a> {
             let did = p.get_first_decl(cutoff, name)?;
             match self.arena.get_decl(did) {
                 Decl::Recursor(r) => Some(r),
-                _ => None,
+                Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) => None,
             }
         } else {
             self.recs.get(&name)

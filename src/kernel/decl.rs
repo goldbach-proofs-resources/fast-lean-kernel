@@ -19,10 +19,60 @@ use crate::types::{
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
-use std::time::{Duration, Instant};
+#[cfg(feature = "native-io")]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+#[cfg(feature = "native-io")]
+use std::sync::Condvar;
+use std::time::Duration;
+#[cfg(feature = "native-io")]
+use std::time::Instant;
+
+#[derive(Clone, Copy)]
+struct ElapsedTimer {
+    #[cfg(feature = "native-io")]
+    start: Instant,
+}
+
+impl ElapsedTimer {
+    #[inline]
+    fn now() -> Self {
+        Self {
+            #[cfg(feature = "native-io")]
+            start: Instant::now(),
+        }
+    }
+
+    #[inline]
+    fn elapsed(self) -> Duration {
+        #[cfg(feature = "native-io")]
+        {
+            self.start.elapsed()
+        }
+        #[cfg(not(feature = "native-io"))]
+        {
+            Duration::ZERO
+        }
+    }
+}
+
+#[inline]
+fn resolve_effective_threads(requested: usize) -> usize {
+    #[cfg(feature = "native-io")]
+    {
+        if requested == 0 {
+            std::thread::available_parallelism().map_or(1, |n| n.get())
+        } else {
+            requested
+        }
+    }
+    #[cfg(not(feature = "native-io"))]
+    {
+        let _ = requested;
+        1
+    }
+}
 
 /// Configuration for `check_arena_with_config`, `check_file_with_config`, and
 /// `check_ndjson_bytes_with_config`.
@@ -70,34 +120,8 @@ pub struct SlowDeclSample {
     pub elapsed_ns: u64,
 }
 
-pub fn check_file(path: &str) -> KernelOutcome {
-    check_file_with_config(path, CheckConfig::default()).0
-}
-
-pub fn check_file_with_config(path: &str, config: CheckConfig) -> (KernelOutcome, CheckStats) {
-    let bytes = match crate::parse::ndjson::read_ndjson_file_bounded(
-        Path::new(path),
-        crate::parse::olean_loader::DEFAULT_MAX_NDJSON_FILE_BYTES,
-    ) {
-        Ok(b) => b,
-        Err(e) if e.code == "NDJSON_LIMIT" => {
-            return (KernelOutcome::Rejected(e), CheckStats::default());
-        }
-        Err(e) => {
-            return (
-                KernelOutcome::Declined(format!("[{}] {}", e.code, e.detail)),
-                CheckStats::default(),
-            );
-        }
-    };
-    if bytes.is_empty() {
-        return (
-            KernelOutcome::Rejected(KernelError::new("EMPTY_INPUT", "empty file")),
-            CheckStats::default(),
-        );
-    }
-    check_ndjson_bytes_with_config(&bytes, config)
-}
+#[cfg(feature = "native-io")]
+pub use crate::io::{check_file, check_file_with_config};
 
 pub fn check_ndjson_bytes(bytes: &[u8]) -> KernelOutcome {
     check_ndjson_bytes_with_config(bytes, CheckConfig::default()).0
@@ -155,11 +179,7 @@ pub fn check_arena_with_profile(
     config: CheckConfig,
     top_k: usize,
 ) -> (KernelOutcome, CheckStats, Vec<SlowDeclSample>) {
-    let effective_threads = if config.num_threads == 0 {
-        std::thread::available_parallelism().map_or(1, |n| n.get())
-    } else {
-        config.num_threads
-    };
+    let effective_threads = resolve_effective_threads(config.num_threads);
     if effective_threads <= 1 && config.policy == CheckPolicy::StrictArena {
         return check_arena_sequential(arena, config.cache_shard_limit, top_k);
     }
@@ -171,7 +191,7 @@ fn check_arena_sequential(
     cache_shard_limit: usize,
     top_k: usize,
 ) -> (KernelOutcome, CheckStats, Vec<SlowDeclSample>) {
-    let start = Instant::now();
+    let start = ElapsedTimer::now();
     let mut stats = CheckStats {
         total_decls: arena.decls.len(),
         ..CheckStats::default()
@@ -206,7 +226,7 @@ fn check_arena_sequential(
             if span.types_start as usize == decl_idx {
                 let block_decl_id = DeclId(span.types_start);
                 tc.set_decl_context(u32::MAX, block_decl_id);
-                let decl_start = profile_enabled.then(Instant::now);
+                let decl_start = profile_enabled.then(ElapsedTimer::now);
                 let block_res = check_inductive_span(&mut env, &mut tc, &mut ind_scratch, span);
                 if let Some(t0) = decl_start {
                     let elapsed_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -251,7 +271,7 @@ fn check_arena_sequential(
 
         let decl_id = DeclId(decl_idx as u32);
         tc.set_decl_context(u32::MAX, decl_id);
-        let decl_start = profile_enabled.then(Instant::now);
+        let decl_start = profile_enabled.then(ElapsedTimer::now);
         let decl_res = check_single_decl_sequential(&mut env, &mut tc, decl_id);
         if let Some(t0) = decl_start {
             let elapsed_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -694,7 +714,7 @@ pub fn topo_sort_olean_arena(arena: &mut GlobalArena) -> Result<(), KernelError>
                         Decl::Inductive(i) if i.is_unsafe => any_unsafe = true,
                         Decl::Constructor(c) if c.is_unsafe => any_unsafe = true,
                         Decl::Recursor(r) if r.is_unsafe => any_unsafe = true,
-                        _ => {}
+                        Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => {}
                     }
                 }
                 if !any_unsafe {
@@ -706,7 +726,7 @@ pub fn topo_sort_olean_arena(arena: &mut GlobalArena) -> Result<(), KernelError>
                                 stack.push(r.ty);
                                 stack.extend(r.rules.iter().map(|rule| rule.rhs));
                             }
-                            _ => {}
+                            Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } => {}
                         }
                     }
                 }
@@ -1039,7 +1059,7 @@ pub fn topo_sort_arena_range_with_upgrades(
                         Decl::Inductive(i) if i.is_unsafe => any_unsafe = true,
                         Decl::Constructor(c) if c.is_unsafe => any_unsafe = true,
                         Decl::Recursor(r) if r.is_unsafe => any_unsafe = true,
-                        _ => {}
+                        Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => {}
                     }
                 }
                 if !any_unsafe {
@@ -1051,7 +1071,7 @@ pub fn topo_sort_arena_range_with_upgrades(
                                 stack.push(r.ty);
                                 stack.extend(r.rules.iter().map(|rule| rule.rhs));
                             }
-                            _ => {}
+                            Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } => {}
                         }
                     }
                 }
@@ -1474,7 +1494,7 @@ fn execute_dag_parallel_into(
     let schedule = WeightedSchedule::from_arena(arena, dag);
     stats.ideal_weighted_speedup = schedule.stats().ideal_weighted_speedup;
 
-    let check_start = Instant::now();
+    let check_start = ElapsedTimer::now();
     let worker_count = if dag.nodes().is_empty() {
         0
     } else {
@@ -1513,7 +1533,7 @@ fn execute_dag_parallel_into(
                     return Ok(());
                 }
 
-                let started = profile_enabled.then(Instant::now);
+                let started = profile_enabled.then(ElapsedTimer::now);
                 let res = if matches!(arena.decls[cutoff as usize], Decl::Inductive(_)) {
                     if let Ok(span_idx) = arena
                         .inductive_blocks
@@ -1611,7 +1631,7 @@ fn check_arena_dag_parallel(
     num_threads: usize,
     top_k: usize,
 ) -> (KernelOutcome, CheckStats, Vec<SlowDeclSample>) {
-    let dag_start = Instant::now();
+    let dag_start = ElapsedTimer::now();
     let mut stats = CheckStats {
         total_decls: arena.decls.len(),
         ..CheckStats::default()
@@ -1692,12 +1712,8 @@ impl IncrementalCheckSession {
         arena: &GlobalArena,
         config: CheckConfig,
     ) -> (Result<Self, KernelOutcome>, CheckStats) {
-        let effective_threads = if config.num_threads == 0 {
-            std::thread::available_parallelism().map_or(1, |n| n.get())
-        } else {
-            config.num_threads
-        };
-        let dag_start = Instant::now();
+        let effective_threads = resolve_effective_threads(config.num_threads);
+        let dag_start = ElapsedTimer::now();
         let mut stats = CheckStats {
             total_decls: arena.decls.len(),
             ..CheckStats::default()
@@ -1839,12 +1855,8 @@ impl IncrementalCheckSession {
         upgraded_base_indices: &[usize],
         delta_policy: CheckPolicy,
     ) -> (KernelOutcome, CheckStats) {
-        let effective_threads = if num_threads == 0 {
-            std::thread::available_parallelism().map_or(1, |n| n.get())
-        } else {
-            num_threads
-        };
-        let dag_start = Instant::now();
+        let effective_threads = resolve_effective_threads(num_threads);
+        let dag_start = ElapsedTimer::now();
         let delta_decls = arena.decls.len().saturating_sub(self.base_decl_len);
         let mut stats = CheckStats {
             total_decls: delta_decls,
@@ -1953,7 +1965,7 @@ impl IncrementalCheckSession {
                             return (err_outcome, stats);
                         }
                     }
-                    other => {
+                    other @ Decl::Axiom { .. } | other @ Decl::Definition { .. } | other @ Decl::Opaque { .. } | other @ Decl::Quot { .. } | other @ Decl::Inductive(_) | other @ Decl::Constructor(_) | other @ Decl::Recursor(_) => {
                         let name = quot::name_to_string(arena, other.name());
                         let mut err = KernelError::new(
                             "INVALID_UPGRADED_BASE",
@@ -2405,7 +2417,7 @@ impl StreamingOleanSession {
             ));
         }
 
-        let dag_start = Instant::now();
+        let dag_start = ElapsedTimer::now();
         let wave_decls = arena.decls.len() - wave_decl_start;
         let mut wave_stats = CheckStats {
             total_decls: wave_decls,
@@ -2444,11 +2456,7 @@ impl StreamingOleanSession {
         self.parallel_env.extend_for_delta(arena, wave_decl_start);
         wave_stats.dag_time = dag_start.elapsed();
 
-        let effective_threads = if self.config.num_threads == 0 {
-            std::thread::available_parallelism().map_or(1, |n| n.get())
-        } else {
-            self.config.num_threads
-        };
+        let effective_threads = resolve_effective_threads(self.config.num_threads);
 
         let (exec_res, _) = execute_dag_parallel_into(
             arena,
@@ -2546,7 +2554,7 @@ impl StreamingOleanSession {
             return KernelOutcome::Accepted;
         }
 
-        let dag_start = Instant::now();
+        let dag_start = ElapsedTimer::now();
         let mut has_upgraded_base = false;
         for &slot in materialized_theorem_slots {
             if slot >= durable_end {
@@ -2593,7 +2601,7 @@ impl StreamingOleanSession {
                         return err_outcome;
                     }
                 }
-                other => {
+                other @ Decl::Axiom { .. } | other @ Decl::Definition { .. } | other @ Decl::Opaque { .. } | other @ Decl::Quot { .. } | other @ Decl::Inductive(_) | other @ Decl::Constructor(_) | other @ Decl::Recursor(_) => {
                     let name = quot::name_to_string(arena, other.name());
                     let mut err = KernelError::new(
                         "INVALID_MATERIALIZED_THEOREM",
@@ -2642,12 +2650,8 @@ impl StreamingOleanSession {
         };
         self.stats.dag_time += dag_start.elapsed();
 
-        let check_start = Instant::now();
-        let effective_threads = if self.config.num_threads == 0 {
-            std::thread::available_parallelism().map_or(1, |n| n.get())
-        } else {
-            self.config.num_threads
-        };
+        let check_start = ElapsedTimer::now();
+        let effective_threads = resolve_effective_threads(self.config.num_threads);
         let cache_ref = if has_upgraded_base {
             None
         } else {
@@ -2808,7 +2812,7 @@ impl StreamingOleanSession {
             }
         }
 
-        let dag_start = Instant::now();
+        let dag_start = ElapsedTimer::now();
         let wave_decls = arena.decls.len() - wave_decl_start;
         let mut wave_stats = CheckStats {
             total_decls: wave_decls,
@@ -2864,7 +2868,7 @@ impl StreamingOleanSession {
                             return err_outcome;
                         }
                     }
-                    other => {
+                    other @ Decl::Axiom { .. } | other @ Decl::Definition { .. } | other @ Decl::Opaque { .. } | other @ Decl::Quot { .. } | other @ Decl::Inductive(_) | other @ Decl::Constructor(_) | other @ Decl::Recursor(_) => {
                         let name = quot::name_to_string(arena, other.name());
                         let mut err = KernelError::new(
                             "INVALID_UPGRADED_BASE",
@@ -2904,11 +2908,7 @@ impl StreamingOleanSession {
         self.parallel_env.extend_for_delta(arena, wave_decl_start);
         wave_stats.dag_time = dag_start.elapsed();
 
-        let effective_threads = if self.config.num_threads == 0 {
-            std::thread::available_parallelism().map_or(1, |n| n.get())
-        } else {
-            self.config.num_threads
-        };
+        let effective_threads = resolve_effective_threads(self.config.num_threads);
 
         let wave_config = CheckConfig {
             policy: wave_policy,
@@ -3186,6 +3186,30 @@ where
     FInit: Fn() -> S + Sync,
     FStep: Fn(&mut S, usize) -> Result<(), KernelOutcome> + Sync,
 {
+    #[cfg(not(feature = "native-io"))]
+    {
+        let _ = worker_count;
+        let mut ready: VecDeque<usize> = (0..num_nodes).filter(|&i| in_deg[i] == 0).collect();
+        let mut rem_in_deg: Vec<usize> = in_deg.to_vec();
+        let mut remaining = num_nodes;
+        let mut local = init_state();
+        while let Some(idx) = ready.pop_front() {
+            if let Err(outcome) = step(&mut local, idx) {
+                return (Some(outcome), remaining, rem_in_deg);
+            }
+            remaining -= 1;
+            for &succ in &succs[idx] {
+                rem_in_deg[succ] -= 1;
+                if rem_in_deg[succ] == 0 {
+                    ready.push_back(succ);
+                }
+            }
+        }
+        (None, remaining, rem_in_deg)
+    }
+
+    #[cfg(feature = "native-io")]
+    {
     struct DagQueueState {
         ready: VecDeque<usize>,
         remaining: usize,
@@ -3301,6 +3325,7 @@ where
         .map(|a| a.load(Ordering::Relaxed))
         .collect();
     (outcome, remaining, unemitted_deg)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3335,6 +3360,12 @@ fn execute_materialized_theorem_dag(
             }
             return None;
         }
+        #[cfg(not(feature = "native-io"))]
+        {
+            unreachable!("pure-core build always uses worker_count <= 1")
+        }
+        #[cfg(feature = "native-io")]
+        {
         let next_idx = AtomicUsize::new(0);
         let cancelled = AtomicBool::new(false);
         let err_slot: Mutex<Option<KernelOutcome>> = Mutex::new(None);
@@ -3368,6 +3399,7 @@ fn execute_materialized_theorem_dag(
             }
         });
         return err_slot.into_inner().unwrap_or_else(|p| p.into_inner());
+        }
     }
 
     // Dependency-ordered execution: a theorem `T2` referencing another materialized theorem `T1`
@@ -3756,7 +3788,7 @@ fn unit_is_unsafe_block(arena: &GlobalArena, u_start: usize, u_end: usize, is_in
         Decl::Inductive(i) => i.is_unsafe,
         Decl::Constructor(c) => c.is_unsafe,
         Decl::Recursor(r) => r.is_unsafe,
-        _ => false,
+        Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } => false,
     })
 }
 
@@ -3951,7 +3983,7 @@ fn execute_dag_with_upgrades(
     upgraded_base_indices: &[usize],
     stats: &mut CheckStats,
 ) -> Result<(), KernelOutcome> {
-    let check_start = Instant::now();
+    let check_start = ElapsedTimer::now();
     let num_delta = dag.nodes().len();
     let mut unique_upgrades: Vec<usize> = Vec::with_capacity(upgraded_base_indices.len());
     let mut upgrade_node_of_unit: FxHashMap<usize, usize> = FxHashMap::default();
@@ -4367,7 +4399,7 @@ fn validate_extra_theorems_against_arena(
                 ty: main_ty,
                 is_unsafe: false,
             } => (*main_name, main_lps.as_ref(), *main_ty),
-            _ => {
+            Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => {
                 let nm = quot::name_to_string(arena, *name);
                 let mut err = KernelError::new(
                     "INVALID_EXTRA_THEOREM",
@@ -4730,7 +4762,7 @@ fn scan_inductive_span_safety(
                 ("UNSAFE_CTOR", "constructor", info.name)
             }
             Decl::Recursor(info) if info.is_unsafe => ("UNSAFE_REC", "recursor", info.name),
-            _ => continue,
+            Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => continue,
         };
         if policy == CheckPolicy::StrictArena {
             let decl_name = quot::name_to_string(arena, name);
@@ -4750,7 +4782,7 @@ fn populate_inductive_scratch(
     for idx in span.types_start..span.types_end {
         match &arena.decls[idx as usize] {
             Decl::Inductive(info) => scratch.types.push(info.clone()),
-            _ => {
+            Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Constructor(_) | Decl::Recursor(_) => {
                 return Err(KernelError::new(
                     "INVALID_IND_BLOCK_SPAN",
                     "expected Inductive decl in types slice",
@@ -4761,7 +4793,7 @@ fn populate_inductive_scratch(
     for idx in span.ctors_start..span.ctors_end {
         match &arena.decls[idx as usize] {
             Decl::Constructor(info) => scratch.ctors.push(info.clone()),
-            _ => {
+            Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Recursor(_) => {
                 return Err(KernelError::new(
                     "INVALID_IND_BLOCK_SPAN",
                     "expected Constructor decl in ctors slice",
@@ -4772,7 +4804,7 @@ fn populate_inductive_scratch(
     for idx in span.recs_start..span.recs_end {
         match &arena.decls[idx as usize] {
             Decl::Recursor(info) => scratch.recs.push(info.clone()),
-            _ => {
+            Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) => {
                 return Err(KernelError::new(
                     "INVALID_IND_BLOCK_SPAN",
                     "expected Recursor decl in recs slice",
@@ -4994,7 +5026,7 @@ fn describe_whnf_head<'a>(env: &KernelEnv<'a>, tc: &mut TcState<'a>, e: ExprId) 
                     quot::name_to_string(env.arena, NameId(hot.a)),
                     hot.b
                 ),
-                other => format!("{other:?}(args={nargs})"),
+                other @ ExprTag::App | other @ ExprTag::Lam | other @ ExprTag::ForallE | other @ ExprTag::LetE | other @ ExprTag::LitNat | other @ ExprTag::LitStr | other @ ExprTag::MData => format!("{other:?}(args={nargs})"),
             };
         }
     }

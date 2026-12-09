@@ -155,7 +155,7 @@ impl<'a> Object<'a> {
             | Self::Array(fields)
             | Self::Thunk(fields)
             | Self::RuntimeRef(fields) => fields,
-            _ => Fields(&[]),
+            Self::Scalar(_) | Self::String(_) | Self::Mpz { .. } | Self::ScalarArray(_) => Fields(&[]),
         }
     }
 }
@@ -653,7 +653,7 @@ impl<'a> OleanModule<'a> {
     fn array(&self, p: u64) -> Result<Fields<'a>> {
         match self.object(p)? {
             Object::Array(f) => Ok(f),
-            _ => Err(invalid("expected array")),
+            Object::Scalar(_) | Object::Ctor { .. } | Object::String(_) | Object::Mpz { .. } | Object::ScalarArray(_) | Object::Thunk(_) | Object::RuntimeRef(_) => Err(invalid("expected array")),
         }
     }
     #[inline]
@@ -700,7 +700,7 @@ impl<'a> OleanModule<'a> {
                 negative: false,
                 limbs,
             } => limbs_to_u64(limbs).ok_or_else(|| invalid("natural exceeds u64")),
-            _ => Err(invalid("expected natural")),
+            Object::Scalar(_) | Object::Ctor { .. } | Object::Array(_) | Object::String(_) | Object::Mpz { .. } | Object::ScalarArray(_) | Object::Thunk(_) | Object::RuntimeRef(_) => Err(invalid("expected natural")),
         }
     }
     #[inline]
@@ -851,6 +851,7 @@ impl TypedIds {
             overflow: HashMap::default(),
         }
     }
+    #[cfg(feature = "native-io")]
     fn sparse(cap: usize) -> Self {
         Self {
             segments: Vec::new(),
@@ -997,7 +998,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                         Ok(self.arena.intern_nat_big(&BigUint::from_bytes_le(limbs)).0)
                     }
                 }
-                _ => Err(invalid("invalid literal")),
+                Object::Scalar(_) | Object::Ctor { .. } | Object::Array(_) | Object::String(_) | Object::Mpz { .. } | Object::ScalarArray(_) | Object::Thunk(_) | Object::RuntimeRef(_) => Err(invalid("invalid literal")),
             },
             1 => {
                 let st = self.m.string(val)?;
@@ -1785,7 +1786,7 @@ fn append_table(arena: &mut GlobalArena, decls: Vec<Decl>) -> Result<()> {
                 .all
                 .first()
                 .ok_or_else(|| invalid("empty recursor group"))?,
-            _ => {
+            Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } => {
                 order.push(Ok(d));
                 continue;
             }
@@ -1801,7 +1802,7 @@ fn append_table(arena: &mut GlobalArena, decls: Vec<Decl>) -> Result<()> {
             Decl::Inductive(i) => block.types.push(i),
             Decl::Constructor(c) => block.ctors.push(c),
             Decl::Recursor(r) => block.recs.push(r),
-            _ => {}
+            Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } => {}
         }
     }
     for item in order {
@@ -1829,6 +1830,7 @@ fn append_table(arena: &mut GlobalArena, decls: Vec<Decl>) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "native-io")]
 /// Borrow both ModuleData roots, sharing the typed pointer cache and local arena.
 pub(super) fn lower_private_parts(
     public: &[u8],
@@ -1909,6 +1911,7 @@ pub(super) fn lower_private_parts(
 /// every server import and constant must be accounted for in `.olean.private` (either wire-identical,
 /// a public stub upgraded in `.olean.private`, or a compatible stub/identical declaration), preventing
 /// silent omission or smuggling via the intermediate `.olean.server` layer.
+#[cfg(feature = "native-io")]
 fn validate_server_layer(
     public: &OleanModule<'_>,
     server: &OleanModule<'_>,
@@ -2046,6 +2049,7 @@ fn validate_server_layer(
 
 /// Compare two declarations already interned into the same `GlobalArena` without allocating
 /// per-constant temporary arenas or `TypedIds` tables.
+#[cfg(feature = "native-io")]
 fn compare_server_decl_in_arena(arena: &GlobalArena, lhs: &Decl, rhs: &Decl) -> Result<()> {
     let conflict = |field: &str| {
         KernelError::new(
@@ -2277,6 +2281,7 @@ fn compare_server_decl_in_arena(arena: &GlobalArena, lhs: &Decl, rhs: &Decl) -> 
     Ok(())
 }
 
+#[cfg(feature = "native-io")]
 fn lower_shared(
     public: &OleanModule<'_>,
     full: &OleanModule<'_>,
@@ -2357,7 +2362,7 @@ fn lower_shared(
                 Decl::Inductive(i) => i.all.iter().chain(&i.ctors).copied().any(shared),
                 Decl::Constructor(c) => shared(c.indep_ind),
                 Decl::Recursor(r) => r.all.iter().copied().any(shared),
-                _ => false,
+                Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } => false,
             };
             if overlaps {
                 return Ok(None);
