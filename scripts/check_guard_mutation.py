@@ -599,6 +599,7 @@ def discover_cargo_context(root: Path, locked: bool) -> BuildContext:
     local_prefix = f"path+file://{root.resolve()}"
     dep_dirs: set[str] = set()
     ext_rlibs: dict[str, str] = {}
+    local_features: set[str] = set()
     prebuilt_lib_rlib: str | None = None
     prebuilt_bin_exe: str | None = None
     target_srcs: dict[tuple[str, str], Path] = {}
@@ -619,6 +620,9 @@ def discover_cargo_context(root: Path, locked: bool) -> BuildContext:
         exe = msg.get("executable")
 
         if pkg_id.startswith(local_prefix):
+            for feat in msg.get("features", []):
+                if isinstance(feat, str) and feat:
+                    local_features.add(feat)
             src_path = Path(target["src_path"])
             if "lib" in kinds:
                 target_srcs[("lib", crate_name)] = src_path
@@ -644,6 +648,8 @@ def discover_cargo_context(root: Path, locked: bool) -> BuildContext:
         raise RuntimeError("could not locate prebuilt library .rlib from cargo output")
 
     dep_args: list[str] = []
+    for feat in sorted(local_features):
+        dep_args.extend(["--cfg", f'feature="{feat}"'])
     for d in sorted(dep_dirs):
         dep_args.extend(["-L", f"dependency={d}"])
     for real_pkg, alias in sorted(direct_deps.items()):
