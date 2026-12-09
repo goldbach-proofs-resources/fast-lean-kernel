@@ -103,3 +103,62 @@ jobs:
           name: arena-mt
           path: ${{ runner.temp }}/arena-mt/
           if-no-files-found: error
+
+  guard-mutation:
+    name: Guard-Mutation CI (shard ${{ matrix.shard }}/4)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts for guard-mutation
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-guard-mutation-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+            ${{ runner.os }}-cargo-
+
+      - name: Run Guard-Mutation self-test (shard 0)
+        if: ${{ matrix.shard == 0 }}
+        run: python3 scripts/check_guard_mutation.py --self-test
+
+      - name: Run Guard-Mutation gate
+        id: guard_mut
+        shell: bash
+        run: |
+          set -euo pipefail
+          out_json="$RUNNER_TEMP/guard-mutation-shard-${{ matrix.shard }}.json"
+          args=(
+            scripts/check_guard_mutation.py
+            --shard "${{ matrix.shard }}"
+            --num-shards 4
+            --jobs 2
+            --out "$out_json"
+          )
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ -n "${{ github.base_ref }}" ]; then
+            args+=(--diff-base "origin/${{ github.base_ref }}")
+          fi
+          python3 "${args[@]}"
+
+      - name: Upload Guard-Mutation report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: guard-mutation-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/guard-mutation-shard-${{ matrix.shard }}.json
+          if-no-files-found: ignore
