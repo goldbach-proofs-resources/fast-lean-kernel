@@ -128,10 +128,33 @@ fn find_eq_refl_ctor<'a>(
     eq_ind: &InductiveInfo,
     ctor_name: NameId,
 ) -> Option<&'a ConstructorInfo> {
-    // Prefer the exact inductive block containing `eq_ind` so an earlier skipped
-    // unsafe declaration with the same name in `OleanLibrary` mode cannot shadow it.
+    // Prefer the exact safe inductive block containing `eq_ind` so an earlier skipped
+    // unsafe block (including one with an unsafe Recursor) in `OleanLibrary` mode cannot shadow it.
+    let mut saw_eq_ind_block = false;
     for span in &arena.inductive_blocks {
-        if span.types_end.saturating_sub(span.types_start) != 1 {
+        let Some(block_slice) = arena.decls.get(span.types_start as usize..span.recs_end as usize)
+        else {
+            continue;
+        };
+        let block_defines_eq = arena
+            .decls
+            .get(span.types_start as usize..span.types_end as usize)
+            .is_some_and(|types| {
+                types
+                    .iter()
+                    .any(|d| matches!(d, Decl::Inductive(i) if i.name == eq_ind.name))
+            });
+        if block_defines_eq {
+            saw_eq_ind_block = true;
+        }
+        let block_has_unsafe = block_slice.iter().any(|d| match d {
+            Decl::Inductive(i) => i.is_unsafe,
+            Decl::Constructor(c) => c.is_unsafe,
+            Decl::Recursor(r) => r.is_unsafe,
+            Decl::Axiom { is_unsafe, .. } => *is_unsafe,
+            _ => false,
+        });
+        if block_has_unsafe || span.types_end.saturating_sub(span.types_start) != 1 {
             continue;
         }
         let Some(Decl::Inductive(ind)) = arena.decls.get(span.types_start as usize) else {
@@ -142,13 +165,15 @@ fn find_eq_refl_ctor<'a>(
             && ind.is_unsafe == eq_ind.is_unsafe
             && ind.level_params == eq_ind.level_params
             && ind.ctors == eq_ind.ctors
+            && ind.all == eq_ind.all
+            && ind.num_nested == eq_ind.num_nested
         {
             let ctors_start = span.ctors_start as usize;
             let ctors_end = span.ctors_end as usize;
             if let Some(slice) = arena.decls.get(ctors_start..ctors_end) {
                 for decl in slice {
                     if let Decl::Constructor(c) = decl {
-                        if c.name == ctor_name {
+                        if c.name == ctor_name && !c.is_unsafe {
                             return Some(c);
                         }
                     }
@@ -157,14 +182,13 @@ fn find_eq_refl_ctor<'a>(
             return None;
         }
     }
-    // Fallback for standalone tests that push `Decl::Constructor` without `push_inductive_block`.
+    if saw_eq_ind_block {
+        return None;
+    }
+    // Fallback for standalone unit tests that push `Decl::Constructor` without `push_inductive_block`.
     let did = arena.decl_by_name.get(&ctor_name)?;
     match arena.decls.get(did.0 as usize) {
-        Some(Decl::Constructor(c))
-            if c.name == ctor_name && c.is_unsafe == eq_ind.is_unsafe =>
-        {
-            Some(c)
-        }
+        Some(Decl::Constructor(c)) if c.name == ctor_name && !c.is_unsafe => Some(c),
         _ => None,
     }
 }
@@ -182,6 +206,12 @@ pub fn validate_eq_prereq(arena: &GlobalArena, eq_ind: &InductiveInfo) -> Result
         return Err(KernelError::new(
             "QUOT_BAD_EQ_PREREQ",
             format!("expected Eq declaration, got {}", name_to_string(arena, eq_ind.name)),
+        ));
+    }
+    if eq_ind.is_unsafe || eq_ind.num_nested != 0 || eq_ind.all.as_ref() != [eq_ind.name] {
+        return Err(KernelError::new(
+            "QUOT_BAD_EQ_PREREQ",
+            "Eq must be a safe, non-nested, non-mutual inductive type",
         ));
     }
     if eq_ind.level_params.len() != 1 {
@@ -235,7 +265,8 @@ pub fn validate_eq_prereq(arena: &GlobalArena, eq_ind: &InductiveInfo) -> Result
             "Eq.refl constructor declaration missing from arena",
         ));
     };
-    if ctor.indep_ind != eq_ind.name
+    if ctor.is_unsafe
+        || ctor.indep_ind != eq_ind.name
         || ctor.level_params.as_ref() != eq_ind.level_params.as_ref()
         || ctor.num_params != 2
         || ctor.num_fields != 0

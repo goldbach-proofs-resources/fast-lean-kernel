@@ -203,6 +203,8 @@ pub fn check_level_allowed(
     if root == LevelId::ZERO {
         return Ok(());
     }
+    let mut succ_steps = 0usize;
+    let max_succ_steps = pool.len().saturating_add(1);
     loop {
         if (root.0 as usize) >= pool.len() {
             return Err(KernelError::new(
@@ -221,7 +223,16 @@ pub fn check_level_allowed(
                 }
                 return Ok(());
             }
-            LevelNode::Succ(a) => root = a,
+            LevelNode::Succ(a) => {
+                succ_steps += 1;
+                if succ_steps > max_succ_steps {
+                    return Err(KernelError::new(
+                        "INVALID_LEVEL",
+                        format!("cyclic Succ chain at LevelId({})", root.0),
+                    ));
+                }
+                root = a;
+            }
             LevelNode::Max(_, _) | LevelNode::IMax(_, _) => break,
         }
     }
@@ -295,8 +306,8 @@ pub fn check_level_allowed(
                 }
             }
             LevelNode::Max(a, b) | LevelNode::IMax(a, b) => {
-                for next in [a, b] {
-                    if next == b && a == b {
+                for (i, next) in [a, b].into_iter().enumerate() {
+                    if i == 1 && a == b {
                         continue;
                     }
                     if let Some(ref mut s) = stack_spill {
@@ -990,7 +1001,9 @@ fn validate_nat_lit_prereq(
             "Nat literal requires Nat to be a registered inductive type",
         ));
     };
-    if !ind.level_params.is_empty()
+    if ind.is_unsafe
+        || ind.num_nested != 0
+        || !ind.level_params.is_empty()
         || ind.num_params != 0
         || ind.num_indices != 0
         || ind.all.as_ref() != [nat_name]
@@ -1026,7 +1039,8 @@ fn validate_nat_lit_prereq(
             "Nat.zero must be a registered constructor",
         ));
     };
-    if c_zero.indep_ind != nat_name
+    if c_zero.is_unsafe
+        || c_zero.indep_ind != nat_name
         || !c_zero.level_params.is_empty()
         || c_zero.num_params != 0
         || c_zero.num_fields != 0
@@ -1050,7 +1064,8 @@ fn validate_nat_lit_prereq(
             "Nat.succ must be a registered constructor",
         ));
     };
-    if c_succ.indep_ind != nat_name
+    if c_succ.is_unsafe
+        || c_succ.indep_ind != nat_name
         || !c_succ.level_params.is_empty()
         || c_succ.num_params != 0
         || c_succ.num_fields != 1
@@ -1097,7 +1112,9 @@ fn validate_str_lit_prereq(
             "String literal requires String to be a registered inductive type",
         ));
     };
-    if !ind.level_params.is_empty()
+    if ind.is_unsafe
+        || ind.num_nested != 0
+        || !ind.level_params.is_empty()
         || ind.num_params != 0
         || ind.num_indices != 0
         || ind.all.as_ref() != [str_name]
@@ -1130,7 +1147,8 @@ fn validate_str_lit_prereq(
             "String constructor must be a registered constructor",
         ));
     };
-    if ctor.indep_ind != str_name
+    if ctor.is_unsafe
+        || ctor.indep_ind != str_name
         || !ctor.level_params.is_empty()
         || ctor.num_params != 0
         || ctor.cidx != 0
@@ -3385,5 +3403,60 @@ mod tests {
 
         tc.allowed_level_params.push(nu);
         assert!(!is_prop(&env, &mut tc, sort_u).unwrap());
+
+        // `Max(u, u)` and `IMax(u, u)` MUST inspect `u` (must not skip both branches when a == b),
+        // and `Max(oob, oob)` / `IMax(oob, oob)` / cyclic `Succ` must return `INVALID_LEVEL`.
+        let mut arena2 = GlobalArena::new();
+        let nu2 = arena2.intern_name_str(NameId::ANONYMOUS, "u");
+        let lu2 = arena2.intern_level(LevelNode::Param(nu2));
+        let max_uu = LevelId(arena2.levels.len() as u32);
+        arena2.levels.push(LevelNode::Max(lu2, lu2));
+        arena2.level_has_param.push(true);
+        let imax_uu = LevelId(arena2.levels.len() as u32);
+        arena2.levels.push(LevelNode::IMax(lu2, lu2));
+        arena2.level_has_param.push(true);
+        let max_oob = LevelId(arena2.levels.len() as u32);
+        arena2.levels.push(LevelNode::Max(oob, oob));
+        arena2.level_has_param.push(false);
+        let imax_oob = LevelId(arena2.levels.len() as u32);
+        arena2.levels.push(LevelNode::IMax(oob, oob));
+        arena2.level_has_param.push(false);
+        let cyc_succ = LevelId(arena2.levels.len() as u32);
+        arena2.levels.push(LevelNode::Succ(cyc_succ));
+        arena2.level_has_param.push(false);
+
+        let sort_max_uu = arena2.intern_sort(max_uu);
+        let sort_imax_uu = arena2.intern_sort(imax_uu);
+        let env2 = KernelEnv::new(&arena2);
+        let mut tc2 = TcState::new(&arena2);
+
+        assert_eq!(
+            check_level_allowed(&tc2.pool.levels, max_uu, &[]).unwrap_err().code,
+            "UNDECLARED_LEVEL_PARAM"
+        );
+        assert_eq!(
+            check_level_allowed(&tc2.pool.levels, imax_uu, &[]).unwrap_err().code,
+            "UNDECLARED_LEVEL_PARAM"
+        );
+        assert_eq!(
+            is_prop(&env2, &mut tc2, sort_max_uu).unwrap_err().code,
+            "UNDECLARED_LEVEL_PARAM"
+        );
+        assert_eq!(
+            is_prop(&env2, &mut tc2, sort_imax_uu).unwrap_err().code,
+            "UNDECLARED_LEVEL_PARAM"
+        );
+        assert_eq!(
+            check_level_allowed(&tc2.pool.levels, max_oob, &[]).unwrap_err().code,
+            "INVALID_LEVEL"
+        );
+        assert_eq!(
+            check_level_allowed(&tc2.pool.levels, imax_oob, &[]).unwrap_err().code,
+            "INVALID_LEVEL"
+        );
+        assert_eq!(
+            check_level_allowed(&tc2.pool.levels, cyc_succ, &[]).unwrap_err().code,
+            "INVALID_LEVEL"
+        );
     }
 }

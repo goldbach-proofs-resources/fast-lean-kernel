@@ -3284,24 +3284,36 @@ fn lazy_proofs_implicit_literal_axiom_closure_catches_lit_str_before_strip() {
     let lib = dir.path().join("lib");
 
     // Synthetic `.olean`:
-    //   axiom String : Type 0
     //   axiom Char : Type 0
-    //   axiom List : Type 0 -> Type 0
+    //   axiom List.{u} : Type u -> Type u
     //   axiom sorryAx : Prop
-    //   axiom String.raw : List Char -> String
-    //   def String.ofList : List Char -> String := fun xs => let _ : Prop := sorryAx in String.raw xs
+    //   inductive String : Type 0 | mk (xs : List.{0} Char) : String (+ String.rec)
+    //   axiom String.raw : List.{0} Char -> String
+    //   def String.ofList : List.{0} Char -> String := fun xs => let _ : Prop := sorryAx in String.raw xs
     //   theorem LazyStrThm : ∀ P : Prop, P -> P := let _s : String := "hi" in fun P h => h
     // Under `--lazy-proofs`, `LazyStrThm`'s proof body is stripped after Wave 0 verification,
     // so `LazyAxiomTracker::record_wave` MUST capture the implicit `LitStr -> String.ofList` edge
     // before stripping!
     let mut ob = OleanBuilder::new();
-    let l_one = ob.ctor(1, &[1], &[0; 8]); // Level.succ(Level.zero)
+    let n_u = ob.name(["u"]);
+    let n_motive = ob.name(["motive"]);
+    let n_mk_case = ob.name(["mk"]);
+    let n_t = ob.name(["t"]);
+    let l_zero: u64 = 1; // Level.zero scalar
+    let l_one = ob.ctor(1, &[l_zero], &[0; 8]); // Level.succ(Level.zero)
+    let l_u = ob.ctor(4, &[n_u], &[0; 8]); // Level.param(u)
+    let l_u_succ = ob.ctor(1, &[l_u], &[0; 8]); // Level.succ(u)
     let e_prop = ob.expr_sort_prop();
     let e_type0 = ob.ctor(3, &[l_one], &[0; 8]);
+    let e_sort_u = ob.ctor(3, &[l_u], &[0; 8]);
+    let e_type_u = ob.ctor(3, &[l_u_succ], &[0; 8]);
     let eb0 = ob.expr_bvar(0);
     let eb1 = ob.expr_bvar(1);
+    let eb2 = ob.expr_bvar(2);
 
     let n_str = ob.name(["String"]);
+    let n_str_mk = ob.name(["String", "mk"]);
+    let n_str_rec = ob.name(["String", "rec"]);
     let n_char = ob.name(["Char"]);
     let n_list = ob.name(["List"]);
     let n_sorry = ob.name(["sorryAx"]);
@@ -3315,17 +3327,33 @@ fn lazy_proofs_implicit_literal_axiom_closure_catches_lit_str_before_strip() {
     let n_tmp = ob.name(["tmp"]);
 
     let e_str = ob.expr_const0(n_str);
+    let e_str_mk = ob.expr_const0(n_str_mk);
     let e_char = ob.expr_const0(n_char);
-    let e_list = ob.expr_const0(n_list);
+    let lvls_zero = ob.ctor(1, &[l_zero, 1], &[]);
+    let e_list0 = ob.ctor(4, &[n_list, lvls_zero], &[0; 8]); // List.{0}
     let e_sorry = ob.expr_const0(n_sorry);
     let e_raw = ob.expr_const0(n_raw);
 
-    let e_type_to_type = ob.expr_forall0(n_a, e_type0, e_type0);
-    let e_list_char = ob.ctor(5, &[e_list, e_char], &[0; 8]); // Expr.app
+    let e_typeu_to_typeu = ob.expr_forall0(n_a, e_type_u, e_type_u);
+    let e_list_char = ob.ctor(5, &[e_list0, e_char], &[0; 8]); // Expr.app (List.{0}) Char
     let e_list_char_to_str = ob.expr_forall0(n_xs, e_list_char, e_str);
     let e_raw_xs = ob.ctor(5, &[e_raw, eb1], &[0; 8]);
     let e_let_sorry = ob.ctor(8, &[n_tmp, e_prop, e_sorry, e_raw_xs], &[0, 0, 0, 0, 0, 0, 0, 0, 1]);
     let e_of_list_val = ob.expr_lam0(n_xs, e_list_char, e_let_sorry);
+
+    // Genuine `String.rec.{u}`
+    let str_motive_ty = ob.expr_forall0(n_t, e_str, e_sort_u);
+    let str_mk_xs = ob.ctor(5, &[e_str_mk, eb0], &[0; 8]);
+    let str_m_mk_xs = ob.ctor(5, &[eb1, str_mk_xs], &[0; 8]);
+    let str_mk_minor = ob.expr_forall0(n_xs, e_list_char, str_m_mk_xs);
+    let str_rec_ret = ob.ctor(5, &[eb2, eb0], &[0; 8]);
+    let str_rec_t2 = ob.expr_forall0(n_t, e_str, str_rec_ret);
+    let str_rec_t1 = ob.expr_forall0(n_mk_case, str_mk_minor, str_rec_t2);
+    let str_rec_ty = ob.expr_forall0(n_motive, str_motive_ty, str_rec_t1);
+    let str_mk_body = ob.ctor(5, &[eb1, eb0], &[0; 8]);
+    let str_mk_rhs_2 = ob.expr_lam0(n_xs, e_list_char, str_mk_body);
+    let str_mk_rhs_1 = ob.expr_lam0(n_mk_case, str_mk_minor, str_mk_rhs_2);
+    let str_mk_rhs = ob.expr_lam0(n_motive, str_motive_ty, str_mk_rhs_1);
 
     let e_p_to_p = ob.expr_forall0(n_h, eb0, eb1);
     let e_poly_id_ty = ob.expr_forall0(n_p, e_prop, e_p_to_p);
@@ -3345,18 +3373,46 @@ fn lazy_proofs_implicit_literal_axiom_closure_catches_lit_str_before_strip() {
         ob.ctor(1, &[val], &[])
     };
 
-    let d_str = ob.axiom_decl(n_str, e_type0);
+    let lp_u = ob.ctor(1, &[n_u, 1], &[]);
     let d_char = ob.axiom_decl(n_char, e_type0);
-    let d_list = ob.axiom_decl(n_list, e_type_to_type);
+    let d_list = {
+        let common = ob.ctor(0, &[n_list, lp_u, e_typeu_to_typeu], &[]);
+        let val = ob.ctor(0, &[common], &[0]);
+        ob.ctor(0, &[val], &[])
+    };
     let d_sorry = ob.axiom_decl(n_sorry, e_prop);
+    // Genuine `String` inductive block: InductVal (tag 5), CtorVal (tag 6), RecVal (tag 7)
+    let all_str = ob.ctor(1, &[n_str, 1], &[]);
+    let ctors_str = ob.ctor(1, &[n_str_mk, 1], &[]);
+    let d_str = {
+        let common = ob.ctor(0, &[n_str, 1, e_type0], &[]);
+        let val = ob.ctor(0, &[common, 1, 1, all_str, ctors_str, 1], &[0, 0, 0]);
+        ob.ctor(5, &[val], &[])
+    };
+    let d_str_mk = {
+        let common = ob.ctor(0, &[n_str_mk, 1, e_list_char_to_str], &[]);
+        // cidx=0 (1), num_params=0 (1), num_fields=1 (3)
+        let val = ob.ctor(0, &[common, n_str, 1, 1, 3], &[0]);
+        ob.ctor(6, &[val], &[])
+    };
+    let d_str_rec = {
+        let common = ob.ctor(0, &[n_str_rec, lp_u, str_rec_ty], &[]);
+        let rule = ob.ctor(0, &[n_str_mk, 3, str_mk_rhs], &[]);
+        let rules = ob.ctor(1, &[rule, 1], &[]);
+        // num_params=0(1), num_indices=0(1), num_motives=1(3), num_minors=1(3)
+        let val = ob.ctor(0, &[common, all_str, 1, 1, 3, 3, rules], &[0, 0]);
+        ob.ctor(7, &[val], &[])
+    };
     let d_raw = ob.axiom_decl(n_raw, e_list_char_to_str);
     let d_thm = ob.thm_decl(n_thm, e_poly_id_ty, e_thm_val);
 
     let bytes = ob.finish_module(&[
-        (n_str, d_str),
         (n_char, d_char),
         (n_list, d_list),
         (n_sorry, d_sorry),
+        (n_str, d_str),
+        (n_str_mk, d_str_mk),
+        (n_str_rec, d_str_rec),
         (n_raw, d_raw),
         (n_of_list, d_of_list),
         (n_thm, d_thm),

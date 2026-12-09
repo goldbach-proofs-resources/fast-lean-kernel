@@ -6501,3 +6501,174 @@ fn m4_issue266_quot_20_layer_shared_max_zero_dag_accepted() {
         "20-layer shared Max(0,0) DAG in Eq + Quot must be accepted across all thread counts",
     );
 }
+
+#[test]
+fn m4_issue266_max_same_child_and_olean_unsafe_recursor_eq_shadowing_rejected() {
+    use fast_lean_kernel::kernel::{infer, KernelEnv, TcState};
+
+    // 1. `Max(u, u)` / `IMax(u, u)` with undeclared `u` and `Max(OOB, OOB)` must NOT skip both children!
+    let mut arena = GlobalArena::new();
+    let u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+    let lu = arena.intern_level(LevelNode::Param(u));
+    let oob = LevelId(999_999);
+    let max_uu = LevelId(arena.levels.len() as u32);
+    arena.levels.push(LevelNode::Max(lu, lu));
+    arena.level_has_param.push(true);
+    let imax_uu = LevelId(arena.levels.len() as u32);
+    arena.levels.push(LevelNode::IMax(lu, lu));
+    arena.level_has_param.push(true);
+    let max_oob = LevelId(arena.levels.len() as u32);
+    arena.levels.push(LevelNode::Max(oob, oob));
+    arena.level_has_param.push(false);
+    let sort_max_uu = arena.intern_sort(max_uu);
+    let sort_imax_uu = arena.intern_sort(imax_uu);
+    let sort_max_oob = arena.intern_sort(max_oob);
+    let env = KernelEnv::new(&arena);
+    let mut tc = TcState::new(&arena);
+
+    assert_eq!(
+        infer::infer_type(&env, &mut tc, sort_max_uu).unwrap_err().code,
+        "UNDECLARED_LEVEL_PARAM"
+    );
+    assert_eq!(
+        infer::infer_type(&env, &mut tc, sort_imax_uu).unwrap_err().code,
+        "UNDECLARED_LEVEL_PARAM"
+    );
+    assert_eq!(
+        infer::is_prop(&env, &mut tc, sort_max_uu).unwrap_err().code,
+        "UNDECLARED_LEVEL_PARAM"
+    );
+    assert_eq!(
+        infer::is_prop(&env, &mut tc, sort_imax_uu).unwrap_err().code,
+        "UNDECLARED_LEVEL_PARAM"
+    );
+    assert_eq!(
+        infer::infer_type(&env, &mut tc, sort_max_oob).unwrap_err().code,
+        "INVALID_LEVEL"
+    );
+
+    // 2. `OleanLibrary` unsafe-recursor `Eq` block shadowing:
+    //    Block 1: `Eq` (is_unsafe: false) + authentic `Eq.refl` (is_unsafe: false) + UNSAFE `Eq.rec` (skipped!)
+    //    Block 2: `Eq` (is_unsafe: false) + FORGED `Eq.refl : ∀ α a b, Eq α a b` (safe) + safe `Eq.rec`
+    //    `Quot` must NOT let Block 1's skipped authentic `Eq.refl` vouch for Block 2's forged `Eq`!
+    let b = Builder::new();
+    let eq_n = b.name(&["Eq"]);
+    let refl_n = b.name(&["Eq", "refl"]);
+    let rec_n = b.name(&["Eq", "rec"]);
+    let u = b.name(&["u"]);
+    let u1 = b.name(&["u_1"]);
+    let lu = b.l_param(u);
+    let lu1 = b.l_param(u1);
+    let sort_u = b.sort(lu);
+    let sort_u1 = b.sort(lu1);
+    let prop = b.prop();
+    let b0 = b.bvar(0);
+    let b1 = b.bvar(1);
+    let b2 = b.bvar(2);
+    let b3 = b.bvar(3);
+    let b4 = b.bvar(4);
+    let eq_u = b.cnst(eq_n, &[lu]);
+    let refl_u = b.cnst(refl_n, &[lu]);
+    let eq_ty = b.pi(&[sort_u, b0, b1], prop);
+    let authentic_refl_ty = b.pi(&[sort_u, b0], b.app(eq_u, &[b1, b0, b0]));
+    let forged_refl_ty = b.pi(&[sort_u, b0, b1], b.app(eq_u, &[b2, b1, b0]));
+    let mot_ty = b.pi(&[b1, b.app(eq_u, &[b2, b1, b0])], sort_u1);
+    let minor_auth = b.app(b0, &[b1, b.app(refl_u, &[b2, b1])]);
+    let minor_forged = b.pi(&[b2], b.app(b1, &[b0, b.app(refl_u, &[b3, b2, b0])]));
+    let eq_major = b.app(eq_u, &[b4, b3, b0]);
+    let rec_auth_ty = b.pi(&[sort_u, b0, mot_ty, minor_auth, b3, eq_major], b.app(b3, &[b1, b0]));
+    let rec_forged_ty = b.pi(&[sort_u, b0, mot_ty, minor_forged, b3, eq_major], b.app(b3, &[b1, b0]));
+    let rhs_auth = b.lam(&[sort_u, b0, mot_ty, minor_auth], b0);
+    let rhs_forged = b.lam(&[sort_u, b0, mot_ty, minor_forged, b3], b.app(b1, &[b0]));
+
+    let eq_ind = InductiveInfo {
+        name: eq_n,
+        level_params: Box::new([u]),
+        ty: eq_ty,
+        num_params: 2,
+        num_indices: 1,
+        all: Box::new([eq_n]),
+        ctors: Box::new([refl_n]),
+        num_nested: 0,
+        is_rec: false,
+        is_unsafe: false,
+        is_reflexive: false,
+    };
+    // Block 1: skipped because Recursor is unsafe
+    b.push_inductive_block(
+        vec![eq_ind.clone()],
+        vec![ConstructorInfo {
+            name: refl_n,
+            level_params: Box::new([u]),
+            ty: authentic_refl_ty,
+            indep_ind: eq_n,
+            cidx: 0,
+            num_params: 2,
+            num_fields: 0,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: rec_n,
+            level_params: Box::new([u1, u]),
+            ty: rec_auth_ty,
+            all: Box::new([eq_n]),
+            num_params: 2,
+            num_indices: 1,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: refl_n,
+                nfields: 0,
+                rhs: rhs_auth,
+            }]),
+            k: true,
+            is_unsafe: true,
+        }],
+    );
+    let eq_ind_for_check = eq_ind.clone();
+    // Block 2: safe block with forged `Eq.refl`
+    b.push_inductive_block(
+        vec![eq_ind],
+        vec![ConstructorInfo {
+            name: refl_n,
+            level_params: Box::new([u]),
+            ty: forged_refl_ty,
+            indep_ind: eq_n,
+            cidx: 0,
+            num_params: 2,
+            num_fields: 1,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: rec_n,
+            level_params: Box::new([u1, u]),
+            ty: rec_forged_ty,
+            all: Box::new([eq_n]),
+            num_params: 2,
+            num_indices: 1,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: refl_n,
+                nfields: 1,
+                rhs: rhs_forged,
+            }]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+    b.add_quot_suite(eq_n);
+    let arena_shadow = b.finish();
+    // Direct unit check on `validate_eq_prereq`: Block 1 has an unsafe `Eq.rec`, so
+    // `find_eq_refl_ctor` MUST skip Block 1 and validate Block 2's forged `Eq.refl` -> QUOT_BAD_EQ_PREREQ!
+    let err = fast_lean_kernel::kernel::quot::validate_eq_prereq(&arena_shadow, &eq_ind_for_check)
+        .expect_err("skipped unsafe-recursor Eq block must NOT shadow a later safe forged Eq.refl");
+    assert_eq!(err.code, "QUOT_BAD_EQ_PREREQ");
+    // End-to-end check: full kernel also rejects across all thread counts under OleanLibrary.
+    assert_rejected_all_threads(
+        &arena_shadow,
+        CheckPolicy::OleanLibrary,
+        None,
+        "unsafe-recursor Eq block + forged Eq block must be rejected under OleanLibrary",
+    );
+}

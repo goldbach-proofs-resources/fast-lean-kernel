@@ -436,6 +436,8 @@ fn read_line<R: BufRead>(reader: &mut R, line: &mut Vec<u8>) -> io::Result<bool>
 /// Serve until shutdown, EOF, or an I/O failure. Every returned backend result
 /// is rolled back before output, including when writing or flushing fails.
 /// The byte limit excludes LF; an optional CR counts towards the limit.
+/// Optional check fields (`allowed_axioms`, `roots`, `threads`) accept explicit
+/// JSON `null` as omitted; `id` must be a JSON string when present.
 /// IDs are echoed after successful field parsing, including command validation
 /// errors. Malformed JSON or invalid field schemas do not have a trusted ID.
 pub fn serve_stdio<R: BufRead, W: Write, B: DaemonBackend>(
