@@ -2,7 +2,6 @@
 use crate::arena::intern::GlobalArena;
 use crate::types::*;
 use num_bigint::BigUint;
-use num_traits::ToPrimitive;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::sync::Arc;
 
@@ -86,12 +85,44 @@ impl<'a> Fields<'a> {
             .copied()
             .map(u64::from_le_bytes)
     }
+    #[inline]
+    fn len(self) -> usize {
+        self.0.len() / 8
+    }
+    #[inline]
     fn at(self, i: usize) -> Result<u64> {
         word(
             self.0,
             i.checked_mul(8).ok_or_else(|| invalid("field overflow"))?,
         )
     }
+    #[inline(always)]
+    fn words<const N: usize>(self) -> Result<[u64; N]> {
+        if self.0.len() != N * 8 {
+            return Err(invalid("invalid typed constructor arity"));
+        }
+        let mut out = [0u64; N];
+        let chunks = self.0.as_chunks::<8>().0;
+        for i in 0..N {
+            out[i] = u64::from_le_bytes(chunks[i]);
+        }
+        Ok(out)
+    }
+}
+
+#[inline]
+fn limbs_to_u64(limbs: &[u8]) -> Option<u64> {
+    let (lo, hi) = if limbs.len() > 8 {
+        (&limbs[..8], &limbs[8..])
+    } else {
+        (limbs, &[][..])
+    };
+    if hi.iter().any(|&b| b != 0) {
+        return None;
+    }
+    let mut buf = [0u8; 8];
+    buf[..lo.len()].copy_from_slice(lo);
+    Some(u64::from_le_bytes(buf))
 }
 #[derive(Clone, Copy, Debug)]
 pub enum Object<'a> {
@@ -179,7 +210,15 @@ pub(super) fn decode<'a>(
                             .ok_or_else(|| invalid("missing string terminator"))?,
                     )
                     .map_err(|_| invalid("invalid UTF-8"))?;
-                    if s.chars().count() != size(b, 24)? {
+                    let expected_chars = size(b, 24)?;
+                    let chars_ok = if expected_chars == s.len() {
+                        s.is_ascii()
+                    } else if expected_chars < s.len() {
+                        s.chars().count() == expected_chars
+                    } else {
+                        false
+                    };
+                    if !chars_ok {
                         return Err(invalid("invalid string length"));
                     }
                     Ok((Object::String(s), e))
@@ -189,13 +228,18 @@ pub(super) fn decode<'a>(
         }
         250 => {
             let count = i32::from_le_bytes(fixed(b, 12)?);
+            let abs_count = count.unsigned_abs() as usize;
             let gmp = h.flags & 1 != 0
-                || (h.format_version == 1 && sz == 24 + count.unsigned_abs() as usize * 8);
+                || (h.format_version == 1
+                    && abs_count
+                        .checked_mul(8)
+                        .and_then(|v| v.checked_add(24))
+                        == Some(sz));
             let (n, width, negative) = if gmp {
                 if u32::from_le_bytes(fixed(b, 8)?) != count.unsigned_abs() {
                     return Err(invalid("invalid GMP limb count"));
                 }
-                (count.unsigned_abs() as usize, 8, count < 0)
+                (abs_count, 8, count < 0)
             } else {
                 (
                     u32::from_le_bytes(fixed(b, 12)?) as usize,
@@ -234,12 +278,17 @@ struct Segment<'a> {
     bytes: &'a [u8],
     // Zero for payload/padding, 1 pending, 2 active, 3 fully validated.
     state: Vec<u8>,
+    ctors: usize,
 }
 impl<'a> Segment<'a> {
-    #[inline]
-    fn index(&self, p: u64) -> Option<usize> {
+    #[inline(always)]
+    fn index_aligned(&self, p: u64) -> Option<usize> {
         let off = p.wrapping_sub(self.header.base_addr);
-        (off < self.bytes.len() as u64 && off & 7 == 0).then_some((off / 8) as usize)
+        (off < self.bytes.len() as u64).then_some((off >> 3) as usize)
+    }
+    #[inline(always)]
+    fn is_validated(&self, i: usize) -> bool {
+        self.state.is_empty() || self.state[i] == 3
     }
     fn object(&self, i: usize) -> Result<Object<'a>> {
         Ok(decode(
@@ -249,6 +298,231 @@ impl<'a> Segment<'a> {
         )?
         .0)
     }
+    #[inline(always)]
+    fn ctor_validated(&self, i: usize) -> Result<(u8, Fields<'a>, &'a [u8])> {
+        let b = &self.bytes[i * 8..];
+        let head = fixed::<8>(b, 0)?;
+        let sz = u16::from_le_bytes([head[4], head[5]]) as usize;
+        let other = head[6] as usize;
+        let tag = head[7];
+        if tag <= 243 || (tag == 244 && self.header.format_version == 1) {
+            let end = 8 + other * 8;
+            let fields = b.get(8..end).ok_or_else(|| invalid("truncated payload"))?;
+            let scalars = b.get(end..sz).ok_or_else(|| invalid("invalid ctor size"))?;
+            Ok((tag, Fields(fields), scalars))
+        } else {
+            Err(invalid("expected constructor"))
+        }
+    }
+    #[inline]
+    fn fields_validated(&self, i: usize) -> Result<Fields<'a>> {
+        let b = &self.bytes[i * 8..];
+        let head = fixed::<8>(b, 0)?;
+        let tag = head[7];
+        if tag <= 243 || (tag == 244 && self.header.format_version == 1) {
+            let end = 8 + (head[6] as usize) * 8;
+            return Ok(Fields(
+                b.get(8..end).ok_or_else(|| invalid("truncated payload"))?,
+            ));
+        }
+        Ok(self.object(i)?.fields())
+    }
+}
+
+#[inline]
+fn has_validated_prev_object(prev: &[Segment<'_>], p: u64) -> bool {
+    prev.iter()
+        .any(|s| s.index_aligned(p).is_some_and(|j| s.state[j] == 3))
+}
+
+#[inline(never)]
+fn scan_segment_first<'a>(
+    bytes: &'a [u8],
+    header: OleanHeader<'a>,
+    h: usize,
+) -> Result<(Segment<'a>, Vec<usize>)> {
+    let seg_base = header.base_addr;
+    let seg_len = bytes.len() as u64;
+    let mut state = vec![0u8; bytes.len().div_ceil(8)];
+    let mut pending = Vec::new();
+    let mut at = h + 8;
+    let mut ctors = 0usize;
+    while at < bytes.len() {
+        let rem = &bytes[at..];
+        let head = fixed::<8>(rem, 0)?;
+        let tag = head[7];
+        let (fields, n) = if tag <= 243 {
+            if head[..4] != [0; 4] {
+                return Err(invalid("unexpected reference count"));
+            }
+            let sz = u16::from_le_bytes([head[4], head[5]]) as usize;
+            let fields_end = 8 + (head[6] as usize) * 8;
+            if sz < fields_end || sz > rem.len() {
+                return Err(invalid("invalid ctor size"));
+            }
+            ctors += 1;
+            (&rem[8..fields_end], sz)
+        } else {
+            let (obj, n) = decode(rem, seg_base + at as u64, header)?;
+            if matches!(obj, Object::Ctor { .. }) {
+                ctors += 1;
+            }
+            (obj.fields().0, n)
+        };
+        let mut ready = true;
+        for chunk in fields.as_chunks::<8>().0 {
+            let p = u64::from_le_bytes(*chunk);
+            if p & 1 != 0 {
+                continue;
+            }
+            if p & 7 != 0 {
+                return Err(invalid("pointer outside validated compact regions"));
+            }
+            let off = p.wrapping_sub(seg_base);
+            if off < seg_len {
+                ready &= state[(off >> 3) as usize] == 3;
+            } else {
+                return Err(invalid("pointer outside validated compact regions"));
+            }
+        }
+        let word_idx = at >> 3;
+        state[word_idx] = if ready {
+            3
+        } else {
+            pending.push(word_idx);
+            1
+        };
+        at = at
+            .checked_add(n)
+            .and_then(|v| v.checked_add(7))
+            .ok_or_else(|| invalid("size overflow"))?
+            & !7;
+    }
+    if at != bytes.len() {
+        return Err(invalid("truncated object padding"));
+    }
+    Ok((
+        Segment {
+            header,
+            bytes,
+            state,
+            ctors,
+        },
+        pending,
+    ))
+}
+
+#[inline(never)]
+fn scan_segment_multi<'a>(
+    prev: &[Segment<'a>],
+    bytes: &'a [u8],
+    header: OleanHeader<'a>,
+    h: usize,
+) -> Result<(Segment<'a>, Vec<usize>)> {
+    let seg_base = header.base_addr;
+    let seg_len = bytes.len() as u64;
+    let mut state = vec![0u8; bytes.len().div_ceil(8)];
+    let mut pending = Vec::new();
+    let mut at = h + 8;
+    let mut ctors = 0usize;
+    while at < bytes.len() {
+        let rem = &bytes[at..];
+        let head = fixed::<8>(rem, 0)?;
+        let tag = head[7];
+        let (fields, n) = if tag <= 243 {
+            if head[..4] != [0; 4] {
+                return Err(invalid("unexpected reference count"));
+            }
+            let sz = u16::from_le_bytes([head[4], head[5]]) as usize;
+            let fields_end = 8 + (head[6] as usize) * 8;
+            if sz < fields_end || sz > rem.len() {
+                return Err(invalid("invalid ctor size"));
+            }
+            ctors += 1;
+            (&rem[8..fields_end], sz)
+        } else {
+            let (obj, n) = decode(rem, seg_base + at as u64, header)?;
+            if matches!(obj, Object::Ctor { .. }) {
+                ctors += 1;
+            }
+            (obj.fields().0, n)
+        };
+        let mut ready = true;
+        for chunk in fields.as_chunks::<8>().0 {
+            let p = u64::from_le_bytes(*chunk);
+            if p & 1 != 0 {
+                continue;
+            }
+            if p & 7 != 0 {
+                return Err(invalid("pointer outside validated compact regions"));
+            }
+            let off = p.wrapping_sub(seg_base);
+            if off < seg_len {
+                ready &= state[(off >> 3) as usize] == 3;
+            } else if !has_validated_prev_object(prev, p) {
+                return Err(invalid("pointer outside validated compact regions"));
+            }
+        }
+        let word_idx = at >> 3;
+        state[word_idx] = if ready {
+            3
+        } else {
+            pending.push(word_idx);
+            1
+        };
+        at = at
+            .checked_add(n)
+            .and_then(|v| v.checked_add(7))
+            .ok_or_else(|| invalid("size overflow"))?
+            & !7;
+    }
+    if at != bytes.len() {
+        return Err(invalid("truncated object padding"));
+    }
+    Ok((
+        Segment {
+            header,
+            bytes,
+            state,
+            ctors,
+        },
+        pending,
+    ))
+}
+
+#[cold]
+fn verify_pending(seg: &mut Segment<'_>, pending: Vec<usize>) -> Result<()> {
+    let mut stack = Vec::new();
+    for i in pending {
+        if seg.state[i] == 3 {
+            continue;
+        }
+        seg.state[i] = 2;
+        stack.push((i, seg.fields_validated(i)?.iter()));
+        while let Some((i, children)) = stack.last_mut() {
+            let Some(p) = children.next() else {
+                seg.state[*i] = 3;
+                stack.pop();
+                continue;
+            };
+            if p & 1 != 0 {
+                continue;
+            }
+            let Some(j) = seg.index_aligned(p) else {
+                continue;
+            }; // earlier segments checked in scan
+            match seg.state[j] {
+                3 => {}
+                1 => {
+                    seg.state[j] = 2;
+                    stack.push((j, seg.fields_validated(j)?.iter()))
+                }
+                2 => return Err(invalid("cycle in compact region")),
+                _ => return Err(invalid("pointer does not address an object")),
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Default)]
@@ -256,14 +530,27 @@ struct Regions<'a> {
     parts: Vec<Segment<'a>>,
 }
 impl<'a> Regions<'a> {
+    /// Drop per-word validation tables after every segment and root has been verified.
+    /// Internal lowering paths only dereference pointers extracted from validated roots
+    /// and object fields, so every reachable non-scalar pointer is already proven `state == 3`.
+    fn release_validation_state(&mut self) {
+        for seg in &mut self.parts {
+            seg.state = Vec::new();
+        }
+    }
     #[inline]
     fn object(&self, p: u64) -> Result<Object<'a>> {
         if p & 1 != 0 {
             return Ok(Object::Scalar(p >> 1));
         }
-        for seg in &self.parts {
-            if let Some(i) = seg.index(p) {
-                if seg.state[i] != 3 {
+        if p & 7 != 0 {
+            return Err(invalid(
+                "pointer does not address an aligned object in a loaded region",
+            ));
+        }
+        for seg in self.parts.iter().rev() {
+            if let Some(i) = seg.index_aligned(p) {
+                if !seg.is_validated(i) {
                     break;
                 }
                 return seg.object(i);
@@ -300,71 +587,13 @@ impl<'a> Regions<'a> {
             return Err(invalid("overlapping compact regions"));
         }
         let root = word(bytes, h)?;
-        let mut seg = Segment {
-            header,
-            bytes,
-            state: vec![0; bytes.len().div_ceil(8)],
+        let (mut seg, pending) = if self.parts.is_empty() {
+            scan_segment_first(bytes, header, h)?
+        } else {
+            scan_segment_multi(&self.parts, bytes, header, h)?
         };
-        let mut at = h + 8;
-        let mut pending = Vec::new();
-        while at < bytes.len() {
-            let (obj, n) = decode(&bytes[at..], header.base_addr + at as u64, header)?;
-            // Compaction normally emits children first. Finish these nodes in one
-            // pass; only forward edges need the explicit DFS below.
-            let mut ready = true;
-            for p in obj.fields().iter().filter(|p| p & 1 == 0) {
-                if let Some(j) = seg.index(p) {
-                    ready &= seg.state[j] == 3
-                } else if !self
-                    .parts
-                    .iter()
-                    .any(|s| s.index(p).is_some_and(|j| s.state[j] == 3))
-                {
-                    return Err(invalid("pointer outside validated compact regions"));
-                }
-            }
-            seg.state[at / 8] = if ready {
-                3
-            } else {
-                pending.push(at / 8);
-                1
-            };
-            at = at
-                .checked_add(n)
-                .and_then(|v| v.checked_add(7))
-                .ok_or_else(|| invalid("size overflow"))?
-                & !7;
-        }
-        if at != bytes.len() {
-            return Err(invalid("truncated object padding"));
-        }
-        let mut stack = Vec::new();
-        for i in pending {
-            if seg.state[i] == 3 {
-                continue;
-            }
-            seg.state[i] = 2;
-            stack.push((i, seg.object(i)?.fields().iter()));
-            while let Some((i, children)) = stack.last_mut() {
-                let Some(p) = children.next() else {
-                    seg.state[*i] = 3;
-                    stack.pop();
-                    continue;
-                };
-                if p & 1 != 0 {
-                    continue;
-                }
-                let Some(j) = seg.index(p) else { continue }; // earlier segments checked in scan
-                match seg.state[j] {
-                    3 => {}
-                    1 => {
-                        seg.state[j] = 2;
-                        stack.push((j, seg.object(j)?.fields().iter()))
-                    }
-                    2 => return Err(invalid("cycle in compact region")),
-                    _ => return Err(invalid("pointer does not address an object")),
-                }
-            }
+        if !pending.is_empty() {
+            verify_pending(&mut seg, pending)?;
         }
         self.parts.push(seg);
         self.object(root)?;
@@ -386,19 +615,31 @@ impl<'a> OleanModule<'a> {
     pub fn object(&self, p: u64) -> Result<Object<'a>> {
         self.regions.object(p)
     }
+    #[inline]
     fn ctor(&self, p: u64) -> Result<(u8, Fields<'a>, &'a [u8])> {
-        match self.object(p)? {
-            Object::Ctor {
-                tag,
-                fields,
-                scalars,
-            } => Ok((tag, fields, scalars)),
-            _ => Err(invalid("expected constructor")),
+        if p & 7 != 0 {
+            return Err(if p & 1 != 0 {
+                invalid("expected constructor")
+            } else {
+                invalid("pointer does not address an aligned object in a loaded region")
+            });
         }
+        for seg in self.regions.parts.iter().rev() {
+            if let Some(i) = seg.index_aligned(p) {
+                if !seg.is_validated(i) {
+                    break;
+                }
+                return seg.ctor_validated(i);
+            }
+        }
+        Err(invalid(
+            "pointer does not address an aligned object in a loaded region",
+        ))
     }
+    #[inline]
     fn record(&self, p: u64, tag: u8, n: usize) -> Result<(Fields<'a>, &'a [u8])> {
         let (t, f, s) = self.ctor(p)?;
-        if t != tag || f.iter().len() != n {
+        if t != tag || f.len() != n {
             return Err(invalid("unexpected record layout"));
         }
         Ok((f, s))
@@ -409,25 +650,58 @@ impl<'a> OleanModule<'a> {
             _ => Err(invalid("expected array")),
         }
     }
+    #[inline]
     fn string(&self, p: u64) -> Result<&'a str> {
-        match self.object(p)? {
-            Object::String(s) => Ok(s),
-            _ => Err(invalid("expected string")),
+        if p & 7 != 0 {
+            return Err(if p & 1 != 0 {
+                invalid("expected string")
+            } else {
+                invalid("pointer does not address an aligned object in a loaded region")
+            });
         }
+        for seg in self.regions.parts.iter().rev() {
+            if let Some(i) = seg.index_aligned(p) {
+                if !seg.is_validated(i) {
+                    break;
+                }
+                let b = &seg.bytes[i * 8..];
+                let head = fixed::<8>(b, 0)?;
+                if head[7] != 249 {
+                    return Err(invalid("expected string"));
+                }
+                let n = size(b, 8)?;
+                let end = 32usize
+                    .checked_add(n)
+                    .ok_or_else(|| invalid("object size overflow"))?;
+                let raw = b
+                    .get(32..end)
+                    .and_then(|s| s.strip_suffix(&[0]))
+                    .ok_or_else(|| invalid("missing string terminator"))?;
+                return std::str::from_utf8(raw).map_err(|_| invalid("invalid UTF-8"));
+            }
+        }
+        Err(invalid(
+            "pointer does not address an aligned object in a loaded region",
+        ))
     }
+    #[inline]
     fn nat(&self, p: u64) -> Result<u64> {
+        if p & 1 != 0 {
+            return Ok(p >> 1);
+        }
         match self.object(p)? {
-            Object::Scalar(v) => Ok(v),
             Object::Mpz {
                 negative: false,
                 limbs,
-            } => BigUint::from_bytes_le(limbs)
-                .to_u64()
-                .ok_or_else(|| invalid("natural exceeds u64")),
+            } => limbs_to_u64(limbs).ok_or_else(|| invalid("natural exceeds u64")),
             _ => Err(invalid("expected natural")),
         }
     }
+    #[inline]
     fn small(&self, p: u64) -> Result<u32> {
+        if p & 1 != 0 {
+            return u32::try_from(p >> 1).map_err(|_| invalid("natural exceeds u32"));
+        }
         self.nat(p)?
             .try_into()
             .map_err(|_| invalid("natural exceeds u32"))
@@ -489,34 +763,103 @@ enum Role {
     Expr,
 }
 use Role::{Expr, Level, Name};
+
+const SPARSE_SEG: u16 = u16::MAX;
+const FRAME_VISIT: u8 = u8::MAX;
+
+#[derive(Clone, Copy)]
+struct SlotLoc {
+    seg: u16,
+    idx: u32,
+}
+impl SlotLoc {
+    const SPARSE: Self = Self {
+        seg: SPARSE_SEG,
+        idx: 0,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct Frame {
+    ptr: u64,
+    word_idx: u32,
+    seg_idx: u16,
+    role: Role,
+    /// `FRAME_VISIT` (`0xff`) for initial traversal; otherwise the validated ctor tag (`0..=11`).
+    finish_tag: u8,
+}
+impl Frame {
+    #[inline(always)]
+    fn visit(role: Role, ptr: u64) -> Self {
+        Self {
+            ptr,
+            word_idx: 0,
+            seg_idx: SPARSE_SEG,
+            role,
+            finish_tag: FRAME_VISIT,
+        }
+    }
+    #[inline(always)]
+    fn finish(loc: SlotLoc, role: Role, ptr: u64, tag: u8) -> Self {
+        Self {
+            ptr,
+            word_idx: loc.idx,
+            seg_idx: loc.seg,
+            role,
+            finish_tag: tag,
+        }
+    }
+}
+
 // Serialized addresses are aligned and dense inside each segment. The common
 // case stores one typed handle at its word offset. Preserve arbitrary u32 IDs
 // and valid objects interpreted in more than one role in the overflow map.
+struct SegmentSlots {
+    base: u64,
+    part_idx: u16,
+    slots: Vec<u32>,
+}
+
 struct TypedIds {
-    segments: Vec<(u64, Vec<u32>)>,
+    segments: Vec<SegmentSlots>,
     overflow: HashMap<(Role, u64), u32>,
 }
 impl TypedIds {
     fn new(m: &OleanModule<'_>) -> Self {
+        let mut segments: Vec<SegmentSlots> = m
+            .regions
+            .parts
+            .iter()
+            .enumerate()
+            .map(|(part_idx, s)| SegmentSlots {
+                base: s.header.base_addr,
+                part_idx: part_idx as u16,
+                slots: vec![0; s.bytes.len().div_ceil(8)],
+            })
+            .collect();
+        // Probe the largest compact region (usually `.olean.private`, then `.olean`,
+        // then tiny `.olean.server`) first on every pointer lookup.
+        segments.sort_by_key(|a| std::cmp::Reverse(a.slots.len()));
         Self {
-            segments: m
-                .regions
-                .parts
-                .iter()
-                .map(|s| (s.header.base_addr, vec![0; s.state.len()]))
-                .collect(),
+            segments,
             overflow: HashMap::default(),
         }
     }
-    #[inline]
+    fn sparse(cap: usize) -> Self {
+        Self {
+            segments: Vec::new(),
+            overflow: HashMap::with_capacity_and_hasher(cap, Default::default()),
+        }
+    }
+    #[inline(always)]
     fn get(&self, role: Role, ptr: u64) -> Option<u32> {
         if ptr & 7 != 0 {
             return (ptr == 1 && role != Expr).then_some(0);
         }
-        for (base, slots) in &self.segments {
-            let i = ptr.wrapping_sub(*base) / 8;
-            if i < slots.len() as u64 {
-                let slot = slots[i as usize];
+        for seg in &self.segments {
+            let i = ptr.wrapping_sub(seg.base) >> 3;
+            if i < seg.slots.len() as u64 {
+                let slot = seg.slots[i as usize];
                 if slot == 0 {
                     return None;
                 }
@@ -526,19 +869,27 @@ impl TypedIds {
                 return self.overflow.get(&(role, ptr)).copied();
             }
         }
+        if self.segments.is_empty() {
+            return self.overflow.get(&(role, ptr)).copied();
+        }
         None
     }
+    #[inline(always)]
     fn insert(&mut self, role: Role, ptr: u64, id: u32) {
-        for (base, slots) in &mut self.segments {
-            let i = ptr.wrapping_sub(*base) / 8;
-            if i < slots.len() as u64 {
-                let slot = &mut slots[i as usize];
+        if self.segments.is_empty() {
+            self.overflow.insert((role, ptr), id);
+            return;
+        }
+        for seg in &mut self.segments {
+            let i = ptr.wrapping_sub(seg.base) >> 3;
+            if i < seg.slots.len() as u64 {
+                let slot = &mut seg.slots[i as usize];
                 if *slot == 0 && id <= u32::MAX >> 2 {
                     *slot = (id << 2) | (role as u32 + 1);
                 } else {
                     // A nonzero slot with tag zero designates overflow only.
                     if *slot == 0 {
-                        *slot = 4
+                        *slot = 4;
                     }
                     self.overflow.insert((role, ptr), id);
                 }
@@ -547,6 +898,22 @@ impl TypedIds {
         }
         unreachable!("only validated constructor pointers are memoized")
     }
+    #[inline(always)]
+    fn insert_loc(&mut self, loc: SlotLoc, role: Role, ptr: u64, id: u32) {
+        if loc.seg == SPARSE_SEG {
+            self.insert(role, ptr, id);
+            return;
+        }
+        let slot = &mut self.segments[loc.seg as usize].slots[loc.idx as usize];
+        if *slot == 0 && id <= u32::MAX >> 2 {
+            *slot = (id << 2) | (role as u32 + 1);
+        } else {
+            if *slot == 0 {
+                *slot = 4;
+            }
+            self.overflow.insert((role, ptr), id);
+        }
+    }
 }
 struct Lower<'a, 'b> {
     m: &'b OleanModule<'a>,
@@ -554,8 +921,23 @@ struct Lower<'a, 'b> {
     ids: TypedIds,
     // Shared tails in compact lists expand into owned slices in the arena.
     remaining: usize,
+    stack: Vec<Frame>,
+    const_levels: Vec<LevelId>,
+    list_ptrs: Vec<u64>,
 }
-impl Lower<'_, '_> {
+impl<'a, 'b> Lower<'a, 'b> {
+    fn new(m: &'b OleanModule<'a>, arena: &'b mut GlobalArena, ids: TypedIds, budget: usize) -> Self {
+        Self {
+            m,
+            arena,
+            ids,
+            remaining: budget,
+            stack: Vec::with_capacity(64),
+            const_levels: Vec::with_capacity(8),
+            list_ptrs: Vec::with_capacity(8),
+        }
+    }
+    #[inline(always)]
     fn charge(&mut self, n: usize) -> Result<()> {
         self.remaining = self
             .remaining
@@ -563,173 +945,553 @@ impl Lower<'_, '_> {
             .ok_or_else(|| invalid("expanded module exceeds loading budget"))?;
         Ok(())
     }
-    fn list(&mut self, mut p: u64) -> Result<Vec<u64>> {
-        let mut result = Vec::new();
-        while p != 1 {
-            self.charge(8)?;
-            let (f, _) = self.m.record(p, 1, 2)?;
-            result.push(f.at(0)?);
-            p = f.at(1)?
-        }
-        Ok(result)
-    }
+    #[inline(always)]
     fn id(&self, r: Role, p: u64) -> Result<u32> {
         self.ids
             .get(r, p)
             .ok_or_else(|| invalid("typed child missing"))
     }
-    fn ensure(&mut self, role: Role, ptr: u64) -> Result<u32> {
-        if let Some(id) = self.ids.get(role, ptr) {
-            return Ok(id);
+    #[inline]
+    fn intern_binder(&mut self, tag: u8, n: u32, ty: u32, body: u32, s: &[u8]) -> Result<u32> {
+        let info = match byte(s, 8)? {
+            0 => BinderInfo::Default,
+            1 => BinderInfo::Implicit,
+            2 => BinderInfo::StrictImplicit,
+            3 => BinderInfo::InstImplicit,
+            _ => return Err(invalid("invalid binder info")),
+        };
+        Ok(if tag == 6 {
+            self.arena
+                .intern_lam(NameId(n), ExprId(ty), ExprId(body), info)
+                .0
+        } else {
+            self.arena
+                .intern_forall(NameId(n), ExprId(ty), ExprId(body), info)
+                .0
+        })
+    }
+    #[inline]
+    fn intern_lit(&mut self, lit_ptr: u64) -> Result<u32> {
+        let (lt, lf, _) = self.m.ctor(lit_ptr)?;
+        if lf.len() != 1 {
+            return Err(invalid("invalid literal layout"));
         }
-        let mut stack = vec![(role, ptr, false)];
-        while let Some((r, p, finish)) = stack.pop() {
-            if self.ids.get(r, p).is_some() {
+        let val = lf.words::<1>()?[0];
+        match lt {
+            0 if val & 1 != 0 => Ok(self.arena.intern_nat_u64(val >> 1).0),
+            0 => match self.m.object(val)? {
+                Object::Mpz {
+                    negative: false,
+                    limbs,
+                } => {
+                    self.charge(limbs.len())?;
+                    if let Some(v) = limbs_to_u64(limbs) {
+                        Ok(self.arena.intern_nat_u64(v).0)
+                    } else {
+                        Ok(self.arena.intern_nat_big(&BigUint::from_bytes_le(limbs)).0)
+                    }
+                }
+                _ => Err(invalid("invalid literal")),
+            },
+            1 => {
+                let st = self.m.string(val)?;
+                self.charge(st.len())?;
+                Ok(self.arena.intern_str(st).0)
+            }
+            _ => Err(invalid("invalid literal")),
+        }
+    }
+    fn ensure_uncached(&mut self, role: Role, ptr: u64) -> Result<u32> {
+        self.stack.clear();
+        self.stack.push(Frame::visit(role, ptr));
+        while let Some(frame) = self.stack.pop() {
+            let r = frame.role;
+            let p = frame.ptr;
+            if frame.finish_tag == FRAME_VISIT {
+                let (loc, t, f, s) = if self.ids.segments.is_empty() {
+                    if self.ids.get(r, p).is_some() {
+                        continue;
+                    }
+                    let (t, f, s) = self.m.ctor(p)?;
+                    (SlotLoc::SPARSE, t, f, s)
+                } else {
+                    if p & 7 != 0 {
+                        if p == 1 && r != Expr {
+                            continue;
+                        }
+                        return Err(if p & 1 != 0 {
+                            invalid("expected constructor")
+                        } else {
+                            invalid("pointer does not address an aligned object in a loaded region")
+                        });
+                    }
+                    let mut located = None;
+                    for (slot_seg, seg_slots) in self.ids.segments.iter().enumerate() {
+                        let i = p.wrapping_sub(seg_slots.base) >> 3;
+                        if i < seg_slots.slots.len() as u64 {
+                            let idx = i as usize;
+                            let slot = seg_slots.slots[idx];
+                            if slot != 0
+                                && (slot & 3 == r as u32 + 1
+                                    || self.ids.overflow.contains_key(&(r, p)))
+                            {
+                                located = Some(Ok(()));
+                                break;
+                            }
+                            located = Some(Err((slot_seg, seg_slots.part_idx as usize, idx)));
+                            break;
+                        }
+                    }
+                    let (slot_seg, part_idx, word_idx) = match located {
+                        Some(Ok(())) => continue,
+                        Some(Err(pos)) => pos,
+                        None => {
+                            return Err(invalid(
+                                "pointer does not address an aligned object in a loaded region",
+                            ))
+                        }
+                    };
+                    let seg = &self.m.regions.parts[part_idx];
+                    if !seg.is_validated(word_idx) {
+                        return Err(invalid(
+                            "pointer does not address an aligned object in a loaded region",
+                        ));
+                    }
+                    let (t, f, s) = seg.ctor_validated(word_idx)?;
+                    let loc = if slot_seg < SPARSE_SEG as usize && word_idx <= u32::MAX as usize {
+                        SlotLoc {
+                            seg: slot_seg as u16,
+                            idx: word_idx as u32,
+                        }
+                    } else {
+                        SlotLoc::SPARSE
+                    };
+                    (loc, t, f, s)
+                };
+
+                match (r, t) {
+                    (Expr, 5) => {
+                        let [p0, p1] = f.words::<2>()?;
+                        match (self.ids.get(Expr, p0), self.ids.get(Expr, p1)) {
+                            (Some(a), Some(b)) => {
+                                let id = self.arena.intern_app(ExprId(a), ExprId(b)).0;
+                                self.ids.insert_loc(loc, Expr, p, id);
+                            }
+                            (id0, id1) => {
+                                self.stack.push(Frame::finish(loc, Expr, p, 5));
+                                if id0.is_none() {
+                                    self.stack.push(Frame::visit(Expr, p0));
+                                }
+                                if id1.is_none() {
+                                    self.stack.push(Frame::visit(Expr, p1));
+                                }
+                            }
+                        }
+                    }
+                    (Expr, 0) => {
+                        let [idx_ptr] = f.words::<1>()?;
+                        let id = self.arena.intern_bvar(self.m.small(idx_ptr)?).0;
+                        self.ids.insert_loc(loc, Expr, p, id);
+                    }
+                    (Expr, 4) => {
+                        let [name_ptr, lvls_ptr] = f.words::<2>()?;
+                        let name_id = self.ids.get(Name, name_ptr);
+                        if lvls_ptr == 1 {
+                            if let Some(n) = name_id {
+                                let id = self.arena.intern_const(NameId(n), &[]).0;
+                                self.ids.insert_loc(loc, Expr, p, id);
+                            } else {
+                                self.stack.push(Frame::finish(loc, Expr, p, 4));
+                                self.stack.push(Frame::visit(Name, name_ptr));
+                            }
+                        } else {
+                            self.list_ptrs.clear();
+                            let mut q = lvls_ptr;
+                            while q != 1 {
+                                self.charge(8)?;
+                                let (lf, _) = self.m.record(q, 1, 2)?;
+                                let [head, tail] = lf.words::<2>()?;
+                                self.list_ptrs.push(head);
+                                q = tail;
+                            }
+                            let mut all_cached = name_id.is_some();
+                            if all_cached {
+                                self.const_levels.clear();
+                                for &lp in &self.list_ptrs {
+                                    if let Some(lid) = self.ids.get(Level, lp) {
+                                        self.const_levels.push(LevelId(lid));
+                                    } else {
+                                        all_cached = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if all_cached {
+                                let n = NameId(name_id.unwrap());
+                                let id = self.arena.intern_const(n, &self.const_levels).0;
+                                self.ids.insert_loc(loc, Expr, p, id);
+                            } else {
+                                self.stack.push(Frame::finish(loc, Expr, p, 4));
+                                if name_id.is_none() {
+                                    self.stack.push(Frame::visit(Name, name_ptr));
+                                }
+                                for &lp in &self.list_ptrs {
+                                    if self.ids.get(Level, lp).is_none() {
+                                        self.stack.push(Frame::visit(Level, lp));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (Expr, 6 | 7) => {
+                        let [p0, p1, p2] = f.words::<3>()?;
+                        match (
+                            self.ids.get(Name, p0),
+                            self.ids.get(Expr, p1),
+                            self.ids.get(Expr, p2),
+                        ) {
+                            (Some(n), Some(ty), Some(body)) => {
+                                let id = self.intern_binder(t, n, ty, body, s)?;
+                                self.ids.insert_loc(loc, Expr, p, id);
+                            }
+                            (id0, id1, id2) => {
+                                self.stack.push(Frame::finish(loc, Expr, p, t));
+                                if id0.is_none() {
+                                    self.stack.push(Frame::visit(Name, p0));
+                                }
+                                if id1.is_none() {
+                                    self.stack.push(Frame::visit(Expr, p1));
+                                }
+                                if id2.is_none() {
+                                    self.stack.push(Frame::visit(Expr, p2));
+                                }
+                            }
+                        }
+                    }
+                    (Expr, 3) => {
+                        let [p0] = f.words::<1>()?;
+                        if let Some(u) = self.ids.get(Level, p0) {
+                            let id = self.arena.intern_sort(LevelId(u)).0;
+                            self.ids.insert_loc(loc, Expr, p, id);
+                        } else {
+                            self.stack.push(Frame::finish(loc, Expr, p, 3));
+                            self.stack.push(Frame::visit(Level, p0));
+                        }
+                    }
+                    (Expr, 8) => {
+                        let [p0, p1, p2, p3] = f.words::<4>()?;
+                        match (
+                            self.ids.get(Name, p0),
+                            self.ids.get(Expr, p1),
+                            self.ids.get(Expr, p2),
+                            self.ids.get(Expr, p3),
+                        ) {
+                            (Some(n), Some(ty), Some(val), Some(body)) => {
+                                let id = self
+                                    .arena
+                                    .intern_let(
+                                        NameId(n),
+                                        ExprId(ty),
+                                        ExprId(val),
+                                        ExprId(body),
+                                        flag(s, 8)?,
+                                    )
+                                    .0;
+                                self.ids.insert_loc(loc, Expr, p, id);
+                            }
+                            (id0, id1, id2, id3) => {
+                                self.stack.push(Frame::finish(loc, Expr, p, 8));
+                                if id0.is_none() {
+                                    self.stack.push(Frame::visit(Name, p0));
+                                }
+                                if id1.is_none() {
+                                    self.stack.push(Frame::visit(Expr, p1));
+                                }
+                                if id2.is_none() {
+                                    self.stack.push(Frame::visit(Expr, p2));
+                                }
+                                if id3.is_none() {
+                                    self.stack.push(Frame::visit(Expr, p3));
+                                }
+                            }
+                        }
+                    }
+                    (Expr, 9) => {
+                        let [lit_ptr] = f.words::<1>()?;
+                        let id = self.intern_lit(lit_ptr)?;
+                        self.ids.insert_loc(loc, Expr, p, id);
+                    }
+                    (Expr, 10) => {
+                        let [_mdata, p1] = f.words::<2>()?;
+                        if let Some(inner) = self.ids.get(Expr, p1) {
+                            let id = self.arena.intern_mdata(ExprId(inner)).0;
+                            self.ids.insert_loc(loc, Expr, p, id);
+                        } else {
+                            self.stack.push(Frame::finish(loc, Expr, p, 10));
+                            self.stack.push(Frame::visit(Expr, p1));
+                        }
+                    }
+                    (Expr, 11) => {
+                        let [p0, idx_ptr, p2] = f.words::<3>()?;
+                        match (self.ids.get(Name, p0), self.ids.get(Expr, p2)) {
+                            (Some(n), Some(e)) => {
+                                let id = self
+                                    .arena
+                                    .intern_proj(NameId(n), self.m.small(idx_ptr)?, ExprId(e))
+                                    .0;
+                                self.ids.insert_loc(loc, Expr, p, id);
+                            }
+                            (id0, id2) => {
+                                self.stack.push(Frame::finish(loc, Expr, p, 11));
+                                if id0.is_none() {
+                                    self.stack.push(Frame::visit(Name, p0));
+                                }
+                                if id2.is_none() {
+                                    self.stack.push(Frame::visit(Expr, p2));
+                                }
+                            }
+                        }
+                    }
+                    (Name, 1) => {
+                        let [p0, p1] = f.words::<2>()?;
+                        if let Some(parent) = self.ids.get(Name, p0) {
+                            let st = self.m.string(p1)?;
+                            self.charge(st.len())?;
+                            let id = self.arena.intern_name_str(NameId(parent), st).0;
+                            self.ids.insert_loc(loc, Name, p, id);
+                        } else {
+                            self.stack.push(Frame::finish(loc, Name, p, 1));
+                            self.stack.push(Frame::visit(Name, p0));
+                        }
+                    }
+                    (Name, 2) => {
+                        let [p0, p1] = f.words::<2>()?;
+                        if let Some(parent) = self.ids.get(Name, p0) {
+                            let id = self
+                                .arena
+                                .intern_name_num(NameId(parent), self.m.nat(p1)?)
+                                .0;
+                            self.ids.insert_loc(loc, Name, p, id);
+                        } else {
+                            self.stack.push(Frame::finish(loc, Name, p, 2));
+                            self.stack.push(Frame::visit(Name, p0));
+                        }
+                    }
+                    (Level, 0) => {
+                        let [] = f.words::<0>()?;
+                        self.ids.insert_loc(loc, Level, p, 0);
+                    }
+                    (Level, 1) => {
+                        let [p0] = f.words::<1>()?;
+                        if let Some(u) = self.ids.get(Level, p0) {
+                            let id = self.arena.intern_level(LevelNode::Succ(LevelId(u))).0;
+                            self.ids.insert_loc(loc, Level, p, id);
+                        } else {
+                            self.stack.push(Frame::finish(loc, Level, p, 1));
+                            self.stack.push(Frame::visit(Level, p0));
+                        }
+                    }
+                    (Level, 2 | 3) => {
+                        let [p0, p1] = f.words::<2>()?;
+                        match (self.ids.get(Level, p0), self.ids.get(Level, p1)) {
+                            (Some(u), Some(v)) => {
+                                let node = if t == 2 {
+                                    LevelNode::Max(LevelId(u), LevelId(v))
+                                } else {
+                                    LevelNode::IMax(LevelId(u), LevelId(v))
+                                };
+                                let id = self.arena.intern_level(node).0;
+                                self.ids.insert_loc(loc, Level, p, id);
+                            }
+                            (id0, id1) => {
+                                self.stack.push(Frame::finish(loc, Level, p, t));
+                                if id0.is_none() {
+                                    self.stack.push(Frame::visit(Level, p0));
+                                }
+                                if id1.is_none() {
+                                    self.stack.push(Frame::visit(Level, p1));
+                                }
+                            }
+                        }
+                    }
+                    (Level, 4) => {
+                        let [p0] = f.words::<1>()?;
+                        if let Some(n) = self.ids.get(Name, p0) {
+                            let id = self.arena.intern_level(LevelNode::Param(NameId(n))).0;
+                            self.ids.insert_loc(loc, Level, p, id);
+                        } else {
+                            self.stack.push(Frame::finish(loc, Level, p, 4));
+                            self.stack.push(Frame::visit(Name, p0));
+                        }
+                    }
+                    _ => {
+                        return Err(invalid(
+                            "unsupported name, universe or expression constructor",
+                        ))
+                    }
+                }
                 continue;
             }
-            let (t, f, s) = self.m.ctor(p)?;
-            let roles: &[Option<Role>] = match (r, t) {
-                (Name, 1 | 2) => &[Some(Name), None],
-                (Level, 0) => &[],
-                (Level, 1) => &[Some(Level)],
-                (Level, 2 | 3) => &[Some(Level), Some(Level)],
-                (Level, 4) => &[Some(Name)],
-                (Expr, 0 | 9) => &[None],
-                (Expr, 3) => &[Some(Level)],
-                (Expr, 4) => &[Some(Name), None],
-                (Expr, 5) => &[Some(Expr), Some(Expr)],
-                (Expr, 6 | 7) => &[Some(Name), Some(Expr), Some(Expr)],
-                (Expr, 8) => &[Some(Name), Some(Expr), Some(Expr), Some(Expr)],
-                (Expr, 10) => &[None, Some(Expr)],
-                (Expr, 11) => &[Some(Name), None, Some(Expr)],
-                _ => {
-                    return Err(invalid(
-                        "unsupported name, universe or expression constructor",
-                    ))
-                }
+
+            // Finish frame: all typed children are now memoized in `self.ids`.
+            let loc = SlotLoc {
+                seg: frame.seg_idx,
+                idx: frame.word_idx,
             };
-            if f.iter().len() != roles.len() {
-                return Err(invalid("invalid typed constructor arity"));
-            }
-            if !finish {
-                stack.push((r, p, true));
-                for (field, k) in f.iter().zip(roles) {
-                    if let Some(k) = k {
-                        stack.push((*k, field, false))
-                    }
-                }
-                if r == Expr && t == 4 {
-                    for item in self.list(f.at(1)?)? {
-                        stack.push((Level, item, false))
-                    }
-                }
-                continue;
-            }
-            let name = |i| self.id(Name, f.at(i)?).map(NameId);
-            let level = |i| self.id(Level, f.at(i)?).map(LevelId);
-            let expr = |i| self.id(Expr, f.at(i)?).map(ExprId);
+            let t = frame.finish_tag;
+            let (_, f, s) = if loc.seg != SPARSE_SEG {
+                let part_idx = self.ids.segments[loc.seg as usize].part_idx as usize;
+                self.m.regions.parts[part_idx].ctor_validated(loc.idx as usize)?
+            } else {
+                self.m.ctor(p)?
+            };
             let id = match (r, t) {
+                (Expr, 5) => {
+                    let [p0, p1] = f.words::<2>()?;
+                    let a = ExprId(self.id(Expr, p0)?);
+                    let b = ExprId(self.id(Expr, p1)?);
+                    self.arena.intern_app(a, b).0
+                }
+                (Expr, 4) => {
+                    let [name_ptr, lvls_ptr] = f.words::<2>()?;
+                    let n = NameId(self.id(Name, name_ptr)?);
+                    if lvls_ptr == 1 {
+                        self.arena.intern_const(n, &[]).0
+                    } else {
+                        self.const_levels.clear();
+                        let mut q = lvls_ptr;
+                        while q != 1 {
+                            self.charge(8)?;
+                            let (lf, _) = self.m.record(q, 1, 2)?;
+                            let [head, tail] = lf.words::<2>()?;
+                            self.const_levels.push(LevelId(self.id(Level, head)?));
+                            q = tail;
+                        }
+                        self.arena.intern_const(n, &self.const_levels).0
+                    }
+                }
+                (Expr, 6 | 7) => {
+                    let [p0, p1, p2] = f.words::<3>()?;
+                    let n = self.id(Name, p0)?;
+                    let ty = self.id(Expr, p1)?;
+                    let body = self.id(Expr, p2)?;
+                    self.intern_binder(t, n, ty, body, s)?
+                }
+                (Expr, 3) => {
+                    let [p0] = f.words::<1>()?;
+                    self.arena.intern_sort(LevelId(self.id(Level, p0)?)).0
+                }
+                (Expr, 8) => {
+                    let [p0, p1, p2, p3] = f.words::<4>()?;
+                    self.arena
+                        .intern_let(
+                            NameId(self.id(Name, p0)?),
+                            ExprId(self.id(Expr, p1)?),
+                            ExprId(self.id(Expr, p2)?),
+                            ExprId(self.id(Expr, p3)?),
+                            flag(s, 8)?,
+                        )
+                        .0
+                }
+                (Expr, 10) => {
+                    let [_, p1] = f.words::<2>()?;
+                    self.arena.intern_mdata(ExprId(self.id(Expr, p1)?)).0
+                }
+                (Expr, 11) => {
+                    let [p0, idx_ptr, p2] = f.words::<3>()?;
+                    self.arena
+                        .intern_proj(
+                            NameId(self.id(Name, p0)?),
+                            self.m.small(idx_ptr)?,
+                            ExprId(self.id(Expr, p2)?),
+                        )
+                        .0
+                }
                 (Name, 1) => {
-                    let parent = name(0)?;
-                    let st = self.m.string(f.at(1)?)?;
+                    let [p0, p1] = f.words::<2>()?;
+                    let parent = NameId(self.id(Name, p0)?);
+                    let st = self.m.string(p1)?;
                     self.charge(st.len())?;
                     self.arena.intern_name_str(parent, st).0
                 }
                 (Name, 2) => {
+                    let [p0, p1] = f.words::<2>()?;
                     self.arena
-                        .intern_name_num(name(0)?, self.m.nat(f.at(1)?)?)
+                        .intern_name_num(NameId(self.id(Name, p0)?), self.m.nat(p1)?)
                         .0
                 }
-                (Level, 0) => 0,
-                (Level, 1) => self.arena.intern_level(LevelNode::Succ(level(0)?)).0,
-                (Level, 2) => {
+                (Level, 1) => {
+                    let [p0] = f.words::<1>()?;
                     self.arena
-                        .intern_level(LevelNode::Max(level(0)?, level(1)?))
+                        .intern_level(LevelNode::Succ(LevelId(self.id(Level, p0)?)))
+                        .0
+                }
+                (Level, 2) => {
+                    let [p0, p1] = f.words::<2>()?;
+                    self.arena
+                        .intern_level(LevelNode::Max(
+                            LevelId(self.id(Level, p0)?),
+                            LevelId(self.id(Level, p1)?),
+                        ))
                         .0
                 }
                 (Level, 3) => {
+                    let [p0, p1] = f.words::<2>()?;
                     self.arena
-                        .intern_level(LevelNode::IMax(level(0)?, level(1)?))
+                        .intern_level(LevelNode::IMax(
+                            LevelId(self.id(Level, p0)?),
+                            LevelId(self.id(Level, p1)?),
+                        ))
                         .0
                 }
-                (Level, 4) => self.arena.intern_level(LevelNode::Param(name(0)?)).0,
-                (Expr, 0) => self.arena.intern_bvar(self.m.small(f.at(0)?)?).0,
-                (Expr, 3) => self.arena.intern_sort(level(0)?).0,
-                (Expr, 4) => {
-                    let n = name(0)?;
-                    let levels = self
-                        .list(f.at(1)?)?
-                        .into_iter()
-                        .map(|q| self.id(Level, q).map(LevelId))
-                        .collect::<Result<Vec<_>>>()?;
-                    self.arena.intern_const(n, &levels).0
-                }
-                (Expr, 5) => self.arena.intern_app(expr(0)?, expr(1)?).0,
-                (Expr, 6 | 7) => {
-                    let info = match byte(s, 8)? {
-                        0 => BinderInfo::Default,
-                        1 => BinderInfo::Implicit,
-                        2 => BinderInfo::StrictImplicit,
-                        3 => BinderInfo::InstImplicit,
-                        _ => return Err(invalid("invalid binder info")),
-                    };
-                    let (n, ty, body) = (name(0)?, expr(1)?, expr(2)?);
-                    if t == 6 {
-                        self.arena.intern_lam(n, ty, body, info).0
-                    } else {
-                        self.arena.intern_forall(n, ty, body, info).0
-                    }
-                }
-                (Expr, 8) => {
+                (Level, 4) => {
+                    let [p0] = f.words::<1>()?;
                     self.arena
-                        .intern_let(name(0)?, expr(1)?, expr(2)?, expr(3)?, flag(s, 8)?)
-                        .0
-                }
-                (Expr, 9) => {
-                    let (lt, lf, _) = self.m.ctor(f.at(0)?)?;
-                    if lf.iter().len() != 1 {
-                        return Err(invalid("invalid literal layout"));
-                    }
-                    let val = lf.at(0)?;
-                    match (lt, self.m.object(val)?) {
-                        (0, Object::Scalar(v)) => self.arena.intern_nat_u64(v).0,
-                        (
-                            0,
-                            Object::Mpz {
-                                negative: false,
-                                limbs,
-                            },
-                        ) => {
-                            self.charge(limbs.len())?;
-                            self.arena.intern_nat_big(&BigUint::from_bytes_le(limbs)).0
-                        }
-                        (1, Object::String(st)) => {
-                            self.charge(st.len())?;
-                            self.arena.intern_str(st).0
-                        }
-                        _ => return Err(invalid("invalid literal")),
-                    }
-                }
-                (Expr, 10) => self.arena.intern_mdata(expr(1)?).0,
-                (Expr, 11) => {
-                    self.arena
-                        .intern_proj(name(0)?, self.m.small(f.at(1)?)?, expr(2)?)
+                        .intern_level(LevelNode::Param(NameId(self.id(Name, p0)?)))
                         .0
                 }
                 _ => return Err(invalid("unexpected constructor")),
             };
-            self.ids.insert(r, p, id);
+            self.ids.insert_loc(loc, r, p, id);
         }
         self.id(role, ptr)
     }
+    #[inline(always)]
     fn name(&mut self, p: u64) -> Result<NameId> {
-        self.ensure(Name, p).map(NameId)
+        if let Some(id) = self.ids.get(Name, p) {
+            return Ok(NameId(id));
+        }
+        self.ensure_uncached(Name, p).map(NameId)
     }
+    #[inline(always)]
     fn expr(&mut self, p: u64) -> Result<ExprId> {
-        self.ensure(Expr, p).map(ExprId)
+        if let Some(id) = self.ids.get(Expr, p) {
+            return Ok(ExprId(id));
+        }
+        self.ensure_uncached(Expr, p).map(ExprId)
     }
-    fn names(&mut self, p: u64) -> Result<Box<[NameId]>> {
-        self.list(p)?.into_iter().map(|v| self.name(v)).collect()
+    fn names(&mut self, mut p: u64) -> Result<Box<[NameId]>> {
+        if p == 1 {
+            return Ok(Box::default());
+        }
+        self.charge(8)?;
+        let (f, _) = self.m.record(p, 1, 2)?;
+        let [head, next] = f.words::<2>()?;
+        let first = self.name(head)?;
+        if next == 1 {
+            return Ok(Box::new([first]));
+        }
+        let mut out = Vec::with_capacity(4);
+        out.push(first);
+        p = next;
+        while p != 1 {
+            self.charge(8)?;
+            let (f, _) = self.m.record(p, 1, 2)?;
+            let [head, tail] = f.words::<2>()?;
+            out.push(self.name(head)?);
+            p = tail;
+        }
+        Ok(out.into_boxed_slice())
     }
     fn decl(&mut self, p: u64) -> Result<Decl> {
         let (t, outer, _) = self.m.ctor(p)?;
@@ -837,13 +1599,19 @@ impl Lower<'_, '_> {
                 let (num_params, num_indices, num_motives, num_minors) =
                     (nat(2)?, nat(3)?, nat(4)?, nat(5)?);
                 let mut rules = Vec::new();
-                for rule in self.list(f.at(6)?)? {
+                let mut rp = f.at(6)?;
+                while rp != 1 {
+                    self.charge(8)?;
+                    let (rf, _) = self.m.record(rp, 1, 2)?;
+                    let [rule, tail] = rf.words::<2>()?;
                     let (r, _) = self.m.record(rule, 0, 3)?;
+                    let [ctor_p, nfields_p, rhs_p] = r.words::<3>()?;
                     rules.push(RecursorRule {
-                        ctor: self.name(r.at(0)?)?,
-                        nfields: self.m.small(r.at(1)?)?,
-                        rhs: self.expr(r.at(2)?)?,
-                    })
+                        ctor: self.name(ctor_p)?,
+                        nfields: self.m.small(nfields_p)?,
+                        rhs: self.expr(rhs_p)?,
+                    });
+                    rp = tail;
                 }
                 Decl::Recursor(RecursorInfo {
                     name,
@@ -875,14 +1643,62 @@ pub struct OleanSummary {
     pub expr_nodes: usize,
     pub imports: usize,
 }
+fn arena_for_module(
+    pub_bytes: usize,
+    priv_bytes: usize,
+    decls: usize,
+    imports: usize,
+    extra_names: usize,
+    total_ctors: usize,
+) -> GlobalArena {
+    const MAX_EXPRS_CAP: usize = 1 << 21;
+    const MAX_NAMES_CAP: usize = 1 << 20;
+    const MAX_LEVELS_CAP: usize = 2048;
+
+    let names_hint = decls
+        .saturating_mul(3)
+        .saturating_add(imports.saturating_mul(2))
+        .saturating_add(extra_names);
+    if decls == 0 {
+        let names_cap = names_hint.min(total_ctors).min(4096);
+        return GlobalArena::with_capacity(names_cap, 0, 0, 0);
+    }
+    let exprs_from_bytes = if priv_bytes == 0 {
+        pub_bytes / 96
+    } else {
+        (priv_bytes / 44).saturating_add(pub_bytes / 128)
+    };
+    let exprs_cap = exprs_from_bytes
+        .max(decls.saturating_mul(4))
+        .min(total_ctors)
+        .min(MAX_EXPRS_CAP);
+    let names_cap = names_hint
+        .max((priv_bytes / 1024).saturating_add(pub_bytes / 1024))
+        .min(total_ctors)
+        .min(MAX_NAMES_CAP);
+    let levels_cap = (decls / 2).clamp(16, MAX_LEVELS_CAP).min(total_ctors);
+    GlobalArena::with_capacity(names_cap, levels_cap, exprs_cap, decls)
+}
+
 pub fn load_olean_into_arena(bytes: &[u8], arena: &mut GlobalArena) -> Result<OleanSummary> {
-    let m = parse_olean_bytes(bytes)?;
+    let mut regions = Regions::default();
+    let root = regions.push(bytes)?;
+    regions.release_validation_state();
+    let m = module_view(Arc::new(regions), root, bytes.len())?;
     if arena.num_names() == 1
         && arena.num_levels() == 1
         && arena.num_exprs() == 0
         && arena.num_decls() == 0
     {
-        let mut staged = GlobalArena::new();
+        let total_ctors = m.regions.parts.iter().map(|s| s.ctors).sum();
+        let mut staged = arena_for_module(
+            bytes.len(),
+            0,
+            m.constants.len(),
+            m.imports.len(),
+            m.extra_const_names.len(),
+            total_ctors,
+        );
         staged.copy_arena_id_from(arena);
         let summary = lower_module(&m, &mut staged)?;
         staged.format_version = arena.format_version.take();
@@ -900,23 +1716,18 @@ pub fn load_olean_into_arena(bytes: &[u8], arena: &mut GlobalArena) -> Result<Ol
 }
 fn lower_module(m: &OleanModule<'_>, arena: &mut GlobalArena) -> Result<OleanSummary> {
     let before = arena.num_exprs();
-    let mut l = Lower {
-        m,
-        arena,
-        ids: TypedIds::new(m),
-        remaining: m.budget,
-    };
+    let mut l = Lower::new(m, arena, TypedIds::new(m), m.budget);
     read_header(&mut l, m)?;
     let decls = decode_table(&mut l, m)?;
     append_table(arena, decls)?;
     Ok(OleanSummary {
-        constants: m.constants.iter().len(),
+        constants: m.constants.len(),
         expr_nodes: arena.num_exprs() - before,
-        imports: m.imports.iter().len(),
+        imports: m.imports.len(),
     })
 }
 fn read_header(l: &mut Lower<'_, '_>, m: &OleanModule<'_>) -> Result<Vec<NameId>> {
-    let mut imports = Vec::new();
+    let mut imports = Vec::with_capacity(m.imports.len());
     for import in m.imports.iter() {
         let (f, s) = m.record(import, 0, 1)?;
         imports.push(l.name(f.at(0)?)?);
@@ -930,8 +1741,9 @@ fn read_header(l: &mut Lower<'_, '_>, m: &OleanModule<'_>) -> Result<Vec<NameId>
     Ok(imports)
 }
 fn decode_table(l: &mut Lower<'_, '_>, m: &OleanModule<'_>) -> Result<Vec<Decl>> {
-    let mut decls = Vec::new();
-    let mut seen = HashSet::default();
+    let n = m.constants.len();
+    let mut decls = Vec::with_capacity(n);
+    let mut seen = HashSet::with_capacity_and_hasher(n, Default::default());
 
     for (n, c) in m.const_names.iter().zip(m.constants.iter()) {
         let d = l.decl(c)?;
@@ -957,7 +1769,7 @@ fn append_table(arena: &mut GlobalArena, decls: Vec<Decl>) -> Result<()> {
         }
     }
     // Lean persists a name-indexed map. A constructor can precede its parent.
-    let mut order = Vec::new();
+    let mut order = Vec::with_capacity(decls.len());
     let mut blocks = HashMap::<NameId, Block>::default();
     for d in decls {
         let member = match &d {
@@ -993,12 +1805,16 @@ fn append_table(arena: &mut GlobalArena, decls: Vec<Decl>) -> Result<()> {
             }
             Err(key) => {
                 if let Some(mut b) = blocks.remove(&key) {
-                    let members = b.types.first().map(|i| i.all.as_ref()).unwrap_or_default();
-                    let rank: HashMap<_, _> =
-                        members.iter().enumerate().map(|(n, k)| (*k, n)).collect();
-                    b.types.sort_by_key(|i| rank.get(&i.name).copied());
-                    b.ctors
-                        .sort_by_key(|c| (rank.get(&c.indep_ind).copied(), c.cidx));
+                    if b.types.len() <= 1 {
+                        b.ctors.sort_by_key(|c| c.cidx);
+                    } else {
+                        let members = b.types.first().map(|i| i.all.as_ref()).unwrap_or_default();
+                        let rank: HashMap<_, _> =
+                            members.iter().enumerate().map(|(n, k)| (*k, n)).collect();
+                        b.types.sort_by_key(|i| rank.get(&i.name).copied());
+                        b.ctors
+                            .sort_by_key(|c| (rank.get(&c.indep_ind).copied(), c.cidx));
+                    }
                     arena.push_inductive_block(b.types, b.ctors, b.recs);
                 }
             }
@@ -1029,6 +1845,9 @@ pub(super) fn lower_private_parts(
     let len = regions.parts.iter().skip(1).fold(public.len(), |n, s| {
         n.saturating_add(s.bytes.len() - prefix)
     });
+    let total_ctors: usize = regions.parts.iter().map(|s| s.ctors).sum();
+    let pub_ctors = regions.parts[0].ctors;
+    regions.release_validation_state();
     let regions = Arc::new(regions);
     let public_mod = module_view(regions.clone(), public_root, public.len())?;
     let private_mod = module_view(regions.clone(), root, len)?;
@@ -1039,8 +1858,18 @@ pub(super) fn lower_private_parts(
         let server_mod = module_view(regions, srv_root, srv_len)?;
         validate_server_layer(&public_mod, &server_mod, &private_mod)?;
     }
-    let constants = public_mod.constants.iter().len() + private_mod.constants.iter().len();
-    let mut arena = GlobalArena::new();
+    let constants = public_mod.constants.len() + private_mod.constants.len();
+    let mut arena = arena_for_module(
+        public.len(),
+        private.len().saturating_sub(prefix),
+        public_mod.constants.len().max(private_mod.constants.len()),
+        public_mod.imports.len().max(private_mod.imports.len()),
+        public_mod
+            .extra_const_names
+            .len()
+            .max(private_mod.extra_const_names.len()),
+        total_ctors,
+    );
     if let Some(upgrades) = lower_shared(&public_mod, &private_mod, &mut arena)? {
         return Ok((arena, constants, upgrades));
     }
@@ -1048,9 +1877,23 @@ pub(super) fn lower_private_parts(
     // import lists may differ (`private import`), or a block may be one-sided.
     // Preserve the multi-region (`public + server + private`) semantic comparator.
     drop(arena);
-    let mut arena = GlobalArena::new();
+    let mut arena = arena_for_module(
+        public.len(),
+        0,
+        public_mod.constants.len(),
+        public_mod.imports.len(),
+        public_mod.extra_const_names.len(),
+        pub_ctors,
+    );
     lower_module(&public_mod, &mut arena)?;
-    let mut other = GlobalArena::new();
+    let mut other = arena_for_module(
+        public.len(),
+        private.len().saturating_sub(prefix),
+        private_mod.constants.len(),
+        private_mod.imports.len(),
+        private_mod.extra_const_names.len(),
+        total_ctors,
+    );
     lower_module(&private_mod, &mut other)?;
     let upgrades = super::olean_private::reconcile(&mut arena, other)?;
     Ok((arena, constants, upgrades))
@@ -1065,29 +1908,54 @@ fn validate_server_layer(
     server: &OleanModule<'_>,
     private: &OleanModule<'_>,
 ) -> Result<()> {
-    let mut scratch = GlobalArena::new();
-    let mut l = Lower {
-        m: private,
-        arena: &mut scratch,
-        ids: TypedIds::new(private),
-        remaining: private.budget,
-    };
-    let priv_imports: HashSet<NameId> = read_header(&mut l, private)?.into_iter().collect();
-    l.remaining = server.budget;
-    for imp in read_header(&mut l, server)? {
-        if !priv_imports.contains(&imp) {
-            return Err(KernelError::new(
-                "olean_server_conflict",
-                format!(
-                    "server import {} missing from .olean.private",
-                    l.arena.format_name(imp)
-                ),
-            ));
+    if server.imports.len() == 0
+        && server.extra_const_names.len() == 0
+        && server.const_names.len() == 0
+    {
+        return Ok(());
+    }
+    let est_names = private
+        .const_names
+        .len()
+        .saturating_mul(2)
+        .saturating_add(private.imports.len().saturating_mul(2))
+        .saturating_add(server.extra_const_names.len())
+        .min(1 << 18);
+    let mut scratch = GlobalArena::with_capacity(est_names, 0, 0, 0);
+    let mut l = Lower::new(private, &mut scratch, TypedIds::sparse(est_names), private.budget);
+    if server.imports.len() > 0 || server.extra_const_names.len() > 0 {
+        let mut priv_imports = HashSet::with_capacity_and_hasher(
+            private.imports.len(),
+            Default::default(),
+        );
+        if server.imports.len() > 0 {
+            for import in private.imports.iter() {
+                let (f, s) = private.record(import, 0, 1)?;
+                priv_imports.insert(l.name(f.at(0)?)?);
+                for i in 0..private.import_flags {
+                    flag(s, i)?;
+                }
+            }
         }
+        l.remaining = server.budget;
+        for imp in read_header(&mut l, server)? {
+            if !priv_imports.contains(&imp) {
+                return Err(KernelError::new(
+                    "olean_server_conflict",
+                    format!(
+                        "server import {} missing from .olean.private",
+                        l.arena.format_name(imp)
+                    ),
+                ));
+            }
+        }
+    }
+    if server.const_names.len() == 0 {
+        return Ok(());
     }
 
     let mut priv_consts: HashMap<NameId, u64> = HashMap::default();
-    priv_consts.reserve(private.const_names.iter().len());
+    priv_consts.reserve(private.const_names.len());
     l.remaining = private.budget;
     for (n, p) in private.const_names.iter().zip(private.constants.iter()) {
         let name = l.name(n)?;
@@ -1096,17 +1964,10 @@ fn validate_server_layer(
         }
     }
 
-    let mut pub_consts: HashMap<NameId, u64> = HashMap::default();
-    pub_consts.reserve(public.const_names.iter().len());
-    l.remaining = public.budget;
-    for (n, p) in public.const_names.iter().zip(public.constants.iter()) {
-        let name = l.name(n)?;
-        pub_consts.insert(name, p);
-    }
-
+    let mut pub_consts: Option<HashMap<NameId, u64>> = None;
     let mut srv_seen: HashSet<NameId> = HashSet::default();
-    srv_seen.reserve(server.const_names.iter().len());
-    l.remaining = server.budget;
+    srv_seen.reserve(server.const_names.len());
+    l.remaining = private.budget.saturating_add(server.budget);
     for (n, srv_ptr) in server.const_names.iter().zip(server.constants.iter()) {
         let name = l.name(n)?;
         if !srv_seen.insert(name) {
@@ -1121,7 +1982,25 @@ fn validate_server_layer(
                 ),
             ));
         };
-        if srv_ptr == priv_ptr || pub_consts.get(&name) == Some(&srv_ptr) {
+        if srv_ptr == priv_ptr {
+            continue;
+        }
+        let pub_map = match &mut pub_consts {
+            Some(map) => map,
+            None => {
+                let mut map: HashMap<NameId, u64> =
+                    HashMap::with_capacity_and_hasher(public.const_names.len(), Default::default());
+                let saved = l.remaining;
+                l.remaining = public.budget;
+                for (pn, pp) in public.const_names.iter().zip(public.constants.iter()) {
+                    let pname = l.name(pn)?;
+                    map.insert(pname, pp);
+                }
+                l.remaining = saved;
+                pub_consts.insert(map)
+            }
+        };
+        if pub_map.get(&name) == Some(&srv_ptr) {
             continue;
         }
         // Slow path: server holds a distinct constant object from both public and private.
@@ -1131,9 +2010,10 @@ fn validate_server_layer(
         if srv_decl.name() != name {
             return Err(invalid("mismatched server module constant name"));
         }
-        l.remaining = private.budget;
         let priv_decl = l.decl(priv_ptr)?;
-        l.remaining = server.budget;
+        if priv_decl.name() != name {
+            return Err(invalid("mismatched private module constant name"));
+        }
         if let Decl::Axiom {
             ty,
             level_params,
@@ -1396,12 +2276,7 @@ fn lower_shared(
     full: &OleanModule<'_>,
     arena: &mut GlobalArena,
 ) -> Result<Option<usize>> {
-    let mut l = Lower {
-        m: full,
-        arena,
-        ids: TypedIds::new(full),
-        remaining: public.budget,
-    };
+    let mut l = Lower::new(full, arena, TypedIds::new(full), public.budget);
     let imports = read_header(&mut l, public)?;
     let decls = decode_table(&mut l, public)?;
     let mut pointers: HashMap<_, _> = decls
@@ -1414,8 +2289,8 @@ fn lower_shared(
     if read_header(&mut l, full)? != imports {
         return Ok(None);
     }
-    let mut seen = HashSet::default();
-    let mut additional = Vec::new();
+    let mut seen = HashSet::with_capacity_and_hasher(full.constants.len(), Default::default());
+    let mut additional = Vec::with_capacity(full.constants.len().saturating_sub(public.constants.len()));
     let mut upgraded = 0;
     for (n, p) in full.const_names.iter().zip(full.constants.iter()) {
         let name = l.name(n)?;
