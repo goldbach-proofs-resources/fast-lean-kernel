@@ -4530,3 +4530,810 @@ fn issue270_lit_nat_vs_expr_checks_level_arity_and_registration() {
     assert!(is_def_eq(&env_reg, &mut tc_reg, lit0_r, zero_ok).unwrap());
     assert!(is_def_eq(&env_reg, &mut tc_reg, lit1_r, succ_ok_0).unwrap());
 }
+
+#[test]
+fn defeq_fvar_shortcut_falls_back_to_unit_structure_eta() {
+    use crate::kernel::decl::{check_arena, check_arena_parallel};
+    use crate::types::{DefinitionSafety, KernelOutcome, ReducibilityHints};
+
+    let mut arena = GlobalArena::new();
+    let prop = arena.intern_sort(LevelId::ZERO);
+    let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = arena.intern_sort(l1);
+    let nu = arena.intern_name_str(NameId::ANONYMOUS, "u");
+    let nv = arena.intern_name_str(NameId::ANONYMOUS, "v");
+    let lu = arena.intern_level(LevelNode::Param(nu));
+    let lv = arena.intern_level(LevelNode::Param(nv));
+    let l_u_plus_1 = arena.intern_level(LevelNode::Succ(lu));
+    let sort_u = arena.intern_sort(lu);
+    let sort_v = arena.intern_sort(lv);
+    let b0 = arena.intern_bvar(0);
+    let b1 = arena.intern_bvar(1);
+    let b2 = arena.intern_bvar(2);
+    let b3 = arena.intern_bvar(3);
+    let b4 = arena.intern_bvar(4);
+
+    let nx = arena.intern_name_str(NameId::ANONYMOUS, "x");
+    let ny = arena.intern_name_str(NameId::ANONYMOUS, "y");
+    let nf = arena.intern_name_str(NameId::ANONYMOUS, "f");
+    let na = arena.intern_name_str(NameId::ANONYMOUS, "a");
+    let nb = arena.intern_name_str(NameId::ANONYMOUS, "b");
+    let nh = arena.intern_name_str(NameId::ANONYMOUS, "h");
+
+    // 1. Nat
+    let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+    let n_nat_zero = arena.intern_name_str(n_nat, "zero");
+    let n_nat_succ = arena.intern_name_str(n_nat, "succ");
+    let n_nat_rec = arena.intern_name_str(n_nat, "rec");
+    let nat_c = arena.intern_const(n_nat, &[]);
+    let nat_zero_c = arena.intern_const(n_nat_zero, &[]);
+    let nat_succ_c = arena.intern_const(n_nat_succ, &[]);
+    let nat_succ_ty = arena.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
+    let (nat_rec_ty, nat_rec_zero_rhs, nat_rec_succ_rhs) = {
+        let m_ty = arena.intern_forall(nx, nat_c, sort_u, BinderInfo::Default);
+        let z_ty = arena.intern_app(b0, nat_zero_c);
+        let s_inner = {
+            let rec_ih = arena.intern_app(b2, b0);
+            let s_n = arena.intern_app(nat_succ_c, b1);
+            let target = arena.intern_app(b3, s_n);
+            arena.intern_forall(nh, rec_ih, target, BinderInfo::Default)
+        };
+        let s_ty = arena.intern_forall(nx, nat_c, s_inner, BinderInfo::Default);
+        let major_ret = arena.intern_app(b3, b0);
+        let f_major = arena.intern_forall(nx, nat_c, major_ret, BinderInfo::Default);
+        let f_s = arena.intern_forall(ny, s_ty, f_major, BinderInfo::Default);
+        let f_z = arena.intern_forall(nx, z_ty, f_s, BinderInfo::Default);
+        let rec_ty = arena.intern_forall(nx, m_ty, f_z, BinderInfo::Implicit);
+
+        let z_l3 = arena.intern_lam(ny, s_ty, b1, BinderInfo::Default);
+        let z_l2 = arena.intern_lam(nx, z_ty, z_l3, BinderInfo::Default);
+        let z_rhs = arena.intern_lam(nx, m_ty, z_l2, BinderInfo::Implicit);
+
+        let rec_m = arena.intern_const(n_nat_rec, &[lu]);
+        let r1 = arena.intern_app(rec_m, b3);
+        let r2 = arena.intern_app(r1, b2);
+        let r3 = arena.intern_app(r2, b1);
+        let ih = arena.intern_app(r3, b0);
+        let sn = arena.intern_app(b1, b0);
+        let body = arena.intern_app(sn, ih);
+        let s_l4 = arena.intern_lam(nx, nat_c, body, BinderInfo::Default);
+        let s_l3 = arena.intern_lam(ny, s_ty, s_l4, BinderInfo::Default);
+        let s_l2 = arena.intern_lam(nx, z_ty, s_l3, BinderInfo::Default);
+        let s_rhs = arena.intern_lam(nx, m_ty, s_l2, BinderInfo::Implicit);
+        (rec_ty, z_rhs, s_rhs)
+    };
+
+    // 2. Bool
+    let n_bool = arena.intern_name_str(NameId::ANONYMOUS, "Bool");
+    let n_bool_false = arena.intern_name_str(n_bool, "false");
+    let n_bool_true = arena.intern_name_str(n_bool, "true");
+    let n_bool_rec = arena.intern_name_str(n_bool, "rec");
+    let bool_c = arena.intern_const(n_bool, &[]);
+    let bool_false_c = arena.intern_const(n_bool_false, &[]);
+    let bool_true_c = arena.intern_const(n_bool_true, &[]);
+    let (bool_rec_ty, bool_rhs_false, bool_rhs_true) = {
+        let m_ty = arena.intern_forall(nx, bool_c, sort_u, BinderInfo::Default);
+        let f_ty = arena.intern_app(b0, bool_false_c);
+        let t_ty = arena.intern_app(b1, bool_true_c);
+        let ret = arena.intern_app(b3, b0);
+        let f_major = arena.intern_forall(nx, bool_c, ret, BinderInfo::Default);
+        let f_t = arena.intern_forall(ny, t_ty, f_major, BinderInfo::Default);
+        let f_f = arena.intern_forall(nx, f_ty, f_t, BinderInfo::Default);
+        let rec_ty = arena.intern_forall(nx, m_ty, f_f, BinderInfo::Implicit);
+
+        let lf3 = arena.intern_lam(ny, t_ty, b1, BinderInfo::Default);
+        let lf2 = arena.intern_lam(nx, f_ty, lf3, BinderInfo::Default);
+        let lf1 = arena.intern_lam(nx, m_ty, lf2, BinderInfo::Implicit);
+        let lt3 = arena.intern_lam(ny, t_ty, b0, BinderInfo::Default);
+        let lt2 = arena.intern_lam(nx, f_ty, lt3, BinderInfo::Default);
+        let lt1 = arena.intern_lam(nx, m_ty, lt2, BinderInfo::Implicit);
+        (rec_ty, lf1, lt1)
+    };
+
+    // 3. PUnit.{u} : Sort u (0-field unit-like structure)
+    let n_punit = arena.intern_name_str(NameId::ANONYMOUS, "PUnit");
+    let n_punit_unit = arena.intern_name_str(n_punit, "unit");
+    let n_punit_rec = arena.intern_name_str(n_punit, "rec");
+    let punit_v_c = arena.intern_const(n_punit, &[lv]);
+    let punit_u1_c = arena.intern_const(n_punit, &[l_u_plus_1]);
+    let (punit_rec_ty, punit_rec_rhs) = {
+        let unit_v = arena.intern_const(n_punit_unit, &[lv]);
+        let m_ty = arena.intern_forall(nx, punit_v_c, sort_u, BinderInfo::Default);
+        let c_ty = arena.intern_app(b0, unit_v);
+        let ret = arena.intern_app(b2, b0);
+        let f_major = arena.intern_forall(nx, punit_v_c, ret, BinderInfo::Default);
+        let f_c = arena.intern_forall(ny, c_ty, f_major, BinderInfo::Default);
+        let rec_ty = arena.intern_forall(nx, m_ty, f_c, BinderInfo::Implicit);
+        let l2 = arena.intern_lam(ny, c_ty, b0, BinderInfo::Default);
+        let rhs = arena.intern_lam(nx, m_ty, l2, BinderInfo::Implicit);
+        (rec_ty, rhs)
+    };
+
+    // 4. Unit : Type 0 (0-field unit-like structure)
+    let n_unit = arena.intern_name_str(NameId::ANONYMOUS, "Unit");
+    let n_unit_unit = arena.intern_name_str(n_unit, "unit");
+    let n_unit_rec = arena.intern_name_str(n_unit, "rec");
+    let unit_c = arena.intern_const(n_unit, &[]);
+    let unit_unit_c = arena.intern_const(n_unit_unit, &[]);
+    let (unit_rec_ty, unit_rec_rhs) = {
+        let m_ty = arena.intern_forall(nx, unit_c, sort_u, BinderInfo::Default);
+        let c_ty = arena.intern_app(b0, unit_unit_c);
+        let ret = arena.intern_app(b2, b0);
+        let f_major = arena.intern_forall(nx, unit_c, ret, BinderInfo::Default);
+        let f_c = arena.intern_forall(ny, c_ty, f_major, BinderInfo::Default);
+        let rec_ty = arena.intern_forall(nx, m_ty, f_c, BinderInfo::Implicit);
+        let l2 = arena.intern_lam(ny, c_ty, b0, BinderInfo::Default);
+        let rhs = arena.intern_lam(nx, m_ty, l2, BinderInfo::Implicit);
+        (rec_ty, rhs)
+    };
+
+    // 5. TagUnit (n : Nat) : Type 0 (0-field unit-like structure with 1 Nat parameter)
+    let n_tag_unit = arena.intern_name_str(NameId::ANONYMOUS, "TagUnit");
+    let n_tag_unit_mk = arena.intern_name_str(n_tag_unit, "mk");
+    let n_tag_unit_rec = arena.intern_name_str(n_tag_unit, "rec");
+    let tag_unit_c = arena.intern_const(n_tag_unit, &[]);
+    let tag_unit_mk_c = arena.intern_const(n_tag_unit_mk, &[]);
+    let tag_unit_ty = arena.intern_forall(nx, nat_c, type0, BinderInfo::Default);
+    let tag_unit_mk_ty = {
+        let ret = arena.intern_app(tag_unit_c, b0);
+        arena.intern_forall(nx, nat_c, ret, BinderInfo::Default)
+    };
+    let (tag_unit_rec_ty, tag_unit_rec_rhs) = {
+        let tu_n = arena.intern_app(tag_unit_c, b0);
+        let m_ty = arena.intern_forall(ny, tu_n, sort_u, BinderInfo::Default);
+        let mk_n = arena.intern_app(tag_unit_mk_c, b1);
+        let c_ty = arena.intern_app(b0, mk_n);
+        let tu_n2 = arena.intern_app(tag_unit_c, b2);
+        let ret = arena.intern_app(b2, b0);
+        let f_major = arena.intern_forall(ny, tu_n2, ret, BinderInfo::Default);
+        let f_c = arena.intern_forall(ny, c_ty, f_major, BinderInfo::Default);
+        let f_m = arena.intern_forall(ny, m_ty, f_c, BinderInfo::Implicit);
+        let rec_ty = arena.intern_forall(nx, nat_c, f_m, BinderInfo::Implicit);
+
+        let r2 = arena.intern_lam(ny, c_ty, b0, BinderInfo::Default);
+        let r1 = arena.intern_lam(ny, m_ty, r2, BinderInfo::Implicit);
+        let rhs = arena.intern_lam(nx, nat_c, r1, BinderInfo::Implicit);
+        (rec_ty, rhs)
+    };
+
+    // 6. Eq.{u}
+    let n_eq = arena.intern_name_str(NameId::ANONYMOUS, "Eq");
+    let n_eq_refl = arena.intern_name_str(n_eq, "refl");
+    let n_eq_rec = arena.intern_name_str(n_eq, "rec");
+    let eq_u_c = arena.intern_const(n_eq, &[lu]);
+    let eq_ty = {
+        let f2 = arena.intern_forall(nb, b1, prop, BinderInfo::Default);
+        let f1 = arena.intern_forall(na, b0, f2, BinderInfo::Default);
+        arena.intern_forall(nx, sort_u, f1, BinderInfo::Implicit)
+    };
+    let eq_refl_ty = {
+        let r1 = arena.intern_app(eq_u_c, b1);
+        let r2 = arena.intern_app(r1, b0);
+        let ret = arena.intern_app(r2, b0);
+        let f1 = arena.intern_forall(na, b0, ret, BinderInfo::Default);
+        arena.intern_forall(nx, sort_u, f1, BinderInfo::Implicit)
+    };
+    let (eq_rec_ty, eq_rec_rhs) = {
+        let refl_u = arena.intern_const(n_eq_refl, &[lu]);
+        let eq_in_mot = {
+            let e1 = arena.intern_app(eq_u_c, b2);
+            let e2 = arena.intern_app(e1, b1);
+            arena.intern_app(e2, b0)
+        };
+        let mot_ty = arena.intern_forall(nh, eq_in_mot, sort_v, BinderInfo::Default);
+        let mot_pi = arena.intern_forall(nb, b1, mot_ty, BinderInfo::Default);
+        let refl_in_minor = {
+            let r1 = arena.intern_app(refl_u, b2);
+            arena.intern_app(r1, b1)
+        };
+        let minor_app = arena.intern_app(b0, b1);
+        let minor_ty = arena.intern_app(minor_app, refl_in_minor);
+        let eq_major = {
+            let e1 = arena.intern_app(eq_u_c, b4);
+            let e2 = arena.intern_app(e1, b3);
+            arena.intern_app(e2, b0)
+        };
+        let ret_app = arena.intern_app(b3, b1);
+        let rec_ret = arena.intern_app(ret_app, b0);
+        let f5 = arena.intern_forall(nh, eq_major, rec_ret, BinderInfo::Default);
+        let f4 = arena.intern_forall(nb, b3, f5, BinderInfo::Implicit);
+        let f3 = arena.intern_forall(ny, minor_ty, f4, BinderInfo::Default);
+        let f2 = arena.intern_forall(ny, mot_pi, f3, BinderInfo::Implicit);
+        let f1 = arena.intern_forall(na, b0, f2, BinderInfo::Implicit);
+        let rec_ty = arena.intern_forall(nx, sort_u, f1, BinderInfo::Implicit);
+
+        let l4 = arena.intern_lam(ny, minor_ty, b0, BinderInfo::Default);
+        let l3 = arena.intern_lam(ny, mot_pi, l4, BinderInfo::Implicit);
+        let l2 = arena.intern_lam(na, b0, l3, BinderInfo::Implicit);
+        let rhs = arena.intern_lam(nx, sort_u, l2, BinderInfo::Implicit);
+        (rec_ty, rhs)
+    };
+
+    // Helper Def for Bool-dependent type: Bool.rec (fun _ => Sort (u+1)) PUnit.{u+1} (Nat -> PUnit.{u+1}) b
+    let n_bool_dep_ty = arena.intern_name_str(NameId::ANONYMOUS, "BoolDepPUnit");
+    let l_u_plus_2 = arena.intern_level(LevelNode::Succ(l_u_plus_1));
+    let sort_u1 = arena.intern_sort(l_u_plus_1);
+    let bool_dep_ty_ty = arena.intern_forall(nb, bool_c, sort_u1, BinderInfo::Default);
+    let bool_dep_ty_val = {
+        let b_rec = arena.intern_const(n_bool_rec, &[l_u_plus_2]);
+        let m = arena.intern_lam(nx, bool_c, sort_u1, BinderInfo::Default);
+        let nat_to_punit = arena.intern_forall(nx, nat_c, punit_u1_c, BinderInfo::Default);
+        let r1 = arena.intern_app(b_rec, m);
+        let r2 = arena.intern_app(r1, punit_u1_c);
+        let r3 = arena.intern_app(r2, nat_to_punit);
+        let body = arena.intern_app(r3, b0);
+        arena.intern_lam(nb, bool_c, body, BinderInfo::Default)
+    };
+
+    let lit0 = arena.intern_nat_u64(0);
+    let lit1 = arena.intern_nat_u64(1);
+    let lit2 = arena.intern_nat_u64(2);
+    let lit3 = arena.intern_nat_u64(3);
+    let lit7 = arena.intern_nat_u64(7);
+
+    // Theorem 1 (Airmongsity live reproducer):
+    // theorem eta_fvar_punit_0.{u} (f : Nat -> PUnit.{u + 1}) : f 0 = f 7 := rfl
+    let n_thm_punit = arena.intern_name_str(NameId::ANONYMOUS, "eta_fvar_punit_0");
+    let nat_to_punit_u1 = arena.intern_forall(nx, nat_c, punit_u1_c, BinderInfo::Default);
+    let (thm_punit_ty, thm_punit_val) = {
+        let eq_c = arena.intern_const(n_eq, &[l_u_plus_1]);
+        let refl_c = arena.intern_const(n_eq_refl, &[l_u_plus_1]);
+        let f0 = arena.intern_app(b0, lit0);
+        let f7 = arena.intern_app(b0, lit7);
+        let e1 = arena.intern_app(eq_c, punit_u1_c);
+        let e2 = arena.intern_app(e1, f0);
+        let e3 = arena.intern_app(e2, f7);
+        let ty = arena.intern_forall(nf, nat_to_punit_u1, e3, BinderInfo::Default);
+        let r1 = arena.intern_app(refl_c, punit_u1_c);
+        let r2 = arena.intern_app(r1, f0);
+        let val = arena.intern_lam(nf, nat_to_punit_u1, r2, BinderInfo::Default);
+        (ty, val)
+    };
+
+    // Theorem 2: (f : Nat -> Unit) : f 0 = f 1 := rfl
+    let n_thm_unit = arena.intern_name_str(NameId::ANONYMOUS, "eta_fvar_unit_0");
+    let nat_to_unit = arena.intern_forall(nx, nat_c, unit_c, BinderInfo::Default);
+    let (thm_unit_ty, thm_unit_val) = {
+        let eq_c = arena.intern_const(n_eq, &[l1]);
+        let refl_c = arena.intern_const(n_eq_refl, &[l1]);
+        let f0 = arena.intern_app(b0, lit0);
+        let f1 = arena.intern_app(b0, lit1);
+        let e1 = arena.intern_app(eq_c, unit_c);
+        let e2 = arena.intern_app(e1, f0);
+        let e3 = arena.intern_app(e2, f1);
+        let ty = arena.intern_forall(nf, nat_to_unit, e3, BinderInfo::Default);
+        let r1 = arena.intern_app(refl_c, unit_c);
+        let r2 = arena.intern_app(r1, f0);
+        let val = arena.intern_lam(nf, nat_to_unit, r2, BinderInfo::Default);
+        (ty, val)
+    };
+
+    // Theorem 3: multi-arg FVar (f : Nat -> Nat -> PUnit.{u + 1}) : f 0 1 = f 2 3 := rfl
+    let n_thm_multi = arena.intern_name_str(NameId::ANONYMOUS, "eta_fvar_punit_multiarg");
+    let nat_nat_to_punit_u1 = arena.intern_forall(ny, nat_c, nat_to_punit_u1, BinderInfo::Default);
+    let (thm_multi_ty, thm_multi_val) = {
+        let eq_c = arena.intern_const(n_eq, &[l_u_plus_1]);
+        let refl_c = arena.intern_const(n_eq_refl, &[l_u_plus_1]);
+        let f0 = arena.intern_app(b0, lit0);
+        let f01 = arena.intern_app(f0, lit1);
+        let f2 = arena.intern_app(b0, lit2);
+        let f23 = arena.intern_app(f2, lit3);
+        let e1 = arena.intern_app(eq_c, punit_u1_c);
+        let e2 = arena.intern_app(e1, f01);
+        let e3 = arena.intern_app(e2, f23);
+        let ty = arena.intern_forall(nf, nat_nat_to_punit_u1, e3, BinderInfo::Default);
+        let r1 = arena.intern_app(refl_c, punit_u1_c);
+        let r2 = arena.intern_app(r1, f01);
+        let val = arena.intern_lam(nf, nat_nat_to_punit_u1, r2, BinderInfo::Default);
+        (ty, val)
+    };
+
+    // Theorem 4: unequal spine lengths on same FVar:
+    // (f : (b : Bool) -> BoolDepPUnit.{u} b) : f true 0 = f false := rfl
+    let n_thm_diff_len = arena.intern_name_str(NameId::ANONYMOUS, "eta_fvar_punit_diff_spine_len");
+    let dep_fn_ty = {
+        let dep_c = arena.intern_const(n_bool_dep_ty, &[lu]);
+        let ret = arena.intern_app(dep_c, b0);
+        arena.intern_forall(nb, bool_c, ret, BinderInfo::Default)
+    };
+    let (thm_diff_len_ty, thm_diff_len_val) = {
+        let eq_c = arena.intern_const(n_eq, &[l_u_plus_1]);
+        let refl_c = arena.intern_const(n_eq_refl, &[l_u_plus_1]);
+        let f_t = arena.intern_app(b0, bool_true_c);
+        let f_t_0 = arena.intern_app(f_t, lit0);
+        let f_f = arena.intern_app(b0, bool_false_c);
+        let e1 = arena.intern_app(eq_c, punit_u1_c);
+        let e2 = arena.intern_app(e1, f_t_0);
+        let e3 = arena.intern_app(e2, f_f);
+        let ty = arena.intern_forall(nf, dep_fn_ty, e3, BinderInfo::Default);
+        let r1 = arena.intern_app(refl_c, punit_u1_c);
+        let r2 = arena.intern_app(r1, f_t_0);
+        let val = arena.intern_lam(nf, dep_fn_ty, r2, BinderInfo::Default);
+        (ty, val)
+    };
+
+    arena.push_inductive_block(
+        vec![InductiveInfo {
+            name: n_nat,
+            level_params: Box::new([]),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([n_nat]),
+            ctors: Box::new([n_nat_zero, n_nat_succ]),
+            num_nested: 0,
+            is_rec: true,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![
+            ConstructorInfo {
+                name: n_nat_zero,
+                level_params: Box::new([]),
+                ty: nat_c,
+                indep_ind: n_nat,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            },
+            ConstructorInfo {
+                name: n_nat_succ,
+                level_params: Box::new([]),
+                ty: nat_succ_ty,
+                indep_ind: n_nat,
+                cidx: 1,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            },
+        ],
+        vec![RecursorInfo {
+            name: n_nat_rec,
+            level_params: Box::new([nu]),
+            ty: nat_rec_ty,
+            all: Box::new([n_nat]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 2,
+            rules: Box::new([
+                RecursorRule {
+                    ctor: n_nat_zero,
+                    nfields: 0,
+                    rhs: nat_rec_zero_rhs,
+                },
+                RecursorRule {
+                    ctor: n_nat_succ,
+                    nfields: 1,
+                    rhs: nat_rec_succ_rhs,
+                },
+            ]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+    arena.push_inductive_block(
+        vec![InductiveInfo {
+            name: n_bool,
+            level_params: Box::new([]),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([n_bool]),
+            ctors: Box::new([n_bool_false, n_bool_true]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![
+            ConstructorInfo {
+                name: n_bool_false,
+                level_params: Box::new([]),
+                ty: bool_c,
+                indep_ind: n_bool,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            },
+            ConstructorInfo {
+                name: n_bool_true,
+                level_params: Box::new([]),
+                ty: bool_c,
+                indep_ind: n_bool,
+                cidx: 1,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            },
+        ],
+        vec![RecursorInfo {
+            name: n_bool_rec,
+            level_params: Box::new([nu]),
+            ty: bool_rec_ty,
+            all: Box::new([n_bool]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 2,
+            rules: Box::new([
+                RecursorRule {
+                    ctor: n_bool_false,
+                    nfields: 0,
+                    rhs: bool_rhs_false,
+                },
+                RecursorRule {
+                    ctor: n_bool_true,
+                    nfields: 0,
+                    rhs: bool_rhs_true,
+                },
+            ]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+    arena.push_inductive_block(
+        vec![InductiveInfo {
+            name: n_punit,
+            level_params: Box::new([nv]),
+            ty: sort_v,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([n_punit]),
+            ctors: Box::new([n_punit_unit]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: n_punit_unit,
+            level_params: Box::new([nv]),
+            ty: punit_v_c,
+            indep_ind: n_punit,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 0,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: n_punit_rec,
+            level_params: Box::new([nu, nv]),
+            ty: punit_rec_ty,
+            all: Box::new([n_punit]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: n_punit_unit,
+                nfields: 0,
+                rhs: punit_rec_rhs,
+            }]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+    arena.push_inductive_block(
+        vec![InductiveInfo {
+            name: n_unit,
+            level_params: Box::new([]),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([n_unit]),
+            ctors: Box::new([n_unit_unit]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: n_unit_unit,
+            level_params: Box::new([]),
+            ty: unit_c,
+            indep_ind: n_unit,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 0,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: n_unit_rec,
+            level_params: Box::new([nu]),
+            ty: unit_rec_ty,
+            all: Box::new([n_unit]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: n_unit_unit,
+                nfields: 0,
+                rhs: unit_rec_rhs,
+            }]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+    arena.push_inductive_block(
+        vec![InductiveInfo {
+            name: n_tag_unit,
+            level_params: Box::new([]),
+            ty: tag_unit_ty,
+            num_params: 1,
+            num_indices: 0,
+            all: Box::new([n_tag_unit]),
+            ctors: Box::new([n_tag_unit_mk]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: n_tag_unit_mk,
+            level_params: Box::new([]),
+            ty: tag_unit_mk_ty,
+            indep_ind: n_tag_unit,
+            cidx: 0,
+            num_params: 1,
+            num_fields: 0,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: n_tag_unit_rec,
+            level_params: Box::new([nu]),
+            ty: tag_unit_rec_ty,
+            all: Box::new([n_tag_unit]),
+            num_params: 1,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: n_tag_unit_mk,
+                nfields: 0,
+                rhs: tag_unit_rec_rhs,
+            }]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+    arena.push_inductive_block(
+        vec![InductiveInfo {
+            name: n_eq,
+            level_params: Box::new([nu]),
+            ty: eq_ty,
+            num_params: 2,
+            num_indices: 1,
+            all: Box::new([n_eq]),
+            ctors: Box::new([n_eq_refl]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: n_eq_refl,
+            level_params: Box::new([nu]),
+            ty: eq_refl_ty,
+            indep_ind: n_eq,
+            cidx: 0,
+            num_params: 2,
+            num_fields: 0,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: n_eq_rec,
+            level_params: Box::new([nv, nu]),
+            ty: eq_rec_ty,
+            all: Box::new([n_eq]),
+            num_params: 2,
+            num_indices: 1,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: n_eq_refl,
+                nfields: 0,
+                rhs: eq_rec_rhs,
+            }]),
+            k: true,
+            is_unsafe: false,
+        }],
+    );
+    arena.push_decl(Decl::Definition {
+        name: n_bool_dep_ty,
+        level_params: Box::new([nu]),
+        ty: bool_dep_ty_ty,
+        val: bool_dep_ty_val,
+        hints: ReducibilityHints::Abbrev,
+        safety: DefinitionSafety::Safe,
+        all: Box::new([n_bool_dep_ty]),
+    });
+    arena.push_decl(Decl::Theorem {
+        name: n_thm_punit,
+        level_params: Box::new([nu]),
+        ty: thm_punit_ty,
+        val: thm_punit_val,
+        all: Box::new([n_thm_punit]),
+    });
+    arena.push_decl(Decl::Theorem {
+        name: n_thm_unit,
+        level_params: Box::new([]),
+        ty: thm_unit_ty,
+        val: thm_unit_val,
+        all: Box::new([n_thm_unit]),
+    });
+    arena.push_decl(Decl::Theorem {
+        name: n_thm_multi,
+        level_params: Box::new([nu]),
+        ty: thm_multi_ty,
+        val: thm_multi_val,
+        all: Box::new([n_thm_multi]),
+    });
+    arena.push_decl(Decl::Theorem {
+        name: n_thm_diff_len,
+        level_params: Box::new([nu]),
+        ty: thm_diff_len_ty,
+        val: thm_diff_len_val,
+        all: Box::new([n_thm_diff_len]),
+    });
+
+    // Verify all 4 positive theorems pass full sequential & 4T parallel kernel checking.
+    let res_1t = check_arena(&arena);
+    assert!(
+        matches!(res_1t, KernelOutcome::Accepted),
+        "1T positive Structure-eta on NeutralFVar failed: {:?}",
+        res_1t
+    );
+    let res_4t = check_arena_parallel(&arena, 4);
+    assert!(
+        matches!(res_4t, KernelOutcome::Accepted),
+        "4T positive Structure-eta on NeutralFVar failed: {:?}",
+        res_4t
+    );
+
+    // Direct is_def_eq checks for TagUnit (parameterized 0-field unit structure) & GC stress under FVarShortcutArgs.
+    let nat_to_nat = arena.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
+    let tag_dep_fn_ty = {
+        let tu_b0 = arena.intern_app(tag_unit_c, b0);
+        arena.intern_forall(nx, nat_c, tu_b0, BinderInfo::Default)
+    };
+    {
+        let (mut env, mut tc) = setup_env(&arena);
+        env.ind_metas.insert(
+            n_unit,
+            InductiveMetadata {
+                name: n_unit,
+                level_params: Box::new([]),
+                all: Box::new([n_unit]),
+                ctors: Box::new([n_unit_unit]),
+                num_params: 0,
+                num_indices: 0,
+                num_nested: 0,
+                result_level: l1,
+                is_rec: false,
+                is_reflexive: false,
+                is_prop: false,
+                can_elim_to_type: true,
+                is_k: false,
+                is_unsafe: false,
+                structure_eta: StructureEtaInfo {
+                    eligible: true,
+                    ctor_name: Some(n_unit_unit),
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unit_like: true,
+                },
+            },
+        );
+        env.ind_metas.insert(
+            n_tag_unit,
+            InductiveMetadata {
+                name: n_tag_unit,
+                level_params: Box::new([]),
+                all: Box::new([n_tag_unit]),
+                ctors: Box::new([n_tag_unit_mk]),
+                num_params: 1,
+                num_indices: 0,
+                num_nested: 0,
+                result_level: l1,
+                is_rec: false,
+                is_reflexive: false,
+                is_prop: false,
+                can_elim_to_type: true,
+                is_k: false,
+                is_unsafe: false,
+                structure_eta: StructureEtaInfo {
+                    eligible: true,
+                    ctor_name: Some(n_tag_unit_mk),
+                    num_params: 1,
+                    num_fields: 0,
+                    is_unit_like: true,
+                },
+            },
+        );
+        let fv_tag = tc.local_ctx.push_local(tag_dep_fn_ty, BinderInfo::Default);
+        let fv_tag_e = tc.pool.mk_fvar(fv_tag);
+        let tag_f0 = tc.pool.mk_app(fv_tag_e, lit0);
+        let tag_f7 = tc.pool.mk_app(fv_tag_e, lit7);
+        assert!(
+            is_def_eq(&env, &mut tc, tag_f0, tag_f0).unwrap(),
+            "TagUnit same args should succeed"
+        );
+        assert!(
+            !is_def_eq(&env, &mut tc, tag_f0, tag_f7).unwrap(),
+            "TagUnit 0 vs TagUnit 7 have distinct parameter indices and must NOT be equated"
+        );
+
+        // Trigger Cheney GC inside FVarShortcutArgs arg comparison to verify cur1/cur2 GC rooting.
+        let fv_unit = tc.local_ctx.push_local(nat_to_unit, BinderInfo::Default);
+        let fv_nat = tc.local_ctx.push_local(nat_to_nat, BinderInfo::Default);
+        let fv_unit_e = tc.pool.mk_fvar(fv_unit);
+        let fv_nat_e = tc.pool.mk_fvar(fv_nat);
+        let rec_nat = tc.pool.mk_const(n_nat_rec, &[l1]);
+        let rec_motive = tc.pool.mk_lam(nx, nat_c, nat_c, BinderInfo::Default);
+        let rec_step = {
+            let pb0 = tc.pool.mk_bvar(0);
+            let inner = tc.pool.mk_app(nat_succ_c, pb0);
+            let l_ih = tc.pool.mk_lam(ny, nat_c, inner, BinderInfo::Default);
+            tc.pool.mk_lam(nx, nat_c, l_ih, BinderInfo::Default)
+        };
+        let n25000 = tc.pool.mk_nat_u64(25_000);
+        let big_lhs = {
+            let r1 = tc.pool.mk_app(rec_nat, rec_motive);
+            let r2 = tc.pool.mk_app(r1, lit0);
+            let r3 = tc.pool.mk_app(r2, rec_step);
+            tc.pool.mk_app(r3, n25000)
+        };
+        let big_rhs = {
+            let r1 = tc.pool.mk_app(rec_nat, rec_motive);
+            let r2 = tc.pool.mk_app(r1, lit1);
+            let r3 = tc.pool.mk_app(r2, rec_step);
+            tc.pool.mk_app(r3, n25000)
+        };
+        let u_big_lhs = tc.pool.mk_app(fv_unit_e, big_lhs);
+        let u_big_rhs = tc.pool.mk_app(fv_unit_e, big_rhs);
+        assert!(
+            is_def_eq(&env, &mut tc, u_big_lhs, u_big_rhs).unwrap(),
+            "Unit Structure-eta fallback must preserve cur1/cur2 across GC inside FVarShortcutArgs"
+        );
+        let n_big_lhs = tc.pool.mk_app(fv_nat_e, big_lhs);
+        let n_big_rhs = tc.pool.mk_app(fv_nat_e, big_rhs);
+        assert!(
+            !is_def_eq(&env, &mut tc, n_big_lhs, n_big_rhs).unwrap(),
+            "Non-unit Nat->Nat FVar must return false after GC inside FVarShortcutArgs"
+        );
+    }
+
+    // Negative check: (f : Nat -> Nat) : f 0 = f 7 := rfl MUST be rejected (non-unit type).
+    let n_thm_bad_nat = arena.intern_name_str(NameId::ANONYMOUS, "bad_fvar_nat_rfl");
+    let (bad_nat_ty, bad_nat_val) = {
+        let eq_c = arena.intern_const(n_eq, &[l1]);
+        let refl_c = arena.intern_const(n_eq_refl, &[l1]);
+        let f0 = arena.intern_app(b0, lit0);
+        let f7 = arena.intern_app(b0, lit7);
+        let e1 = arena.intern_app(eq_c, nat_c);
+        let e2 = arena.intern_app(e1, f0);
+        let e3 = arena.intern_app(e2, f7);
+        let ty = arena.intern_forall(nf, nat_to_nat, e3, BinderInfo::Default);
+        let r1 = arena.intern_app(refl_c, nat_c);
+        let r2 = arena.intern_app(r1, f0);
+        let val = arena.intern_lam(nf, nat_to_nat, r2, BinderInfo::Default);
+        (ty, val)
+    };
+    arena.push_decl(Decl::Theorem {
+        name: n_thm_bad_nat,
+        level_params: Box::new([]),
+        ty: bad_nat_ty,
+        val: bad_nat_val,
+        all: Box::new([n_thm_bad_nat]),
+    });
+    let neg_res = check_arena(&arena);
+    assert!(
+        matches!(neg_res, KernelOutcome::Rejected(ref e) if e.code == "TYPE_MISMATCH"),
+        "f 0 = f 7 for Nat -> Nat must be rejected with TYPE_MISMATCH: {:?}",
+        neg_res
+    );
+}

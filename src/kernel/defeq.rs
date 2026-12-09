@@ -115,6 +115,7 @@ impl DefEqValScratch {
                 | DefEqValFrame::ProjArgsThen { .. } => {}
                 DefEqValFrame::DefShortcutArgs { cur1, cur2, .. }
                 | DefEqValFrame::ProjShortcutArgs { cur1, cur2, .. }
+                | DefEqValFrame::FVarShortcutArgs { cur1, cur2, .. }
                 | DefEqValFrame::ClosureEnvShortcut { cur1, cur2, .. } => {
                     visit(whnf::NbeGcRoot::Val(cur1));
                     visit(whnf::NbeGcRoot::Val(cur2));
@@ -299,6 +300,12 @@ enum DefEqValFrame {
         idx: usize,
     },
     ProjShortcutArgs {
+        cur1: ValId,
+        cur2: ValId,
+        pairs: PairSliceRef,
+        idx: usize,
+    },
+    FVarShortcutArgs {
         cur1: ValId,
         cur2: ValId,
         pairs: PairSliceRef,
@@ -787,8 +794,7 @@ fn is_def_eq_val_loop<'a>(
                                 if pairs.len == 0 {
                                     state = DefEqValState::Return(true);
                                 } else {
-                                    let first =
-                                        tc.scratch.defeq_val_pair_buf[pairs.start as usize];
+                                    let first = tc.scratch.defeq_val_pair_buf[pairs.start as usize];
                                     ds.stack.push(DefEqValFrame::ClosureEnvShortcut {
                                         cur1,
                                         cur2,
@@ -819,7 +825,9 @@ fn is_def_eq_val_loop<'a>(
                         continue;
                     }
 
-                    // Same-head `NeutralFVar` shortcut (avoids unnecessary delta/eta/lit checks on neutral spine comparisons).
+                    // Positive-only same-head `NeutralFVar` shortcut: fast-accepts identical neutral
+                    // spines without running Structure-η type inference, and falls back to
+                    // Structure-η when spine lengths or arguments differ (e.g. `f 0 =?= f 7 : PUnit.{u + 1}`).
                     (
                         NbeVal::NeutralFVar {
                             fvar: f1,
@@ -835,21 +843,29 @@ fn is_def_eq_val_loop<'a>(
                         let a1_end = tc.scratch.val_buf.len();
                         let a2_len = unwrap_val_spine_into(tc, sp2);
                         let a2_end = tc.scratch.val_buf.len();
-                        if a1_len != a2_len {
-                            tc.scratch.val_buf.truncate(v_mark);
-                            state = DefEqValState::Return(false);
-                        } else {
+                        if a1_len == a2_len {
                             let pairs = build_val_pairs_with_prefix_cheap_first_into(
                                 tc, env, None, v_mark, a1_end, a1_end, a2_end,
                             );
                             tc.scratch.val_buf.truncate(v_mark);
-                            state = enter_val_and_list_buf(
+                            if pairs.len == 0 {
+                                state = DefEqValState::Return(true);
+                                continue;
+                            }
+                            let first = tc.scratch.defeq_val_pair_buf[pairs.start as usize];
+                            ds.stack.push(DefEqValFrame::FVarShortcutArgs {
+                                cur1,
+                                cur2,
                                 pairs,
-                                &mut tc.scratch.defeq_val_pair_buf,
-                                &mut ds.stack,
-                            );
+                                idx: 1,
+                            });
+                            state = DefEqValState::CheckPair {
+                                v1: first.0,
+                                v2: first.1,
+                            };
+                            continue;
                         }
-                        continue;
+                        tc.scratch.val_buf.truncate(v_mark);
                     }
 
                     // Same-head `NeutralProj` shortcut.
@@ -880,13 +896,7 @@ fn is_def_eq_val_loop<'a>(
                             if !skip_shortcut {
                                 let prefix = (sv1 != sv2).then_some((sv1, sv2));
                                 let pairs = build_val_pairs_with_prefix_cheap_first_into(
-                                    tc,
-                                    env,
-                                    prefix,
-                                    v_mark,
-                                    a1_end,
-                                    a1_end,
-                                    a2_end,
+                                    tc, env, prefix, v_mark, a1_end, a1_end, a2_end,
                                 );
                                 tc.scratch.val_buf.truncate(v_mark);
                                 if pairs.len == 0 {
@@ -1051,10 +1061,9 @@ fn is_def_eq_val_loop<'a>(
                                             == 0);
                                 let diff_end = tc.scratch.val_buf.len();
                                 if allow_shortcut && diff_end > diff_mark {
-                                    let pairs =
-                                        build_val_interleaved_pairs_cheap_first_into(
-                                            tc, env, None, diff_mark, diff_end,
-                                        );
+                                    let pairs = build_val_interleaved_pairs_cheap_first_into(
+                                        tc, env, None, diff_mark, diff_end,
+                                    );
                                     tc.scratch.val_buf.truncate(v_mark);
                                     let first = tc.scratch.defeq_val_pair_buf[pairs.start as usize];
                                     ds.stack.push(DefEqValFrame::DefShortcutArgs {
@@ -1317,9 +1326,7 @@ fn is_def_eq_val_loop<'a>(
             } => loop {
                 e1 = tc.pool.strip_mdata(e1);
                 e2 = tc.pool.strip_mdata(e2);
-                if e1 == e2
-                    && envs_agree_on_loose_bvars(tc, e1, env1, ls1, env2, ls2, ds)
-                {
+                if e1 == e2 && envs_agree_on_loose_bvars(tc, e1, env1, ls1, env2, ls2, ds) {
                     tc.local_ctx.pop_to(saved_len);
                     state = DefEqValState::Return(true);
                     break;
@@ -1398,9 +1405,7 @@ fn is_def_eq_val_loop<'a>(
             } => loop {
                 e1 = tc.pool.strip_mdata(e1);
                 e2 = tc.pool.strip_mdata(e2);
-                if e1 == e2
-                    && envs_agree_on_loose_bvars(tc, e1, env1, ls1, env2, ls2, ds)
-                {
+                if e1 == e2 && envs_agree_on_loose_bvars(tc, e1, env1, ls1, env2, ls2, ds) {
                     tc.local_ctx.pop_to(saved_len);
                     state = DefEqValState::Return(true);
                     break;
@@ -1817,6 +1822,38 @@ fn is_def_eq_val_loop<'a>(
                             };
                         }
                     }
+                    DefEqValFrame::FVarShortcutArgs {
+                        cur1,
+                        cur2,
+                        pairs,
+                        idx,
+                    } => {
+                        if !res {
+                            pop_val_pair_slice(&mut tc.scratch.defeq_val_pair_buf, pairs);
+                            if let Some(next_state) =
+                                enter_structure_eta_val(env, tc, cur1, cur2, &mut ds.stack)?
+                            {
+                                state = next_state;
+                            } else {
+                                state = DefEqValState::Return(false);
+                            }
+                        } else if idx >= pairs.len as usize {
+                            pop_val_pair_slice(&mut tc.scratch.defeq_val_pair_buf, pairs);
+                            state = DefEqValState::Return(true);
+                        } else {
+                            let next = tc.scratch.defeq_val_pair_buf[pairs.start as usize + idx];
+                            ds.stack.push(DefEqValFrame::FVarShortcutArgs {
+                                cur1,
+                                cur2,
+                                pairs,
+                                idx: idx + 1,
+                            });
+                            state = DefEqValState::CheckPair {
+                                v1: next.0,
+                                v2: next.1,
+                            };
+                        }
+                    }
                     DefEqValFrame::RecShortcutArgs { t1, t2, pairs, idx } => {
                         if !res {
                             pop_val_pair_slice(&mut tc.scratch.defeq_val_pair_buf, pairs);
@@ -2048,13 +2085,14 @@ fn is_def_eq_val_loop<'a>(
                             let rhs = match whnf::apply_val_to_arg_intern(tc, other_val, fv_val) {
                                 Some(v) => v,
                                 None => {
-                                    let other_e = match whnf::readback_val_public(env, tc, other_val) {
-                                        Ok(e) => e,
-                                        Err(e) => {
-                                            tc.local_ctx.pop_to(saved_len);
-                                            return Err(e);
-                                        }
-                                    };
+                                    let other_e =
+                                        match whnf::readback_val_public(env, tc, other_val) {
+                                            Ok(e) => e,
+                                            Err(e) => {
+                                                tc.local_ctx.pop_to(saved_len);
+                                                return Err(e);
+                                            }
+                                        };
                                     let fv_e = tc.pool.mk_fvar(fv);
                                     let app = tc.pool.mk_app(other_e, fv_e);
                                     match whnf::intern_expr_to_val(env, tc, app) {
@@ -2366,12 +2404,10 @@ fn try_structural_fast_paths_val(
         return Ok(Some(DefEqValState::Return(true)));
     }
     match (*tc.nbe.get_val(v1), *tc.nbe.get_val(v2)) {
-        (NbeVal::Sort(l1), NbeVal::Sort(l2)) => Ok(Some(DefEqValState::Return(
-            tc.pool.levels.is_equiv(l1, l2),
-        ))),
-        (NbeVal::LitNatSmall(a), NbeVal::LitNatSmall(b)) => {
-            Ok(Some(DefEqValState::Return(a == b)))
+        (NbeVal::Sort(l1), NbeVal::Sort(l2)) => {
+            Ok(Some(DefEqValState::Return(tc.pool.levels.is_equiv(l1, l2))))
         }
+        (NbeVal::LitNatSmall(a), NbeVal::LitNatSmall(b)) => Ok(Some(DefEqValState::Return(a == b))),
         (NbeVal::LitNatSmall(_), NbeVal::LitNatBig(_))
         | (NbeVal::LitNatBig(_), NbeVal::LitNatSmall(_)) => Ok(Some(DefEqValState::Return(false))),
         (NbeVal::LitNatBig(i1), NbeVal::LitNatBig(i2)) => Ok(Some(DefEqValState::Return(
@@ -2428,13 +2464,12 @@ fn try_structural_fast_paths_val(
     }
 }
 
-
-mod prop_fast;
-mod heuristics;
 mod eta;
-use prop_fast::*;
-use heuristics::*;
+mod heuristics;
+mod prop_fast;
 use eta::*;
+use heuristics::*;
+use prop_fast::*;
 
 #[cfg(test)]
 mod tests;

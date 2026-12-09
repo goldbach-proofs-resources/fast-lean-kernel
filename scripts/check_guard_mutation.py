@@ -497,6 +497,11 @@ class BuildContext:
     mod_tests_line: dict[str, int | None]
 
 
+_CFG_TEST_MOD_TESTS_RE = re.compile(
+    r"#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+tests\s*;"
+)
+
+
 def find_mod_tests_start_line(text: str) -> int | None:
     best: int | None = None
     lines = text.splitlines()
@@ -505,6 +510,19 @@ def find_mod_tests_start_line(text: str) -> int | None:
             best = idx
             break
     return best
+
+
+def find_test_module_start_line(root: Path, rs_path: Path) -> int | None:
+    inline = find_mod_tests_start_line(rs_path.read_text(encoding="utf-8", errors="replace"))
+    if inline is not None:
+        return inline
+    if rs_path.name == "tests.rs":
+        for parent_mod in (rs_path.parent.with_suffix(".rs"), rs_path.parent / "mod.rs"):
+            if parent_mod.is_file():
+                parent_txt = parent_mod.read_text(encoding="utf-8", errors="replace")
+                if _CFG_TEST_MOD_TESTS_RE.search(parent_txt):
+                    return 1
+    return None
 
 
 def load_guards(guards_path: Path) -> list[GuardSpec]:
@@ -655,9 +673,7 @@ def discover_cargo_context(root: Path, locked: bool) -> BuildContext:
     if src_root.is_dir():
         for rs in src_root.rglob("*.rs"):
             rel = rs.relative_to(root).as_posix()
-            mod_tests_line[rel] = find_mod_tests_start_line(
-                rs.read_text(encoding="utf-8", errors="replace")
-            )
+            mod_tests_line[rel] = find_test_module_start_line(root, rs)
 
     return BuildContext(
         root=root,
@@ -1006,8 +1022,8 @@ def evaluate_guard(
             }
 
         mutated_mod_tests = dict(ctx.mod_tests_line)
-        mutated_mod_tests[guard.file] = find_mod_tests_start_line(
-            (work_dir / guard.file).read_text(encoding="utf-8")
+        mutated_mod_tests[guard.file] = find_test_module_start_line(
+            work_dir, work_dir / guard.file
         )
 
         # 1. Positive soundness/sanity test MUST pass cleanly.
@@ -1687,7 +1703,24 @@ line2\'\'\'
             f"mutated mod_tests shift-up must allow test panic: {shifted_up}",
         )
 
-        # 13. Newly added unguarded core kernel/scheduler files are fail-closed
+        # 13. External #[cfg(test)] mod tests; submodules (e.g. src/kernel/defeq/tests.rs)
+        ext_mod_dir = root / "src" / "ext_sub"
+        ext_mod_dir.mkdir(parents=True, exist_ok=True)
+        (root / "src" / "ext_sub.rs").write_text("#[cfg(test)]\nmod tests;\n", encoding="utf-8")
+        ext_tests_rs = ext_mod_dir / "tests.rs"
+        ext_tests_rs.write_text("#[test]\nfn sub_test() { assert!(true); }\n", encoding="utf-8")
+        ext_prod_rs = ext_mod_dir / "prod.rs"
+        ext_prod_rs.write_text("pub fn prod_fn() {}\n", encoding="utf-8")
+        _check(
+            find_test_module_start_line(root, ext_tests_rs) == 1,
+            "external #[cfg(test)] mod tests; file must resolve test start line to 1",
+        )
+        _check(
+            find_test_module_start_line(root, ext_prod_rs) is None,
+            "production submodule file must not be treated as tests.rs",
+        )
+
+        # 14. Newly added unguarded core kernel/scheduler files are fail-closed
         for fc_file in (
             "src/arena/intern.rs",
             "src/arena/scratch.rs",

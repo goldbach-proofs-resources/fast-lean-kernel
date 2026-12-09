@@ -199,19 +199,19 @@ id = "infer_function_expected"
 category = "infer"
 file = "src/kernel/infer.rs"
 description = "Applying an argument to a non-ForallE head must fail with FUNCTION_EXPECTED"
-anchor = '''        if fn_hot.tag != ExprTag::ForallE {
-            return_spine_vec(spine_pool, spine_rev);
-            return_pending_vec(pending_pool, pending_args);
-            return Err(KernelError::new(
-                "FUNCTION_EXPECTED",'''
-replacement = '''        if fn_hot.tag != ExprTag::ForallE {
-            return_spine_vec(spine_pool, spine_rev);
-            return_pending_vec(pending_pool, pending_args);
-            return Ok(InferState::Return(clean_ty));
-        }
-        if false {
-            return Err(KernelError::new(
-                "FUNCTION_EXPECTED",'''
+anchor = '''            if fn_hot.tag != ExprTag::ForallE {
+                return_spine_vec(spine_pool, spine_rev);
+                return_pending_vec(pending_pool, pending_args);
+                return Err(KernelError::new(
+                    "FUNCTION_EXPECTED",'''
+replacement = '''            if fn_hot.tag != ExprTag::ForallE {
+                return_spine_vec(spine_pool, spine_rev);
+                return_pending_vec(pending_pool, pending_args);
+                return Ok(InferState::Return(clean_ty));
+            }
+            if false {
+                return Err(KernelError::new(
+                    "FUNCTION_EXPECTED",'''
 target = "lib"
 positive_test = "kernel::infer::tests::infer_nested_dependent_lam_let_proj_under_bvar_env"
 negative_test = "kernel::infer::tests::infer_batch_app_spine_dependent_nondep_mdata_whnf_and_reject"
@@ -274,11 +274,11 @@ id = "defeq_sort_levels_equiv"
 category = "defeq"
 file = "src/kernel/defeq.rs"
 description = "Definitional equality on Sort u =?= Sort v must require level equivalence"
-anchor = '''        (ExprTag::Sort, ExprTag::Sort) => Ok(Some(DefEqState::Return(
-            tc.pool.levels.is_equiv(LevelId(h1.a), LevelId(h2.a)),
-        ))),'''
-replacement = '''        (ExprTag::Sort, ExprTag::Sort) => Ok(Some(DefEqState::Return({
-            let _ = tc.pool.levels.is_equiv(LevelId(h1.a), LevelId(h2.a));
+anchor = '''        (NbeVal::Sort(l1), NbeVal::Sort(l2)) => {
+            Ok(Some(DefEqValState::Return(tc.pool.levels.is_equiv(l1, l2))))
+        }'''
+replacement = '''        (NbeVal::Sort(l1), NbeVal::Sort(l2)) => Ok(Some(DefEqValState::Return({
+            let _ = tc.pool.levels.is_equiv(l1, l2);
             true
         }))),'''
 target = "redteam_soundness_m4"
@@ -288,44 +288,56 @@ negative_test = "m4_defeq_closure_level_subst_distinction"
 [[guards]]
 id = "defeq_proof_irrel_prop_check"
 category = "defeq"
-file = "src/kernel/defeq.rs"
+file = "src/kernel/defeq/prop_fast.rs"
 description = "Proof irrelevance must ONLY collapse equal-typed terms when their type is Prop (Sort 0)"
-anchor = '''                if is_prop_cached(env, tc, ty1, &mut ds.prop_cache)? {
-                    let ty2 = if let Some(&c) = tc.scratch.infer_cache.get(&t2.0) {
-                        ExprId(c)
-                    } else if w2 != t2 {
-                        if let Some(&c) = tc.scratch.infer_cache.get(&w2.0) {
-                            ExprId(c)
-                        } else {
-                            infer::infer_type(env, tc, w2)?
-                        }
-                    } else {
-                        infer::infer_type(env, tc, w2)?
-                    };
-                    if is_prop_cached(env, tc, ty2, &mut ds.prop_cache)? {
-                        state = DefEqState::CheckPair { t1: ty1, t2: ty2 };
-                        continue;
-                    }
-                }'''
-replacement = '''                let _p1 = is_prop_cached(env, tc, ty1, &mut ds.prop_cache)?;
-                if true {
-                    let ty2 = if let Some(&c) = tc.scratch.infer_cache.get(&t2.0) {
-                        ExprId(c)
-                    } else if w2 != t2 {
-                        if let Some(&c) = tc.scratch.infer_cache.get(&w2.0) {
-                            ExprId(c)
-                        } else {
-                            infer::infer_type(env, tc, w2)?
-                        }
-                    } else {
-                        infer::infer_type(env, tc, w2)?
-                    };
-                    let _p2 = is_prop_cached(env, tc, ty2, &mut ds.prop_cache)?;
-                    if true {
-                        state = DefEqState::CheckPair { t1: ty1, t2: ty2 };
-                        continue;
-                    }
-                }'''
+anchor = '''    if try_val_known_non_prop(env, tc, val) {
+        return Ok(None);
+    }
+    if let Some(&cached) = ds.val_prop_cache.get(&val) {
+        return Ok(cached);
+    }
+    match *tc.nbe.get_val(val) {
+        NbeVal::ConstLazy {
+            name,
+            levels,
+            spine,
+        } => {
+            if let Some(ty_val) = try_const_known_prop_type_val(env, tc, name, levels, spine)? {
+                let out = Some(ty_val);
+                ds.val_prop_cache.insert(val, out);
+                return Ok(out);
+            }
+            if let Some(ty_val) = infer_val_type_fast(env, tc, val, 0)? {
+                let is_p = val_type_is_prop(env, tc, ty_val, ds)?;
+                let out = is_p.then_some(ty_val);
+                ds.val_prop_cache.insert(val, out);
+                return Ok(out);
+            }
+        }'''
+replacement = '''    if false && try_val_known_non_prop(env, tc, val) {
+        return Ok(None);
+    }
+    if let Some(&cached) = ds.val_prop_cache.get(&val) {
+        return Ok(cached);
+    }
+    match *tc.nbe.get_val(val) {
+        NbeVal::ConstLazy {
+            name,
+            levels,
+            spine,
+        } => {
+            if let Some(ty_val) = try_const_known_prop_type_val(env, tc, name, levels, spine)? {
+                let out = Some(ty_val);
+                ds.val_prop_cache.insert(val, out);
+                return Ok(out);
+            }
+            if let Some(ty_val) = infer_val_type_fast(env, tc, val, 0)? {
+                let _is_p = val_type_is_prop(env, tc, ty_val, ds)?;
+                let out = Some(ty_val);
+                ds.val_prop_cache.insert(val, out);
+                return Ok(out);
+            }
+        }'''
 target = "redteam_soundness_m4"
 positive_test = "m4_genuine_out_and_opt_param_accepted"
 negative_test = "m4_defeq_proof_irrelevance_prop_accepted_type0_rejected"
@@ -365,7 +377,7 @@ negative_test = "kernel::whnf::tests::whnf_nat_1_plus_14_and_excludes_log2_pred"
 [[guards]]
 id = "whnf_k_like_index_defeq"
 category = "whnf"
-file = "src/kernel/whnf.rs"
+file = "src/kernel/whnf/recursor.rs"
 description = "K-like reduction must verify all major premise indices are defeq to constructor indices"
 anchor = '''    for r in np..m_len {
         let ma = tc.scratch.expr_buf[m_mark + r];
@@ -412,10 +424,10 @@ negative_test = "kernel::whnf::tests::whnf_let_fvar_and_open_bvar_and_closure_le
 [[guards]]
 id = "whnf_quot_ctor_gate"
 category = "whnf"
-file = "src/kernel/whnf.rs"
+file = "src/kernel/whnf/eval.rs"
 description = "Quot.lift / Quot.ind reduction must match registered Quot.mk constructor head"
-anchor = "    if Some(q_name) == env.quot_ctor(tc.decl_cutoff) {"
-replacement = "    if false && Some(q_name) == env.quot_ctor(tc.decl_cutoff) {"
+anchor = "                            if Some(q_name) == env.quot_ctor(tc.decl_cutoff) {"
+replacement = "                            if false && Some(q_name) == env.quot_ctor(tc.decl_cutoff) {"
 target = "lib"
 positive_test = "kernel::whnf::tests::whnf_nat_1_plus_14_and_excludes_log2_pred"
 negative_test = "kernel::whnf::tests::whnf_quot_and_utf8_litstr_expansion"
