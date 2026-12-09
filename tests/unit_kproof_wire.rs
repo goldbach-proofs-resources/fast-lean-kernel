@@ -2381,3 +2381,91 @@ fn smoke_loads_real_goldbach_kproof_and_toposorts_if_present() {
     topo_sort_olean_arena(&mut arena)
         .unwrap_or_else(|e| panic!("topo_sort failed on {}: {e}", path.display()));
 }
+
+#[cfg(target_os = "linux")]
+fn read_proc_vm_peak_kib() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmPeak:") {
+            return rest.split_whitespace().next()?.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+#[test]
+fn issue241_kproof_truncated_huge_counts_do_not_overallocate_and_non_regular_rejected() {
+    // 11-byte truncated kproof declaring n_names=1, n_levels=1, n_exprs=50_000_000 (MAX_EXPRS).
+    // Without cursor.remaining() preallocation capping, Vec::<ExprId>::with_capacity(50_000_000)
+    // reserves ~200 MiB immediately from an 11-byte input!
+    let mut forged_exprs = b"KPRF\x01".to_vec();
+    forged_exprs.push(1); // n_names = 1
+    forged_exprs.push(1); // n_levels = 1
+    // LEB128(50_000_000) = 0x80, 0x90, 0xeb, 0x17
+    forged_exprs.extend_from_slice(&[0x80, 0x90, 0xeb, 0x17]);
+    assert!(forged_exprs.len() <= 15);
+
+    #[cfg(target_os = "linux")]
+    let vm_before = read_proc_vm_peak_kib().unwrap_or(0);
+    let t0 = std::time::Instant::now();
+    let mut arena = GlobalArena::new();
+    let err = load_kproof_bytes(&forged_exprs, &mut arena).unwrap_err();
+    let elapsed = t0.elapsed();
+    #[cfg(target_os = "linux")]
+    let vm_after = read_proc_vm_peak_kib().unwrap_or(0);
+
+    assert_eq!(err.code, "kproof_truncated");
+    assert_arena_empty(&arena);
+    assert!(
+        elapsed.as_millis() < 50,
+        "truncated huge n_exprs took {:?} (expected < 50 ms)",
+        elapsed
+    );
+    #[cfg(target_os = "linux")]
+    assert!(
+        vm_after.saturating_sub(vm_before) < 16 * 1024,
+        "11-byte forged n_exprs spiked VmPeak by {} KiB (before={vm_before}, after={vm_after})",
+        vm_after.saturating_sub(vm_before)
+    );
+
+    // Also test huge n_consts=200_000 in a 13-byte payload (Vec<Decl> + FxHashSet).
+    let mut forged_consts = b"KPRF\x01".to_vec();
+    forged_consts.extend_from_slice(&[1, 1, 0, 0, 0]); // n_names=1, n_levels=1, n_exprs=0, mod=0, extras=0
+    // LEB128(200_000) = 0xc0, 0x9a, 0x0c
+    forged_consts.extend_from_slice(&[0xc0, 0x9a, 0x0c]);
+    assert!(forged_consts.len() <= 15);
+    #[cfg(target_os = "linux")]
+    let vm_before2 = read_proc_vm_peak_kib().unwrap_or(0);
+    let err2 = load_kproof_bytes(&forged_consts, &mut arena).unwrap_err();
+    #[cfg(target_os = "linux")]
+    let vm_after2 = read_proc_vm_peak_kib().unwrap_or(0);
+    assert_eq!(err2.code, "kproof_truncated");
+    #[cfg(target_os = "linux")]
+    assert!(
+        vm_after2.saturating_sub(vm_before2) < 8 * 1024,
+        "13-byte forged n_consts spiked VmPeak by {} KiB",
+        vm_after2.saturating_sub(vm_before2)
+    );
+
+    // Non-regular device path (e.g. /dev/null) MUST be rejected as kproof_io before reading!
+    #[cfg(unix)]
+    {
+        let err_dev = load_kproof_file(Path::new("/dev/null"), &mut arena).unwrap_err();
+        assert_eq!(
+            err_dev.code, "kproof_io",
+            "expected kproof_io rejecting non-regular /dev/null, got {err_dev:?}"
+        );
+    }
+
+    // Oversized regular file exceeding max_bytes MUST be rejected as kproof_limit!
+    let tmp = std::env::temp_dir().join(format!(
+        "flk_issue241_oversize_{}.kproof",
+        std::process::id()
+    ));
+    std::fs::write(&tmp, vec![0u8; 64]).expect("write temp kproof");
+    let err_cap = fast_lean_kernel::parse::kproof::load_kproof_file_with_max_bytes(&tmp, 16, &mut arena)
+        .unwrap_err();
+    let _ = std::fs::remove_file(&tmp);
+    assert_eq!(err_cap.code, "kproof_limit");
+    assert_arena_empty(&arena);
+}

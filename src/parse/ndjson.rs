@@ -10,7 +10,7 @@ use crate::arena::intern::GlobalArena;
 use crate::types::*;
 use memchr::{memchr, memchr2};
 use num_bigint::BigUint;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 const UNSET_ID: u32 = u32::MAX;
 const DENSE_ID_LIMIT: usize = 1 << 24; // 16M dense entries max (~64 MB)
@@ -1303,8 +1303,11 @@ impl NdjsonParser {
         if count != 2 {
             return Err(cursor.err("expected 2-element array for level max/imax"));
         }
-        let u = self.get_level(lhs.unwrap(), cursor.line_no)?;
-        let v = self.get_level(rhs.unwrap(), cursor.line_no)?;
+        let (Some(lhs_id), Some(rhs_id)) = (lhs, rhs) else {
+            return Err(cursor.err("expected 2-element array for level max/imax"));
+        };
+        let u = self.get_level(lhs_id, cursor.line_no)?;
+        let v = self.get_level(rhs_id, cursor.line_no)?;
         Ok((u, v))
     }
 
@@ -1447,10 +1450,24 @@ impl NdjsonParser {
     }
 
     fn parse_expr_nat_val(&mut self, cursor: &mut JsonCursor<'_>) -> Result<ExprId, KernelError> {
+        /// Maximum allowed decimal digits for a `natVal` literal (aligned with `.kproof`
+        /// `MAX_BIGNAT_BYTES = 65_536` ≈ 138,098 decimal digits) to prevent quadratic
+        /// decimal-to-BigUint CPU/RAM DoS on untrusted inputs.
+        const MAX_NAT_VAL_DIGITS: usize = 138_098;
+
         let s_ref = cursor.parse_str_into(&mut self.val_scratch)?;
         let s = s_ref.as_str(&self.val_scratch);
         if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
             return Err(cursor.err(format!("invalid natVal decimal string '{s}'")));
+        }
+        if s.len() > 1 && s.as_bytes()[0] == b'0' {
+            return Err(cursor.err(format!("invalid natVal leading zero in '{s}'")));
+        }
+        if s.len() > MAX_NAT_VAL_DIGITS {
+            return Err(cursor.err(format!(
+                "natVal length {} exceeds {MAX_NAT_VAL_DIGITS}-digit limit",
+                s.len()
+            )));
         }
         // Fast inline u64 path for <= 19 digits (always fits in u64) and 20-digit <= u64::MAX.
         if s.len() <= 19 {
@@ -1500,19 +1517,33 @@ impl NdjsonParser {
 
     fn parse_meta(&mut self, cursor: &mut JsonCursor<'_>) -> Result<(), KernelError> {
         let mut version: Option<Box<str>> = None;
+        let mut seen_meta_keys: FxHashSet<Box<str>> = FxHashSet::default();
         let val_scratch = &mut self.val_scratch;
         let mut inner_key_scratch = String::new();
 
-        cursor.for_each_object_field(&mut self.key_scratch, |c, k| match k {
-            "format" => c.for_each_object_field(&mut inner_key_scratch, |c2, k2| match k2 {
-                "version" => {
-                    let s_ref = c2.parse_str_into(val_scratch)?;
-                    version = Some(s_ref.as_str(val_scratch).into());
-                    Ok(())
+        cursor.for_each_object_field(&mut self.key_scratch, |c, k| {
+            if !seen_meta_keys.insert(k.into()) {
+                return Err(c.err(format!("duplicate field '{k}' in meta")));
+            }
+            match k {
+                "format" => {
+                    let mut seen_format_keys: FxHashSet<Box<str>> = FxHashSet::default();
+                    c.for_each_object_field(&mut inner_key_scratch, |c2, k2| {
+                        if !seen_format_keys.insert(k2.into()) {
+                            return Err(c2.err(format!("duplicate field '{k2}' in meta.format")));
+                        }
+                        match k2 {
+                            "version" => {
+                                let s_ref = c2.parse_str_into(val_scratch)?;
+                                version = Some(s_ref.as_str(val_scratch).into());
+                                Ok(())
+                            }
+                            _ => c2.skip_value(val_scratch),
+                        }
+                    })
                 }
-                _ => c2.skip_value(val_scratch),
-            }),
-            _ => c.skip_value(val_scratch),
+                _ => c.skip_value(val_scratch),
+            }
         })?;
 
         if let Some(ver) = version {
@@ -1739,8 +1770,7 @@ impl NdjsonParser {
             level_params: require(level_params, "levelParams", cursor)?,
             ty: self.get_expr(require(type_ext, "type", cursor)?, line_no)?,
             val: self.get_expr(require(val_ext, "value", cursor)?, line_no)?,
-            // Default false if exporter omits `isUnsafe` on opaque.
-            is_unsafe: is_unsafe.unwrap_or(false),
+            is_unsafe: require(is_unsafe, "isUnsafe", cursor)?,
             all: require(all, "all", cursor)?,
         };
         self.arena.push_decl(decl);
@@ -2115,7 +2145,7 @@ mod tests {
             "{\"axiom\":{\"type\":0,\"isUnsafe\":false,\"name\":1000000,\"levelParams\":[10]}}\n",
             "{\"def\":{\"value\":5,\"type\":7,\"safety\":\"safe\",\"name\":5,\"levelParams\":[10],\"hints\":{\"regular\":7},\"all\":[5]}}\n",
             "{\"thm\":{\"all\":[10],\"value\":5,\"type\":7,\"name\":10,\"levelParams\":[]}}\n",
-            "{\"opaque\":{\"all\":[3],\"value\":5,\"type\":7,\"name\":3,\"levelParams\":[]}}\n",
+            "{\"opaque\":{\"all\":[3],\"value\":5,\"type\":7,\"name\":3,\"levelParams\":[],\"isUnsafe\":false}}\n",
             "{\"quot\":{\"type\":0,\"name\":6,\"levelParams\":[10],\"kind\":\"type\"}}\n",
             "{\"inductive\":{\"recs\":[{\"type\":7,\"rules\":[{\"rhs\":5,\"nfields\":1,\"ctor\":3}],\"numParams\":0,\"numMotives\":1,\"numMinors\":1,\"numIndices\":0,\"name\":4,\"levelParams\":[10],\"k\":false,\"isUnsafe\":false,\"all\":[2]}],\"types\":[{\"type\":1,\"numParams\":0,\"numNested\":0,\"numIndices\":0,\"name\":2,\"levelParams\":[10],\"isUnsafe\":false,\"isReflexive\":false,\"isRec\":false,\"ctors\":[3],\"all\":[2]}],\"ctors\":[{\"type\":7,\"numParams\":0,\"numFields\":1,\"name\":3,\"levelParams\":[10],\"isUnsafe\":false,\"induct\":2,\"cidx\":0}]}}\n"
         );
@@ -2321,6 +2351,52 @@ mod tests {
             total_decls,
             elapsed.as_secs_f64(),
             mb_s
+        );
+    }
+
+    #[test]
+    fn issue241_ndjson_natval_cap_leading_zero_meta_dup_and_opaque_is_unsafe() {
+        // 1. Leading zeros in natVal must be rejected ("0" stays valid).
+        let valid_zero = b"{\"ie\":0,\"natVal\":\"0\"}\n";
+        assert!(parse_ndjson(valid_zero).is_ok());
+
+        for bad_nat in [
+            b"{\"ie\":0,\"natVal\":\"00\"}\n".as_slice(),
+            b"{\"ie\":0,\"natVal\":\"007\"}\n".as_slice(),
+        ] {
+            let err = parse_ndjson(bad_nat).unwrap_err();
+            assert_eq!(err.code, "PARSE_ERROR", "leading-zero natVal must be rejected");
+        }
+
+        // 2. Oversized natVal (> 138_098 digits) must be rejected in O(1) without BigUint parse DoS.
+        let mut huge = Vec::with_capacity(150_050);
+        huge.extend_from_slice(b"{\"ie\":0,\"natVal\":\"1");
+        huge.resize(huge.len() + 149_999, b'0');
+        huge.extend_from_slice(b"\"}\n");
+        let t0 = std::time::Instant::now();
+        let err_huge = parse_ndjson(&huge).unwrap_err();
+        assert_eq!(err_huge.code, "PARSE_ERROR");
+        assert!(t0.elapsed().as_millis() < 200, "oversized natVal rejected too slowly");
+
+        // 3. Duplicate keys inside `meta` or `meta.format` must be rejected.
+        for dup_meta in [
+            b"{\"meta\":{\"format\":{\"version\":\"3.1.0\",\"version\":\"3.1.0\"}}}\n".as_slice(),
+            b"{\"meta\":{\"format\":{\"version\":\"3.1.0\"},\"format\":{\"version\":\"3.1.0\"}}}\n".as_slice(),
+        ] {
+            let err = parse_ndjson(dup_meta).unwrap_err();
+            assert_eq!(err.code, "PARSE_ERROR", "duplicate key in meta must be rejected");
+        }
+
+        // 4. Missing `isUnsafe` on `opaque` must be rejected rather than silently defaulting false.
+        let opaque_no_unsafe = concat!(
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Op\"}}\n",
+            "{\"ie\":0,\"sort\":0}\n",
+            "{\"opaque\":{\"name\":1,\"levelParams\":[],\"type\":0,\"value\":0,\"all\":[1]}}\n"
+        );
+        let err_op = parse_ndjson(opaque_no_unsafe.as_bytes()).unwrap_err();
+        assert_eq!(
+            err_op.code, "PARSE_ERROR",
+            "opaque missing required isUnsafe must be rejected"
         );
     }
 }

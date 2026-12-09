@@ -1796,7 +1796,9 @@ impl GlobalArena {
         let mut steps: usize = 0;
 
         while let Some((cur, depth)) = stack.pop() {
-            let hot = self.expr_hot[cur.0 as usize];
+            let Some(&hot) = self.expr_hot.get(cur.0 as usize) else {
+                continue;
+            };
             // O(1) subtree pruning via precomputed `loose_bvar_range`!
             if hot.loose_bvar_range != u16::MAX && (hot.loose_bvar_range as u32) <= depth {
                 continue;
@@ -2050,6 +2052,32 @@ impl GlobalArena {
         self.decl_meta.truncate(ckpt.decls_len);
         self.inductive_blocks.truncate(ckpt.inductive_blocks_len);
         self.extra_theorems.truncate(ckpt.extra_theorems_len);
+
+        #[inline]
+        fn maybe_shrink_vec<T>(v: &mut Vec<T>, base_len: usize, slack: usize) {
+            let target = base_len.saturating_mul(2).saturating_add(slack);
+            if v.capacity() > target {
+                v.shrink_to(target);
+            }
+        }
+
+        maybe_shrink_vec(&mut self.names, ckpt.names_len, 16_384);
+        maybe_shrink_vec(&mut self.levels, ckpt.levels_len, 16_384);
+        maybe_shrink_vec(&mut self.level_has_param, ckpt.levels_len, 16_384);
+        maybe_shrink_vec(&mut self.expr_hot, ckpt.exprs_len, 65_536);
+        maybe_shrink_vec(&mut self.cold_binders, ckpt.cold_binders_len, 16_384);
+        maybe_shrink_vec(&mut self.cold_levels, ckpt.cold_levels_len, 16_384);
+        maybe_shrink_vec(&mut self.cold_bignats, ckpt.cold_bignats_len, 4_096);
+        maybe_shrink_vec(&mut self.cold_strings, ckpt.cold_strings_len, 4_096);
+        maybe_shrink_vec(&mut self.decls, ckpt.decls_len, 4_096);
+        maybe_shrink_vec(&mut self.decl_meta, ckpt.decls_len, 4_096);
+        maybe_shrink_vec(&mut self.inductive_blocks, ckpt.inductive_blocks_len, 4_096);
+        maybe_shrink_vec(&mut self.extra_theorems, ckpt.extra_theorems_len, 4_096);
+
+        let decl_map_target = ckpt.decls_len.saturating_mul(2).saturating_add(4_096);
+        if self.decl_by_name.capacity() > decl_map_target {
+            self.decl_by_name.shrink_to(decl_map_target);
+        }
     }
 }
 

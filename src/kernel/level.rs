@@ -168,7 +168,13 @@ impl<'a> LevelPool<'a> {
                 return h;
             }
         }
-        let id = LevelId((self.base.len() + self.scratch.len()) as u32);
+        let raw_id = self
+            .base
+            .len()
+            .checked_add(self.scratch.len())
+            .and_then(|n| u32::try_from(n).ok())
+            .expect("LevelPool LevelId space exhausted");
+        let id = LevelId(raw_id);
         self.scratch.push(node);
         self.intern.insert(node, id);
         id

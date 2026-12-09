@@ -52,15 +52,18 @@ fn nat_val_switches_at_19_and_20_digits_and_small_bigints_canonicalise() {
     let ten = BigUint::from(10u8);
     let over = &BigUint::from(u64::MAX) + 1u8;
     let huge = ten.pow(95).to_string();
-    let digits = [(0, "9999999999999999999"), (1, "18446744073709551615"), (2, "18446744073709551616"), (3, huge.as_str()), (4, "00000000000000000000042"), (5, "42")];
+    let digits = [(0, "9999999999999999999"), (1, "18446744073709551615"), (2, "18446744073709551616"), (3, huge.as_str()), (4, "42")];
     let text = digits.iter().map(|(id, d)| format!("{{\"natVal\":\"{d}\",\"ie\":{id}}}\n")).collect::<String>();
-    let arena = parse_ndjson(text.as_bytes()).expect("valid natVal records");
+    let mut arena = parse_ndjson(text.as_bytes()).expect("valid natVal records");
+    let id42_from_big = arena.intern_nat_big(&BigUint::from(42u8));
+    assert_eq!(arena.get_expr(id42_from_big).c, 0);
+    assert_eq!(arena.get_lit_nat_u64(id42_from_big), Some(42));
     let lit = |i: u32| arena.get_lit_nat_u64(ExprId(i)).map(BigUint::from).or_else(|| arena.get_lit_bignat(ExprId(i)).cloned()).expect("LitNat");
     let mut nats: Vec<(u32, BigUint)> = (0..arena.num_exprs() as u32).map(|i| (arena.get_expr(ExprId(i)).c, lit(i))).collect();
     nats.sort_unstable();
     assert_eq!(nats, [(0, 42u8.into()), (0, 9_999_999_999_999_999_999u64.into()), (0, u64::MAX.into()), (1, over.clone()), (2, ten.pow(95))]);
     assert_eq!(arena.cold_bignats, [over, ten.pow(95)]);
-    for bad in ["", "-1", "+1", "abc", "1.0", "1e3", " 1", "1 ", "１", "0x10"] {
+    for bad in ["", "-1", "+1", "abc", "1.0", "1e3", " 1", "1 ", "１", "0x10", "00", "007", "00000000000000000000042"] {
         assert_eq!(parse_ndjson(format!("{{\"ie\":0,\"natVal\":\"{bad}\"}}\n").as_bytes()).unwrap_err().code, "PARSE_ERROR", "{bad:?}");
     }
     assert_eq!(parse_ndjson(b"{\"ie\":0,\"natVal\":42}\n").unwrap_err().code, "PARSE_ERROR"); // Spec: decimal *string*, never a JSON number.
