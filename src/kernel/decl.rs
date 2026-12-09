@@ -16,11 +16,10 @@ use crate::types::{
     expr_flags, ConstructorInfo, Decl, DeclId, DefinitionSafety, ExprId, ExprTag, InductiveInfo,
     KernelError, KernelOutcome, NameId, QuotKind, RecursorInfo,
 };
-use memmap2::Mmap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
-use std::fs::File;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -76,41 +75,28 @@ pub fn check_file(path: &str) -> KernelOutcome {
 }
 
 pub fn check_file_with_config(path: &str, config: CheckConfig) -> (KernelOutcome, CheckStats) {
-    let file = match File::open(path) {
-        Ok(f) => f,
+    let bytes = match crate::parse::ndjson::read_ndjson_file_bounded(
+        Path::new(path),
+        crate::parse::olean_loader::DEFAULT_MAX_NDJSON_FILE_BYTES,
+    ) {
+        Ok(b) => b,
+        Err(e) if e.code == "NDJSON_LIMIT" => {
+            return (KernelOutcome::Rejected(e), CheckStats::default());
+        }
         Err(e) => {
             return (
-                KernelOutcome::Declined(format!("cannot open {path}: {e}")),
+                KernelOutcome::Declined(format!("[{}] {}", e.code, e.detail)),
                 CheckStats::default(),
-            )
+            );
         }
     };
-    let meta = match file.metadata() {
-        Ok(m) => m,
-        Err(e) => {
-            return (
-                KernelOutcome::Declined(format!("metadata error {path}: {e}")),
-                CheckStats::default(),
-            )
-        }
-    };
-    if meta.len() == 0 {
+    if bytes.is_empty() {
         return (
             KernelOutcome::Rejected(KernelError::new("EMPTY_INPUT", "empty file")),
             CheckStats::default(),
         );
     }
-    // SAFETY: read-only memory mapping of immutable input file during process lifetime.
-    let mmap = match unsafe { Mmap::map(&file) } {
-        Ok(m) => m,
-        Err(e) => {
-            return (
-                KernelOutcome::Declined(format!("mmap error {path}: {e}")),
-                CheckStats::default(),
-            )
-        }
-    };
-    check_ndjson_bytes_with_config(&mmap, config)
+    check_ndjson_bytes_with_config(&bytes, config)
 }
 
 pub fn check_ndjson_bytes(bytes: &[u8]) -> KernelOutcome {

@@ -132,6 +132,13 @@ impl<'a> StrRef<'a> {
             StrRef::Escaped => scratch,
         }
     }
+    #[inline]
+    fn into_cow(self, scratch: &str) -> std::borrow::Cow<'a, str> {
+        match self {
+            StrRef::Borrowed(s) => std::borrow::Cow::Borrowed(s),
+            StrRef::Escaped => std::borrow::Cow::Owned(scratch.to_owned()),
+        }
+    }
 }
 
 /// Byte-slice cursor for a single NDJSON line.
@@ -427,16 +434,16 @@ impl<'a> JsonCursor<'a> {
     /// Validate and skip any arbitrary JSON value iteratively (stack-safe), strictly
     /// rejecting duplicate object keys at every nesting depth (including `\uXXXX` escape aliases).
     fn skip_value(&mut self, scratch: &mut String) -> Result<(), KernelError> {
-        enum Frame {
+        enum Frame<'a> {
             Obj {
                 first: bool,
-                seen: FxHashSet<Box<str>>,
+                seen: std::collections::HashSet<std::borrow::Cow<'a, str>>,
             },
             ArrStart,
             ArrNext,
         }
 
-        let mut stack: Vec<Frame> = Vec::new();
+        let mut stack: Vec<Frame<'a>> = Vec::new();
         loop {
             // Parse one value at current position.
             self.skip_ws();
@@ -455,7 +462,7 @@ impl<'a> JsonCursor<'a> {
                         }
                         stack.push(Frame::Obj {
                             first: true,
-                            seen: FxHashSet::default(),
+                            seen: std::collections::HashSet::new(),
                         });
                     }
                 }
@@ -509,8 +516,7 @@ impl<'a> JsonCursor<'a> {
                     Frame::Obj { first, seen } if *first => {
                         *first = false;
                         let key_ref = self.parse_key_into(scratch)?;
-                        let key = key_ref.as_str(scratch);
-                        seen.insert(key.into());
+                        seen.insert(key_ref.into_cow(scratch));
                         self.expect_byte(b':')?;
                         break; // Parse the field's value next.
                     }
@@ -520,10 +526,11 @@ impl<'a> JsonCursor<'a> {
                             Some(b',') => {
                                 self.pos += 1;
                                 let key_ref = self.parse_key_into(scratch)?;
-                                let key = key_ref.as_str(scratch);
-                                if !seen.insert(key.into()) {
+                                let key_cow = key_ref.into_cow(scratch);
+                                if !seen.insert(key_cow) {
+                                    let dup = key_ref.as_str(scratch);
                                     return Err(self.err(format!(
-                                        "duplicate field '{key}' in JSON object"
+                                        "duplicate field '{dup}' in JSON object"
                                     )));
                                 }
                                 self.expect_byte(b':')?;

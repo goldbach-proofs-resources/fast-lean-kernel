@@ -2,7 +2,7 @@ use fast_lean_kernel::arena::intern::{ArenaCheckpoint, GlobalArena, WellKnownNam
 use fast_lean_kernel::daemon::{
     serve_stdio, CheckOutcome, CheckRequest, CheckResponse, DaemonBackend,
 };
-use fast_lean_kernel::kernel::builtins_pin::verify_builtins;
+use fast_lean_kernel::kernel::builtins_pin::{verify_builtins, BuiltinsPinWatchlist};
 use fast_lean_kernel::kernel::decl::{
     check_arena_with_config, check_file_with_config, check_ndjson_bytes_with_config,
     topo_sort_arena_range_with_upgrades, topo_sort_olean_arena, CheckConfig, CheckStats,
@@ -2904,6 +2904,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
     finish_run(cli, &report);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_ndjson_bytes_for_audit(
     bytes: &[u8],
     config: CheckConfig,
@@ -3230,7 +3231,7 @@ struct KProofDaemonBackend {
     default_threads: usize,
     default_allowed_axioms: Option<Vec<String>>,
     default_check_axioms_of: Vec<String>,
-    verify_builtins: bool,
+    builtins_watchlist: Option<BuiltinsPinWatchlist>,
     kproof_roots: Vec<PathBuf>,
     base_name_to_decls: FxHashMap<NameId, Vec<usize>>,
     base_special_formatted_names: FxHashMap<String, Vec<usize>>,
@@ -3275,6 +3276,7 @@ impl KProofDaemonBackend {
         }
         let visited_decl_gen = vec![0u32; arena.decls.len()];
         let visited_expr_gen = vec![0u32; arena.expr_hot.len()];
+        let builtins_watchlist = verify_builtins.then(|| BuiltinsPinWatchlist::from_arena(&arena));
         Self {
             arena,
             base_ckpt,
@@ -3282,7 +3284,7 @@ impl KProofDaemonBackend {
             default_threads,
             default_allowed_axioms,
             default_check_axioms_of,
-            verify_builtins,
+            builtins_watchlist,
             kproof_roots,
             base_name_to_decls,
             base_special_formatted_names,
@@ -3690,7 +3692,16 @@ impl DaemonBackend for KProofDaemonBackend {
             &upgraded_indices,
             CheckPolicy::StrictArena,
         );
-        enforce_builtins_pin(&self.arena, self.verify_builtins, &mut kernel_outcome);
+        if let Some(watchlist) = self.builtins_watchlist.as_ref() {
+            if watchlist.delta_touches_builtins(
+                &self.arena,
+                self.base_ckpt.decls_len,
+                &upgraded_indices,
+                &extra_theorems,
+            ) {
+                enforce_builtins_pin(&self.arena, true, &mut kernel_outcome);
+            }
+        }
 
         let (used_axioms, disallowed_axioms) = self.audit_daemon_axioms(
             &kproof_root_names,
@@ -3885,6 +3896,25 @@ struct NdjsonReadOutcome {
     total_wall: Duration,
 }
 
+fn read_bounded_stdin<R: Read>(reader: &mut R, max_bytes: u64) -> Result<Vec<u8>, KernelOutcome> {
+    let mut buf = Vec::new();
+    if let Err(e) = reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+    {
+        return Err(KernelOutcome::Declined(format!(
+            "I/O error reading stdin: {e}"
+        )));
+    }
+    if (buf.len() as u64) > max_bytes {
+        return Err(KernelOutcome::Rejected(KernelError::new(
+            "NDJSON_LIMIT",
+            format!("<stdin>: stream exceeds limit {max_bytes} bytes"),
+        )));
+    }
+    Ok(buf)
+}
+
 fn read_ndjson_from_reader<R: Read>(
     reader: &mut R,
     config: CheckConfig,
@@ -3893,14 +3923,16 @@ fn read_ndjson_from_reader<R: Read>(
     allowed: Option<&[String]>,
     check_axioms_of: &[String],
 ) -> (KernelOutcome, CheckStats, Option<AxiomAuditReport>) {
-    let mut buf = Vec::new();
-    if let Err(e) = reader.read_to_end(&mut buf) {
-        return (
-            KernelOutcome::Declined(format!("I/O error reading stdin: {e}")),
-            CheckStats::default(),
-            empty_audit_report(allowed, check_axioms_of),
-        );
-    }
+    let buf = match read_bounded_stdin(reader, DEFAULT_MAX_NDJSON_FILE_BYTES) {
+        Ok(b) => b,
+        Err(outcome) => {
+            return (
+                outcome,
+                CheckStats::default(),
+                empty_audit_report(allowed, check_axioms_of),
+            );
+        }
+    };
     if audit_needed || verify_builtins_flag {
         let (outcome, stats, audit, _, _) = check_ndjson_bytes_for_audit(
             &buf,
@@ -3950,17 +3982,19 @@ fn read_ndjson_from_reader_for_receipt<R: Read>(
             total_wall: wall_start.elapsed(),
         };
     }
-    let mut buf = Vec::new();
-    if let Err(e) = reader.read_to_end(&mut buf) {
-        return NdjsonReadOutcome {
-            outcome: KernelOutcome::Declined(format!("I/O error reading stdin: {e}")),
-            stats: CheckStats::default(),
-            audit: empty_audit_report(allowed, check_axioms_of),
-            inputs: Vec::new(),
-            receipt_data: ReceiptData::default(),
-            total_wall: wall_start.elapsed(),
-        };
-    }
+    let buf = match read_bounded_stdin(reader, DEFAULT_MAX_NDJSON_FILE_BYTES) {
+        Ok(b) => b,
+        Err(outcome) => {
+            return NdjsonReadOutcome {
+                outcome,
+                stats: CheckStats::default(),
+                audit: empty_audit_report(allowed, check_axioms_of),
+                inputs: Vec::new(),
+                receipt_data: ReceiptData::default(),
+                total_wall: wall_start.elapsed(),
+            };
+        }
+    };
     let (outcome, stats, audit, receipt_data, total_wall) =
         if audit_needed || receipt_summary_needed || verify_builtins_flag {
             check_ndjson_bytes_for_audit(
@@ -5145,6 +5179,108 @@ mod tests {
             touched <= 8,
             "daemon req.roots audit must stay O(delta), not scan base: touched {touched} of {}",
             backend.visited_decl_gen.len()
+        );
+    }
+
+    #[test]
+    fn daemon_builtins_watchlist_skips_unrelated_delta_and_catches_forged_builtin_or_helper() {
+        use fast_lean_kernel::types::{BinderInfo, LevelId};
+
+        // Build a valid base arena containing canonical `outParam` referencing a base helper `BaseHelper`.
+        let mut arena = GlobalArena::new();
+        let n_u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+        let l_u = arena.intern_level(fast_lean_kernel::types::LevelNode::Param(n_u));
+        let sort_u = arena.intern_sort(l_u);
+        let eb0 = arena.intern_bvar(0);
+        let e_prop = arena.intern_sort(LevelId::ZERO);
+
+        let n_out = arena.intern_name_str(NameId::ANONYMOUS, "outParam");
+        let out_ty = arena.intern_forall(NameId::ANONYMOUS, sort_u, sort_u, BinderInfo::Default);
+        let out_val = arena.intern_lam(NameId::ANONYMOUS, sort_u, eb0, BinderInfo::Default);
+        arena.push_decl(Decl::Definition {
+            name: n_out,
+            level_params: vec![n_u].into(),
+            ty: out_ty,
+            val: out_val,
+            hints: fast_lean_kernel::types::ReducibilityHints::Abbrev,
+            safety: fast_lean_kernel::types::DefinitionSafety::Safe,
+            all: vec![n_out].into(),
+        });
+
+        let (session_res, _) = IncrementalCheckSession::new(
+            &arena,
+            CheckConfig {
+                num_threads: 1,
+                policy: CheckPolicy::OleanLibrary,
+                ..CheckConfig::default()
+            },
+        );
+        let session = session_res.expect("base session");
+        assert!(verify_builtins(&arena).is_ok());
+
+        let mut backend =
+            KProofDaemonBackend::new(arena, session, 1, None, Vec::new(), true, Vec::new());
+        let wl = backend
+            .builtins_watchlist
+            .as_ref()
+            .expect("verify_builtins=true must construct watchlist");
+
+        // 1. Unrelated delta declaration must NOT trigger full `verify_builtins`.
+        let n_unrel = backend
+            .arena
+            .intern_name_str(NameId::ANONYMOUS, "UnrelatedUserThm");
+        let n_x = backend.arena.intern_name_str(NameId::ANONYMOUS, "x");
+        let id_prop_ty = backend
+            .arena
+            .intern_forall(n_x, e_prop, e_prop, BinderInfo::Default);
+        let id_prop_val = backend
+            .arena
+            .intern_lam(n_x, e_prop, eb0, BinderInfo::Default);
+        backend.arena.push_decl(Decl::Theorem {
+            name: n_unrel,
+            level_params: Box::default(),
+            ty: id_prop_ty,
+            val: id_prop_val,
+            all: vec![n_unrel].into(),
+        });
+        assert!(
+            !wl.delta_touches_builtins(&backend.arena, backend.base_ckpt.decls_len, &[], &[]),
+            "unrelated delta must fast-skip full verify_builtins"
+        );
+
+        // 2. Delta introducing a forged pinned built-in (`axiom Nat : Prop`) MUST trigger re-check and reject!
+        let n_nat = backend.arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+        backend.arena.push_decl(Decl::Axiom {
+            name: n_nat,
+            level_params: Box::default(),
+            ty: e_prop,
+            is_unsafe: false,
+        });
+        assert!(
+            wl.delta_touches_builtins(&backend.arena, backend.base_ckpt.decls_len, &[], &[]),
+            "delta introducing pinned built-in `Nat` must trigger verify_builtins"
+        );
+        let mut outcome = KernelOutcome::Accepted;
+        enforce_builtins_pin(&backend.arena, true, &mut outcome);
+        assert!(
+            matches!(outcome, KernelOutcome::Rejected(ref err) if err.code == "BUILTIN_PIN_VIOLATION"),
+            "expected BUILTIN_PIN_VIOLATION, got {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn read_bounded_stdin_rejects_oversized_stream_with_ndjson_limit() {
+        let data = vec![b' '; 128];
+        let mut cursor = std::io::Cursor::new(&data);
+        let ok = read_bounded_stdin(&mut cursor, 128).expect("exact limit should succeed");
+        assert_eq!(ok.len(), 128);
+
+        let mut cursor2 = std::io::Cursor::new(&data);
+        let err = read_bounded_stdin(&mut cursor2, 64)
+            .expect_err("stream exceeding max_bytes must be rejected");
+        assert!(
+            matches!(err, KernelOutcome::Rejected(ref ke) if ke.code == "NDJSON_LIMIT"),
+            "expected NDJSON_LIMIT, got {err:?}"
         );
     }
 }
