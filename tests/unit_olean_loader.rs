@@ -413,3 +413,102 @@ fn issue235_duplicate_theorem_with_distinct_proof_body_must_be_rejected_in_both_
         }
     }
 }
+
+#[test]
+fn issue269_deep_component_olean_import_resolves_iteratively_without_stack_overflow() {
+    // 65,000-component module name in an `.olean` import list.
+    // With recursive `ResolveCache::cached_parent`, this overflows the OS stack (SIGSEGV).
+    let d = Directory::new();
+    let depth = 65_000usize;
+    let deep_name = std::iter::repeat_n("a", depth)
+        .collect::<Vec<_>>()
+        .join(".");
+    put(&d.0, "DeepRoot", &[&deep_name], "deep_c");
+
+    // Run on a compact 2 MiB thread stack to guarantee iterative O(1) stack usage!
+    let dir_path = d.0.clone();
+    let handle = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            let search = OleanSearchPath::new([&dir_path]);
+            load_module_closure(&search, &["DeepRoot"], LoadOptions::default())
+        })
+        .expect("spawn thread");
+    let err = handle
+        .join()
+        .expect("deep component resolution must not overflow stack")
+        .expect_err("nonexistent deep module must return olean_missing_module");
+    assert_eq!(err.code, "olean_missing_module", "{err}");
+}
+
+#[test]
+fn issue269_ndjson_20_digit_u64_external_ids_parse_cleanly_in_compact_lines() {
+    use fast_lean_kernel::parse::ndjson::parse_ndjson;
+    use fast_lean_kernel::types::{Decl, ExprTag};
+
+    // Valid 20-digit u64 external IDs (`10^19` and `u64::MAX`) appearing specifically inside
+    // `const.us`, `thm.levelParams`, and `thm.all` while earlier fields on the same compact line
+    // are short (<= 19 digits), so `compact_line` actually enters each array loop!
+    let id_u = 10_000_000_000_000_000_000u64; // 10^19 (20 digits!)
+    let id_all = u64::MAX; // 18446744073709551615 (20 digits!)
+    let id_lvl = 10_000_000_000_000_000_001u64; // 20 digits!
+
+    let ndjson = format!(
+        concat!(
+            "{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"P\"}}}}\n",
+            "{{\"in\":2,\"str\":{{\"pre\":0,\"str\":\"T1\"}}}}\n",
+            "{{\"in\":3,\"str\":{{\"pre\":0,\"str\":\"T2\"}}}}\n",
+            "{{\"in\":{0},\"str\":{{\"pre\":0,\"str\":\"u\"}}}}\n",
+            "{{\"in\":{1},\"str\":{{\"pre\":0,\"str\":\"AllPeer\"}}}}\n",
+            "{{\"il\":{2},\"param\":{0}}}\n",
+            "{{\"ie\":1,\"sort\":0}}\n",
+            "{{\"const\":{{\"name\":1,\"us\":[{2}]}},\"ie\":2}}\n",
+            "{{\"thm\":{{\"name\":2,\"levelParams\":[{0}],\"type\":2,\"value\":1,\"all\":[2]}}}}\n",
+            "{{\"thm\":{{\"name\":3,\"levelParams\":[],\"type\":1,\"value\":1,\"all\":[{1}]}}}}\n"
+        ),
+        id_u, id_all, id_lvl
+    );
+    let arena = parse_ndjson(ndjson.as_bytes())
+        .expect("valid 20-digit u64 external IDs in compact NDJSON must parse cleanly");
+    assert_eq!(arena.num_decls(), 2);
+    let n_u = arena.lookup_name_path(&["u"]).expect("name u");
+    let n_p = arena.lookup_name_path(&["P"]).expect("name P");
+    let n_t1 = arena.lookup_name_path(&["T1"]).expect("name T1");
+    let n_t2 = arena.lookup_name_path(&["T2"]).expect("name T2");
+    let n_peer = arena.lookup_name_path(&["AllPeer"]).expect("name AllPeer");
+    match arena.get_decl(fast_lean_kernel::types::DeclId(0)) {
+        Decl::Theorem {
+            name,
+            level_params,
+            ty,
+            all,
+            ..
+        } => {
+            assert_eq!(*name, n_t1);
+            assert_eq!(level_params.as_ref(), &[n_u]);
+            assert_eq!(all.as_ref(), &[n_t1]);
+            let hot = arena.get_expr(*ty);
+            assert_eq!(hot.tag, ExprTag::Const);
+            assert_eq!(fast_lean_kernel::types::NameId(hot.a), n_p);
+            assert_eq!(arena.get_const_levels(*ty).len(), 1);
+        }
+        other => panic!("expected Theorem T1, got {other:?}"),
+    }
+    match arena.get_decl(fast_lean_kernel::types::DeclId(1)) {
+        Decl::Theorem { name, all, .. } => {
+            assert_eq!(*name, n_t2);
+            assert_eq!(all.as_ref(), &[n_peer]);
+        }
+        other => panic!("expected Theorem T2, got {other:?}"),
+    }
+
+    // Overflowing 21-digit / > u64::MAX ID (`u64::MAX + 1 = 18446744073709551616`) MUST still reject!
+    let overflow_ndjson = concat!(
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"P\"}}\n",
+        "{\"const\":{\"name\":1,\"us\":[18446744073709551616]},\"ie\":2}\n"
+    );
+    assert!(
+        parse_ndjson(overflow_ndjson.as_bytes()).is_err(),
+        "u64::MAX + 1 in compact const.us must fail"
+    );
+}

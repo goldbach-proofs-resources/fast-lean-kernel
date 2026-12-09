@@ -877,20 +877,30 @@ pub struct OleanSummary {
 }
 pub fn load_olean_into_arena(bytes: &[u8], arena: &mut GlobalArena) -> Result<OleanSummary> {
     let m = parse_olean_bytes(bytes)?;
-    // Validate in isolation so failed imports leave all arena tables intact.
-    let mut staged = GlobalArena::new();
-    let summary = lower_module(&m, &mut staged)?;
     if arena.num_names() == 1
         && arena.num_levels() == 1
         && arena.num_exprs() == 0
         && arena.num_decls() == 0
     {
+        // Validate in isolation so failed imports leave all arena tables intact,
+        // while preserving the caller's logical `arena_id`.
+        let mut staged = GlobalArena::new();
+        staged.copy_arena_id_from(arena);
+        let summary = lower_module(&m, &mut staged)?;
         staged.format_version = arena.format_version.take();
         *arena = staged;
         return Ok(summary);
     }
-    drop(staged);
-    lower_module(&m, arena)
+    // Lower once directly into `arena` under a checkpoint so failed imports roll back
+    // atomically without decoding the module twice.
+    let ckpt = arena.checkpoint();
+    match lower_module(&m, arena) {
+        Ok(summary) => Ok(summary),
+        Err(err) => {
+            arena.rollback(ckpt);
+            Err(err)
+        }
+    }
 }
 fn lower_module(m: &OleanModule<'_>, arena: &mut GlobalArena) -> Result<OleanSummary> {
     let before = arena.num_exprs();
@@ -1050,6 +1060,282 @@ pub(super) fn lower_private_parts(
     Ok((arena, constants, upgrades))
 }
 
+/// Compare two declarations already interned into the SAME `GlobalArena` (modulo alpha-equivalence
+/// and `MData` wrappers), avoiding O(N * file_size) per-constant arena reallocation.
+fn compare_decls_in_same_arena(arena: &GlobalArena, lhs: &Decl, rhs: &Decl) -> Result<()> {
+    let conflict = |field: &str| {
+        KernelError::new(
+            "olean_server_conflict",
+            format!(
+                "{} / {field}: server/private declaration mismatch",
+                arena.format_name(lhs.name())
+            ),
+        )
+    };
+    let same_expr =
+        |a: ExprId, b: ExprId| a == b || super::equiv::expr_alpha_equiv(arena, a, arena, b);
+
+    match (lhs, rhs) {
+        (
+            Decl::Axiom {
+                level_params: lp1,
+                ty: ty1,
+                is_unsafe: u1,
+                ..
+            },
+            Decl::Axiom {
+                level_params: lp2,
+                ty: ty2,
+                is_unsafe: u2,
+                ..
+            },
+        ) => {
+            if lp1 != lp2 {
+                return Err(conflict("level_params"));
+            }
+            if !same_expr(*ty1, *ty2) {
+                return Err(conflict("type"));
+            }
+            if u1 != u2 {
+                return Err(conflict("is_unsafe"));
+            }
+            Ok(())
+        }
+        (
+            Decl::Definition {
+                level_params: lp1,
+                ty: ty1,
+                val: v1,
+                hints: h1,
+                safety: s1,
+                all: all1,
+                ..
+            },
+            Decl::Definition {
+                level_params: lp2,
+                ty: ty2,
+                val: v2,
+                hints: h2,
+                safety: s2,
+                all: all2,
+                ..
+            },
+        ) => {
+            if lp1 != lp2 {
+                return Err(conflict("level_params"));
+            }
+            if !same_expr(*ty1, *ty2) {
+                return Err(conflict("type"));
+            }
+            if h1 != h2 {
+                return Err(conflict("hints"));
+            }
+            if s1 != s2 {
+                return Err(conflict("safety"));
+            }
+            if all1 != all2 {
+                return Err(conflict("all"));
+            }
+            if !same_expr(*v1, *v2) {
+                return Err(conflict("value"));
+            }
+            Ok(())
+        }
+        (
+            Decl::Theorem {
+                level_params: lp1,
+                ty: ty1,
+                val: v1,
+                all: all1,
+                ..
+            },
+            Decl::Theorem {
+                level_params: lp2,
+                ty: ty2,
+                val: v2,
+                all: all2,
+                ..
+            },
+        ) => {
+            if lp1 != lp2 {
+                return Err(conflict("level_params"));
+            }
+            if !same_expr(*ty1, *ty2) {
+                return Err(conflict("type"));
+            }
+            if all1 != all2 {
+                return Err(conflict("all"));
+            }
+            if !same_expr(*v1, *v2) {
+                return Err(conflict("value"));
+            }
+            Ok(())
+        }
+        (
+            Decl::Opaque {
+                level_params: lp1,
+                ty: ty1,
+                val: v1,
+                is_unsafe: u1,
+                all: all1,
+                ..
+            },
+            Decl::Opaque {
+                level_params: lp2,
+                ty: ty2,
+                val: v2,
+                is_unsafe: u2,
+                all: all2,
+                ..
+            },
+        ) => {
+            if lp1 != lp2 {
+                return Err(conflict("level_params"));
+            }
+            if !same_expr(*ty1, *ty2) {
+                return Err(conflict("type"));
+            }
+            if u1 != u2 {
+                return Err(conflict("is_unsafe"));
+            }
+            if all1 != all2 {
+                return Err(conflict("all"));
+            }
+            if !same_expr(*v1, *v2) {
+                return Err(conflict("value"));
+            }
+            Ok(())
+        }
+        (
+            Decl::Quot {
+                level_params: lp1,
+                ty: ty1,
+                kind: k1,
+                ..
+            },
+            Decl::Quot {
+                level_params: lp2,
+                ty: ty2,
+                kind: k2,
+                ..
+            },
+        ) => {
+            if lp1 != lp2 {
+                return Err(conflict("level_params"));
+            }
+            if !same_expr(*ty1, *ty2) {
+                return Err(conflict("type"));
+            }
+            if k1 != k2 {
+                return Err(conflict("quot.kind"));
+            }
+            Ok(())
+        }
+        (Decl::Inductive(a), Decl::Inductive(b)) => {
+            if a.level_params != b.level_params {
+                return Err(conflict("level_params"));
+            }
+            if !same_expr(a.ty, b.ty) {
+                return Err(conflict("type"));
+            }
+            if a.num_params != b.num_params {
+                return Err(conflict("num_params"));
+            }
+            if a.num_indices != b.num_indices {
+                return Err(conflict("num_indices"));
+            }
+            if a.num_nested != b.num_nested {
+                return Err(conflict("num_nested"));
+            }
+            if a.all != b.all {
+                return Err(conflict("all"));
+            }
+            if a.ctors != b.ctors {
+                return Err(conflict("ctors"));
+            }
+            if a.is_rec != b.is_rec {
+                return Err(conflict("is_rec"));
+            }
+            if a.is_unsafe != b.is_unsafe {
+                return Err(conflict("is_unsafe"));
+            }
+            if a.is_reflexive != b.is_reflexive {
+                return Err(conflict("is_reflexive"));
+            }
+            Ok(())
+        }
+        (Decl::Constructor(a), Decl::Constructor(b)) => {
+            if a.level_params != b.level_params {
+                return Err(conflict("level_params"));
+            }
+            if !same_expr(a.ty, b.ty) {
+                return Err(conflict("type"));
+            }
+            if a.indep_ind != b.indep_ind {
+                return Err(conflict("indep_ind"));
+            }
+            if a.cidx != b.cidx {
+                return Err(conflict("cidx"));
+            }
+            if a.num_params != b.num_params {
+                return Err(conflict("num_params"));
+            }
+            if a.num_fields != b.num_fields {
+                return Err(conflict("num_fields"));
+            }
+            if a.is_unsafe != b.is_unsafe {
+                return Err(conflict("is_unsafe"));
+            }
+            Ok(())
+        }
+        (Decl::Recursor(a), Decl::Recursor(b)) => {
+            if a.level_params != b.level_params {
+                return Err(conflict("level_params"));
+            }
+            if !same_expr(a.ty, b.ty) {
+                return Err(conflict("type"));
+            }
+            if a.all != b.all {
+                return Err(conflict("all"));
+            }
+            if a.num_params != b.num_params {
+                return Err(conflict("num_params"));
+            }
+            if a.num_indices != b.num_indices {
+                return Err(conflict("num_indices"));
+            }
+            if a.num_motives != b.num_motives {
+                return Err(conflict("num_motives"));
+            }
+            if a.num_minors != b.num_minors {
+                return Err(conflict("num_minors"));
+            }
+            if a.k != b.k {
+                return Err(conflict("is_k"));
+            }
+            if a.is_unsafe != b.is_unsafe {
+                return Err(conflict("is_unsafe"));
+            }
+            if a.rules.len() != b.rules.len() {
+                return Err(conflict("rules.len"));
+            }
+            for (x, y) in a.rules.iter().zip(&b.rules) {
+                if x.ctor != y.ctor {
+                    return Err(conflict("rules.ctor"));
+                }
+                if x.nfields != y.nfields {
+                    return Err(conflict("rules.nfields"));
+                }
+                if !same_expr(x.rhs, y.rhs) {
+                    return Err(conflict("rules.rhs"));
+                }
+            }
+            Ok(())
+        }
+        _ => Err(conflict("kind")),
+    }
+}
+
 /// Explicitly verify `.olean.server`'s `ModuleData` root against `.olean` and `.olean.private`:
 /// every server import and constant must be accounted for in `.olean.private` (either wire-identical,
 /// a public stub upgraded in `.olean.private`, or a compatible stub/identical declaration), preventing
@@ -1100,7 +1386,7 @@ fn validate_server_layer(
 
     let mut srv_seen: HashSet<NameId> = HashSet::default();
     srv_seen.reserve(server.const_names.iter().len());
-    l.remaining = server.budget;
+    l.remaining = private.budget.saturating_add(server.budget);
     for (n, srv_ptr) in server.const_names.iter().zip(server.constants.iter()) {
         let name = l.name(n)?;
         if !srv_seen.insert(name) {
@@ -1119,15 +1405,17 @@ fn validate_server_layer(
             continue;
         }
         // Slow path: server holds a distinct constant object from both public and private.
-        // Accept only if server is an Axiom stub matching private's upgraded signature, or
-        // semantically identical to private's declaration.
+        // Reuse the single `scratch` arena and `TypedIds` cache to avoid O(N * file_size)
+        // memory amplification. Accept only if server is an Axiom stub matching private's
+        // upgraded signature, or semantically identical to private's declaration.
         let srv_decl = l.decl(srv_ptr)?;
         if srv_decl.name() != name {
             return Err(invalid("mismatched server module constant name"));
         }
-        l.remaining = private.budget;
         let priv_decl = l.decl(priv_ptr)?;
-        l.remaining = server.budget;
+        if priv_decl.name() != name {
+            return Err(invalid("mismatched private module constant name"));
+        }
         if let Decl::Axiom {
             ty,
             level_params,
@@ -1147,26 +1435,7 @@ fn validate_server_layer(
                 }
             }
         }
-        let mut srv_arena = GlobalArena::new();
-        let mut sl = Lower {
-            m: server,
-            arena: &mut srv_arena,
-            ids: TypedIds::new(server),
-            remaining: server.budget,
-        };
-        let d1 = sl.decl(srv_ptr)?;
-        srv_arena.push_decl(d1);
-        let mut priv_arena = GlobalArena::new();
-        let mut pl = Lower {
-            m: private,
-            arena: &mut priv_arena,
-            ids: TypedIds::new(private),
-            remaining: private.budget,
-        };
-        let d2 = pl.decl(priv_ptr)?;
-        priv_arena.push_decl(d2);
-        super::equiv::compare_common_decls(&srv_arena, &priv_arena)
-            .map_err(|e| KernelError::new("olean_server_conflict", e.to_string()))?;
+        compare_decls_in_same_arena(l.arena, &srv_decl, &priv_decl)?;
     }
     Ok(())
 }

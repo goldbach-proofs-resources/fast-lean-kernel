@@ -360,6 +360,11 @@ impl<T> ScratchPool<T> {
     }
 
     #[inline]
+    pub fn capacity(&self) -> usize {
+        self.items.capacity()
+    }
+
+    #[inline]
     pub fn shrink_to_if_gt(&mut self, max_cap: usize, target_cap: usize) {
         if self.items.capacity() > max_cap {
             self.items.clear();
@@ -482,7 +487,7 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
     pub(crate) fn end_reuse_scope(&mut self, previous: ReuseSlots) {
         // Preserve inner writes to an outer prefix, compacting only the child
         // tail so enclosing collectors' journal marks remain valid.
-        let start = self.reuse.write_start;
+        let start = self.reuse.write_start.min(self.prefix_writes.len());
         let mut out = start;
         for i in start..self.prefix_writes.len() {
             let id = self.prefix_writes[i];
@@ -498,6 +503,7 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
     pub(crate) fn mutation_mark(&self) -> usize { self.prefix_writes.len() }
 
     pub(crate) fn prefix_writes_since(&self, mark: usize) -> &[ValId] {
+        let mark = mark.min(self.prefix_writes.len());
         &self.prefix_writes[mark..]
     }
 
@@ -519,7 +525,22 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
 
     #[inline]
     pub fn rollback(&mut self, mark: TypedBumpMark) {
-        self.prefix_writes.retain(|id| (id.0 as usize) < mark.vals);
+        let old_write_start = self.reuse.write_start.min(self.prefix_writes.len());
+        let mut new_write_start = 0usize;
+        let mut out = 0usize;
+        for i in 0..self.prefix_writes.len() {
+            let id = self.prefix_writes[i];
+            if (id.0 as usize) < mark.vals {
+                self.prefix_writes[out] = id;
+                out += 1;
+                if i < old_write_start {
+                    new_write_start += 1;
+                }
+            }
+        }
+        self.prefix_writes.truncate(out);
+        self.reuse.write_start = new_write_start;
+        self.reuse.write_floor = self.reuse.write_floor.min(mark.vals);
         self.reuse.vals.retain(|&id| (id as usize) < mark.vals);
         self.reuse.envs.retain(|&id| (id as usize) < mark.envs);
         self.reuse.spines.retain(|&id| (id as usize) < mark.spines);
@@ -531,32 +552,47 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
     #[inline]
     pub fn clear(&mut self) {
         self.reuse.vals.clear();
-        self.prefix_writes.clear();
         self.reuse.envs.clear();
         self.reuse.spines.clear();
+        self.reuse.write_floor = 0;
+        self.reuse.write_start = 0;
+        self.prefix_writes.clear();
         self.vals.clear();
         self.envs.clear();
         self.spines.clear();
     }
 
     pub fn shrink_if_bloated(&mut self) {
-        // Each backing arena may clear its slots below. No free handle may
-        // survive that clear, even when the caller did not call clear() first.
-        self.reuse.vals.clear();
-        self.reuse.envs.clear();
-        self.reuse.spines.clear();
-        self.prefix_writes.clear();
+        // `vals`, `envs`, and `spines` cross-reference one another via `ValId`/`EnvId`/`SpineId`.
+        // If any backing pool exceeds the threshold, clear all pools and reuse/write tracking
+        // together so no surviving handle can dangle into a cleared pool.
+        let pools_bloated = self.vals.capacity() > 65_536
+            || self.envs.capacity() > 65_536
+            || self.spines.capacity() > 65_536;
+        if pools_bloated {
+            self.clear();
+            self.vals.shrink_to_if_gt(65_536, 16_384);
+            self.envs.shrink_to_if_gt(65_536, 16_384);
+            self.spines.shrink_to_if_gt(65_536, 16_384);
+        }
         if self.prefix_writes.capacity() > 65_536 {
-            self.prefix_writes.shrink_to(16_384);
+            if self.prefix_writes.is_empty() {
+                self.reuse.write_start = 0;
+                self.prefix_writes.shrink_to(16_384);
+            } else {
+                self.prefix_writes
+                    .shrink_to(self.prefix_writes.len().max(16_384));
+            }
         }
         for free in [&mut self.reuse.vals, &mut self.reuse.envs, &mut self.reuse.spines] {
             if free.capacity() > 65_536 {
-                free.shrink_to(16_384);
+                if free.is_empty() {
+                    free.shrink_to(16_384);
+                } else {
+                    free.shrink_to(free.len().max(16_384));
+                }
             }
         }
-        self.vals.shrink_to_if_gt(65_536, 16_384);
-        self.envs.shrink_to_if_gt(65_536, 16_384);
-        self.spines.shrink_to_if_gt(65_536, 16_384);
     }
 }
 
@@ -1024,6 +1060,71 @@ mod tests {
         assert_eq!(bump.alloc_val(7).0, 0);
         assert_eq!(bump.alloc_env(8).0, 0);
         assert_eq!(bump.alloc_spine(9).0, 0);
+    }
+
+    #[test]
+    fn issue269_typed_bump_clear_rollback_and_asymmetric_shrink_preserve_invariants() {
+        // 1. `clear()` must reset `write_floor` and `write_start` so subsequent writes
+        //    do not spuriously append to `prefix_writes` or leave `write_start > len`.
+        let mut bump: TypedBumpArena<u64, u32, u16> = TypedBumpArena::new();
+        let v0 = bump.alloc_val(1);
+        let _scope = bump.begin_reuse_scope();
+        assert!(bump.reuse.write_floor > 0);
+        *bump.get_val_mut(v0) = 2;
+        assert_eq!(bump.prefix_writes.len(), 1);
+        bump.clear();
+        assert_eq!(bump.reuse.write_floor, 0);
+        assert_eq!(bump.reuse.write_start, 0);
+        let v_new = bump.alloc_val(3);
+        *bump.get_val_mut(v_new) = 4;
+        assert!(bump.prefix_writes.is_empty());
+
+        // 2. `rollback()` inside a nested reuse scope must shift `write_start` accurately
+        //    and clamp `write_floor` to `mark.vals`.
+        let mut bump2: TypedBumpArena<u64, u32, u16> = TypedBumpArena::new();
+        let a = bump2.alloc_val(10); // 0
+        let outer = bump2.begin_reuse_scope(); // write_floor = 1, write_start = 0
+        let b = bump2.alloc_val(20); // 1
+        let mark_before_c = bump2.mark(); // vals = 2
+        let c = bump2.alloc_val(30); // 2
+        let inner = bump2.begin_reuse_scope(); // write_floor = 3, write_start = 0
+        *bump2.get_val_mut(a) = 11; // kept across rollback (< 2)
+        *bump2.get_val_mut(c) = 31; // dropped by rollback (>= 2)
+        let inner2 = bump2.begin_reuse_scope(); // write_floor = 3, write_start = 2
+        *bump2.get_val_mut(b) = 21; // idx 2 -> shifts to idx 1 after rollback!
+        bump2.rollback(mark_before_c);
+        assert_eq!(bump2.reuse.write_floor, 2);
+        assert_eq!(bump2.reuse.write_start, 1);
+        assert_eq!(bump2.prefix_writes, vec![a, b]);
+        bump2.end_reuse_scope(inner2);
+        bump2.end_reuse_scope(inner);
+        bump2.end_reuse_scope(outer);
+        assert!(bump2.prefix_writes.is_empty());
+
+        // 3. Asymmetric `shrink_if_bloated()` when ONLY `vals` exceeds 65_536 must also clear
+        //    `envs` and `spines` together so no surviving env/spine holds a dangling `ValId`.
+        let mut bump3: TypedBumpArena<u64, ValId, ValId> = TypedBumpArena::new();
+        let first_v = bump3.alloc_val(0);
+        let _e = bump3.alloc_env(first_v);
+        let _s = bump3.alloc_spine(first_v);
+        for i in 1..70_000u64 {
+            bump3.alloc_val(i);
+        }
+        assert!(bump3.vals.capacity() > 65_536);
+        assert!(bump3.envs.capacity() <= 65_536);
+        assert!(bump3.spines.capacity() <= 65_536);
+        bump3.shrink_if_bloated();
+        assert!(bump3.vals.is_empty());
+        assert!(
+            bump3.envs.is_empty(),
+            "envs must be cleared symmetrically when vals is shrunk"
+        );
+        assert!(
+            bump3.spines.is_empty(),
+            "spines must be cleared symmetrically when vals is shrunk"
+        );
+        assert_eq!(bump3.reuse.write_floor, 0);
+        assert_eq!(bump3.reuse.write_start, 0);
     }
 
     #[test]

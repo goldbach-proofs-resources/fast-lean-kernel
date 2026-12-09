@@ -325,16 +325,78 @@ pub fn load_kproof_file(path: &Path, arena: &mut GlobalArena) -> Result<KProofSt
     load_kproof_file_with_max_bytes(path, DEFAULT_MAX_KPROOF_FILE_BYTES, arena)
 }
 
-/// Load a `.kproof` binary bundle from `path` into `arena`, rejecting non-regular files
-/// (such as `/dev/zero`, FIFOs, sockets, or directories) and files exceeding `max_bytes`.
-pub fn load_kproof_file_with_max_bytes(
-    path: &Path,
-    max_bytes: u64,
-    arena: &mut GlobalArena,
-) -> Result<KProofStats, KernelError> {
-    use std::io::Read;
-
-    let file = std::fs::File::open(path)
+fn open_kproof_regular(path: &Path) -> Result<(std::fs::File, std::fs::Metadata), KernelError> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "x86",
+            target_arch = "arm",
+            target_arch = "riscv64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "s390x",
+            target_arch = "loongarch64",
+        )
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NONBLOCK: i32 = 0o4000;
+        opts.custom_flags(O_NONBLOCK);
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NONBLOCK: i32 = 0x0004;
+        opts.custom_flags(O_NONBLOCK);
+    }
+    #[cfg(all(
+        unix,
+        not(all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "x86",
+                target_arch = "arm",
+                target_arch = "riscv64",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "s390x",
+                target_arch = "loongarch64",
+            )
+        )),
+        not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+        ))
+    ))]
+    {
+        let pre_meta = std::fs::metadata(path)
+            .map_err(|e| KernelError::new("kproof_io", format!("{}: {e}", path.display())))?;
+        if !pre_meta.is_file() {
+            return Err(KernelError::new(
+                "kproof_io",
+                format!("{}: not a regular file", path.display()),
+            ));
+        }
+    }
+    let file = opts
+        .open(path)
         .map_err(|e| KernelError::new("kproof_io", format!("{}: {e}", path.display())))?;
     let meta = file
         .metadata()
@@ -345,6 +407,19 @@ pub fn load_kproof_file_with_max_bytes(
             format!("{}: not a regular file", path.display()),
         ));
     }
+    Ok((file, meta))
+}
+
+/// Load a `.kproof` binary bundle from `path` into `arena`, rejecting non-regular files
+/// (such as `/dev/zero`, FIFOs, sockets, or directories) and files exceeding `max_bytes`.
+pub fn load_kproof_file_with_max_bytes(
+    path: &Path,
+    max_bytes: u64,
+    arena: &mut GlobalArena,
+) -> Result<KProofStats, KernelError> {
+    use std::io::Read;
+
+    let (file, meta) = open_kproof_regular(path)?;
     if meta.len() > max_bytes {
         return Err(KernelError::new(
             "kproof_limit",
@@ -375,34 +450,51 @@ pub fn load_kproof_file_with_max_bytes(
 }
 
 /// Append a bundle, retaining its declaration names for axiom auditing across re-export merges.
+/// Rolls back both `arena` and `root_names` atomically if loading or merging fails.
 pub fn load_kproof_overlay(
     path: &Path,
     arena: &mut GlobalArena,
     root_names: &mut Vec<NameId>,
 ) -> Result<KProofStats, KernelError> {
+    let ckpt = arena.checkpoint();
+    let roots_before = root_names.len();
     let before = arena.num_decls();
     let first_block = arena.inductive_blocks.len();
     let stats = load_kproof_file(path, arena)?;
     root_names.extend(arena.decls[before..].iter().map(Decl::name));
     if before > 0 {
-        merge_reexports(arena, before, first_block)?;
+        if let Err(err) = merge_reexports(arena, before, first_block) {
+            root_names.truncate(roots_before);
+            arena.rollback(ckpt);
+            return Err(err);
+        }
     }
     Ok(stats)
 }
 
 /// Append a bundle onto a pre-verified base arena without permanently mutating base declarations,
 /// returning any extra re-exported theorems or base-axiom upgrade undo records for daemon rollback.
+/// Rolls back both `arena` and `root_names` atomically if loading or merging fails.
 pub fn load_kproof_overlay_daemon(
     path: &Path,
     arena: &mut GlobalArena,
     root_names: &mut Vec<NameId>,
 ) -> Result<(KProofStats, ReexportMergeDelta), KernelError> {
+    let ckpt = arena.checkpoint();
+    let roots_before = root_names.len();
     let before = arena.num_decls();
     let first_block = arena.inductive_blocks.len();
     let stats = load_kproof_file(path, arena)?;
     root_names.extend(arena.decls[before..].iter().map(Decl::name));
     let delta = if before > 0 {
-        merge_reexports_daemon(arena, before, first_block)?
+        match merge_reexports_daemon(arena, before, first_block) {
+            Ok(delta) => delta,
+            Err(err) => {
+                root_names.truncate(roots_before);
+                arena.rollback(ckpt);
+                return Err(err);
+            }
+        }
     } else {
         ReexportMergeDelta::default()
     };
@@ -438,17 +530,25 @@ pub fn load_kproof_bytes(bytes: &[u8], arena: &mut GlobalArena) -> Result<KProof
         && arena.num_decls() == 0;
 
     if is_fresh_arena {
+        let est_names = cursor.capped_prealloc(n_names, 2);
         let est_exprs = (bytes.len() / 8).clamp(16, 1 << 22);
         let est_levels = (est_exprs / 64).clamp(16, 1 << 16);
         let est_decls = (est_exprs / 32).min(1 << 18);
-        let mut staged = GlobalArena::with_capacity(n_names, est_levels, est_exprs, est_decls);
+        let mut staged = GlobalArena::with_capacity(est_names, est_levels, est_exprs, est_decls);
         staged.copy_arena_id_from(arena);
         let stats = load_kproof_into(&mut cursor, n_names, bytes.len(), &mut staged, start)?;
         staged.format_version = arena.format_version.take();
         *arena = staged;
         Ok(stats)
     } else {
-        load_kproof_into(&mut cursor, n_names, bytes.len(), arena, start)
+        let ckpt = arena.checkpoint();
+        match load_kproof_into(&mut cursor, n_names, bytes.len(), arena, start) {
+            Ok(stats) => Ok(stats),
+            Err(err) => {
+                arena.rollback(ckpt);
+                Err(err)
+            }
+        }
     }
 }
 

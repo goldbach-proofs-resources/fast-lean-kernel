@@ -50,9 +50,13 @@ impl InternTable {
         if expected_items == 0 {
             return Self::default();
         }
-        // Maintain <= 70% load factor.
-        let min_slots = ((expected_items * 10) / 7 + 1).max(64);
-        let cap = min_slots.next_power_of_two();
+        // Maintain <= 70% load factor without arithmetic overflow.
+        let min_slots = (expected_items.saturating_mul(10) / 7)
+            .saturating_add(1)
+            .max(64);
+        let cap = min_slots
+            .checked_next_power_of_two()
+            .expect("InternTable capacity overflow");
         Self {
             slots: vec![EMPTY_SLOT; cap],
             len: 0,
@@ -1044,8 +1048,13 @@ impl GlobalArena {
                 break;
             }
         }
-        let start = self.cold_levels.len() as u32;
+        let start = u32::try_from(self.cold_levels.len())
+            .expect("GlobalArena::cold_levels offset exceeds u32::MAX");
         let len = u32::try_from(levels.len()).expect("const level list exceeds u32::MAX");
+        assert!(
+            start.checked_add(len).is_some(),
+            "GlobalArena::cold_levels length exceeds u32::MAX"
+        );
         self.cold_levels.extend_from_slice(levels);
         self.push_new_expr(
             h,
@@ -2531,7 +2540,8 @@ mod tests {
         assert_eq!(base_wk.lean_trust_compiler, None);
 
         let big_new_val = BigUint::parse_bytes(b"123456789012345678901234567890", 10).unwrap();
-        let mut first_round_ids: Option<(NameId, NameId, LevelId, ExprId, ExprId, ExprId, ExprId, DeclId)> = None;
+        type RoundIds = (NameId, NameId, LevelId, ExprId, ExprId, ExprId, ExprId, DeclId);
+        let mut first_round_ids: Option<RoundIds> = None;
 
         for round in 0..5u32 {
             // Intern fresh names, including a well-known name and numeric segments.

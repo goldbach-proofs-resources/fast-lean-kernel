@@ -3232,16 +3232,17 @@ fn redteam_cat6_partial_interning_failure_leaves_arena_checkpoint_intact() {
 
     let err = load_kproof_bytes(&hostile, &mut arena).expect_err("must fail on oob expr");
     assert_eq!(err.code, "kproof_format");
-    assert!(
-        arena.num_names() > ckpt.names_len && arena.num_exprs() > ckpt.exprs_len,
-        "partial interning must have happened before failure"
-    );
-
-    arena.rollback(ckpt);
+    // Issue #269: `load_kproof_bytes` rolls back non-empty arenas atomically on error,
+    // leaving zero partially interned names, levels, or expressions behind.
     assert_eq!(arena.checkpoint(), ckpt);
     assert_eq!(arena.lookup_name_path(&["PartialIntern"]), None);
     assert_eq!(arena.lookup_name_path(&["PartialIntern", "sym_0"]), None);
     assert_eq!(arena.lookup_str("payload_str_0"), None);
+    assert_eq!(arena.lookup_name_path(&["BaseProp"]), Some(n_base));
+
+    // Subsequent explicit rollback to `ckpt` remains idempotent and leaves base intact.
+    arena.rollback(ckpt);
+    assert_eq!(arena.checkpoint(), ckpt);
     assert_eq!(arena.lookup_name_path(&["BaseProp"]), Some(n_base));
 
     // Re-interning a fresh valid `.kproof` using the same name/string must succeed cleanly.

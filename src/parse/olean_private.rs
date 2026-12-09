@@ -4,19 +4,20 @@ use super::{
     olean::{load_olean_into_arena, lower_private_parts},
     olean_fast::{discover, load_and_merge_ranges, postorder, Buffered, DecodedShard, Remap},
     olean_loader::{
-        metadata_with_private, LoadOptions, ModuleClosureSummary, OleanSearchPath, ResolveCache,
+        metadata_with_private, open_regular_nonblock, LoadOptions, ModuleClosureSummary,
+        OleanSearchPath, ResolveCache,
     },
 };
 use crate::{arena::intern::GlobalArena, types::*};
 use rustc_hash::FxHashMap;
 use std::{
     fs::{self, File},
-    io::{self, BufReader, Read},
+    io::{self, BufReader, Cursor, Read},
     ops::Deref,
-    path::{Path, PathBuf},
+    path::Path,
     sync::Mutex,
     thread,
-    time::Instant,
+    time::{Instant, SystemTime},
 };
 
 type Result<T> = std::result::Result<T, KernelError>;
@@ -25,6 +26,78 @@ fn invalid(detail: &str) -> KernelError {
 }
 fn io_error(e: io::Error) -> KernelError {
     KernelError::new("olean_io", e.to_string())
+}
+fn changed_since_discovery(detail: impl Into<String>) -> KernelError {
+    KernelError::new("olean_changed_since_discovery", detail.into())
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct FileIdentity {
+    pub(super) len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(windows)]
+    last_write_time: u64,
+    #[cfg(windows)]
+    creation_time: u64,
+}
+
+impl FileIdentity {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        #[cfg(windows)]
+        use std::os::windows::fs::MetadataExt;
+
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            #[cfg(unix)]
+            ctime: meta.ctime(),
+            #[cfg(unix)]
+            ctime_nsec: meta.ctime_nsec(),
+            #[cfg(windows)]
+            last_write_time: meta.last_write_time(),
+            #[cfg(windows)]
+            creation_time: meta.creation_time(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SidecarFingerprint {
+    identity: FileIdentity,
+    header_prefix: [u8; 96],
+    header_len: u8,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SidecarExpectation {
+    private: Option<SidecarFingerprint>,
+    server: Option<SidecarFingerprint>,
+}
+
+impl SidecarExpectation {
+    fn has_private(&self) -> bool {
+        self.private.is_some()
+    }
+    fn sidecar_bytes(&self) -> u64 {
+        self.private
+            .as_ref()
+            .map_or(0, |s| s.identity.len)
+            .saturating_add(self.server.as_ref().map_or(0, |s| s.identity.len))
+    }
 }
 
 #[derive(Debug)]
@@ -41,8 +114,8 @@ impl Deref for PrivateClosureSummary {
     }
 }
 
-// A missing optional part is normal. A dangling link or an unreadable part is an error.
-fn open_sibling(public: &Path, extension: &str) -> Result<Option<(File, u64)>> {
+// A missing optional part is normal. A dangling link, escaping symlink, or non-regular file is an error.
+pub(super) fn open_sibling(public: &Path, extension: &str) -> Result<Option<(File, FileIdentity)>> {
     let path = public.with_extension(extension);
     // Linux O_PATH pins the referent without opening special files for I/O.
     // procfs gives its resolved location and lets us read that same inode even
@@ -53,6 +126,7 @@ fn open_sibling(public: &Path, extension: &str) -> Result<Option<(File, u64)>> {
     ))]
     {
         use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+        use std::path::PathBuf;
         const O_PATH: i32 = 0o10000000;
         match fs::OpenOptions::new()
             .read(true)
@@ -76,7 +150,14 @@ fn open_sibling(public: &Path, extension: &str) -> Result<Option<(File, u64)>> {
                         ));
                     }
                     let file = File::open(fd).map_err(io_error)?;
-                    return Ok(Some((file, meta.len())));
+                    let opened_meta = file.metadata().map_err(io_error)?;
+                    if !opened_meta.is_file() {
+                        return Err(KernelError::new(
+                            "olean_io",
+                            "sidecar is not a regular file",
+                        ));
+                    }
+                    return Ok(Some((file, FileIdentity::from_metadata(&opened_meta))));
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -95,30 +176,89 @@ fn open_sibling(public: &Path, extension: &str) -> Result<Option<(File, u64)>> {
             path.display().to_string(),
         ));
     }
-    let file = File::open(&resolved).map_err(io_error)?;
-    let meta = file.metadata().map_err(io_error)?;
-    if !meta.is_file() {
-        return Err(KernelError::new(
-            "olean_io",
-            format!("{} is not a regular file", path.display()),
-        ));
-    }
-    Ok(Some((file, meta.len())))
+    let (file, meta) = open_regular_nonblock(&resolved)?;
+    Ok(Some((file, FileIdentity::from_metadata(&meta))))
 }
 
-fn sibling(public: &Path, extension: &str) -> Result<Option<Vec<u8>>> {
-    let Some((mut file, raw_len)) = open_sibling(public, extension)? else {
-        return Ok(None);
+fn capture_fingerprint(
+    file: File,
+    identity: FileIdentity,
+) -> Result<(BufReader<File>, SidecarFingerprint)> {
+    let mut reader = BufReader::new(file);
+    let prefix_len = usize::try_from(identity.len).unwrap_or(96).min(96);
+    let mut header_prefix = [0u8; 96];
+    if prefix_len > 0 {
+        reader
+            .read_exact(&mut header_prefix[..prefix_len])
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::UnexpectedEof {
+                    changed_since_discovery("sidecar shrank during discovery")
+                } else {
+                    io_error(e)
+                }
+            })?;
+        reader
+            .seek_relative(-(prefix_len as i64))
+            .map_err(io_error)?;
+    }
+    Ok((
+        reader,
+        SidecarFingerprint {
+            identity,
+            header_prefix,
+            header_len: prefix_len as u8,
+        },
+    ))
+}
+
+fn read_expected_sibling(
+    public: &Path,
+    extension: &str,
+    expected: Option<&SidecarFingerprint>,
+) -> Result<Option<Vec<u8>>> {
+    let opened = open_sibling(public, extension)?;
+    let (mut file, actual_id, exp) = match (opened, expected) {
+        (None, None) => return Ok(None),
+        (None, Some(_)) => {
+            return Err(changed_since_discovery(format!(
+                "{extension} sidecar disappeared after discovery"
+            )));
+        }
+        (Some(_), None) => {
+            return Err(changed_since_discovery(format!(
+                "{extension} sidecar appeared after discovery"
+            )));
+        }
+        (Some((file, actual_id)), Some(exp)) => (file, actual_id, exp),
     };
-    let len = usize::try_from(raw_len).map_err(|_| invalid("sidecar length overflow"))?;
+    if actual_id != exp.identity {
+        return Err(changed_since_discovery(format!(
+            "{extension} sidecar metadata changed after discovery"
+        )));
+    }
+    let len = usize::try_from(actual_id.len).map_err(|_| invalid("sidecar length overflow"))?;
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(len)
         .map_err(|_| invalid("sidecar too large"))?;
     bytes.resize(len, 0);
-    file.read_exact(&mut bytes).map_err(io_error)?;
+    file.read_exact(&mut bytes).map_err(|e| {
+        if e.kind() == io::ErrorKind::UnexpectedEof {
+            changed_since_discovery(format!("{extension} sidecar shrank during read"))
+        } else {
+            io_error(e)
+        }
+    })?;
     if file.read(&mut [0]).map_err(io_error)? != 0 {
-        return Err(KernelError::new("olean_io", "sidecar grew during read"));
+        return Err(changed_since_discovery(format!(
+            "{extension} sidecar grew during read"
+        )));
+    }
+    let prefix_len = usize::from(exp.header_len);
+    if bytes.len() < prefix_len || bytes[..prefix_len] != exp.header_prefix[..prefix_len] {
+        return Err(changed_since_discovery(format!(
+            "{extension} sidecar header changed after discovery"
+        )));
     }
     Ok(Some(bytes))
 }
@@ -221,9 +361,33 @@ pub(super) fn reconcile(public: &mut GlobalArena, mut private: GlobalArena) -> R
     Ok(count)
 }
 
-fn load_parts(file: Buffered) -> Result<DecodedShard> {
-    if let Some(private) = sibling(&file.path, "olean.private")? {
-        let server = sibling(&file.path, "olean.server")?;
+fn load_parts(file: Buffered, expected: &SidecarExpectation) -> Result<DecodedShard> {
+    let private = read_expected_sibling(&file.path, "olean.private", expected.private.as_ref())?;
+    let server = read_expected_sibling(&file.path, "olean.server", expected.server.as_ref())?;
+    if private.is_some() || server.is_some() {
+        let current = if let Some(priv_bytes) = private.as_deref() {
+            metadata_with_private(
+                &file.bytes,
+                Some((Cursor::new(priv_bytes), priv_bytes.len() as u64)),
+                || Ok(server.as_deref().map(|b| (Cursor::new(b), b.len() as u64))),
+            )
+        } else if let Some(srv_bytes) = server.as_deref() {
+            metadata_with_private(
+                &file.bytes,
+                Some((Cursor::new(srv_bytes), srv_bytes.len() as u64)),
+                || Ok(None),
+            )
+        } else {
+            unreachable!()
+        }
+        .map_err(|_| changed_since_discovery("sidecar corrupted between discovery and load"))?;
+        if current != file.meta {
+            return Err(changed_since_discovery(
+                "sidecar metadata changed between discovery and load",
+            ));
+        }
+    }
+    if let Some(private) = private {
         let (arena, constants, upgrades) =
             lower_private_parts(&file.bytes, server.as_deref(), &private)?;
         Ok(DecodedShard {
@@ -235,7 +399,7 @@ fn load_parts(file: Buffered) -> Result<DecodedShard> {
                 .saturating_add(private.len() as u64)
                 .saturating_add(server.as_ref().map_or(0, |v| v.len() as u64)),
         })
-    } else if let Some(server) = sibling(&file.path, "olean.server")? {
+    } else if let Some(server) = server {
         let (arena, constants, upgrades) = lower_private_parts(&file.bytes, None, &server)?;
         Ok(DecodedShard {
             arena,
@@ -347,54 +511,64 @@ pub fn load_module_closure_with_private(
     options: LoadOptions,
     num_threads: usize,
 ) -> Result<(GlobalArena, PrivateClosureSummary)> {
+    load_module_closure_with_private_hooked(search, entries, options, num_threads, || {})
+}
+
+fn load_module_closure_with_private_hooked(
+    search: &OleanSearchPath,
+    entries: &[impl AsRef<str>],
+    options: LoadOptions,
+    num_threads: usize,
+    after_discovery: impl FnOnce(),
+) -> Result<(GlobalArena, PrivateClosureSummary)> {
     let start = Instant::now();
     let threads = if num_threads == 0 {
         thread::available_parallelism().map_or(1, |n| n.get())
     } else {
         num_threads
     };
-    struct SidecarStats {
-        has_private: bool,
-        sidecar_bytes: u64,
-    }
     struct PrivateJob {
         file: Buffered,
+        expected: SidecarExpectation,
         total_bytes: u64,
     }
 
     let cache = ResolveCache::new(search);
-    let sidecar_stats = Mutex::new(FxHashMap::<String, SidecarStats>::default());
+    let sidecar_stats = Mutex::new(FxHashMap::<String, SidecarExpectation>::default());
     let mut files = discover(entries, threads, |name| {
         let (path, bytes) = cache.resolve_and_read(name)?;
-        let priv_sidecar = open_sibling(&path, "olean.private")?;
-        let has_private = priv_sidecar.is_some();
-        let mut sidecar_bytes = priv_sidecar.as_ref().map_or(0, |&(_, len)| len);
-        let srv_sidecar = open_sibling(&path, "olean.server")?;
-        if let Some((_, srv_len)) = &srv_sidecar {
-            sidecar_bytes = sidecar_bytes.saturating_add(*srv_len);
-        }
-        let meta = if let Some((priv_f, priv_len)) = priv_sidecar {
-            let mut srv_slot = srv_sidecar.map(|(f, len)| (BufReader::new(f), len));
+        let priv_sidecar = match open_sibling(&path, "olean.private")? {
+            Some((f, id)) => Some(capture_fingerprint(f, id)?),
+            None => None,
+        };
+        let srv_sidecar = match open_sibling(&path, "olean.server")? {
+            Some((f, id)) => Some(capture_fingerprint(f, id)?),
+            None => None,
+        };
+        let expectation = SidecarExpectation {
+            private: priv_sidecar.as_ref().map(|(_, fp)| fp.clone()),
+            server: srv_sidecar.as_ref().map(|(_, fp)| fp.clone()),
+        };
+        let meta = if let Some((priv_r, priv_fp)) = priv_sidecar {
+            let mut srv_slot = srv_sidecar.map(|(r, fp)| (r, fp.identity.len));
             metadata_with_private(
                 &bytes,
-                Some((BufReader::new(priv_f), priv_len)),
+                Some((priv_r, priv_fp.identity.len)),
                 || Ok(srv_slot.take()),
             )?
-        } else if let Some((srv_f, srv_len)) = srv_sidecar {
-            metadata_with_private(&bytes, Some((BufReader::new(srv_f), srv_len)), || Ok(None))?
+        } else if let Some((srv_r, srv_fp)) = srv_sidecar {
+            metadata_with_private(&bytes, Some((srv_r, srv_fp.identity.len)), || Ok(None))?
         } else {
             metadata_with_private::<BufReader<File>>(&bytes, None, || Ok(None))?
         };
-        sidecar_stats.lock().expect("sidecar stats").insert(
-            name.to_owned(),
-            SidecarStats {
-                has_private,
-                sidecar_bytes,
-            },
-        );
+        sidecar_stats
+            .lock()
+            .expect("sidecar stats")
+            .insert(name.to_owned(), expectation);
         Ok(Buffered { path, bytes, meta })
     });
     let load_order = postorder(&files, entries, options)?;
+    after_discovery();
     let loading = Instant::now();
     let mut sidecar_stats = sidecar_stats.into_inner().expect("sidecar stats");
     let mut with_private_bytes = 0u64;
@@ -402,18 +576,16 @@ pub fn load_module_closure_with_private(
     let mut jobs = Vec::with_capacity(load_order.len());
     for name in &load_order {
         let file = files.remove(name).expect("discovered module")?;
-        let stats = sidecar_stats.remove(name).unwrap_or(SidecarStats {
-            has_private: false,
-            sidecar_bytes: 0,
-        });
-        let mod_bytes = (file.bytes.len() as u64).saturating_add(stats.sidecar_bytes);
-        if stats.has_private {
+        let expected = sidecar_stats.remove(name).unwrap_or_default();
+        let mod_bytes = (file.bytes.len() as u64).saturating_add(expected.sidecar_bytes());
+        if expected.has_private() {
             with_private_bytes = with_private_bytes.saturating_add(mod_bytes);
         } else {
             public_only_bytes = public_only_bytes.saturating_add(mod_bytes);
         }
         jobs.push(PrivateJob {
             file,
+            expected,
             total_bytes: mod_bytes,
         });
     }
@@ -426,7 +598,7 @@ pub fn load_module_closure_with_private(
         jobs,
         threads,
         |job| job.total_bytes.min(usize::MAX as u64).max(4096) as usize,
-        |_idx, job| load_parts(job.file),
+        |_idx, job| load_parts(job.file, &job.expected),
         |_has_private| {
             estimate_closure_capacities(
                 module_count,
@@ -462,6 +634,7 @@ pub fn load_module_closure_with_private(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     fn views() -> (GlobalArena, GlobalArena) {
         let mut p = GlobalArena::new();
         let mut f = GlobalArena::new();
@@ -871,5 +1044,105 @@ mod tests {
             estimate_closure_capacities(10, 1_000_000, 0, 0),
             (0, 0, 0, 0)
         );
+    }
+
+    #[test]
+    fn issue269_private_sidecar_toctou_fails_with_olean_changed_since_discovery() {
+        let setup = || {
+            let dir = ScratchDir::new();
+            let mut dep = OleanTestWriter::new(0x10000);
+            let dd = dep.axiom_decl("dep_d");
+            write_mod(&dir.0, "Dep", "olean", &dep.finish(&[], &[dd]));
+
+            let mut w = OleanTestWriter::new(0x10000);
+            let d = w.axiom_decl("mod_thm");
+            write_mod(&dir.0, "M", "olean", &w.finish(&[("Dep", true)], &[d]));
+
+            let mut pw = OleanTestWriter::new(0x40000);
+            let t = pw.thm_decl("mod_thm");
+            let priv_bytes = pw.finish(&[("Dep", false)], &[t]);
+            write_mod(&dir.0, "M", "olean.private", &priv_bytes);
+            (dir, priv_bytes)
+        };
+
+        // 1. Deleting `.olean.private` between discovery and load_parts MUST fail with
+        //    `olean_changed_since_discovery` (NEVER silently downgrade to public Axiom stub!).
+        for threads in [1usize, 2] {
+            let (dir, _) = setup();
+            let search = OleanSearchPath::new([&dir.0]);
+            let priv_path = dir.0.join("M.olean.private");
+            let err = load_module_closure_with_private_hooked(
+                &search,
+                &["M"],
+                LoadOptions::default(),
+                threads,
+                || {
+                    fs::remove_file(&priv_path).unwrap();
+                },
+            )
+            .expect_err("deleted .olean.private must not silently downgrade");
+            assert_eq!(err.code, "olean_changed_since_discovery", "{err}");
+        }
+
+        // 2. Same-size tampering of `.olean.private` (header/toolchain byte changed) MUST fail
+        //    with `olean_changed_since_discovery`.
+        {
+            let (dir, priv_bytes) = setup();
+            let search = OleanSearchPath::new([&dir.0]);
+            let priv_path = dir.0.join("M.olean.private");
+            let mut tampered = priv_bytes.clone();
+            assert_eq!(tampered[12], b'0');
+            tampered[12] = b'9';
+            let err = load_module_closure_with_private_hooked(
+                &search,
+                &["M"],
+                LoadOptions::default(),
+                2,
+                || {
+                    fs::write(&priv_path, &tampered).unwrap();
+                },
+            )
+            .expect_err("same-size tampered .olean.private must fail");
+            assert_eq!(err.code, "olean_changed_since_discovery", "{err}");
+        }
+
+        // 3. Size-changing tampering of `.olean.private` MUST fail with `olean_changed_since_discovery`.
+        {
+            let (dir, priv_bytes) = setup();
+            let search = OleanSearchPath::new([&dir.0]);
+            let priv_path = dir.0.join("M.olean.private");
+            let mut longer = priv_bytes.clone();
+            longer.extend_from_slice(&[0u8; 16]);
+            let err = load_module_closure_with_private_hooked(
+                &search,
+                &["M"],
+                LoadOptions::default(),
+                1,
+                || {
+                    fs::write(&priv_path, &longer).unwrap();
+                },
+            )
+            .expect_err("resized .olean.private must fail");
+            assert_eq!(err.code, "olean_changed_since_discovery", "{err}");
+        }
+
+        // 4. Newly appearing `.olean.private` after discovery MUST fail with `olean_changed_since_discovery`.
+        {
+            let (dir, priv_bytes) = setup();
+            let priv_path = dir.0.join("M.olean.private");
+            fs::remove_file(&priv_path).unwrap();
+            let search = OleanSearchPath::new([&dir.0]);
+            let err = load_module_closure_with_private_hooked(
+                &search,
+                &["M"],
+                LoadOptions::default(),
+                1,
+                || {
+                    fs::write(&priv_path, &priv_bytes).unwrap();
+                },
+            )
+            .expect_err("newly appearing .olean.private must fail");
+            assert_eq!(err.code, "olean_changed_since_discovery", "{err}");
+        }
     }
 }

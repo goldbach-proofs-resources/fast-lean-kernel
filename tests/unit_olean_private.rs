@@ -414,8 +414,14 @@ impl OleanWriter {
         self.ctor(1, &[val], &[])
     }
     fn thm_info(&mut self, name: u64, ty: u64, body: u64) -> u64 {
+        self.thm_info_with_all(name, ty, body, &[name])
+    }
+    fn thm_info_with_all(&mut self, name: u64, ty: u64, body: u64, all_names: &[u64]) -> u64 {
         let common = self.ctor(0, &[name, 1, ty], &[]);
-        let all = self.ctor(1, &[name, 1], &[]);
+        let mut all = 1u64;
+        for &n in all_names.iter().rev() {
+            all = self.ctor(1, &[n, all], &[]);
+        }
         let val = self.ctor(0, &[common, body, all], &[]);
         self.ctor(2, &[val], &[])
     }
@@ -1059,5 +1065,428 @@ fn issue235_server_sidecar_cannot_silently_hide_constants_or_imports() {
                 .is_some(),
             "lazy loader must not silently drop M.server_decl"
         );
+    }
+}
+
+#[test]
+fn issue269_olean_lazy_preserves_all_across_phase_d_and_rejects_mismatched_all() {
+    use fast_lean_kernel::parse::olean_lazy::{
+        load_closure_lazy_with_hook, load_closure_lazy_with_two_phase_hooks, LazyLoadOptions,
+    };
+
+    // Helper: build a theorem module with a specified `all` name list (`all_names`).
+    let build_thm_mod = |imports: &[&str], thm_name: &str, all_names: &[&str]| {
+        let mut w = OleanWriter::new(0x10000);
+        let n_p = w.name("BaseP");
+        let e_p = w.expr_const(n_p);
+        let n_x = w.name("x");
+        let e_imp = w.ctor(7, &[n_x, e_p, e_p], &[0; 9]);
+        let b0 = w.expr_bvar(0);
+        let e_id = w.expr_lam(n_x, e_p, b0);
+        let n_thm = w.name(thm_name);
+        let all_ptrs: Vec<u64> = all_names
+            .iter()
+            .map(|&s| if s == thm_name { n_thm } else { w.name(s) })
+            .collect();
+        let thm = w.thm_info_with_all(n_thm, e_imp, e_id, &all_ptrs);
+        w.finish(imports, &[(n_thm, thm)])
+    };
+
+    let build_ax_mod = |imports: &[&str], ax_name: &str| {
+        let mut w = OleanWriter::new(0x10000);
+        let n_p = w.name("BaseP");
+        let e_p = w.expr_const(n_p);
+        let n_x = w.name("x");
+        let e_imp = w.ctor(7, &[n_x, e_p, e_p], &[0; 9]);
+        let n_ax = w.name(ax_name);
+        let ax = w.axiom_info(n_ax, e_imp);
+        w.finish(imports, &[(n_ax, ax)])
+    };
+
+    // Case 1: Cross-wave AND same-wave duplicate Theorem with forged `all = [DupThm, Forged]`
+    // after valid Theorem with `all = [DupThm]` MUST reject with `olean_duplicate_constant`.
+    for (label, budget) in [("cross_wave", 1u64), ("same_wave", 64 * 1024 * 1024u64)] {
+        let dir = TempDir::new();
+        write_module_file(&dir.0, "Base", "olean", &simple_module(&[], "BaseP"));
+        write_module_file(
+            &dir.0,
+            "ModA",
+            "olean",
+            &build_thm_mod(&["Base"], "DupThm", &["DupThm"]),
+        );
+        write_module_file(
+            &dir.0,
+            "ModB",
+            "olean",
+            &build_thm_mod(&["ModA"], "DupThm", &["DupThm", "Forged"]),
+        );
+        let search = OleanSearchPath::new([&dir.0]);
+        let opts = LazyLoadOptions {
+            base: LoadOptions::default(),
+            wave_budget_bytes: budget,
+            include_private: true,
+        };
+        let err1 = load_closure_lazy_with_hook(&search, &["ModB"], &opts, 1, |_, _| Ok(()))
+            .expect_err(&format!("{label} single-phase must reject forged `all`"));
+        assert_eq!(err1.code, "olean_duplicate_constant", "{label}: {err1}");
+
+        let err2 =
+            load_closure_lazy_with_two_phase_hooks(&search, &["ModB"], &opts, 1, |_, _| Ok(()))
+                .expect_err(&format!("{label} two-phase must reject forged `all`"));
+        assert_eq!(err2.code, "olean_duplicate_constant", "{label}: {err2}");
+    }
+
+    // Case 2: Cross-wave Axiom after Theorem whose `all` is NOT `[name]` (mutual `[MutThm, Peer]`)
+    // MUST reject with `olean_duplicate_constant` (cannot silently drop via `is_prop_cheap`!).
+    {
+        let dir = TempDir::new();
+        write_module_file(&dir.0, "Base", "olean", &simple_module(&[], "BaseP"));
+        write_module_file(
+            &dir.0,
+            "ModA",
+            "olean",
+            &build_thm_mod(&["Base"], "MutThm", &["MutThm", "Peer"]),
+        );
+        write_module_file(
+            &dir.0,
+            "ModB",
+            "olean",
+            &build_ax_mod(&["ModA"], "MutThm"),
+        );
+        let search = OleanSearchPath::new([&dir.0]);
+        let opts = LazyLoadOptions {
+            base: LoadOptions::default(),
+            wave_budget_bytes: 1,
+            include_private: true,
+        };
+        let err1 = load_closure_lazy_with_hook(&search, &["ModB"], &opts, 1, |_, _| Ok(()))
+            .expect_err("axiom after non-singleton-all theorem must be rejected");
+        assert_eq!(err1.code, "olean_duplicate_constant", "{err1}");
+        let err2 =
+            load_closure_lazy_with_two_phase_hooks(&search, &["ModB"], &opts, 1, |_, _| Ok(()))
+                .expect_err("two-phase: axiom after non-singleton-all theorem must be rejected");
+        assert_eq!(err2.code, "olean_duplicate_constant", "{err2}");
+    }
+
+    // Case 3: Real Axiom stub upgraded by Theorem with `all != [name]` MUST reject with
+    // `olean_duplicate_constant` (matching eager `subsumes`!).
+    {
+        let dir = TempDir::new();
+        write_module_file(&dir.0, "Base", "olean", &simple_module(&[], "BaseP"));
+        write_module_file(
+            &dir.0,
+            "ModA",
+            "olean",
+            &build_ax_mod(&["Base"], "StubThm"),
+        );
+        write_module_file(
+            &dir.0,
+            "ModB",
+            "olean",
+            &build_thm_mod(&["ModA"], "StubThm", &["StubThm", "Forged"]),
+        );
+        let search = OleanSearchPath::new([&dir.0]);
+        let opts = LazyLoadOptions {
+            base: LoadOptions::default(),
+            wave_budget_bytes: 1,
+            include_private: true,
+        };
+        let err1 = load_closure_lazy_with_hook(&search, &["ModB"], &opts, 1, |_, _| Ok(()))
+            .expect_err("axiom upgrade by theorem with all != [name] must be rejected");
+        assert_eq!(err1.code, "olean_duplicate_constant", "{err1}");
+        let err2 =
+            load_closure_lazy_with_two_phase_hooks(&search, &["ModB"], &opts, 1, |_, _| Ok(()))
+                .expect_err("two-phase: axiom upgrade by theorem with all != [name] must be rejected");
+        assert_eq!(err2.code, "olean_duplicate_constant", "{err2}");
+    }
+}
+
+#[test]
+fn issue269_olean_lazy_same_wave_multiple_non_prop_cheap_axiom_stubs_before_theorem() {
+    use fast_lean_kernel::kernel::decl::{CheckConfig, StreamingOleanSession};
+    use fast_lean_kernel::kernel::CheckPolicy;
+    use fast_lean_kernel::parse::olean_lazy::{
+        load_closure_lazy_with_hook, load_closure_lazy_with_two_phase_hooks, LazyLoadOptions,
+        LazyWaveStage,
+    };
+    use fast_lean_kernel::types::KernelOutcome;
+
+    let dir = TempDir::new();
+
+    // Base defines `axiom BaseP : Prop`, `axiom hBaseP : BaseP`, and `def MyProp : Prop := BaseP`.
+    // `MyProp` is a Definition (NOT `is_prop_cheap` because `check_prop_cheap` only sees `def` head
+    // without unfolding; wait: `def MyProp : Prop` actually has `decl_type == Prop`, so to make a
+    // genuinely non-`is_prop_cheap` Prop, use `(fun (X : Prop) => X) BaseP` — an `App` of a `Lam`!).
+    let base_bytes = {
+        let mut w = OleanWriter::new(0x10000);
+        let prop = w.expr_sort(1);
+        let n_p = w.name("BaseP");
+        let e_p = w.expr_const(n_p);
+        let ax_p = w.axiom_info(n_p, prop);
+        let n_hp = w.name("hBaseP");
+        let ax_hp = w.axiom_info(n_hp, e_p);
+        w.finish(&[], &[(n_p, ax_p), (n_hp, ax_hp)])
+    };
+    write_module_file(&dir.0, "Base", "olean", &base_bytes);
+
+    // Non-`is_prop_cheap` proposition: `(fun (X : Prop) => X) BaseP` (head is `Lam`, not `Const`).
+    let make_non_prop_cheap_ty = |w: &mut OleanWriter| -> u64 {
+        let prop = w.expr_sort(1);
+        let n_p = w.name("BaseP");
+        let e_p = w.expr_const(n_p);
+        let n_x = w.name("X");
+        let b0 = w.expr_bvar(0);
+        let id_prop = w.expr_lam(n_x, prop, b0);
+        w.ctor(5, &[id_prop, e_p], &[0; 8]) // App (fun X : Prop => X) BaseP
+    };
+
+    let stub_mod = |imports: &[&str]| {
+        let mut w = OleanWriter::new(0x10000);
+        let ty = make_non_prop_cheap_ty(&mut w);
+        let n_h = w.name("Shared.thm");
+        let ax = w.axiom_info(n_h, ty);
+        w.finish(imports, &[(n_h, ax)])
+    };
+
+    let thm_mod = |imports: &[&str]| {
+        let mut w = OleanWriter::new(0x10000);
+        let ty = make_non_prop_cheap_ty(&mut w);
+        let n_h = w.name("Shared.thm");
+        let n_hp = w.name("hBaseP");
+        let e_hp = w.expr_const(n_hp);
+        let thm = w.thm_info(n_h, ty, e_hp);
+        w.finish(imports, &[(n_h, thm)])
+    };
+
+    write_module_file(&dir.0, "StubA", "olean", &stub_mod(&["Base"]));
+    write_module_file(&dir.0, "StubB", "olean", &stub_mod(&["StubA"]));
+    write_module_file(&dir.0, "ProofC", "olean", &thm_mod(&["StubB"]));
+
+    let search = OleanSearchPath::new([&dir.0]);
+    let opts = LazyLoadOptions {
+        base: LoadOptions::default(),
+        wave_budget_bytes: 64 * 1024 * 1024, // all in ONE wave
+        include_private: true,
+    };
+
+    // Both single-phase and two-phase lazy loaders MUST accept `[StubA (Axiom), StubB (Axiom), ProofC (Theorem)]`
+    // in the same wave and verify the materialized theorem in the real kernel!
+    let mut s1 = StreamingOleanSession::new(CheckConfig {
+        num_threads: 1,
+        policy: CheckPolicy::OleanLibrary,
+        ..CheckConfig::default()
+    });
+    let (_, sum1) = load_closure_lazy_with_hook(&search, &["ProofC"], &opts, 1, |a, ctx| {
+        let out = s1.verify_wave_with_extras(
+            a,
+            ctx.wave_decl_start,
+            ctx.materialized_theorem_slots,
+            ctx.extra_theorems,
+        );
+        assert!(matches!(out, KernelOutcome::Accepted), "single-phase: {out:?}");
+        Ok(())
+    })
+    .expect("same-wave multiple non-is_prop_cheap axiom stubs before theorem must succeed");
+    assert_eq!(sum1.waves, 1);
+    assert_eq!(sum1.theorems_verified_and_stripped, 1);
+
+    let mut s2 = StreamingOleanSession::new(CheckConfig {
+        num_threads: 1,
+        policy: CheckPolicy::OleanLibrary,
+        ..CheckConfig::default()
+    });
+    let (_, sum2) =
+        load_closure_lazy_with_two_phase_hooks(&search, &["ProofC"], &opts, 1, |a, stage| {
+            let out = match stage {
+                LazyWaveStage::Durable(d) => s2.verify_wave_durable(a, d.wave_decl_start),
+                LazyWaveStage::Theorems(t) => s2.verify_wave_theorems_with_extras(
+                    a,
+                    t.wave_decl_start,
+                    t.materialized_theorem_slots,
+                    t.extra_theorems,
+                ),
+            };
+            assert!(matches!(out, KernelOutcome::Accepted), "two-phase: {out:?}");
+            Ok(())
+        })
+        .expect("two-phase: same-wave multiple non-is_prop_cheap axiom stubs before theorem must succeed");
+    assert_eq!(sum2.waves, 1);
+    assert_eq!(sum2.theorems_verified_and_stripped, 1);
+
+    // Negative control: without `ProofC` (only two non-`is_prop_cheap` axioms), MUST reject!
+    let err_no_thm = load_closure_lazy_with_hook(&search, &["StubB"], &opts, 1, |_, _| Ok(()))
+        .expect_err("duplicate non-is_prop_cheap axioms without theorem must be rejected");
+    assert_eq!(err_no_thm.code, "olean_duplicate_constant", "{err_no_thm}");
+}
+
+#[cfg(unix)]
+#[test]
+fn issue269_olean_lazy_decode_enforces_lean_path_sandbox_and_fifo_nonblocking() {
+    use fast_lean_kernel::parse::olean_lazy::{
+        load_closure_lazy_with_hook, load_closure_lazy_with_two_phase_hooks, LazyLoadOptions,
+        LazyWaveStage,
+    };
+
+    // 1. Swapping Wave 1's `.olean` to a symlink pointing OUTSIDE `LEAN_PATH` between discovery
+    //    and Wave 1 decode MUST fail with `olean_path_escape` (never bypass sandbox via raw fs::read).
+    {
+        let root = TempDir::new();
+        let outside = TempDir::new();
+        let mod_a = simple_module(&[], "A.p");
+        let mod_b = simple_module(&["A"], "B.q");
+        write_module_file(&root.0, "A", "olean", &mod_a);
+        let mod_b_path = write_module_file(&root.0, "B", "olean", &mod_b);
+        let outside_b = write_module_file(&outside.0, "EvilB", "olean", &mod_b);
+
+        let search = OleanSearchPath::new([&root.0]);
+        let opts = LazyLoadOptions {
+            base: LoadOptions::default(),
+            wave_budget_bytes: 1, // A in wave 0, B in wave 1
+            include_private: true,
+        };
+        let err = load_closure_lazy_with_hook(&search, &["B"], &opts, 1, |_, wave| {
+            if wave.wave_index == 0 {
+                fs::remove_file(&mod_b_path).unwrap();
+                std::os::unix::fs::symlink(&outside_b, &mod_b_path).unwrap();
+            }
+            Ok(())
+        })
+        .expect_err("symlink escape introduced after discovery must be rejected");
+        assert_eq!(err.code, "olean_path_escape", "{err}");
+
+        // Restore and test two-phase loader too.
+        fs::remove_file(&mod_b_path).unwrap();
+        fs::write(&mod_b_path, mod_b).unwrap();
+        let err2 = load_closure_lazy_with_two_phase_hooks(&search, &["B"], &opts, 1, |_, stage| {
+            if let LazyWaveStage::Durable(ctx) = stage {
+                if ctx.wave_index == 0 {
+                    fs::remove_file(&mod_b_path).unwrap();
+                    std::os::unix::fs::symlink(&outside_b, &mod_b_path).unwrap();
+                }
+            }
+            Ok(())
+        })
+        .expect_err("two-phase: symlink escape introduced after discovery must be rejected");
+        assert_eq!(err2.code, "olean_path_escape", "{err2}");
+    }
+
+    // 2. FIFO `.olean.private` sidecar must fail immediately with `olean_io` without blocking.
+    {
+        let root = TempDir::new();
+        write_module_file(&root.0, "FifoMod", "olean", &simple_module(&[], "F.a"));
+        let fifo_priv = root.0.join("FifoMod.olean.private");
+        let st = std::process::Command::new("mkfifo")
+            .arg(fifo_priv)
+            .status()
+            .expect("mkfifo");
+        assert!(st.success());
+        let search = OleanSearchPath::new([&root.0]);
+        let opts = LazyLoadOptions::default();
+        let t0 = std::time::Instant::now();
+        let err_lazy = load_closure_lazy_with_hook(&search, &["FifoMod"], &opts, 1, |_, _| Ok(()))
+            .expect_err("FIFO sidecar must be rejected in olean_lazy");
+        let err_priv =
+            load_module_closure_with_private(&search, &["FifoMod"], LoadOptions::default(), 1)
+                .expect_err("FIFO sidecar must be rejected in olean_private");
+        assert!(t0.elapsed().as_secs() < 2, "FIFO rejection must not block");
+        assert_eq!(err_lazy.code, "olean_io", "{err_lazy}");
+        assert_eq!(err_priv.code, "olean_io", "{err_priv}");
+    }
+}
+
+#[test]
+fn issue269_validate_server_layer_same_arena_and_load_olean_arena_id_rollback() {
+    use fast_lean_kernel::arena::intern::GlobalArena;
+    use fast_lean_kernel::parse::olean::load_olean_into_arena;
+
+    // 1. `validate_server_layer` slow path: distinct server/private wire objects encoding
+    //    identical declarations MUST succeed, and mismatched declarations MUST fail cleanly.
+    {
+        let dir = TempDir::new();
+        let search = OleanSearchPath::new([&dir.0]);
+        let pub_bytes = simple_module(&[], "M.pub_ax");
+        let srv_ok = {
+            let mut w = OleanWriter::new(0x20000);
+            let n1 = w.name("M.pub_ax");
+            let prop = w.expr_sort(1);
+            let ax1 = w.axiom_info(n1, prop);
+            let n2 = w.name("M.shared_def");
+            let b0 = w.expr_bvar(0);
+            let x = w.name("x");
+            let lam = w.expr_lam(x, prop, b0);
+            let ty = w.ctor(7, &[x, prop, prop], &[0; 9]);
+            let d2 = w.def_info(n2, ty, lam);
+            w.finish(&[], &[(n1, ax1), (n2, d2)])
+        };
+        let priv_ok = {
+            let mut w = OleanWriter::new(0x40000);
+            let n1 = w.name("M.pub_ax");
+            let prop = w.expr_sort(1);
+            let ax1 = w.axiom_info(n1, prop);
+            let n2 = w.name("M.shared_def");
+            let b0 = w.expr_bvar(0);
+            let y = w.name("y"); // alpha-equivalent binder name!
+            let lam = w.expr_lam(y, prop, b0);
+            let ty = w.ctor(7, &[y, prop, prop], &[0; 9]);
+            let d2 = w.def_info(n2, ty, lam);
+            w.finish(&[], &[(n1, ax1), (n2, d2)])
+        };
+        write_module_file(&dir.0, "M", "olean", &pub_bytes);
+        write_module_file(&dir.0, "M", "olean.server", &srv_ok);
+        write_module_file(&dir.0, "M", "olean.private", &priv_ok);
+
+        let (arena, sum) =
+            load_module_closure_with_private(&search, &["M"], LoadOptions::default(), 1)
+                .expect("alpha-equivalent distinct server/private decls must succeed");
+        assert_eq!(sum.private_files_loaded, 1);
+        assert!(arena.lookup_name_path(&["M", "shared_def"]).is_some());
+
+        // Mismatched definition body in `.olean.server` vs `.olean.private` MUST be rejected!
+        let srv_bad = {
+            let mut w = OleanWriter::new(0x20000);
+            let n1 = w.name("M.pub_ax");
+            let prop = w.expr_sort(1);
+            let ax1 = w.axiom_info(n1, prop);
+            let n2 = w.name("M.shared_def");
+            let x = w.name("x");
+            let lam_bad = w.expr_lam(x, prop, prop); // body is `Prop`, not `BVar 0`!
+            let ty = w.ctor(7, &[x, prop, prop], &[0; 9]);
+            let d2 = w.def_info(n2, ty, lam_bad);
+            w.finish(&[], &[(n1, ax1), (n2, d2)])
+        };
+        write_module_file(&dir.0, "M", "olean.server", &srv_bad);
+        let err = load_module_closure_with_private(&search, &["M"], LoadOptions::default(), 1)
+            .expect_err("mismatched server/private definition body must fail");
+        assert_eq!(err.code, "olean_server_conflict", "{err}");
+    }
+
+    // 2. `load_olean_into_arena` preserves `arena_id()` on empty arena and rolls back cleanly on non-empty arena.
+    {
+        let mut arena = GlobalArena::new();
+        let orig_id = arena.arena_id();
+        let mod1 = simple_module(&[], "Mod1.a");
+        load_olean_into_arena(&mod1, &mut arena).expect("empty arena load");
+        assert_eq!(
+            arena.arena_id(),
+            orig_id,
+            "load_olean_into_arena on empty arena must preserve arena_id"
+        );
+
+        let ckpt = arena.checkpoint();
+        // Second module with duplicate constant name inside its own table -> fails during lowering!
+        let bad_mod = {
+            let mut w = OleanWriter::new(0x10000);
+            let n_ok = w.name("Mod2.leaked_before_fail");
+            let n_dup = w.name("Mod2.dup");
+            let prop = w.expr_sort(1);
+            let ax_ok = w.axiom_info(n_ok, prop);
+            let ax_dup = w.axiom_info(n_dup, prop);
+            w.finish(&[], &[(n_ok, ax_ok), (n_dup, ax_dup), (n_dup, ax_dup)])
+        };
+        let err = load_olean_into_arena(&bad_mod, &mut arena)
+            .expect_err("duplicate constant in module must fail");
+        assert_eq!(err.code, "olean_format", "{err}");
+        assert_eq!(arena.checkpoint(), ckpt, "non-empty arena must roll back on error");
+        assert!(arena.lookup_name_path(&["Mod2", "leaked_before_fail"]).is_none());
     }
 }

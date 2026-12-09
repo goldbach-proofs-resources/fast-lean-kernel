@@ -15,7 +15,63 @@ use fast_lean_kernel::types::{
     BinderInfo, Decl, DeclId, DefinitionSafety, ExprId, ExprTag, KernelOutcome, LevelId, LevelNode,
     NameId, NameNode, ReducibilityHints,
 };
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::path::Path;
+
+struct ThreadCountingAllocator;
+
+thread_local! {
+    static TRACK_ALLOC: Cell<bool> = const { Cell::new(false) };
+    static THREAD_ALLOC_BYTES: Cell<usize> = const { Cell::new(0) };
+}
+
+// SAFETY: Delegates directly to `std::alloc::System`, updating `const`-initialized
+// thread-local counters only on threads that opted in via `measure_thread_alloc_bytes`.
+unsafe impl GlobalAlloc for ThreadCountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if TRACK_ALLOC.get() {
+            THREAD_ALLOC_BYTES.set(THREAD_ALLOC_BYTES.get().saturating_add(layout.size()));
+        }
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        if TRACK_ALLOC.get() {
+            THREAD_ALLOC_BYTES.set(THREAD_ALLOC_BYTES.get().saturating_add(layout.size()));
+        }
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if TRACK_ALLOC.get() {
+            THREAD_ALLOC_BYTES.set(THREAD_ALLOC_BYTES.get().saturating_add(new_size));
+        }
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL_ALLOC: ThreadCountingAllocator = ThreadCountingAllocator;
+
+fn measure_thread_alloc_bytes<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            TRACK_ALLOC.set(false);
+        }
+    }
+    THREAD_ALLOC_BYTES.set(0);
+    TRACK_ALLOC.set(true);
+    let _guard = ResetGuard;
+    let out = f();
+    let bytes = THREAD_ALLOC_BYTES.get();
+    (out, bytes)
+}
 
 const MAX_BIGNAT_BYTES: usize = 65_536;
 
@@ -2382,19 +2438,19 @@ fn smoke_loads_real_goldbach_kproof_and_toposorts_if_present() {
         .unwrap_or_else(|e| panic!("topo_sort failed on {}: {e}", path.display()));
 }
 
-#[cfg(target_os = "linux")]
-fn read_proc_vm_peak_kib() -> Option<u64> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("VmPeak:") {
-            return rest.split_whitespace().next()?.parse::<u64>().ok();
-        }
-    }
-    None
-}
-
 #[test]
 fn issue241_kproof_truncated_huge_counts_do_not_overallocate_and_non_regular_rejected() {
+    // Sanity check that our thread-local allocator instrumentation measures real heap bytes
+    // (immune to concurrent test threads unlike process-wide `/proc/self/status` `VmPeak`).
+    let (_, probe_bytes) = measure_thread_alloc_bytes(|| {
+        let v = Vec::<u8>::with_capacity(2 * 1024 * 1024);
+        std::hint::black_box(&v);
+    });
+    assert!(
+        probe_bytes >= 2 * 1024 * 1024,
+        "allocator instrumentation failed sanity probe: measured {probe_bytes} bytes"
+    );
+
     // 11-byte truncated kproof declaring n_names=1, n_levels=1, n_exprs=50_000_000 (MAX_EXPRS).
     // Without cursor.remaining() preallocation capping, Vec::<ExprId>::with_capacity(50_000_000)
     // reserves ~200 MiB immediately from an 11-byte input!
@@ -2405,27 +2461,14 @@ fn issue241_kproof_truncated_huge_counts_do_not_overallocate_and_non_regular_rej
     forged_exprs.extend_from_slice(&[0x80, 0x90, 0xeb, 0x17]);
     assert!(forged_exprs.len() <= 15);
 
-    #[cfg(target_os = "linux")]
-    let vm_before = read_proc_vm_peak_kib().unwrap_or(0);
-    let t0 = std::time::Instant::now();
     let mut arena = GlobalArena::new();
-    let err = load_kproof_bytes(&forged_exprs, &mut arena).unwrap_err();
-    let elapsed = t0.elapsed();
-    #[cfg(target_os = "linux")]
-    let vm_after = read_proc_vm_peak_kib().unwrap_or(0);
-
+    let (res, alloc_exprs) = measure_thread_alloc_bytes(|| load_kproof_bytes(&forged_exprs, &mut arena));
+    let err = res.unwrap_err();
     assert_eq!(err.code, "kproof_truncated");
     assert_arena_empty(&arena);
     assert!(
-        elapsed.as_millis() < 50,
-        "truncated huge n_exprs took {:?} (expected < 50 ms)",
-        elapsed
-    );
-    #[cfg(target_os = "linux")]
-    assert!(
-        vm_after.saturating_sub(vm_before) < 16 * 1024,
-        "11-byte forged n_exprs spiked VmPeak by {} KiB (before={vm_before}, after={vm_after})",
-        vm_after.saturating_sub(vm_before)
+        alloc_exprs < 1024 * 1024,
+        "11-byte forged n_exprs allocated {alloc_exprs} bytes (expected < 1 MiB)"
     );
 
     // Also test huge n_consts=200_000 in a 13-byte payload (Vec<Decl> + FxHashSet).
@@ -2434,17 +2477,12 @@ fn issue241_kproof_truncated_huge_counts_do_not_overallocate_and_non_regular_rej
     // LEB128(200_000) = 0xc0, 0x9a, 0x0c
     forged_consts.extend_from_slice(&[0xc0, 0x9a, 0x0c]);
     assert!(forged_consts.len() <= 15);
-    #[cfg(target_os = "linux")]
-    let vm_before2 = read_proc_vm_peak_kib().unwrap_or(0);
-    let err2 = load_kproof_bytes(&forged_consts, &mut arena).unwrap_err();
-    #[cfg(target_os = "linux")]
-    let vm_after2 = read_proc_vm_peak_kib().unwrap_or(0);
+    let (res2, alloc_consts) = measure_thread_alloc_bytes(|| load_kproof_bytes(&forged_consts, &mut arena));
+    let err2 = res2.unwrap_err();
     assert_eq!(err2.code, "kproof_truncated");
-    #[cfg(target_os = "linux")]
     assert!(
-        vm_after2.saturating_sub(vm_before2) < 8 * 1024,
-        "13-byte forged n_consts spiked VmPeak by {} KiB",
-        vm_after2.saturating_sub(vm_before2)
+        alloc_consts < 1024 * 1024,
+        "13-byte forged n_consts allocated {alloc_consts} bytes (expected < 1 MiB)"
     );
 
     // Non-regular device path (e.g. /dev/null) MUST be rejected as kproof_io before reading!
@@ -2467,5 +2505,184 @@ fn issue241_kproof_truncated_huge_counts_do_not_overallocate_and_non_regular_rej
         .unwrap_err();
     let _ = std::fs::remove_file(&tmp);
     assert_eq!(err_cap.code, "kproof_limit");
+    assert_arena_empty(&arena);
+}
+
+#[test]
+fn issue269_kproof_8byte_max_names_prealloc_under_1mib() {
+    // 8-byte truncated input declaring n_names = 2_000_000 (MAX_NAMES):
+    // LEB128(2_000_000) = 0x80, 0x89, 0x7a ('z').
+    let payload: &[u8] = b"KPRF\x01\x80\x89z";
+    assert_eq!(payload.len(), 8);
+
+    let mut arena = GlobalArena::new();
+    let (res, alloc_bytes) = measure_thread_alloc_bytes(|| load_kproof_bytes(payload, &mut arena));
+    let err = res.unwrap_err();
+    assert_eq!(err.code, "kproof_truncated");
+    assert_arena_empty(&arena);
+    assert!(
+        alloc_bytes < 1024 * 1024,
+        "8-byte forged n_names=2_000_000 allocated {alloc_bytes} bytes (expected < 1 MiB)"
+    );
+}
+
+#[test]
+fn issue269_kproof_non_empty_arena_and_overlay_atomic_rollback() {
+    use fast_lean_kernel::parse::kproof::{load_kproof_overlay, load_kproof_overlay_daemon};
+
+    // Build a non-empty base arena with `Base.P : Prop`, `Base.A : Base.P -> Base.P`, `Base.B : Base.P -> Base.P`.
+    let mut arena = GlobalArena::new();
+    let n_base = arena.intern_name_str(NameId::ANONYMOUS, "Base");
+    let n_p = arena.intern_name_str(n_base, "P");
+    let n_a = arena.intern_name_str(n_base, "A");
+    let n_b = arena.intern_name_str(n_base, "B");
+    let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+    let e_prop = arena.intern_sort(LevelId::ZERO);
+    let e_p = arena.intern_const(n_p, &[]);
+    let e_imp = arena.intern_forall(n_x, e_p, e_p, BinderInfo::Default);
+    arena.push_decl(Decl::Axiom {
+        name: n_p,
+        level_params: Box::default(),
+        ty: e_prop,
+        is_unsafe: false,
+    });
+    let id_a = arena.push_decl(Decl::Axiom {
+        name: n_a,
+        level_params: Box::default(),
+        ty: e_imp,
+        is_unsafe: false,
+    });
+    let id_b = arena.push_decl(Decl::Axiom {
+        name: n_b,
+        level_params: Box::default(),
+        ty: e_imp,
+        is_unsafe: false,
+    });
+    let base_ckpt = arena.checkpoint();
+
+    // 1. Failing `load_kproof_bytes` on a non-empty arena (interns fresh names/levels/exprs then truncates)
+    // MUST roll back `arena` completely to `base_ckpt` with zero residual entries.
+    let mut trunc = b"KPRF\x01".to_vec();
+    put_var_u64(&mut trunc, 3); // n_names = 3 (anon + 2 fresh)
+    trunc.push(1);
+    put_var_u64(&mut trunc, 0);
+    put_var_u64(&mut trunc, "LeakedMod".len() as u64);
+    trunc.extend_from_slice(b"LeakedMod");
+    trunc.push(1);
+    put_var_u64(&mut trunc, 1);
+    put_var_u64(&mut trunc, "LeakedName".len() as u64);
+    trunc.extend_from_slice(b"LeakedName");
+    put_var_u64(&mut trunc, 2); // n_levels = 2
+    trunc.push(1); // Succ(0)
+    put_var_u64(&mut trunc, 0);
+    put_var_u64(&mut trunc, 2); // n_exprs = 2 (only supply 1, then truncate!)
+    trunc.push(0); // BVar 42
+    put_var_u64(&mut trunc, 42);
+
+    let err = load_kproof_bytes(&trunc, &mut arena).unwrap_err();
+    assert_eq!(err.code, "kproof_truncated");
+    assert_eq!(
+        arena.checkpoint(),
+        base_ckpt,
+        "non-empty arena must roll back completely when load_kproof_bytes fails"
+    );
+    assert!(arena.lookup_name_path(&["LeakedMod"]).is_none());
+
+    // 2. Failing `load_kproof_overlay` and `load_kproof_overlay_daemon`:
+    // Overlay declares:
+    //   - fresh `Overlay.NewDecl`
+    //   - valid upgrade of `Base.A` (Axiom -> Theorem)
+    //   - conflicting `Base.B` (type `Prop` != `Base.P -> Base.P`) -> triggers `olean_duplicate_constant`!
+    // BOTH `arena` (including `Base.A` remaining an Axiom!) AND `root_names` MUST roll back 100%.
+    let mut enc = KProofEncoder::new();
+    let km = enc.name_path(&["Overlay", "Fail"]);
+    let kbase = enc.name_str(0, "Base");
+    let kp = enc.name_str(kbase, "P");
+    let ka = enc.name_str(kbase, "A");
+    let kb = enc.name_str(kbase, "B");
+    let kx = enc.name_str(0, "x");
+    let knew = enc.name_path(&["Overlay", "NewDecl"]);
+    let eprop = enc.expr_sort(0);
+    let eb0 = enc.expr_bvar(0);
+    let ep = enc.expr_const(kp, &[]);
+    let eimp = enc.expr_forall(kx, ep, ep, 0);
+    let eid = enc.expr_lam(kx, ep, eb0, 0);
+    enc.decl_axiom(knew, &[], eprop, false);
+    enc.decl_thm(ka, &[], eimp, eid, &[ka]);
+    enc.decl_thm(kb, &[], eprop, ep, &[kb]); // conflicts with Base.B!
+    let overlay_bytes = enc.finish(km, &[knew, ka, kb]);
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "flk_issue269_overlay_rollback_{}.kproof",
+        std::process::id()
+    ));
+    std::fs::write(&tmp_path, &overlay_bytes).expect("write temp overlay kproof");
+
+    let mut roots = vec![n_p, n_a, n_b];
+    let err_ov = load_kproof_overlay(&tmp_path, &mut arena, &mut roots).unwrap_err();
+    assert_eq!(err_ov.code, "olean_duplicate_constant");
+    assert_eq!(
+        roots,
+        vec![n_p, n_a, n_b],
+        "load_kproof_overlay must roll back root_names on merge failure"
+    );
+    assert_eq!(
+        arena.checkpoint(),
+        base_ckpt,
+        "load_kproof_overlay must roll back arena on merge failure"
+    );
+    assert!(
+        matches!(arena.get_decl(id_a), Decl::Axiom { .. }),
+        "Base.A must remain Axiom after failed load_kproof_overlay"
+    );
+    assert!(matches!(arena.get_decl(id_b), Decl::Axiom { .. }));
+    assert!(arena.lookup_name_path(&["Overlay", "NewDecl"]).is_none());
+
+    let err_daemon = load_kproof_overlay_daemon(&tmp_path, &mut arena, &mut roots).unwrap_err();
+    let _ = std::fs::remove_file(&tmp_path);
+    assert_eq!(err_daemon.code, "olean_duplicate_constant");
+    assert_eq!(
+        roots,
+        vec![n_p, n_a, n_b],
+        "load_kproof_overlay_daemon must roll back root_names on merge failure"
+    );
+    assert_eq!(
+        arena.checkpoint(),
+        base_ckpt,
+        "load_kproof_overlay_daemon must roll back arena on merge failure"
+    );
+    assert!(
+        matches!(arena.get_decl(id_a), Decl::Axiom { .. }),
+        "Base.A must remain Axiom after failed load_kproof_overlay_daemon"
+    );
+    assert!(arena.lookup_name_path(&["Overlay", "NewDecl"]).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn issue269_kproof_unix_fifo_rejected_immediately_without_blocking() {
+    let fifo = std::env::temp_dir().join(format!(
+        "flk_issue269_fifo_{}.kproof",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&fifo);
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo should be available on Unix");
+    assert!(status.success(), "mkfifo failed: {status}");
+
+    let t0 = std::time::Instant::now();
+    let mut arena = GlobalArena::new();
+    let err = load_kproof_file(&fifo, &mut arena).unwrap_err();
+    let elapsed = t0.elapsed();
+    let _ = std::fs::remove_file(&fifo);
+
+    assert_eq!(err.code, "kproof_io", "expected kproof_io on FIFO, got {err:?}");
+    assert!(
+        elapsed.as_secs() < 2,
+        "FIFO load took {:?}, expected non-blocking immediate error",
+        elapsed
+    );
     assert_arena_empty(&arena);
 }
