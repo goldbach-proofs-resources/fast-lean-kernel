@@ -119,7 +119,7 @@ fn eval_and_readback_with_rollback<'a>(
     mode: DeltaMode,
     e: ExprId,
 ) -> Result<ExprId, KernelError> {
-    eval_and_readback_with_rollback_impl(env, tc, mode, e, false)
+    eval_and_readback_with_rollback_impl(env, tc, mode, e, false, mode == DeltaMode::Full)
 }
 
 #[inline(never)]
@@ -129,6 +129,7 @@ fn eval_and_readback_with_rollback_impl<'a>(
     mode: DeltaMode,
     e: ExprId,
     force_root_proj: bool,
+    allow_closed_harvest: bool,
 ) -> Result<ExprId, KernelError> {
     let nbe_mark = tc.nbe.mark();
     let level_mark = tc.scratch.level_buf.len();
@@ -139,7 +140,7 @@ fn eval_and_readback_with_rollback_impl<'a>(
     let mut ws = tc.scratch.take_whnf_eval_scratch();
     let res = match eval_to_val_inner(env, tc, mode, e, force_root_proj, &mut ws) {
         Ok(val_id) => {
-            if mode == DeltaMode::Full
+            if allow_closed_harvest
                 && ws.closed_memo.len() >= 16
                 && ws.closed_memo.len().saturating_mul(16) >= ws.closed_memo.capacity()
                 && !is_trivial_readback_atom(tc.nbe.get_val(val_id))
@@ -584,7 +585,10 @@ pub(crate) fn whnf_core_cached<'a>(
         core_cache.insert(e, beta_fast);
         return Ok(beta_fast);
     }
-    let res = eval_and_readback_with_rollback(env, &mut tc, DeltaMode::Off, e)?;
+    // Internal `is_def_eq` caller: harvest strictly `DeltaMode::Full` closed subterms
+    // computed inside recursor/projection major premises into `tc.scratch.whnf_cache`
+    // (100% sound; public `whnf_core` / `whnf_abbrev` remain strictly cache-isolated).
+    let res = eval_and_readback_with_rollback_impl(env, &mut tc, DeltaMode::Off, e, false, true)?;
     core_cache.insert(e, res);
     Ok(res)
 }
@@ -601,7 +605,7 @@ pub(crate) fn whnf_proj_one_step<'a>(
     if let Some(fast) = is_already_whnf_fast(env, &tc, DeltaMode::Off, e) {
         return Ok(fast);
     }
-    eval_and_readback_with_rollback_impl(env, &mut tc, DeltaMode::Off, e, true)
+    eval_and_readback_with_rollback_impl(env, &mut tc, DeltaMode::Off, e, true, false)
 }
 
 /// Single delta-unfolding step for safe `Decl::Definition` heads.
@@ -805,6 +809,7 @@ fn subst_level_with_ref(
 fn inst_const_levels_into(
     pool: &mut ExprPool<'_>,
     level_buf: &mut Vec<LevelId>,
+    level_cache: &mut LevelSliceCache,
     expr: ExprId,
     lp: LevelSliceRef,
     la: LevelSliceRef,
@@ -817,7 +822,7 @@ fn inst_const_levels_into(
     let a_slice = get_level_slice(level_buf, la);
     let pn = p_slice.len().min(a_slice.len());
     if pn == 0 {
-        return Ok(push_level_slice(level_buf, raw_ls));
+        return Ok(level_cache.push_levels(level_buf, raw_ls));
     }
     if rn <= 16 && pn <= 16 {
         let mut raw_arr = [LevelId::ZERO; 16];
@@ -828,9 +833,9 @@ fn inst_const_levels_into(
         }
         let mut a_arr = [LevelId::ZERO; 16];
         a_arr[..pn].copy_from_slice(&a_slice[..pn]);
-        let start = u32::try_from(level_buf.len()).expect("ScratchArena::level_buf overflow");
-        for &l in &raw_arr[..rn] {
-            let out_l = if l == LevelId::ZERO {
+        let mut out_arr = [LevelId::ZERO; 16];
+        for (dst, &l) in out_arr[..rn].iter_mut().zip(&raw_arr[..rn]) {
+            *dst = if l == LevelId::ZERO {
                 LevelId::ZERO
             } else {
                 match pool.levels.get(l) {
@@ -850,12 +855,8 @@ fn inst_const_levels_into(
                         .instantiate_level_params(l, &p_arr[..pn], &a_arr[..pn]),
                 }
             };
-            level_buf.push(out_l);
         }
-        Ok(LevelSliceRef {
-            start,
-            len: rn as u32,
-        })
+        Ok(level_cache.push_levels(level_buf, &out_arr[..rn]))
     } else {
         let raw_vec = raw_ls.to_vec();
         let p_vec: Vec<NameId> = p_slice[..pn].iter().map(|l| NameId(l.0)).collect();
@@ -1032,11 +1033,111 @@ impl std::fmt::Debug for QuotRedKind {
     }
 }
 
+const LEVEL_SLICE_CACHE_SETS: usize = 64;
+const LEVEL_SLICE_CACHE_ARITY: usize = 4;
+
+#[derive(Copy, Clone, Debug)]
+struct LevelSliceCacheEntry {
+    generation: u32,
+    len: u8,
+    levels: [LevelId; LEVEL_SLICE_CACHE_ARITY],
+    slice: LevelSliceRef,
+}
+
+const EMPTY_LEVEL_SLICE_CACHE_ENTRY: LevelSliceCacheEntry = LevelSliceCacheEntry {
+    generation: 0,
+    len: 0,
+    levels: [LevelId::ZERO; LEVEL_SLICE_CACHE_ARITY],
+    slice: EMPTY_LEVEL_SLICE,
+};
+
+/// Invocation-scoped 2-way set-associative deduplication cache for short `level_buf` slices.
+/// Cleared in O(1) on invocation return (`WhnfEvalScratch::clear_o1`) and whenever `nbe_gc`
+/// compacts `level_buf`, preventing duplicate polymorphic universe pushes during reduction.
+#[derive(Debug)]
+struct LevelSliceCache {
+    generation: u32,
+    entries: Box<[[LevelSliceCacheEntry; 2]; LEVEL_SLICE_CACHE_SETS]>,
+}
+
+impl LevelSliceCache {
+    fn new() -> Self {
+        Self {
+            generation: 1,
+            entries: Box::new([[EMPTY_LEVEL_SLICE_CACHE_ENTRY; 2]; LEVEL_SLICE_CACHE_SETS]),
+        }
+    }
+
+    #[inline]
+    fn clear_o1(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.entries.fill([EMPTY_LEVEL_SLICE_CACHE_ENTRY; 2]);
+            self.generation = 1;
+        }
+    }
+
+    #[inline]
+    fn push_levels(&mut self, buf: &mut Vec<LevelId>, levels: &[LevelId]) -> LevelSliceRef {
+        let n = levels.len();
+        if n == 0 {
+            return EMPTY_LEVEL_SLICE;
+        }
+        if n <= LEVEL_SLICE_CACHE_ARITY {
+            let mut h = n as u32;
+            for &l in levels {
+                h = h.wrapping_mul(0x9e37_79b1) ^ l.0;
+            }
+            let set_idx = ((h ^ (h >> 16)) as usize) & (LEVEL_SLICE_CACHE_SETS - 1);
+            let gen = self.generation;
+            let set = &mut self.entries[set_idx];
+            if set[0].generation == gen
+                && set[0].len as usize == n
+                && set[0].levels[..n] == *levels
+            {
+                return set[0].slice;
+            }
+            if set[1].generation == gen
+                && set[1].len as usize == n
+                && set[1].levels[..n] == *levels
+            {
+                set.swap(0, 1);
+                return set[0].slice;
+            }
+            let slice = push_level_slice(buf, levels);
+            set[1] = set[0];
+            set[0].generation = gen;
+            set[0].len = n as u8;
+            set[0].levels[..n].copy_from_slice(levels);
+            set[0].slice = slice;
+            return slice;
+        }
+        push_level_slice(buf, levels)
+    }
+
+    #[inline]
+    fn push_names(&mut self, buf: &mut Vec<LevelId>, names: &[NameId]) -> LevelSliceRef {
+        let n = names.len();
+        if n == 0 {
+            return EMPTY_LEVEL_SLICE;
+        }
+        if n <= LEVEL_SLICE_CACHE_ARITY {
+            let mut tmp = [LevelId::ZERO; LEVEL_SLICE_CACHE_ARITY];
+            for (dst, &nm) in tmp[..n].iter_mut().zip(names.iter()) {
+                *dst = LevelId(nm.0);
+            }
+            return self.push_levels(buf, &tmp[..n]);
+        }
+        push_name_slice_as_levels(buf, names)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct WhnfEvalScratch {
     stack: Vec<WhnfFrame>,
     closed_memo: GenMap<u64, ValId>,
     fvar_memo: GenMap<u64, ValId>,
+    level_slice_cache: LevelSliceCache,
     // A count-bounded cache can otherwise pin gigabytes in just a few large
     // literal results. Charge admission conservatively until this invocation
     // ends; small values and all nonliteral memoization keep their old policy.
@@ -1051,6 +1152,7 @@ impl WhnfEvalScratch {
             stack: Vec::with_capacity(64),
             closed_memo: GenMap::with_growable_pow2(1 << 8, 1 << 20),
             fvar_memo: GenMap::with_growable_pow2(1 << 6, 1 << 18),
+            level_slice_cache: LevelSliceCache::new(),
             closed_big_budget_left: CLOSED_BIG_MEMO_BUDGET,
         }
     }
@@ -1060,6 +1162,7 @@ impl WhnfEvalScratch {
         self.stack.clear();
         self.closed_memo.clear_o1();
         self.fvar_memo.clear_o1();
+        self.level_slice_cache.clear_o1();
         self.closed_big_budget_left = CLOSED_BIG_MEMO_BUDGET;
     }
 
@@ -1349,6 +1452,7 @@ fn eval_to_val_inner<'a>(
     let stack = &mut ws.stack;
     let fvar_memo = &mut ws.fvar_memo;
     let closed_memo = &mut ws.closed_memo;
+    let level_cache = &mut ws.level_slice_cache;
     let closed_big_budget_left = &mut ws.closed_big_budget_left;
     let mut state = EvalState::EvalExpr {
         expr: root_expr,
@@ -1362,8 +1466,8 @@ fn eval_to_val_inner<'a>(
     let mut collector = gc::Collector::new(tc);
 
     loop {
-        if collector.due(tc) {
-            collector.collect(tc, &mut state, stack, fvar_memo, closed_memo);
+        if collector.due(tc) && collector.collect(tc, &mut state, stack, fvar_memo, closed_memo) {
+            level_cache.clear_o1();
         }
         match state {
             EvalState::EvalExpr {
@@ -1789,11 +1893,12 @@ fn eval_to_val_inner<'a>(
                             let raw_ls = tc.pool.get_const_levels(expr).ok_or_else(|| {
                                 KernelError::new("INVALID_EXPR", "invalid Const level slice")
                             })?;
-                            push_level_slice(&mut tc.scratch.level_buf, raw_ls)
+                            level_cache.push_levels(&mut tc.scratch.level_buf, raw_ls)
                         } else {
                             inst_const_levels_into(
                                 &mut tc.pool,
                                 &mut tc.scratch.level_buf,
+                                level_cache,
                                 expr,
                                 lp,
                                 la,
@@ -2250,6 +2355,7 @@ fn eval_to_val_inner<'a>(
                             Some(try_reduce_recursor_with_major(
                                 env,
                                 tc,
+                                level_cache,
                                 rec,
                                 const_ls,
                                 args,
@@ -2267,6 +2373,7 @@ fn eval_to_val_inner<'a>(
                             try_k_like_rec_step(
                                 env,
                                 tc,
+                                level_cache,
                                 rec,
                                 const_ls,
                                 args,
@@ -2405,7 +2512,7 @@ fn eval_to_val_inner<'a>(
                                             .is_some_and(|h| (h.flags & expr_flags::HAS_LEVEL_PARAM) != 0)
                                     {
                                         (
-                                            push_name_slice_as_levels(
+                                            level_cache.push_names(
                                                 &mut tc.scratch.level_buf,
                                                 level_params,
                                             ),
@@ -2455,7 +2562,7 @@ fn eval_to_val_inner<'a>(
                                     .is_some_and(|h| (h.flags & expr_flags::HAS_LEVEL_PARAM) != 0)
                             {
                                 (
-                                    push_name_slice_as_levels(
+                                    level_cache.push_names(
                                         &mut tc.scratch.level_buf,
                                         level_params,
                                     ),
@@ -2982,6 +3089,7 @@ fn eval_to_val_inner<'a>(
                         match try_reduce_recursor_with_major(
                             env,
                             tc,
+                            level_cache,
                             rec,
                             const_ls,
                             args,
@@ -3058,6 +3166,7 @@ fn eval_to_val_inner<'a>(
                         match try_reduce_recursor_with_major(
                             env,
                             tc,
+                            level_cache,
                             rec,
                             const_ls,
                             args,
@@ -3147,6 +3256,7 @@ fn spine_exact_len_get(
 #[inline]
 fn rec_rule_levels(
     tc: &mut TcState<'_>,
+    level_cache: &mut LevelSliceCache,
     rec: &RecursorInfo,
     rule_rhs: ExprId,
     const_ls: LevelSliceRef,
@@ -3158,7 +3268,7 @@ fn rec_rule_levels(
             .is_some_and(|h| (h.flags & expr_flags::HAS_LEVEL_PARAM) != 0)
     {
         (
-            push_name_slice_as_levels(&mut tc.scratch.level_buf, &rec.level_params),
+            level_cache.push_names(&mut tc.scratch.level_buf, &rec.level_params),
             const_ls,
         )
     } else {
@@ -3194,6 +3304,7 @@ fn build_rec_prefix_tail_spine(
 fn try_reduce_recursor_with_major<'a>(
     env: &KernelEnv<'a>,
     tc: &mut TcState<'a>,
+    level_cache: &mut LevelSliceCache,
     rec: &RecursorInfo,
     const_ls: LevelSliceRef,
     args: ValSliceRef,
@@ -3230,7 +3341,7 @@ fn try_reduce_recursor_with_major<'a>(
                     .iter()
                     .find(|r| r.ctor == c_name && r.nfields == ctor.num_fields)
                 {
-                    let (lp, la) = rec_rule_levels(tc, rec, rule.rhs, const_ls);
+                    let (lp, la) = rec_rule_levels(tc, level_cache, rec, rule.rhs, const_ls);
                     let mut sp = push_spine_from_val_slice(
                         &mut tc.nbe,
                         EMPTY_SPINE,
@@ -3279,7 +3390,7 @@ fn try_reduce_recursor_with_major<'a>(
                         .iter()
                         .find(|r| r.ctor == zero_name && r.nfields == 0)
                     {
-                        let (lp, la) = rec_rule_levels(tc, rec, rule.rhs, const_ls);
+                        let (lp, la) = rec_rule_levels(tc, level_cache, rec, rule.rhs, const_ls);
                         let (sp, sp_len) =
                             build_rec_prefix_tail_spine(tc, args, prefix_count, major_idx);
                         return Ok(RecStep::Reduced {
@@ -3300,7 +3411,7 @@ fn try_reduce_recursor_with_major<'a>(
                         .find(|r| r.ctor == succ_name && r.nfields == 1)
                     {
                         let pred_val = tc.nbe.alloc_val(NbeVal::LitNatSmall(n - 1));
-                        let (lp, la) = rec_rule_levels(tc, rec, rule.rhs, const_ls);
+                        let (lp, la) = rec_rule_levels(tc, level_cache, rec, rule.rhs, const_ls);
                         let mut sp = push_spine_from_val_slice(
                             &mut tc.nbe,
                             EMPTY_SPINE,
@@ -3335,7 +3446,7 @@ fn try_reduce_recursor_with_major<'a>(
                     {
                         let pred = &tc.scratch.big_nats[idx as usize] - 1u64;
                         let pred_val = alloc_big_nat_val(tc, pred);
-                        let (lp, la) = rec_rule_levels(tc, rec, rule.rhs, const_ls);
+                        let (lp, la) = rec_rule_levels(tc, level_cache, rec, rule.rhs, const_ls);
                         let mut sp = push_spine_from_val_slice(
                             &mut tc.nbe,
                             EMPTY_SPINE,
@@ -3381,7 +3492,7 @@ fn try_reduce_recursor_with_major<'a>(
     // Case D: K-like reduction (`rec.k == true`, Defense #5).
     if allow_infer_eta {
         if let Some(step) =
-            try_k_like_rec_step(env, tc, rec, const_ls, args, major_idx, major_val)?
+            try_k_like_rec_step(env, tc, level_cache, rec, const_ls, args, major_idx, major_val)?
         {
             return Ok(step);
         }
@@ -3393,7 +3504,7 @@ fn try_reduce_recursor_with_major<'a>(
             try_structure_eta_recursor(env, tc, rec, const_ls, major_val)?
         {
             let rule = &rec.rules[0];
-            let (lp, la) = rec_rule_levels(tc, rec, rule.rhs, const_ls);
+            let (lp, la) = rec_rule_levels(tc, level_cache, rec, rule.rhs, const_ls);
             let mut sp = push_spine_from_val_slice(
                 &mut tc.nbe,
                 EMPTY_SPINE,
@@ -3572,9 +3683,11 @@ fn try_structure_eta_recursor<'a>(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn try_k_like_rec_step<'a>(
     env: &KernelEnv<'a>,
     tc: &mut TcState<'a>,
+    level_cache: &mut LevelSliceCache,
     rec: &RecursorInfo,
     const_ls: LevelSliceRef,
     args: ValSliceRef,
@@ -3593,7 +3706,7 @@ fn try_k_like_rec_step<'a>(
     }
     let rule = &rec.rules[0];
     let prefix_count = (rec.num_params + rec.num_motives + rec.num_minors) as usize;
-    let (lp, la) = rec_rule_levels(tc, rec, rule.rhs, const_ls);
+    let (lp, la) = rec_rule_levels(tc, level_cache, rec, rule.rhs, const_ls);
     let (sp, sp_len) = build_rec_prefix_tail_spine(tc, args, prefix_count, major_idx);
     Ok(Some(RecStep::Reduced {
         rule_rhs: rule.rhs,
@@ -8092,5 +8205,103 @@ mod tests {
             res_indirect, pow_direct,
             "NatBinOp2 CapExceeded must stay stuck with reduced args and NOT delta-unfold"
         );
+    }
+
+    #[test]
+    fn whnf_core_cached_harvests_delta_full_closed_subterms_while_public_whnf_core_stays_isolated() {
+        let mut arena = GlobalArena::new();
+        let n_box = arena.intern_name_str(NameId::ANONYMOUS, "Box");
+        let n_box_mk = arena.intern_name_str(n_box, "mk");
+        let n_box_rec = arena.intern_name_str(n_box, "rec");
+        let n_f = arena.intern_name_str(NameId::ANONYMOUS, "f");
+        let n_id = arena.intern_name_str(NameId::ANONYMOUS, "myId");
+        let n_u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+        let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = arena.intern_sort(l1);
+        let lu = arena.intern_level(LevelNode::Param(n_u));
+        let sort_u = arena.intern_sort(lu);
+        let box_c = arena.intern_const(n_box, &[]);
+        let box_mk_c = arena.intern_const(n_box_mk, &[]);
+        let f_c = arena.intern_const(n_f, &[]);
+        let b0 = arena.intern_bvar(0);
+        let id_ty = arena.intern_forall(n_x, box_c, box_c, BinderInfo::Default);
+        let id_val = arena.intern_lam(n_x, box_c, b0, BinderInfo::Default);
+        let mot_ty = arena.intern_forall(n_x, box_c, sort_u, BinderInfo::Default);
+        let rec_rhs = {
+            let l1_lam = arena.intern_lam(n_x, type0, b0, BinderInfo::Default);
+            arena.intern_lam(n_x, mot_ty, l1_lam, BinderInfo::Default)
+        };
+
+        let decls = vec![
+            Decl::Axiom { name: n_box, level_params: Box::new([]), ty: type0, is_unsafe: false },
+            Decl::Constructor(crate::types::ConstructorInfo {
+                name: n_box_mk,
+                level_params: Box::new([]),
+                ty: box_c,
+                indep_ind: n_box,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            }),
+            Decl::Recursor(RecursorInfo {
+                name: n_box_rec,
+                level_params: Box::new([n_u]),
+                ty: type0,
+                all: Box::new([n_box]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([crate::types::RecursorRule {
+                    ctor: n_box_mk,
+                    nfields: 0,
+                    rhs: rec_rhs,
+                }]),
+                k: false,
+                is_unsafe: false,
+            }),
+            Decl::Axiom { name: n_f, level_params: Box::new([]), ty: id_ty, is_unsafe: false },
+            Decl::Definition {
+                name: n_id,
+                level_params: Box::new([]),
+                ty: id_ty,
+                val: id_val,
+                hints: ReducibilityHints::Regular(0),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_id]),
+            },
+        ];
+
+        let id_c = arena.intern_const(n_id, &[]);
+        let mut major = box_mk_c;
+        for _ in 0..32 {
+            major = arena.intern_app(id_c, major);
+        }
+        let rec_c = arena.intern_const(n_box_rec, &[l1]);
+        let mot = arena.intern_lam(n_x, box_c, box_c, BinderInfo::Default);
+        let f_mk = arena.intern_app(f_c, box_mk_c);
+        let root = mk_arena_apps(&mut arena, rec_c, &[mot, f_mk, major]);
+
+        let arena = finalize_arena(arena, decls);
+        let (env, mut tc) = setup_env(&arena);
+
+        // 1. Public `whnf_core` stays strictly isolated from `tc.scratch.whnf_cache`.
+        assert_eq!(whnf_core(&env, &mut tc, root).unwrap(), f_mk);
+        assert!(tc.scratch.whnf_cache.is_empty());
+
+        // 2. Internal `whnf_core_cached` (used by `is_def_eq`) harvests strictly `DeltaMode::Full`
+        //    closed subterms from recursor major premises into `tc.scratch.whnf_cache` so
+        //    shared-subterm DAGs do not re-evaluate quadratically.
+        let mut core_cache = GenMap::with_capacity_pow2(16);
+        assert_eq!(whnf_core_cached(&env, &mut tc, root, &mut core_cache).unwrap(), f_mk);
+        assert_eq!(
+            tc.scratch.whnf_cache.get(&major.0).copied(),
+            Some(box_mk_c.0),
+            "whnf_core_cached must harvest DeltaMode::Full closed major subterm into whnf_cache"
+        );
+        // Outer non-delta `root` must NOT pollute `whnf_cache` with a DeltaMode::Off result.
+        assert_eq!(tc.scratch.whnf_cache.get(&root.0), None);
     }
 }
