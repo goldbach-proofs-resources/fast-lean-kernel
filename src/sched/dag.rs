@@ -54,15 +54,20 @@ enum VisitSet {
 
 impl VisitSet {
     #[inline]
-    fn mark(&mut self, id: ExprId, node: u32) -> bool {
+    fn mark(&mut self, id: ExprId, node: u32) -> Result<bool, KernelError> {
         match self {
             Self::Dense(marks) => {
-                let slot = &mut marks[id.0 as usize];
+                let Some(slot) = marks.get_mut(id.0 as usize) else {
+                    return Err(KernelError::new(
+                        "INVALID_EXPR",
+                        format!("ExprId({}) out of bounds in DAG scan", id.0),
+                    ));
+                };
                 if *slot == node {
-                    false
+                    Ok(false)
                 } else {
                     *slot = node;
-                    true
+                    Ok(true)
                 }
             }
             Self::Sparse { seen, cur_node } => {
@@ -70,7 +75,7 @@ impl VisitSet {
                     seen.clear();
                     *cur_node = node;
                 }
-                seen.insert(id)
+                Ok(seen.insert(id))
             }
         }
     }
@@ -101,14 +106,19 @@ fn scan(
     mut reference: impl FnMut(NameId),
     mut on_lit_nat: impl FnMut(),
     mut on_lit_str: impl FnMut(),
-) -> u64 {
+) -> Result<u64, KernelError> {
     let mut distinct_exprs = 0u64;
     while let Some(id) = stack.pop() {
-        if !visited.mark(id, node) {
+        let Some(e) = arena.expr_hot.get(id.0 as usize) else {
+            return Err(KernelError::new(
+                "INVALID_EXPR",
+                format!("ExprId({}) out of bounds in DAG scan", id.0),
+            ));
+        };
+        if !visited.mark(id, node)? {
             continue;
         }
         distinct_exprs += 1;
-        let e = arena.get_expr(id);
         match e.tag {
             ExprTag::Const => reference(NameId(e.a)),
             ExprTag::Proj => {
@@ -125,7 +135,7 @@ fn scan(
             ExprTag::Sort | ExprTag::BVar | ExprTag::FVar => {}
         }
     }
-    distinct_exprs.max(1)
+    Ok(distinct_exprs.max(1))
 }
 impl DeclDag {
     pub fn nodes(&self) -> &[DagNode] {
@@ -189,6 +199,40 @@ impl DeclDag {
                 "TOO_MANY_DECLS",
                 format!("arena declaration count {num_decls} exceeds u32 index capacity"),
             ));
+        }
+
+        // Validate that `inductive_blocks` spans are well-formed, in-bounds, sorted, and
+        // non-overlapping before binary searching (`partition_point`) or linear merging.
+        let mut prev_span_end: u32 = 0;
+        for span in &arena.inductive_blocks {
+            if span.recs_end < span.types_start {
+                return Err(KernelError::new(
+                    "INVALID_IND_BLOCK_SPAN",
+                    format!(
+                        "inductive block span {}..{} has recs_end < types_start",
+                        span.types_start, span.recs_end
+                    ),
+                ));
+            }
+            if (span.recs_end as usize) > num_decls {
+                return Err(KernelError::new(
+                    "INVALID_IND_BLOCK_SPAN",
+                    format!(
+                        "inductive block end {} exceeds arena declaration count {num_decls}",
+                        span.recs_end
+                    ),
+                ));
+            }
+            if span.types_start < prev_span_end {
+                return Err(KernelError::new(
+                    "INVALID_IND_BLOCK_SPAN",
+                    format!(
+                        "inductive blocks out of order or overlapping: {}..{} after previous end {prev_span_end}",
+                        span.types_start, span.recs_end
+                    ),
+                ));
+            }
+            prev_span_end = span.recs_end;
         }
 
         let first_span_idx = if base_decl_id == 0 {
@@ -294,7 +338,7 @@ impl DeclDag {
                 },
                 || saw_lit_nat = true,
                 || saw_lit_str = true,
-            );
+            )?;
             if let Some(ref wk) = well_known {
                 let mut add_opt = |opt: Option<NameId>| {
                     if let Some(n) = opt {
@@ -370,6 +414,15 @@ impl DeclDag {
             });
             weights.push(weight);
             start = end;
+        }
+        if let Some(leftover) = spans.peek() {
+            return Err(KernelError::new(
+                "INVALID_IND_BLOCK_SPAN",
+                format!(
+                    "unconsumed inductive block span {}..{} after DAG scan",
+                    leftover.types_start, leftover.recs_end
+                ),
+            ));
         }
         let mut heights = vec![1; nodes.len()];
         for (id, node) in nodes.iter_mut().enumerate().rev() {
@@ -808,5 +861,52 @@ mod tests {
             assert_eq!(weights, expected);
             assert_eq!(dag.weights(), expected.as_slice());
         }
+    }
+
+    #[test]
+    fn issue270_dag_scan_invalid_expr_returns_err() {
+        // Dense VisitSet path (`base_decl_id == 0`):
+        let mut a = GlobalArena::new();
+        let bad_n = a.intern_name_str(NameId::ANONYMOUS, "BadAx");
+        push_axiom(&mut a, bad_n, ExprId(999_999));
+        let err = DeclDag::from_arena_range(&a, 0)
+            .expect_err("out-of-bounds ExprId in dense DAG scan must return Err(INVALID_EXPR)");
+        assert_eq!(err.code, "INVALID_EXPR", "err={err:?}");
+
+        // Sparse VisitSet path (`base_decl_id > 0` and `delta_decls * 32 < num_exprs`):
+        let mut b = GlobalArena::new();
+        let sort = b.intern_sort(LevelId::ZERO);
+        let mut acc = sort;
+        for _ in 0..128 {
+            acc = b.intern_app(acc, sort);
+        }
+        let ok_n = b.intern_name_str(NameId::ANONYMOUS, "OkBase");
+        push_axiom(&mut b, ok_n, acc);
+        let base_id = b.num_decls();
+        let bad_delta_n = b.intern_name_str(NameId::ANONYMOUS, "BadDelta");
+        push_axiom(&mut b, bad_delta_n, ExprId(999_999));
+        let err_sparse = DeclDag::from_arena_range(&b, base_id)
+            .expect_err("out-of-bounds ExprId in sparse DAG scan must return Err(INVALID_EXPR)");
+        assert_eq!(err_sparse.code, "INVALID_EXPR", "err={err_sparse:?}");
+    }
+
+    #[test]
+    fn issue270_dag_unsorted_or_overlapping_inductive_blocks_returns_err() {
+        let mut a = GlobalArena::new();
+        let sort = a.intern_sort(LevelId::ZERO);
+        push_ind_block(&mut a, "IndA", sort); // decls 0..3
+        push_ind_block(&mut a, "IndB", sort); // decls 3..6
+        // Swap spans so `inductive_blocks` is unsorted!
+        a.inductive_blocks.swap(0, 1);
+        let err = DeclDag::from_arena_range(&a, 0)
+            .expect_err("unsorted inductive_blocks must return Err(INVALID_IND_BLOCK_SPAN)");
+        assert_eq!(err.code, "INVALID_IND_BLOCK_SPAN", "err={err:?}");
+
+        // Overlapping spans:
+        a.inductive_blocks.swap(0, 1);
+        a.inductive_blocks[1].types_start = 2;
+        let err_overlap = DeclDag::from_arena_range(&a, 0)
+            .expect_err("overlapping inductive_blocks must return Err(INVALID_IND_BLOCK_SPAN)");
+        assert_eq!(err_overlap.code, "INVALID_IND_BLOCK_SPAN", "err={err_overlap:?}");
     }
 }
