@@ -458,6 +458,10 @@ FAIL_CLOSED_FILES = {
     "src/arena/scratch.rs",
     "src/kernel/expr_pool.rs",
     "src/kernel/nbe_gc.rs",
+    "src/kernel/defeq/eta.rs",
+    "src/kernel/defeq/heuristics.rs",
+    "src/kernel/whnf/fast_decl.rs",
+    "src/kernel/whnf/readback.rs",
     "src/sched/session_cache.rs",
     "src/sched/dag.rs",
 }

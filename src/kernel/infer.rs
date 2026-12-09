@@ -1487,7 +1487,7 @@ fn infer_type_iter<'a, const INFER_ONLY: bool>(
         if let Some(&cached) = tc.scratch.infer_cache.get(&root_e.0) {
             return Ok(ExprId(cached));
         }
-        if let Some(sc) = env.session_cache {
+        if let Some(sc) = env.session_cache.filter(|_| tc.temp_inds.is_empty()) {
             if (hot.flags & expr_flags::HAS_LEVEL_PARAM) == 0 {
                 if let Some(ce) = ClosedExprId::try_from_arena(env.arena, root_e) {
                     if let Some(hit) = sc.get_infer_type(ce, tc.current_decl_id) {

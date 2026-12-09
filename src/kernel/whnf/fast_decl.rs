@@ -215,7 +215,7 @@ pub(super) fn canonicalize_val_leaf(tc: &TcState<'_>, val: ValId) -> SmallValLea
         NbeVal::Thunk { expr, lsubst, .. } => {
             let clean = tc.pool.strip_mdata(expr);
             if let Some(hot) = tc.pool.get_expr(clean) {
-                if hot.loose_bvar_range == 0 {
+                if hot.loose_bvar_range == 0 && (hot.flags & expr_flags::HAS_FVAR) == 0 {
                     if hot.tag == ExprTag::Const && hot.c == 0 {
                         return SmallValLeaf::Const0(NameId(hot.a), EMPTY_LEVEL_SLICE);
                     }
@@ -258,6 +258,9 @@ pub(super) fn canonicalize_val_key(tc: &mut TcState<'_>, val: ValId) -> SmallVal
     let Some(hot) = tc.pool.get_expr(expr) else {
         return SmallValKey::Leaf(SmallValLeaf::Val(val));
     };
+    if (hot.flags & expr_flags::HAS_FVAR) != 0 {
+        return SmallValKey::Leaf(SmallValLeaf::Val(val));
+    }
     let ls = if (hot.flags & expr_flags::HAS_LEVEL_PARAM) != 0 {
         lsubst
     } else {

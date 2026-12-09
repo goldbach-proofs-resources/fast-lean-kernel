@@ -70,6 +70,8 @@ pub(crate) fn eval_val_to_whnf<'a>(
         NbeVal::Thunk { .. } | NbeVal::MemoConst { .. } => {}
     }
 
+    let mut _reentry_guard = ReentryGuard::enter(tc, "eval_val_to_whnf")?;
+    let tc: &mut TcState<'a> = &mut _reentry_guard;
     let val_mark = tc.scratch.val_buf.len();
     let prev_intern = tc.scratch.nbe_intern.enabled;
     // When called without an enclosing collector (e.g., from `defeq` type/prop helpers),
@@ -177,6 +179,8 @@ pub(crate) fn unfold_val_one_step_whnf_core<'a>(
         ));
     }
 
+    let mut _reentry_guard = ReentryGuard::enter(tc, "unfold_val_one_step_whnf_core")?;
+    let tc: &mut TcState<'a> = &mut _reentry_guard;
     let spine_len = compute_spine_len(tc, spine);
     let val_mark = tc.scratch.val_buf.len();
     let prev_intern = tc.scratch.nbe_intern.enabled;

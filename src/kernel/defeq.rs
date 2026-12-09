@@ -214,14 +214,16 @@ pub fn is_def_eq<'a>(
     if let Some(&cached) = tc.scratch.defeq_cache.get(&cache_key) {
         return Ok(cached);
     }
-    if let Some(sc) = env.session_cache {
-        if let (Some(c1), Some(c2)) = (
-            closed_no_level_param(env.arena, t1),
-            closed_no_level_param(env.arena, t2),
-        ) {
-            if sc.get_defeq_true(c1, c2, tc.current_decl_id) {
-                tc.scratch.defeq_cache.insert(cache_key, true);
-                return Ok(true);
+    if tc.temp_inds.is_empty() {
+        if let Some(sc) = env.session_cache {
+            if let (Some(c1), Some(c2)) = (
+                closed_no_level_param(env.arena, t1),
+                closed_no_level_param(env.arena, t2),
+            ) {
+                if sc.get_defeq_true(c1, c2, tc.current_decl_id) {
+                    tc.scratch.defeq_cache.insert(cache_key, true);
+                    return Ok(true);
+                }
             }
         }
     }
@@ -624,16 +626,18 @@ fn is_def_eq_val_loop<'a>(
                         state = DefEqValState::Return(cached);
                         continue;
                     }
-                    if let Some(sc) = env.session_cache {
-                        if let (Some(c1), Some(c2)) = (
-                            closed_no_level_param(env.arena, e1),
-                            closed_no_level_param(env.arena, e2),
-                        ) {
-                            if sc.get_defeq_true(c1, c2, tc.current_decl_id) {
-                                tc.scratch.defeq_cache.insert(ekey, true);
-                                ds.val_defeq_cache.insert(cache_key, true);
-                                state = DefEqValState::Return(true);
-                                continue;
+                    if tc.temp_inds.is_empty() {
+                        if let Some(sc) = env.session_cache {
+                            if let (Some(c1), Some(c2)) = (
+                                closed_no_level_param(env.arena, e1),
+                                closed_no_level_param(env.arena, e2),
+                            ) {
+                                if sc.get_defeq_true(c1, c2, tc.current_decl_id) {
+                                    tc.scratch.defeq_cache.insert(ekey, true);
+                                    ds.val_defeq_cache.insert(cache_key, true);
+                                    state = DefEqValState::Return(true);
+                                    continue;
+                                }
                             }
                         }
                     }

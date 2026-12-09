@@ -5863,3 +5863,58 @@ fn defeq_reintern_stuck_full_recursor_major_preserves_dag_sharing() {
     );
 }
 
+#[test]
+fn issue270_session_cache_reads_bypassed_while_temp_inds_non_empty() {
+    use crate::sched::session_cache::{ClosedExprId, MonotonicSessionCache};
+    use crate::types::{DeclId, InductiveInfo};
+
+    let mut arena = GlobalArena::new();
+    let n_tmp = arena.intern_name_str(NameId::ANONYMOUS, "TempIndRead");
+    let prop = arena.intern_sort(LevelId::ZERO);
+    let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = arena.intern_sort(l1);
+    let tmp_c = arena.intern_const(n_tmp, &[]);
+
+    let cache = MonotonicSessionCache::new(&arena, 1024);
+    let c_prop = ClosedExprId::try_from_arena(&arena, prop).unwrap();
+    let c_type0 = ClosedExprId::try_from_arena(&arena, type0).unwrap();
+    let c_tmp = ClosedExprId::try_from_arena(&arena, tmp_c).unwrap();
+    // Pre-seed sentinel entries into session_cache (unrelated to temp_inds).
+    cache.insert_defeq_true(c_prop, c_type0, DeclId(0));
+    cache.insert_infer_type(c_tmp, c_type0, DeclId(0));
+
+    let mut env = KernelEnv::new(&arena);
+    env.session_cache = Some(&cache);
+    let mut tc = TcState::new(&arena);
+    tc.set_decl_context(0, DeclId(0));
+    tc.temp_inds.insert(
+        n_tmp,
+        InductiveInfo {
+            name: n_tmp,
+            level_params: Box::new([]),
+            ty: prop,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([n_tmp]),
+            ctors: Box::new([]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        },
+    );
+
+    // Must bypass session_cache defeq read and return false (`Prop != Type 0`).
+    assert!(
+        !is_def_eq(&env, &mut tc, prop, type0).unwrap(),
+        "is_def_eq must bypass session_cache reads while temp_inds is non-empty"
+    );
+    // Must bypass session_cache infer read and return `Prop` from `tc.temp_inds` (not `Type 0`).
+    assert_eq!(
+        infer::infer_type(&env, &mut tc, tmp_c).unwrap(),
+        prop,
+        "infer_type must bypass session_cache reads while temp_inds is non-empty"
+    );
+}
+
+

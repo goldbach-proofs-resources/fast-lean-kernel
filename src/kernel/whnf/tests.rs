@@ -4502,3 +4502,96 @@ fn issue270_nat_pow_cap_exceeded_stays_stuck_without_unfold_or_double_eval() {
         "NatBinOp2 CapExceeded must stay stuck with reduced args and NOT delta-unfold"
     );
 }
+
+#[test]
+fn canonicalize_val_guards_has_fvar_thunks_and_closures() {
+    let mut arena = GlobalArena::new();
+    let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+    let n_f = arena.intern_name_str(NameId::ANONYMOUS, "f");
+    let prop = arena.intern_sort(LevelId::ZERO);
+    let f_c = arena.intern_const(n_f, &[]);
+    let f_ty = arena.intern_forall(n_x, prop, prop, BinderInfo::Default);
+    let arena = finalize_arena(
+        arena,
+        vec![Decl::Axiom {
+            name: n_f,
+            level_params: Box::new([]),
+            ty: f_ty,
+            is_unsafe: false,
+        }],
+    );
+    let (_env, mut tc) = setup_env(&arena);
+
+    let fv = tc.local_ctx.push_local(prop, BinderInfo::Default);
+    let fv_e = tc.pool.mk_fvar(fv);
+    let app_fv = tc.pool.mk_app(f_c, fv_e);
+    let app_closed = tc.pool.mk_app(f_c, prop);
+
+    // 1. Thunk with `loose_bvar_range == 0` containing an FVar must NOT collapse to `ClosedThunk`.
+    let fv_thunk = intern_val(
+        &mut tc,
+        NbeVal::Thunk {
+            expr: app_fv,
+            env: EMPTY_ENV,
+            lsubst: EMPTY_LEVEL_SUBST,
+            alloc_delta: DeltaMode::Off,
+        },
+    );
+    assert_eq!(
+        fast_decl::canonicalize_val_leaf(&tc, fv_thunk),
+        SmallValLeaf::Val(fv_thunk)
+    );
+    assert_eq!(
+        fast_decl::canonicalize_val_key(&mut tc, fv_thunk),
+        SmallValKey::Leaf(SmallValLeaf::Val(fv_thunk))
+    );
+
+    // Control: truly closed thunk without FVar still canonicalizes to `ClosedThunk`.
+    let closed_thunk = intern_val(
+        &mut tc,
+        NbeVal::Thunk {
+            expr: app_closed,
+            env: EMPTY_ENV,
+            lsubst: EMPTY_LEVEL_SUBST,
+            alloc_delta: DeltaMode::Off,
+        },
+    );
+    assert_eq!(
+        fast_decl::canonicalize_val_leaf(&tc, closed_thunk),
+        SmallValLeaf::ClosedThunk(app_closed, EMPTY_LEVEL_SUBST)
+    );
+
+    // 2. Closure (`Lam` / `Pi`) containing an FVar with 0 used BVars must NOT collapse to `Closure0`.
+    let lam_fv = tc.pool.mk_lam(n_x, prop, app_fv, BinderInfo::Default);
+    let lam_fv_val = intern_val(
+        &mut tc,
+        NbeVal::Lam {
+            expr: lam_fv,
+            body: app_fv,
+            env: EMPTY_ENV,
+            lsubst: EMPTY_LEVEL_SUBST,
+        },
+    );
+    assert_eq!(
+        fast_decl::canonicalize_val_key(&mut tc, lam_fv_val),
+        SmallValKey::Leaf(SmallValLeaf::Val(lam_fv_val))
+    );
+
+    // Control: FVar-free closure with 0 used BVars still canonicalizes to `Closure0`.
+    let lam_closed = tc.pool.mk_lam(n_x, prop, app_closed, BinderInfo::Default);
+    let lam_closed_val = intern_val(
+        &mut tc,
+        NbeVal::Lam {
+            expr: lam_closed,
+            body: app_closed,
+            env: EMPTY_ENV,
+            lsubst: EMPTY_LEVEL_SUBST,
+        },
+    );
+    assert_eq!(
+        fast_decl::canonicalize_val_key(&mut tc, lam_closed_val),
+        SmallValKey::Closure0(0, lam_closed, EMPTY_LEVEL_SUBST)
+    );
+
+    tc.local_ctx.pop_to(0);
+}

@@ -1268,7 +1268,7 @@ pub fn whnf<'a>(
     if let Some(&cached) = tc.scratch.whnf_cache.get(&e.0) {
         return Ok(ExprId(cached));
     }
-    let session_key = env.session_cache.and_then(|sc| {
+    let session_key = env.session_cache.filter(|_| tc.temp_inds.is_empty()).and_then(|sc| {
         let ce = ClosedExprId::try_from_arena(env.arena, e)?;
         let hot = env.arena.get_expr(e);
         if (hot.flags & expr_flags::HAS_LEVEL_PARAM) == 0 && hot.tag != ExprTag::LitStr {
