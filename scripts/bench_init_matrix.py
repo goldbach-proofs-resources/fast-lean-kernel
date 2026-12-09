@@ -18,6 +18,9 @@ elif mod == "Init.Reject": sys.exit(1)
 elif mod == "Init.Declined": sys.exit(2)
 elif mod == "Init.SigAbrt":
     try:
+        import ctypes as _ct; _ct.CDLL(None).prctl(4, 0, 0, 0, 0)
+    except Exception: pass
+    try:
         import resource as _r; _r.setrlimit(_r.RLIMIT_CORE, (0, 0))
     except Exception: pass
     os.kill(os.getpid(), signal.SIGABRT)

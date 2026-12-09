@@ -139,13 +139,28 @@ def shell_findings(file_path):
     bash_bin = shutil.which("bash")
     if bash_bin is None:
         return
-    proc = subprocess.run(
-        [bash_bin, "-n", str(file_path)],
-        shell=False, capture_output=True, text=True, errors="replace",
-    )
+    if os.name == "nt":
+        # On Windows, `bash` on PATH is often WSL `bash.exe`, which rejects native
+        # `C:\...` paths and `\r\n` pipe encoding from `text=True`; stream LF bytes via stdin.
+        script_bytes = file_path.read_bytes().replace(b"\r\n", b"\n")
+        proc = subprocess.run(
+            [bash_bin, "-n"],
+            input=script_bytes,
+            shell=False, capture_output=True,
+        )
+        stderr_txt = (proc.stderr or b"").decode("utf-8", errors="replace")
+        stdout_txt = (proc.stdout or b"").decode("utf-8", errors="replace")
+    else:
+        proc = subprocess.run(
+            [bash_bin, "-n", str(file_path)],
+            shell=False, capture_output=True, text=True, errors="replace",
+        )
+        stderr_txt = proc.stderr or ""
+        stdout_txt = proc.stdout or ""
     if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "invalid bash syntax").strip()
-        first = err.splitlines()[0] if err else "invalid bash syntax"
+        err = (stderr_txt or stdout_txt or "invalid bash syntax").strip()
+        lines = [ln for ln in err.splitlines() if ln.strip() and not ln.strip().startswith("wsl:")]
+        first = lines[0] if lines else (err.splitlines()[0] if err else "invalid bash syntax")
         m = BASH_LINE_RE.search(first)
         lineno = int(m.group(1)) if m else 1
         yield lineno, f"invalid bash syntax: {first}"

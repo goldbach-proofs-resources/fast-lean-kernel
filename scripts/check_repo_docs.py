@@ -4,6 +4,7 @@
 import argparse
 from collections import defaultdict
 import json
+import os
 from pathlib import Path
 import py_compile
 import re
@@ -96,12 +97,26 @@ def check(root):
     bash_bin = shutil.which("bash")
     if bash_bin is not None:
         for script in sh_scripts:
-            proc = subprocess.run(
-                [bash_bin, "-n", str(script)],
-                shell=False, capture_output=True, text=True, errors="replace",
-            )
+            if os.name == "nt":
+                script_bytes = script.read_bytes().replace(b"\r\n", b"\n")
+                proc = subprocess.run(
+                    [bash_bin, "-n"],
+                    input=script_bytes,
+                    shell=False, capture_output=True,
+                )
+                stderr_txt = (proc.stderr or b"").decode("utf-8", errors="replace")
+                stdout_txt = (proc.stdout or b"").decode("utf-8", errors="replace")
+            else:
+                proc = subprocess.run(
+                    [bash_bin, "-n", str(script)],
+                    shell=False, capture_output=True, text=True, errors="replace",
+                )
+                stderr_txt = proc.stderr or ""
+                stdout_txt = proc.stdout or ""
             if proc.returncode != 0:
-                msg = (proc.stderr or proc.stdout or "bash -n failed").strip()
+                err = (stderr_txt or stdout_txt or "bash -n failed").strip()
+                lines = [ln for ln in err.splitlines() if ln.strip() and not ln.strip().startswith("wsl:")]
+                msg = "\n".join(lines) if lines else err
                 errors.append({"script": script.relative_to(root).as_posix(), "error": msg})
 
     present, missing = [], []
