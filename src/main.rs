@@ -2973,7 +2973,8 @@ fn check_ndjson_parse_result_for_audit(
                 wall_start.map_or(Duration::ZERO, |t| t.elapsed()),
             )
         }
-        Ok(arena) => {
+        Ok(mut arena) => {
+            arena.finalize_readonly();
             let (mut outcome, stats) = check_arena_with_config(&arena, config);
             enforce_builtins_pin(&arena, verify_builtins_flag, &mut outcome);
             let audit = audit_axioms(
@@ -3967,7 +3968,10 @@ fn check_ndjson_parse_result_plain(
             KernelOutcome::Rejected(KernelError::new("EMPTY_INPUT", "empty ndjson input")),
             CheckStats::default(),
         ),
-        Ok(arena) => check_arena_with_config(&arena, config),
+        Ok(mut arena) => {
+            arena.finalize_readonly();
+            check_arena_with_config(&arena, config)
+        }
         Err(e) if e.code == "UNIMPLEMENTED" => {
             (KernelOutcome::Declined(e.detail), CheckStats::default())
         }

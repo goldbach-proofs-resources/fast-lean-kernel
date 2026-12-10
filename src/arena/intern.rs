@@ -65,10 +65,17 @@ impl InternTable {
     }
 
     #[inline]
-    fn find(&self, hash: u64, mut eq: impl FnMut(u32) -> bool) -> Option<u32> {
+    fn find(&self, hash: u64, eq: impl FnMut(u32) -> bool) -> Option<u32> {
+        self.find_or_slot(hash, eq).ok()
+    }
+
+    /// Probe once, returning `Ok(id)` on hit or `Err(empty_slot_idx)` on miss
+    /// (`Err(usize::MAX)` when the table is still empty).
+    #[inline]
+    fn find_or_slot(&self, hash: u64, mut eq: impl FnMut(u32) -> bool) -> Result<u32, usize> {
         let cap = self.slots.len();
         if cap == 0 {
-            return None;
+            return Err(usize::MAX);
         }
         let mask = cap - 1;
         let fingerprint_mask = !self.id_mask;
@@ -77,13 +84,42 @@ impl InternTable {
         loop {
             let slot = self.slots[idx];
             if slot == EMPTY_SLOT {
-                return None;
+                return Err(idx);
             }
             if slot & fingerprint_mask == fingerprint && eq(slot & self.id_mask) {
-                return Some(slot & self.id_mask);
+                return Ok(slot & self.id_mask);
             }
             idx = (idx + 1) & mask;
         }
+    }
+
+    /// Insert `id` directly into the `empty_idx` returned by `find_or_slot`, avoiding a second
+    /// linear probe on the common path when neither `widen_ids` nor `grow` is required.
+    #[inline]
+    fn insert_at_or_grow(
+        &mut self,
+        empty_idx: usize,
+        hash: u64,
+        id: u32,
+        rehash_fn: impl Fn(u32) -> u64,
+    ) {
+        if id < self.id_mask
+            && empty_idx < self.slots.len()
+            && (self.len + 1) * 10 < self.slots.len() * 7
+        {
+            debug_assert_eq!(self.slots[empty_idx], EMPTY_SLOT);
+            self.slots[empty_idx] = id | (((hash >> 32) as u32) & !self.id_mask);
+            self.len += 1;
+            return;
+        }
+        self.insert_unique(hash, id, rehash_fn);
+    }
+
+    #[inline]
+    fn drop_storage(&mut self) {
+        self.slots = Vec::new();
+        self.len = 0;
+        self.id_mask = PACKED_ID_MASK;
     }
 
     #[inline]
@@ -307,34 +343,33 @@ fn hash_expr_u32_3(tag: ExprTag, a: u32, b: u32, c: u32) -> u64 {
 
 #[inline]
 fn hash_expr_const(name: NameId, levels: &[LevelId]) -> u64 {
-    let mut h = FxHasher::default();
-    (ExprTag::Const as u8).hash(&mut h);
-    name.0.hash(&mut h);
-    levels.len().hash(&mut h);
-    for &l in levels {
-        l.0.hash(&mut h);
+    match levels {
+        [] => hash_expr_u32_1(ExprTag::Const, name.0),
+        [l0] => hash_expr_u32_2(ExprTag::Const, name.0, l0.0),
+        [l0, l1] => hash_expr_u32_3(ExprTag::Const, name.0, l0.0, l1.0),
+        _ => {
+            let mut h = FxHasher::default();
+            (ExprTag::Const as u8).hash(&mut h);
+            name.0.hash(&mut h);
+            levels.len().hash(&mut h);
+            for &l in levels {
+                l.0.hash(&mut h);
+            }
+            mix64(h.finish())
+        }
     }
-    mix64(h.finish())
 }
 
 #[inline]
 fn hash_expr_let(ty: ExprId, value: ExprId, body: ExprId, non_dep: bool) -> u64 {
-    let mut h = FxHasher::default();
-    (ExprTag::LetE as u8).hash(&mut h);
-    ty.0.hash(&mut h);
-    value.0.hash(&mut h);
-    body.0.hash(&mut h);
-    (non_dep as u8).hash(&mut h);
-    mix64(h.finish())
+    let ab = ((ty.0 as u64) << 32) | (value.0 as u64);
+    let tc = (((ExprTag::LetE as u64) << 33) | ((non_dep as u64) << 32)) | (body.0 as u64);
+    mix64(ab ^ mix64(tc))
 }
 
 #[inline]
 fn hash_expr_nat_u64(v: u64) -> u64 {
-    let mut h = FxHasher::default();
-    (ExprTag::LitNat as u8).hash(&mut h);
-    0u8.hash(&mut h);
-    v.hash(&mut h);
-    mix64(h.finish())
+    mix64(v ^ (ExprTag::LitNat as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
 }
 
 #[inline]
@@ -721,14 +756,15 @@ impl GlobalArena {
         debug_assert!((parent.0 as usize) < self.names.len());
         let h = hash_name_str(parent, s);
         let names = &self.names;
-        if let Some(id) = self.name_table.find(h, |slot| {
+        let empty_idx = match self.name_table.find_or_slot(h, |slot| {
             matches!(
                 &names[slot as usize],
                 NameNode::Str { parent: p, s: existing } if *p == parent && existing.as_ref() == s
             )
         }) {
-            return NameId(id);
-        }
+            Ok(id) => return NameId(id),
+            Err(idx) => idx,
+        };
         let id = self.names.len() as u32;
         self.names.push(NameNode::Str {
             parent,
@@ -736,7 +772,7 @@ impl GlobalArena {
         });
         let names = &self.names;
         self.name_table
-            .insert_unique(h, id, |slot| hash_name_node(&names[slot as usize]));
+            .insert_at_or_grow(empty_idx, h, id, |slot| hash_name_node(&names[slot as usize]));
         NameId(id)
     }
 
@@ -744,19 +780,20 @@ impl GlobalArena {
         debug_assert!((parent.0 as usize) < self.names.len());
         let h = hash_name_str(parent, &s);
         let names = &self.names;
-        if let Some(id) = self.name_table.find(h, |slot| {
+        let empty_idx = match self.name_table.find_or_slot(h, |slot| {
             matches!(
                 &names[slot as usize],
                 NameNode::Str { parent: p, s: existing } if *p == parent && *existing == s
             )
         }) {
-            return NameId(id);
-        }
+            Ok(id) => return NameId(id),
+            Err(idx) => idx,
+        };
         let id = self.names.len() as u32;
         self.names.push(NameNode::Str { parent, s });
         let names = &self.names;
         self.name_table
-            .insert_unique(h, id, |slot| hash_name_node(&names[slot as usize]));
+            .insert_at_or_grow(empty_idx, h, id, |slot| hash_name_node(&names[slot as usize]));
         NameId(id)
     }
 
@@ -765,19 +802,20 @@ impl GlobalArena {
         debug_assert!((parent.0 as usize) < self.names.len());
         let h = hash_name_num(parent, n);
         let names = &self.names;
-        if let Some(id) = self.name_table.find(h, |slot| {
+        let empty_idx = match self.name_table.find_or_slot(h, |slot| {
             matches!(
                 names[slot as usize],
                 NameNode::Num { parent: p, n: existing } if p == parent && existing == n
             )
         }) {
-            return NameId(id);
-        }
+            Ok(id) => return NameId(id),
+            Err(idx) => idx,
+        };
         let id = self.names.len() as u32;
         self.names.push(NameNode::Num { parent, n });
         let names = &self.names;
         self.name_table
-            .insert_unique(h, id, |slot| hash_name_node(&names[slot as usize]));
+            .insert_at_or_grow(empty_idx, h, id, |slot| hash_name_node(&names[slot as usize]));
         NameId(id)
     }
 
@@ -845,12 +883,13 @@ impl GlobalArena {
         }
         let h = hash_level_node(node);
         let levels = &self.levels;
-        if let Some(id) = self
+        let empty_idx = match self
             .level_table
-            .find(h, |slot| levels[slot as usize] == node)
+            .find_or_slot(h, |slot| levels[slot as usize] == node)
         {
-            return LevelId(id);
-        }
+            Ok(id) => return LevelId(id),
+            Err(idx) => idx,
+        };
 
         let has_param = match node {
             LevelNode::Zero => false,
@@ -866,7 +905,7 @@ impl GlobalArena {
         self.level_has_param.push(has_param);
         let levels = &self.levels;
         self.level_table
-            .insert_unique(h, id, |slot| hash_level_node(levels[slot as usize]));
+            .insert_at_or_grow(empty_idx, h, id, |slot| hash_level_node(levels[slot as usize]));
         LevelId(id)
     }
 
@@ -928,7 +967,7 @@ impl GlobalArena {
     }
 
     #[inline]
-    fn push_new_expr(&mut self, hash: u64, hot: ExprHot) -> ExprId {
+    fn push_new_expr_at(&mut self, empty_idx: usize, hash: u64, hot: ExprHot) -> ExprId {
         assert!(
             self.expr_hot.len() < MAX_GLOBAL_EXPR_ID,
             "GlobalArena ExprId space exhausted (>= 2^31)"
@@ -939,10 +978,37 @@ impl GlobalArena {
         let cold_levels = &self.cold_levels;
         let cold_bignats = &self.cold_bignats;
         let cold_strings = &self.cold_strings;
-        self.expr_table.insert_unique(hash, id, |slot| {
+        self.expr_table.insert_at_or_grow(empty_idx, hash, id, |slot| {
             Self::rehash_expr_slot(expr_hot, cold_levels, cold_bignats, cold_strings, slot)
         });
         ExprId(id)
+    }
+
+    /// Reclaim excessive geometric-growth tail capacity on primary arena vectors without
+    /// altering logical contents or interning tables.
+    pub fn shrink_excess_capacity(&mut self) {
+        #[inline]
+        fn shrink_vec<T>(v: &mut Vec<T>) {
+            let slack = (v.len() / 8).max(1024);
+            if v.capacity() > v.len().saturating_add(slack) {
+                v.shrink_to_fit();
+            }
+        }
+        shrink_vec(&mut self.expr_hot);
+        shrink_vec(&mut self.cold_binders);
+        shrink_vec(&mut self.cold_levels);
+        shrink_vec(&mut self.names);
+        shrink_vec(&mut self.levels);
+        shrink_vec(&mut self.level_has_param);
+        shrink_vec(&mut self.decls);
+        shrink_vec(&mut self.decl_meta);
+    }
+
+    /// Finalize a one-shot read-only arena before typechecking: reclaim geometric-growth
+    /// vector slack and drop `level_table` (which is never queried after parsing).
+    pub fn finalize_readonly(&mut self) {
+        self.shrink_excess_capacity();
+        self.level_table.drop_storage();
     }
 
     /// Unified entry point for interning any expression node.
@@ -987,14 +1053,16 @@ impl GlobalArena {
     pub fn intern_bvar(&mut self, idx: u32) -> ExprId {
         let h = hash_expr_u32_1(ExprTag::BVar, idx);
         let expr_hot = &self.expr_hot;
-        if let Some(id) = self.expr_table.find(h, |slot| {
+        let empty_idx = match self.expr_table.find_or_slot(h, |slot| {
             let e = expr_hot[slot as usize];
             e.tag == ExprTag::BVar && e.a == idx
         }) {
-            return ExprId(id);
-        }
+            Ok(id) => return ExprId(id),
+            Err(idx) => idx,
+        };
         let loose = idx.saturating_add(1).min(u16::MAX as u32) as u16;
-        self.push_new_expr(
+        self.push_new_expr_at(
+            empty_idx,
             h,
             ExprHot {
                 tag: ExprTag::BVar,
@@ -1011,18 +1079,20 @@ impl GlobalArena {
         debug_assert!((level.0 as usize) < self.levels.len());
         let h = hash_expr_u32_1(ExprTag::Sort, level.0);
         let expr_hot = &self.expr_hot;
-        if let Some(id) = self.expr_table.find(h, |slot| {
+        let empty_idx = match self.expr_table.find_or_slot(h, |slot| {
             let e = expr_hot[slot as usize];
             e.tag == ExprTag::Sort && e.a == level.0
         }) {
-            return ExprId(id);
-        }
+            Ok(id) => return ExprId(id),
+            Err(idx) => idx,
+        };
         let flags = if self.level_has_param[level.0 as usize] {
             expr_flags::HAS_LEVEL_PARAM
         } else {
             0
         };
-        self.push_new_expr(
+        self.push_new_expr_at(
+            empty_idx,
             h,
             ExprHot {
                 tag: ExprTag::Sort,
@@ -1040,7 +1110,7 @@ impl GlobalArena {
         let h = hash_expr_const(name, levels);
         let expr_hot = &self.expr_hot;
         let cold_levels = &self.cold_levels;
-        if let Some(id) = self.expr_table.find(h, |slot| {
+        let empty_idx = match self.expr_table.find_or_slot(h, |slot| {
             let e = expr_hot[slot as usize];
             if e.tag != ExprTag::Const || e.a != name.0 || (e.c as usize) != levels.len() {
                 return false;
@@ -1048,8 +1118,9 @@ impl GlobalArena {
             let start = e.b as usize;
             &cold_levels[start..start + levels.len()] == levels
         }) {
-            return ExprId(id);
-        }
+            Ok(id) => return ExprId(id),
+            Err(idx) => idx,
+        };
 
         let mut flags = 0u8;
         for &l in levels {
@@ -1070,7 +1141,8 @@ impl GlobalArena {
         let start = self.cold_levels.len() as u32;
         let len = levels.len() as u32;
         self.cold_levels.extend_from_slice(levels);
-        self.push_new_expr(
+        self.push_new_expr_at(
+            empty_idx,
             h,
             ExprHot {
                 tag: ExprTag::Const,
@@ -1086,17 +1158,19 @@ impl GlobalArena {
     pub fn intern_app(&mut self, fn_id: ExprId, arg_id: ExprId) -> ExprId {
         let h = hash_expr_u32_2(ExprTag::App, fn_id.0, arg_id.0);
         let expr_hot = &self.expr_hot;
-        if let Some(id) = self.expr_table.find(h, |slot| {
+        let empty_idx = match self.expr_table.find_or_slot(h, |slot| {
             let e = expr_hot[slot as usize];
             e.tag == ExprTag::App && e.a == fn_id.0 && e.b == arg_id.0
         }) {
-            return ExprId(id);
-        }
+            Ok(id) => return ExprId(id),
+            Err(idx) => idx,
+        };
         let f = self.expr_hot[fn_id.0 as usize];
         let a = self.expr_hot[arg_id.0 as usize];
         let flags = (f.flags | a.flags) & PROP_FLAGS;
         let loose = f.loose_bvar_range.max(a.loose_bvar_range);
-        self.push_new_expr(
+        self.push_new_expr_at(
+            empty_idx,
             h,
             ExprHot {
                 tag: ExprTag::App,
@@ -1119,12 +1193,13 @@ impl GlobalArena {
     ) -> ExprId {
         let h = hash_expr_u32_2(ExprTag::Lam, domain_ty.0, body.0);
         let expr_hot = &self.expr_hot;
-        if let Some(id) = self.expr_table.find(h, |slot| {
+        let empty_idx = match self.expr_table.find_or_slot(h, |slot| {
             let e = expr_hot[slot as usize];
             e.tag == ExprTag::Lam && e.a == domain_ty.0 && e.b == body.0
         }) {
-            return ExprId(id);
-        }
+            Ok(id) => return ExprId(id),
+            Err(idx) => idx,
+        };
         let dom = self.expr_hot[domain_ty.0 as usize];
         let bod = self.expr_hot[body.0 as usize];
         let flags = (dom.flags | bod.flags) & PROP_FLAGS;
@@ -1134,7 +1209,8 @@ impl GlobalArena {
             name: binder_name,
             info: binder_info,
         });
-        self.push_new_expr(
+        self.push_new_expr_at(
+            empty_idx,
             h,
             ExprHot {
                 tag: ExprTag::Lam,
@@ -1157,12 +1233,13 @@ impl GlobalArena {
     ) -> ExprId {
         let h = hash_expr_u32_2(ExprTag::ForallE, domain_ty.0, body.0);
         let expr_hot = &self.expr_hot;
-        if let Some(id) = self.expr_table.find(h, |slot| {
+        let empty_idx = match self.expr_table.find_or_slot(h, |slot| {
             let e = expr_hot[slot as usize];
             e.tag == ExprTag::ForallE && e.a == domain_ty.0 && e.b == body.0
         }) {
-            return ExprId(id);
-        }
+            Ok(id) => return ExprId(id),
+            Err(idx) => idx,
+        };
         let dom = self.expr_hot[domain_ty.0 as usize];
         let bod = self.expr_hot[body.0 as usize];
         let flags = (dom.flags | bod.flags) & PROP_FLAGS;
@@ -1172,7 +1249,8 @@ impl GlobalArena {
             name: binder_name,
             info: binder_info,
         });
-        self.push_new_expr(
+        self.push_new_expr_at(
+            empty_idx,
             h,
             ExprHot {
                 tag: ExprTag::ForallE,
@@ -1196,7 +1274,7 @@ impl GlobalArena {
     ) -> ExprId {
         let h = hash_expr_let(ty, value, body, non_dep);
         let expr_hot = &self.expr_hot;
-        if let Some(id) = self.expr_table.find(h, |slot| {
+        let empty_idx = match self.expr_table.find_or_slot(h, |slot| {
             let e = expr_hot[slot as usize];
             e.tag == ExprTag::LetE
                 && e.a == ty.0
@@ -1204,8 +1282,9 @@ impl GlobalArena {
                 && e.c == body.0
                 && ((e.flags & expr_flags::NON_DEP_LET) != 0) == non_dep
         }) {
-            return ExprId(id);
-        }
+            Ok(id) => return ExprId(id),
+            Err(idx) => idx,
+        };
         let t = self.expr_hot[ty.0 as usize];
         let v = self.expr_hot[value.0 as usize];
         let b = self.expr_hot[body.0 as usize];
@@ -1217,7 +1296,8 @@ impl GlobalArena {
             .loose_bvar_range
             .max(v.loose_bvar_range)
             .max(dec_loose(b.loose_bvar_range));
-        self.push_new_expr(
+        self.push_new_expr_at(
+            empty_idx,
             h,
             ExprHot {
                 tag: ExprTag::LetE,
@@ -1236,13 +1316,15 @@ impl GlobalArena {
         let hi = (v >> 32) as u32;
         let h = hash_expr_nat_u64(v);
         let expr_hot = &self.expr_hot;
-        if let Some(id) = self.expr_table.find(h, |slot| {
+        let empty_idx = match self.expr_table.find_or_slot(h, |slot| {
             let e = expr_hot[slot as usize];
             e.tag == ExprTag::LitNat && e.c == 0 && e.a == lo && e.b == hi
         }) {
-            return ExprId(id);
-        }
-        self.push_new_expr(
+            Ok(id) => return ExprId(id),
+            Err(idx) => idx,
+        };
+        self.push_new_expr_at(
+            empty_idx,
             h,
             ExprHot {
                 tag: ExprTag::LitNat,
@@ -1264,15 +1346,17 @@ impl GlobalArena {
         let h = hash_expr_nat_big(v);
         let expr_hot = &self.expr_hot;
         let cold_bignats = &self.cold_bignats;
-        if let Some(id) = self.expr_table.find(h, |slot| {
+        let empty_idx = match self.expr_table.find_or_slot(h, |slot| {
             let e = expr_hot[slot as usize];
             e.tag == ExprTag::LitNat && e.c != 0 && &cold_bignats[(e.c - 1) as usize] == v
         }) {
-            return ExprId(id);
-        }
+            Ok(id) => return ExprId(id),
+            Err(idx) => idx,
+        };
         let idx = self.cold_bignats.len() as u32;
         self.cold_bignats.push(v.clone());
-        self.push_new_expr(
+        self.push_new_expr_at(
+            empty_idx,
             h,
             ExprHot {
                 tag: ExprTag::LitNat,
@@ -1290,15 +1374,17 @@ impl GlobalArena {
         let h = hash_expr_str(s);
         let expr_hot = &self.expr_hot;
         let cold_strings = &self.cold_strings;
-        if let Some(id) = self.expr_table.find(h, |slot| {
+        let empty_idx = match self.expr_table.find_or_slot(h, |slot| {
             let e = expr_hot[slot as usize];
             e.tag == ExprTag::LitStr && cold_strings[e.a as usize].as_ref() == s
         }) {
-            return ExprId(id);
-        }
+            Ok(id) => return ExprId(id),
+            Err(idx) => idx,
+        };
         let idx = self.cold_strings.len() as u32;
         self.cold_strings.push(s.into());
-        self.push_new_expr(
+        self.push_new_expr_at(
+            empty_idx,
             h,
             ExprHot {
                 tag: ExprTag::LitStr,
@@ -1314,14 +1400,16 @@ impl GlobalArena {
     pub fn intern_proj(&mut self, struct_name: NameId, field_idx: u32, struct_expr: ExprId) -> ExprId {
         let h = hash_expr_u32_3(ExprTag::Proj, struct_name.0, field_idx, struct_expr.0);
         let expr_hot = &self.expr_hot;
-        if let Some(id) = self.expr_table.find(h, |slot| {
+        let empty_idx = match self.expr_table.find_or_slot(h, |slot| {
             let e = expr_hot[slot as usize];
             e.tag == ExprTag::Proj && e.a == struct_name.0 && e.b == field_idx && e.c == struct_expr.0
         }) {
-            return ExprId(id);
-        }
+            Ok(id) => return ExprId(id),
+            Err(idx) => idx,
+        };
         let s = self.expr_hot[struct_expr.0 as usize];
-        self.push_new_expr(
+        self.push_new_expr_at(
+            empty_idx,
             h,
             ExprHot {
                 tag: ExprTag::Proj,
@@ -1337,14 +1425,16 @@ impl GlobalArena {
     pub fn intern_mdata(&mut self, inner: ExprId) -> ExprId {
         let h = hash_expr_u32_1(ExprTag::MData, inner.0);
         let expr_hot = &self.expr_hot;
-        if let Some(id) = self.expr_table.find(h, |slot| {
+        let empty_idx = match self.expr_table.find_or_slot(h, |slot| {
             let e = expr_hot[slot as usize];
             e.tag == ExprTag::MData && e.a == inner.0
         }) {
-            return ExprId(id);
-        }
+            Ok(id) => return ExprId(id),
+            Err(idx) => idx,
+        };
         let e = self.expr_hot[inner.0 as usize];
-        self.push_new_expr(
+        self.push_new_expr_at(
+            empty_idx,
             h,
             ExprHot {
                 tag: ExprTag::MData,
@@ -1361,13 +1451,15 @@ impl GlobalArena {
     pub fn intern_fvar(&mut self, fvar: FVarId) -> ExprId {
         let h = hash_expr_u32_1(ExprTag::FVar, fvar.0);
         let expr_hot = &self.expr_hot;
-        if let Some(id) = self.expr_table.find(h, |slot| {
+        let empty_idx = match self.expr_table.find_or_slot(h, |slot| {
             let e = expr_hot[slot as usize];
             e.tag == ExprTag::FVar && e.a == fvar.0
         }) {
-            return ExprId(id);
-        }
-        self.push_new_expr(
+            Ok(id) => return ExprId(id),
+            Err(idx) => idx,
+        };
+        self.push_new_expr_at(
+            empty_idx,
             h,
             ExprHot {
                 tag: ExprTag::FVar,

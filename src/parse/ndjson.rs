@@ -435,10 +435,62 @@ impl<'a> JsonCursor<'a> {
     /// Validate and skip any arbitrary JSON value iteratively (stack-safe), strictly
     /// rejecting duplicate object keys at every nesting depth (including `\uXXXX` escape aliases).
     fn skip_value(&mut self, scratch: &mut String) -> Result<(), KernelError> {
+        enum SeenKeys<'a> {
+            Empty,
+            One(std::borrow::Cow<'a, str>),
+            Small(Vec<std::borrow::Cow<'a, str>>),
+            Large(FxHashSet<std::borrow::Cow<'a, str>>),
+        }
+
+        impl<'a> SeenKeys<'a> {
+            #[inline]
+            fn insert(&mut self, key: std::borrow::Cow<'a, str>) -> bool {
+                match self {
+                    SeenKeys::Empty => {
+                        *self = SeenKeys::One(key);
+                        true
+                    }
+                    SeenKeys::One(first) => {
+                        if *first == key {
+                            return false;
+                        }
+                        let prev = std::mem::replace(self, SeenKeys::Empty);
+                        let SeenKeys::One(first_key) = prev else {
+                            unreachable!()
+                        };
+                        let mut v = Vec::with_capacity(4);
+                        v.push(first_key);
+                        v.push(key);
+                        *self = SeenKeys::Small(v);
+                        true
+                    }
+                    SeenKeys::Small(v) => {
+                        if v.contains(&key) {
+                            return false;
+                        }
+                        if v.len() < 8 {
+                            v.push(key);
+                            true
+                        } else {
+                            let mut set =
+                                FxHashSet::with_capacity_and_hasher(16, Default::default());
+                            for existing in v.drain(..) {
+                                set.insert(existing);
+                            }
+                            set.insert(key);
+                            *self = SeenKeys::Large(set);
+                            true
+                        }
+                    }
+                    SeenKeys::Large(set) => set.insert(key),
+                }
+            }
+        }
+
         enum Frame<'a> {
             Obj {
                 first: bool,
-                seen: std::collections::HashSet<std::borrow::Cow<'a, str>>,
+                seen: SeenKeys<'a>,
             },
             ArrStart,
             ArrNext,
@@ -463,7 +515,7 @@ impl<'a> JsonCursor<'a> {
                         }
                         stack.push(Frame::Obj {
                             first: true,
-                            seen: std::collections::HashSet::new(),
+                            seen: SeenKeys::Empty,
                         });
                     }
                 }
@@ -897,9 +949,116 @@ impl NdjsonParser {
                 )
             }
             b't' => {
-                c.take(br#"{"thm":{"name":"#)?;
-                let name = c.number()?;
-                c.take(br#","levelParams":["#)?;
+                c.take(br#"{"thm":{"#)?;
+                self.names_scratch.clear();
+                let mut first_err: Option<KernelError> = None;
+                let (name, ty, value, params_range, all_range) =
+                    if c.take(br#""all":["#).is_some() {
+                        // Canonical `lean4export` v3.1.0 alphabetical key order:
+                        // `{"thm":{"all":[...],"levelParams":[...],"name":N,"type":T,"value":V}}`
+                        if !c.0.starts_with(b"]") {
+                            loop {
+                                let external = c.number()?;
+                                if first_err.is_none() {
+                                    match self.get_name(external, line) {
+                                        Ok(n) => self.names_scratch.push(n),
+                                        Err(error) => first_err = Some(error),
+                                    }
+                                }
+                                if c.take(b",").is_none() {
+                                    break;
+                                }
+                            }
+                        }
+                        let all_end = self.names_scratch.len();
+                        c.take(br#"],"levelParams":["#)?;
+                        if !c.0.starts_with(b"]") {
+                            loop {
+                                let external = c.number()?;
+                                if first_err.is_none() {
+                                    match self.get_name(external, line) {
+                                        Ok(n) => self.names_scratch.push(n),
+                                        Err(error) => first_err = Some(error),
+                                    }
+                                }
+                                if c.take(b",").is_none() {
+                                    break;
+                                }
+                            }
+                        }
+                        let params_end = self.names_scratch.len();
+                        c.take(br#"],"name":"#)?;
+                        let name = c.number()?;
+                        c.take(br#","type":"#)?;
+                        let ty = c.number()?;
+                        c.take(br#","value":"#)?;
+                        let value = c.number()?;
+                        c.take(b"}")?;
+                        c.end()?;
+                        (name, ty, value, all_end..params_end, 0..all_end)
+                    } else {
+                        // Legacy order: `{"thm":{"name":N,"levelParams":[...],"type":T,"value":V,"all":[...]}}`
+                        c.take(br#""name":"#)?;
+                        let name = c.number()?;
+                        c.take(br#","levelParams":["#)?;
+                        if !c.0.starts_with(b"]") {
+                            loop {
+                                let external = c.number()?;
+                                if first_err.is_none() {
+                                    match self.get_name(external, line) {
+                                        Ok(n) => self.names_scratch.push(n),
+                                        Err(error) => first_err = Some(error),
+                                    }
+                                }
+                                if c.take(b",").is_none() {
+                                    break;
+                                }
+                            }
+                        }
+                        c.take(br#"],"type":"#)?;
+                        let ty = c.number()?;
+                        c.take(br#","value":"#)?;
+                        let value = c.number()?;
+                        c.take(br#","all":["#)?;
+                        let params_end = self.names_scratch.len();
+                        if !c.0.starts_with(b"]") {
+                            loop {
+                                let external = c.number()?;
+                                if first_err.is_none() {
+                                    match self.get_name(external, line) {
+                                        Ok(n) => self.names_scratch.push(n),
+                                        Err(error) => first_err = Some(error),
+                                    }
+                                }
+                                if c.take(b",").is_none() {
+                                    break;
+                                }
+                            }
+                        }
+                        let all_end = self.names_scratch.len();
+                        c.take(b"]}")?;
+                        c.end()?;
+                        (name, ty, value, 0..params_end, params_end..all_end)
+                    };
+                if let Some(error) = first_err {
+                    return Some(Err(error));
+                }
+                return Some((|| {
+                    let decl = Decl::Theorem {
+                        name: self.get_name(name, line)?,
+                        level_params: self.names_scratch[params_range].into(),
+                        ty: self.get_expr(ty, line)?,
+                        val: self.get_expr(value, line)?,
+                        all: self.names_scratch[all_range].into(),
+                    };
+                    self.arena.push_decl(decl);
+                    Ok(c.0)
+                })());
+            }
+            b'd' => {
+                // Canonical `lean4export` v3.1.0 alphabetical key order:
+                // `{"def":{"all":[...],"hints":...,"levelParams":[...],"name":N,"safety":...,"type":T,"value":V}}`
+                c.take(br#"{"def":{"all":["#)?;
                 self.names_scratch.clear();
                 let mut first_err: Option<KernelError> = None;
                 if !c.0.starts_with(b"]") {
@@ -907,7 +1066,7 @@ impl NdjsonParser {
                         let external = c.number()?;
                         if first_err.is_none() {
                             match self.get_name(external, line) {
-                                Ok(name) => self.names_scratch.push(name),
+                                Ok(n) => self.names_scratch.push(n),
                                 Err(error) => first_err = Some(error),
                             }
                         }
@@ -916,18 +1075,33 @@ impl NdjsonParser {
                         }
                     }
                 }
-                c.take(br#"],"type":"#)?;
-                let ty = c.number()?;
-                c.take(br#","value":"#)?;
-                let value = c.number()?;
-                c.take(br#","all":["#)?;
-                let params_end = self.names_scratch.len();
+                let all_end = self.names_scratch.len();
+                c.take(br#"],"hints":"#)?;
+                let hints = match c.0.first()? {
+                    b'"' => {
+                        if c.take(br#""abbrev""#).is_some() {
+                            ReducibilityHints::Abbrev
+                        } else if c.take(br#""opaque""#).is_some() {
+                            ReducibilityHints::Opaque
+                        } else {
+                            return None;
+                        }
+                    }
+                    b'{' => {
+                        c.take(br#"{"regular":"#)?;
+                        let h = u32::try_from(c.number()?).ok()?;
+                        c.take(b"}")?;
+                        ReducibilityHints::Regular(h)
+                    }
+                    _ => return None,
+                };
+                c.take(br#","levelParams":["#)?;
                 if !c.0.starts_with(b"]") {
                     loop {
                         let external = c.number()?;
                         if first_err.is_none() {
                             match self.get_name(external, line) {
-                                Ok(name) => self.names_scratch.push(name),
+                                Ok(n) => self.names_scratch.push(n),
                                 Err(error) => first_err = Some(error),
                             }
                         }
@@ -936,18 +1110,42 @@ impl NdjsonParser {
                         }
                     }
                 }
-                c.take(b"]}")?;
+                c.take(br#"],"name":"#)?;
+                let name = c.number()?;
+                c.take(br#","safety":""#)?;
+                let safety = match c.0.first()? {
+                    b's' => {
+                        c.take(br#"safe""#)?;
+                        DefinitionSafety::Safe
+                    }
+                    b'u' => {
+                        c.take(br#"unsafe""#)?;
+                        DefinitionSafety::Unsafe
+                    }
+                    b'p' => {
+                        c.take(br#"partial""#)?;
+                        DefinitionSafety::Partial
+                    }
+                    _ => return None,
+                };
+                c.take(br#","type":"#)?;
+                let ty = c.number()?;
+                c.take(br#","value":"#)?;
+                let value = c.number()?;
+                c.take(b"}")?;
                 c.end()?;
                 if let Some(error) = first_err {
                     return Some(Err(error));
                 }
                 return Some((|| {
-                    let decl = Decl::Theorem {
+                    let decl = Decl::Definition {
                         name: self.get_name(name, line)?,
-                        level_params: self.names_scratch[..params_end].into(),
+                        level_params: self.names_scratch[all_end..].into(),
                         ty: self.get_expr(ty, line)?,
                         val: self.get_expr(value, line)?,
-                        all: self.names_scratch[params_end..].into(),
+                        hints,
+                        safety,
+                        all: self.names_scratch[..all_end].into(),
                     };
                     self.arena.push_decl(decl);
                     Ok(c.0)
@@ -964,19 +1162,75 @@ impl NdjsonParser {
             b'i' if input.starts_with(br#"{"ie":"#) => {
                 c.take(br#"{"ie":"#)?;
                 let id = c.number()?;
-                if c.take(br#","lam":"#).is_some() {
-                    let binder = c.binder()?;
-                    c.end()?;
-                    (id, self.compact_binder(binder, true, line))
-                } else {
-                    c.take(br#","sort":"#)?;
-                    let u = c.number()?;
-                    c.end()?;
-                    (
-                        id,
-                        self.get_level(u, line)
-                            .map(|l| self.arena.intern_sort(l)),
-                    )
+                c.take(br#",""#)?;
+                match c.0.first()? {
+                    b'l' if c.take(br#"lam":"#).is_some() => {
+                        let binder = c.binder()?;
+                        c.end()?;
+                        (id, self.compact_binder(binder, true, line))
+                    }
+                    b'l' => {
+                        c.take(br#"letE":{"body":"#)?;
+                        let body = c.number()?;
+                        c.take(br#","name":"#)?;
+                        let name = c.number()?;
+                        c.take(br#","nondep":"#)?;
+                        let non_dep = if c.take(b"false").is_some() {
+                            false
+                        } else if c.take(b"true").is_some() {
+                            true
+                        } else {
+                            return None;
+                        };
+                        c.take(br#","type":"#)?;
+                        let ty = c.number()?;
+                        c.take(br#","value":"#)?;
+                        let value = c.number()?;
+                        c.take(b"}")?;
+                        c.end()?;
+                        let expr = (|| {
+                            let n = self.get_name(name, line)?;
+                            let t = self.get_expr(ty, line)?;
+                            let v = self.get_expr(value, line)?;
+                            let b = self.get_expr(body, line)?;
+                            Ok(self.arena.intern_let(n, t, v, b, non_dep))
+                        })();
+                        (id, expr)
+                    }
+                    b'p' => {
+                        c.take(br#"proj":{"idx":"#)?;
+                        let field_idx = u32::try_from(c.number()?).ok()?;
+                        c.take(br#","struct":"#)?;
+                        let struct_expr = c.number()?;
+                        c.take(br#","typeName":"#)?;
+                        let type_name = c.number()?;
+                        c.take(b"}")?;
+                        c.end()?;
+                        let expr = (|| {
+                            let tn = self.get_name(type_name, line)?;
+                            let se = self.get_expr(struct_expr, line)?;
+                            Ok(self.arena.intern_proj(tn, field_idx, se))
+                        })();
+                        (id, expr)
+                    }
+                    b'n' => {
+                        c.take(br#"natVal":""#)?;
+                        let v = c.number()?;
+                        c.take(b"\"")?;
+                        c.end()?;
+                        (id, Ok(self.arena.intern_nat_u64(v)))
+                    }
+                    b's' => {
+                        c.take(br#"sort":"#)?;
+                        let u = c.number()?;
+                        c.end()?;
+                        (
+                            id,
+                            self.get_level(u, line)
+                                .map(|l| self.arena.intern_sort(l)),
+                        )
+                    }
+                    _ => return None,
                 }
             }
             b'b' => {
@@ -986,6 +1240,58 @@ impl NdjsonParser {
                 let id = c.number()?;
                 c.end()?;
                 (id, Ok(self.arena.intern_bvar(index)))
+            }
+            b'i' if input.starts_with(br#"{"il":"#) => {
+                c.take(br#"{"il":"#)?;
+                let id = c.number()?;
+                c.take(br#",""#)?;
+                let level_res = match c.0.first()? {
+                    b'm' => {
+                        c.take(br#"max":["#)?;
+                        let u = c.number()?;
+                        c.take(b",")?;
+                        let v = c.number()?;
+                        c.take(b"]")?;
+                        c.end()?;
+                        (|| {
+                            let lu = self.get_level(u, line)?;
+                            let lv = self.get_level(v, line)?;
+                            Ok(self.arena.intern_level(LevelNode::Max(lu, lv)))
+                        })()
+                    }
+                    b's' => {
+                        c.take(br#"succ":"#)?;
+                        let u = c.number()?;
+                        c.end()?;
+                        self.get_level(u, line)
+                            .map(|lu| self.arena.intern_level(LevelNode::Succ(lu)))
+                    }
+                    b'i' => {
+                        c.take(br#"imax":["#)?;
+                        let u = c.number()?;
+                        c.take(b",")?;
+                        let v = c.number()?;
+                        c.take(b"]")?;
+                        c.end()?;
+                        (|| {
+                            let lu = self.get_level(u, line)?;
+                            let lv = self.get_level(v, line)?;
+                            Ok(self.arena.intern_level(LevelNode::IMax(lu, lv)))
+                        })()
+                    }
+                    b'p' => {
+                        c.take(br#"param":"#)?;
+                        let n = c.number()?;
+                        c.end()?;
+                        self.get_name(n, line)
+                            .map(|ln| self.arena.intern_level(LevelNode::Param(ln)))
+                    }
+                    _ => return None,
+                };
+                return Some(level_res.and_then(|lvl| {
+                    self.level_map.set(id, lvl.0, line)?;
+                    Ok(c.0)
+                }));
             }
             b'i' => {
                 c.take(br#"{"in":"#)?;
@@ -2290,7 +2596,10 @@ fn parse_ndjson_reader_inner<R: std::io::Read>(
     };
     let result = match parse_err {
         Some(err) => Err(err),
-        None => Ok(parser.arena),
+        None => {
+            parser.arena.shrink_excess_capacity();
+            Ok(parser.arena)
+        }
     };
     Ok((result, summary))
 }
@@ -2386,6 +2695,7 @@ pub fn parse_ndjson(bytes: &[u8]) -> Result<GlobalArena, KernelError> {
     let mut line_no = 0usize;
     let mut saw_non_ws = false;
     parse_complete_slice(&mut parser, bytes, &mut line_no, &mut saw_non_ws)?;
+    parser.arena.shrink_excess_capacity();
     Ok(parser.arena)
 }
 
@@ -2881,5 +3191,44 @@ mod tests {
         )
         .expect_err("draining oversized bad stream must still enforce NDJSON_LIMIT");
         assert_eq!(err_bad_over.code, "NDJSON_LIMIT", "got {err_bad_over:?}");
+    }
+
+    #[test]
+    fn issue302_compact_line_new_branches_and_seen_keys_overflow_parity() {
+        let doc = concat!(
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"u\"}}\n",
+            "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"D\"}}\n",
+            "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"T\"}}\n",
+            "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"x\"}}\n",
+            "{\"il\":1,\"param\":1}\n",
+            "{\"il\":2,\"succ\":1}\n",
+            "{\"il\":3,\"max\":[1,2]}\n",
+            "{\"il\":4,\"imax\":[2,0]}\n",
+            "{\"ie\":0,\"sort\":0}\n",
+            "{\"ie\":1,\"sort\":4}\n",
+            "{\"bvar\":0,\"ie\":2}\n",
+            "{\"ie\":3,\"letE\":{\"body\":2,\"name\":4,\"nondep\":false,\"type\":0,\"value\":0}}\n",
+            "{\"ie\":4,\"letE\":{\"body\":2,\"name\":4,\"nondep\":true,\"type\":0,\"value\":0}}\n",
+            "{\"ie\":5,\"proj\":{\"idx\":1,\"struct\":2,\"typeName\":2}}\n",
+            "{\"ie\":6,\"natVal\":\"0\"}\n",
+            "{\"ie\":7,\"natVal\":\"1234567890123456789\"}\n",
+            "{\"ie\":8,\"natVal\":\"18446744073709551616\"}\n",
+            "{\"ie\":9,\"mdata\":{\"data\":{\"k1\":1,\"k2\":2,\"k3\":3,\"k4\":4,\"k5\":5,\"k6\":6,\"k7\":7,\"k8\":8,\"k9\":9,\"k10\":10},\"expr\":7}}\n",
+            "{\"def\":{\"all\":[2],\"hints\":{\"regular\":5},\"levelParams\":[1],\"name\":2,\"safety\":\"safe\",\"type\":0,\"value\":3}}\n",
+            "{\"def\":{\"all\":[4],\"hints\":\"abbrev\",\"levelParams\":[],\"name\":4,\"safety\":\"partial\",\"type\":0,\"value\":4}}\n",
+            "{\"thm\":{\"all\":[3],\"levelParams\":[1],\"name\":3,\"type\":0,\"value\":5}}\n",
+        );
+        let mut arena = parse_ndjson(doc.as_bytes()).expect("all new compact_line branches must parse");
+        assert_eq!(arena.num_decls(), 3);
+        assert_eq!(arena.cold_bignats.len(), 1);
+        arena.finalize_readonly();
+        assert_eq!(arena.num_decls(), 3);
+
+        // Verify SeenKeys Small->Large transition still rejects duplicates beyond 8 keys.
+        let dup_10 = "{\"ie\":0,\"sort\":0}\n{\"ie\":1,\"mdata\":{\"data\":{\"k1\":1,\"k2\":2,\"k3\":3,\"k4\":4,\"k5\":5,\"k6\":6,\"k7\":7,\"k8\":8,\"k9\":9,\"k1\":10},\"expr\":0}}\n";
+        assert_eq!(parse_ndjson(dup_10.as_bytes()).unwrap_err().code, "PARSE_ERROR");
+
+        // Leading zero in compact natVal must still fall back and reject.
+        assert_eq!(parse_ndjson(b"{\"ie\":0,\"natVal\":\"01\"}\n").unwrap_err().code, "PARSE_ERROR");
     }
 }

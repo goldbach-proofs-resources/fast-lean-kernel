@@ -40,7 +40,10 @@ pub fn check_file_with_config(path: &str, config: CheckConfig) -> (KernelOutcome
                 CheckStats::default(),
             )
         }
-        Ok(arena) => check_arena_with_config(&arena, config),
+        Ok(mut arena) => {
+            arena.finalize_readonly();
+            check_arena_with_config(&arena, config)
+        }
         Err(e) if e.code == "UNIMPLEMENTED" => {
             (KernelOutcome::Declined(e.detail), CheckStats::default())
         }
