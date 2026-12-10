@@ -5915,6 +5915,84 @@ fn issue270_session_cache_reads_bypassed_while_temp_inds_non_empty() {
         prop,
         "infer_type must bypass session_cache reads while temp_inds is non-empty"
     );
+
+    // Issue #299: Compound expressions entering `infer_type_iter_inner` (subexpression + App spine head)
+    // must ALSO bypass `session_cache` when `tc.temp_inds` is non-empty!
+    let pi_tmp_prop = tc.pool.mk_forall(NameId::ANONYMOUS, tmp_c, prop, BinderInfo::Default);
+    tc.scratch.infer_cache.clear_o1();
+    // `tmp_c : Prop` (in temp_inds), so `forall (_ : tmp_c), Prop : Type 0` (NOT Type 1 if stale `tmp_c : Type 0` leaked!).
+    // Better check: `lam (x : tmp_c) => x` has type `tmp_c -> tmp_c`; if `tmp_c : Type 0` leaked, `tmp_c` is valid sort,
+    // so check `tmp_c` inside a binder domain whose type is inferred via `InferState::Enter`:
+    assert_eq!(
+        infer::infer_type(&env, &mut tc, pi_tmp_prop).unwrap(),
+        type0,
+        "compound ForallE containing temp_ind must not poison infer_cache from session_cache"
+    );
+    assert_eq!(
+        tc.scratch.infer_cache.get(&tmp_c.0).copied(),
+        Some(prop.0),
+        "infer_type_iter_inner must record temp_ind type `Prop`, not stale session_cache `Type 0`"
+    );
+
+    // Also test App spine head path (`infer.rs:1679`): `tmp_fn` in `temp_inds` has type `Prop -> Prop`,
+    // while stale `session_cache` claims `tmp_fn : Prop -> Type 0`.
+    let n_tmp_fn = arena.intern_name_str(NameId::ANONYMOUS, "TmpFn");
+    let n_p = arena.intern_name_str(NameId::ANONYMOUS, "P");
+    let pi_prop_prop = arena.intern_forall(NameId::ANONYMOUS, prop, prop, BinderInfo::Default);
+    let pi_prop_type0 = arena.intern_forall(NameId::ANONYMOUS, prop, type0, BinderInfo::Default);
+    arena.push_decl(Decl::Axiom {
+        name: n_p,
+        level_params: Box::new([]),
+        ty: prop,
+        is_unsafe: false,
+    });
+    let tmp_fn_c = arena.intern_const(n_tmp_fn, &[]);
+    let p_c = arena.intern_const(n_p, &[]);
+    let app_tmp_fn_p = arena.intern_app(tmp_fn_c, p_c);
+
+    let sc2 = MonotonicSessionCache::new(&arena, 1024);
+    sc2.insert_infer_type(
+        ClosedExprId::try_from_arena(&arena, tmp_fn_c).unwrap(),
+        ClosedExprId::try_from_arena(&arena, pi_prop_type0).unwrap(),
+        DeclId(0),
+    );
+    let (mut env2, mut tc2) = setup_env(&arena);
+    env2.session_cache = Some(&sc2);
+    tc2.set_decl_context(arena.num_decls() as u32, DeclId(arena.num_decls() as u32));
+    tc2.temp_inds.insert(
+        n_tmp_fn,
+        InductiveInfo {
+            name: n_tmp_fn,
+            level_params: Box::new([]),
+            ty: pi_prop_prop,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([n_tmp_fn]),
+            ctors: Box::new([]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        },
+    );
+    assert_eq!(
+        infer::infer_type(&env2, &mut tc2, app_tmp_fn_p).unwrap(),
+        prop,
+        "App spine head in infer_type_iter_inner must bypass session_cache while temp_inds is non-empty"
+    );
+
+    // Issue #299: `is_def_eq` early error in `intern_expr_to_val` must still restore `nbe_intern` & reuse scope.
+    let prev_intern = tc2.scratch.nbe_intern.enabled;
+    let err = is_def_eq(&env2, &mut tc2, ExprId(999_999), prop);
+    assert!(err.is_err(), "out-of-bounds ExprId must return Err");
+    assert_eq!(
+        tc2.scratch.nbe_intern.enabled, prev_intern,
+        "is_def_eq must restore nbe_intern.enabled on intern_expr_to_val error"
+    );
+    assert!(
+        is_def_eq(&env2, &mut tc2, prop, prop).unwrap(),
+        "TcState must remain healthy for subsequent is_def_eq calls after intern error"
+    );
 }
 
 #[test]

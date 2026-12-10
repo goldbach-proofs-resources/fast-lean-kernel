@@ -471,13 +471,25 @@ fn whnf_quot_and_utf8_litstr_expansion() {
     let n_h = arena.intern_name_str(NameId::ANONYMOUS, "h");
     let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
 
+    let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
     let n_str = arena.intern_name_str(NameId::ANONYMOUS, "String");
     let n_str_of_list = arena.intern_name_str(n_str, "ofList");
     let n_list = arena.intern_name_str(NameId::ANONYMOUS, "List");
     let n_nil = arena.intern_name_str(n_list, "nil");
     let n_cons = arena.intern_name_str(n_list, "cons");
     let n_char = arena.intern_name_str(NameId::ANONYMOUS, "Char");
+    let n_char_mk = arena.intern_name_str(n_char, "mk");
     let n_char_of_nat = arena.intern_name_str(n_char, "ofNat");
+    let n_u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+
+    let nat_e = arena.intern_const(n_nat, &[]);
+    let char_e = arena.intern_const(n_char, &[]);
+    let str_e = arena.intern_const(n_str, &[]);
+    let list0_e = arena.intern_const(n_list, &[LevelId::ZERO]);
+    let list_char_e = arena.intern_app(list0_e, char_e);
+    let char_of_nat_ty = arena.intern_forall(NameId::ANONYMOUS, nat_e, char_e, BinderInfo::Default);
+    let str_of_list_ty =
+        arena.intern_forall(NameId::ANONYMOUS, list_char_e, str_e, BinderInfo::Default);
 
     let decls = vec![
         Decl::Quot {
@@ -541,6 +553,12 @@ fn whnf_quot_and_utf8_litstr_expansion() {
             is_unsafe: false,
         },
         Decl::Axiom {
+            name: n_nat,
+            level_params: Box::new([]),
+            ty: sort1,
+            is_unsafe: false,
+        },
+        Decl::Axiom {
             name: n_str,
             level_params: Box::new([]),
             ty: sort1,
@@ -549,37 +567,59 @@ fn whnf_quot_and_utf8_litstr_expansion() {
         Decl::Axiom {
             name: n_str_of_list,
             level_params: Box::new([]),
-            ty: prop,
+            ty: str_of_list_ty,
             is_unsafe: false,
         },
-        Decl::Axiom {
+        Decl::Inductive(crate::types::InductiveInfo {
             name: n_list,
-            level_params: Box::new([]),
+            level_params: Box::new([n_u]),
             ty: sort1,
+            num_params: 1,
+            num_indices: 0,
+            all: Box::new([n_list]),
+            ctors: Box::new([n_nil, n_cons]),
+            num_nested: 0,
+            is_rec: true,
             is_unsafe: false,
-        },
-        Decl::Axiom {
+            is_reflexive: false,
+        }),
+        Decl::Constructor(crate::types::ConstructorInfo {
             name: n_nil,
-            level_params: Box::new([]),
+            level_params: Box::new([n_u]),
             ty: prop,
+            indep_ind: n_list,
+            cidx: 0,
+            num_params: 1,
+            num_fields: 0,
             is_unsafe: false,
-        },
-        Decl::Axiom {
+        }),
+        Decl::Constructor(crate::types::ConstructorInfo {
             name: n_cons,
-            level_params: Box::new([]),
+            level_params: Box::new([n_u]),
             ty: prop,
+            indep_ind: n_list,
+            cidx: 1,
+            num_params: 1,
+            num_fields: 2,
             is_unsafe: false,
-        },
-        Decl::Axiom {
+        }),
+        Decl::Inductive(crate::types::InductiveInfo {
             name: n_char,
             level_params: Box::new([]),
             ty: sort1,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([n_char]),
+            ctors: Box::new([n_char_mk]),
+            num_nested: 0,
+            is_rec: false,
             is_unsafe: false,
-        },
+            is_reflexive: false,
+        }),
         Decl::Axiom {
             name: n_char_of_nat,
             level_params: Box::new([]),
-            ty: prop,
+            ty: char_of_nat_ty,
             is_unsafe: false,
         },
     ];

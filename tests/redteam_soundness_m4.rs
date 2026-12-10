@@ -6216,6 +6216,571 @@ fn m4_issue266_lit_str_zero_axiom_false_forged_and_canonical_string() {
 }
 
 #[test]
+fn m4_issue299_lit_str_forged_companions_zero_axiom_false_rejected() {
+    // Trigger A: empty `inductive List` + `String.mk : List.{0} Char -> String` + `Proj(String, 0, "")`
+    {
+        let b = Builder::new();
+        let false_n = b.add_false();
+        let false_c = b.cnst(false_n, &[]);
+        let type0 = b.type0();
+        let u = b.name(&["u"]);
+        let v = b.name(&["v"]);
+        let lu = b.l_param(u);
+        let lv = b.l_param(v);
+        let sort_u = b.sort(lu);
+        let sort_v = b.sort(lv);
+        let su_plus1 = b.sort(b.l_succ(lu));
+        let b0 = b.bvar(0);
+        let b1 = b.bvar(1);
+        let b2 = b.bvar(2);
+
+        let char_n = b.name(&["Char"]);
+        let char_mk = b.name(&["Char", "mk"]);
+        let char_rec = b.name(&["Char", "rec"]);
+        let char_c = b.cnst(char_n, &[]);
+        let char_mk_c = b.cnst(char_mk, &[]);
+        let char_mot = b.pi(&[char_c], sort_u);
+        let char_minor = b.app(b0, &[char_mk_c]);
+        let char_rec_ty = b.pi(&[char_mot, char_minor, char_c], b.app(b2, &[b0]));
+        let char_rhs = b.lam(&[char_mot, char_minor], b0);
+        b.push_inductive_block(
+            vec![InductiveInfo {
+                name: char_n,
+                level_params: Box::new([]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([char_n]),
+                ctors: Box::new([char_mk]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: char_mk,
+                level_params: Box::new([]),
+                ty: char_c,
+                indep_ind: char_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: char_rec,
+                level_params: Box::new([u]),
+                ty: char_rec_ty,
+                all: Box::new([char_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: char_mk,
+                    nfields: 0,
+                    rhs: char_rhs,
+                }]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        let list_n = b.name(&["List"]);
+        let list_rec = b.name(&["List", "rec"]);
+        let list_u = b.cnst(list_n, &[lu]);
+        let list_u_b0 = b.app(list_u, &[b0]);
+        let list_mot = b.pi(&[list_u_b0], sort_v);
+        let list_rec_ty = b.pi(&[su_plus1, list_mot, b.app(list_u, &[b1])], b.app(b1, &[b0]));
+        b.push_inductive_block(
+            vec![InductiveInfo {
+                name: list_n,
+                level_params: Box::new([u]),
+                ty: b.pi(&[su_plus1], su_plus1),
+                num_params: 1,
+                num_indices: 0,
+                all: Box::new([list_n]),
+                ctors: Box::new([]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![],
+            vec![RecursorInfo {
+                name: list_rec,
+                level_params: Box::new([v, u]),
+                ty: list_rec_ty,
+                all: Box::new([list_n]),
+                num_params: 1,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 0,
+                rules: Box::new([]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        let str_n = b.name(&["String"]);
+        let str_mk = b.name(&["String", "mk"]);
+        let str_rec = b.name(&["String", "rec"]);
+        let str_c = b.cnst(str_n, &[]);
+        let str_mk_c = b.cnst(str_mk, &[]);
+        let list0_char = b.app(b.cnst(list_n, &[LevelId::ZERO]), &[char_c]);
+        let str_mot = b.pi(&[str_c], sort_u);
+        let str_minor = b.pi(&[list0_char], b.app(b1, &[b.app(str_mk_c, &[b0])]));
+        let str_rec_ty = b.pi(&[str_mot, str_minor, str_c], b.app(b2, &[b0]));
+        let str_rhs = b.lam(&[str_mot, str_minor, list0_char], b.app(b1, &[b0]));
+        b.push_inductive_block(
+            vec![InductiveInfo {
+                name: str_n,
+                level_params: Box::new([]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([str_n]),
+                ctors: Box::new([str_mk]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: str_mk,
+                level_params: Box::new([]),
+                ty: b.pi(&[list0_char], str_c),
+                indep_ind: str_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: str_rec,
+                level_params: Box::new([u]),
+                ty: str_rec_ty,
+                all: Box::new([str_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: str_mk,
+                    nfields: 1,
+                    rhs: str_rhs,
+                }]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        let boom = b.name(&["boom_empty_list"]);
+        let lit_empty = b.0.borrow_mut().intern_str("");
+        let proj0 = b.0.borrow_mut().intern_proj(str_n, 0, lit_empty);
+        let proof = b.app(
+            b.cnst(list_rec, &[LevelId::ZERO, LevelId::ZERO]),
+            &[char_c, b.lam(&[list0_char], false_c), proj0],
+        );
+        b.push_decl(Decl::Theorem {
+            name: boom,
+            level_params: Box::new([]),
+            ty: false_c,
+            val: proof,
+            all: Box::new([boom]),
+        });
+        assert_rejected_all_threads(
+            &b.finish(),
+            CheckPolicy::StrictArena,
+            Some("INVALID_STRING_DECL"),
+            "empty List with String.mk + LitStr must reject",
+        );
+    }
+
+    // Trigger B: forged `def ByteArray.IsValidUTF8 (_ : ByteArray) : Prop := False` + `String.ofByteArray`
+    {
+        let b = Builder::new();
+        let false_n = b.add_false();
+        let false_c = b.cnst(false_n, &[]);
+        let type0 = b.type0();
+        let prop = b.prop();
+        let u = b.name(&["u"]);
+        let lu = b.l_param(u);
+        let sort_u = b.sort(lu);
+        let b0 = b.bvar(0);
+        let b1 = b.bvar(1);
+        let b2 = b.bvar(2);
+
+        let ba_n = b.name(&["ByteArray"]);
+        let ba_mk = b.name(&["ByteArray", "mk"]);
+        let ba_rec = b.name(&["ByteArray", "rec"]);
+        let ba_c = b.cnst(ba_n, &[]);
+        let ba_mk_c = b.cnst(ba_mk, &[]);
+        let ba_mot = b.pi(&[ba_c], sort_u);
+        let ba_minor = b.app(b0, &[ba_mk_c]);
+        let ba_rec_ty = b.pi(&[ba_mot, ba_minor, ba_c], b.app(b2, &[b0]));
+        let ba_rhs = b.lam(&[ba_mot, ba_minor], b0);
+        b.push_inductive_block(
+            vec![InductiveInfo {
+                name: ba_n,
+                level_params: Box::new([]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([ba_n]),
+                ctors: Box::new([ba_mk]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: ba_mk,
+                level_params: Box::new([]),
+                ty: ba_c,
+                indep_ind: ba_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: ba_rec,
+                level_params: Box::new([u]),
+                ty: ba_rec_ty,
+                all: Box::new([ba_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: ba_mk,
+                    nfields: 0,
+                    rhs: ba_rhs,
+                }]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        let valid_n = b.name(&["ByteArray", "IsValidUTF8"]);
+        let valid_c = b.cnst(valid_n, &[]);
+        b.push_decl(Decl::Definition {
+            name: valid_n,
+            level_params: Box::new([]),
+            ty: b.pi(&[ba_c], prop),
+            val: b.lam(&[ba_c], false_c),
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([valid_n]),
+        });
+
+        let str_n = b.name(&["String"]);
+        let ctor_n = b.name(&["String", "ofByteArray"]);
+        let rec_n = b.name(&["String", "rec"]);
+        let str_c = b.cnst(str_n, &[]);
+        let ctor_c = b.cnst(ctor_n, &[]);
+        let valid_b0 = b.app(valid_c, &[b0]);
+        let ctor_ty = b.pi(&[ba_c, valid_b0], str_c);
+        let mot = b.pi(&[str_c], sort_u);
+        let minor = b.pi(&[ba_c, valid_b0], b.app(b2, &[b.app(ctor_c, &[b1, b0])]));
+        let rec_ty = b.pi(&[mot, minor, str_c], b.app(b2, &[b0]));
+        let rhs = b.lam(&[mot, minor, ba_c, valid_b0], b.app(b2, &[b1, b0]));
+        b.push_inductive_block(
+            vec![InductiveInfo {
+                name: str_n,
+                level_params: Box::new([]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([str_n]),
+                ctors: Box::new([ctor_n]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: ctor_n,
+                level_params: Box::new([]),
+                ty: ctor_ty,
+                indep_ind: str_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 2,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: rec_n,
+                level_params: Box::new([u]),
+                ty: rec_ty,
+                all: Box::new([str_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: ctor_n,
+                    nfields: 2,
+                    rhs,
+                }]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        let boom = b.name(&["boom_utf8_false"]);
+        let lit_empty = b.0.borrow_mut().intern_str("");
+        let proj1 = b.0.borrow_mut().intern_proj(str_n, 1, lit_empty);
+        b.push_decl(Decl::Theorem {
+            name: boom,
+            level_params: Box::new([]),
+            ty: false_c,
+            val: proj1,
+            all: Box::new([boom]),
+        });
+        assert_rejected_all_threads(
+            &b.finish(),
+            CheckPolicy::StrictArena,
+            Some("INVALID_STRING_DECL"),
+            "forged def ByteArray.IsValidUTF8 := False with String.ofByteArray must reject",
+        );
+    }
+
+    // Trigger C: forged `Char.ofNat : Nat -> Nat` with canonical `Nat`/`List`/`Char`/`String.mk`
+    {
+        let b = Builder::new();
+        let type0 = b.type0();
+        let u = b.name(&["u"]);
+        let v = b.name(&["v"]);
+        let lu = b.l_param(u);
+        let lv = b.l_param(v);
+        let sort_u = b.sort(lu);
+        let sort_v = b.sort(lv);
+        let su_plus1 = b.sort(b.l_succ(lu));
+        let b0 = b.bvar(0);
+        let b1 = b.bvar(1);
+        let b2 = b.bvar(2);
+        let b3 = b.bvar(3);
+        let b4 = b.bvar(4);
+        let b5 = b.bvar(5);
+        let (nat_n, nat_zero, _, _) = b.add_nat();
+        let nat_c = b.cnst(nat_n, &[]);
+        let nat_zero_c = b.cnst(nat_zero, &[]);
+
+        let char_n = b.name(&["Char"]);
+        let char_mk = b.name(&["Char", "mk"]);
+        let char_rec = b.name(&["Char", "rec"]);
+        let char_c = b.cnst(char_n, &[]);
+        let char_mk_c = b.cnst(char_mk, &[]);
+        let char_mot = b.pi(&[char_c], sort_u);
+        let char_minor = b.app(b0, &[char_mk_c]);
+        let char_rec_ty = b.pi(&[char_mot, char_minor, char_c], b.app(b2, &[b0]));
+        let char_rhs = b.lam(&[char_mot, char_minor], b0);
+        b.push_inductive_block(
+            vec![InductiveInfo {
+                name: char_n,
+                level_params: Box::new([]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([char_n]),
+                ctors: Box::new([char_mk]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: char_mk,
+                level_params: Box::new([]),
+                ty: char_c,
+                indep_ind: char_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: char_rec,
+                level_params: Box::new([u]),
+                ty: char_rec_ty,
+                all: Box::new([char_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: char_mk,
+                    nfields: 0,
+                    rhs: char_rhs,
+                }]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        let char_of_nat = b.name(&["Char", "ofNat"]);
+        b.push_decl(Decl::Definition {
+            name: char_of_nat,
+            level_params: Box::new([]),
+            ty: b.pi(&[nat_c], nat_c),
+            val: b.lam(&[nat_c], nat_zero_c),
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([char_of_nat]),
+        });
+
+        let list_n = b.name(&["List"]);
+        let list_nil = b.name(&["List", "nil"]);
+        let list_cons = b.name(&["List", "cons"]);
+        let list_rec = b.name(&["List", "rec"]);
+        let list_u = b.cnst(list_n, &[lu]);
+        let list_nil_u = b.cnst(list_nil, &[lu]);
+        let list_cons_u = b.cnst(list_cons, &[lu]);
+        let list_nil_ty = b.pi(&[su_plus1], b.app(list_u, &[b0]));
+        let list_cons_ty = b.pi(&[su_plus1, b0, b.app(list_u, &[b1])], b.app(list_u, &[b2]));
+        let list_mot = b.pi(&[b.app(list_u, &[b0])], sort_v);
+        let m_nil = b.app(b0, &[b.app(list_nil_u, &[b1])]);
+        let m_cons = b.pi(
+            &[b2, b.app(list_u, &[b3]), b.app(b3, &[b0])],
+            b.app(b4, &[b.app(list_cons_u, &[b5, b2, b1])]),
+        );
+        let list_rec_ty =
+            b.pi(&[su_plus1, list_mot, m_nil, m_cons, b.app(list_u, &[b3])], b.app(b3, &[b0]));
+        let rhs_nil = b.lam(&[su_plus1, list_mot, m_nil, m_cons], b1);
+        let rhs_cons = b.lam(
+            &[su_plus1, list_mot, m_nil, m_cons, b3, b.app(list_u, &[b4])],
+            b.app(b2, &[b1, b0, b.app(b.cnst(list_rec, &[lv, lu]), &[b5, b4, b3, b2, b0])]),
+        );
+        b.push_inductive_block(
+            vec![InductiveInfo {
+                name: list_n,
+                level_params: Box::new([u]),
+                ty: b.pi(&[su_plus1], su_plus1),
+                num_params: 1,
+                num_indices: 0,
+                all: Box::new([list_n]),
+                ctors: Box::new([list_nil, list_cons]),
+                num_nested: 0,
+                is_rec: true,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![
+                ConstructorInfo {
+                    name: list_nil,
+                    level_params: Box::new([u]),
+                    ty: list_nil_ty,
+                    indep_ind: list_n,
+                    cidx: 0,
+                    num_params: 1,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+                ConstructorInfo {
+                    name: list_cons,
+                    level_params: Box::new([u]),
+                    ty: list_cons_ty,
+                    indep_ind: list_n,
+                    cidx: 1,
+                    num_params: 1,
+                    num_fields: 2,
+                    is_unsafe: false,
+                },
+            ],
+            vec![RecursorInfo {
+                name: list_rec,
+                level_params: Box::new([v, u]),
+                ty: list_rec_ty,
+                all: Box::new([list_n]),
+                num_params: 1,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
+                rules: Box::new([
+                    RecursorRule { ctor: list_nil, nfields: 0, rhs: rhs_nil },
+                    RecursorRule { ctor: list_cons, nfields: 2, rhs: rhs_cons },
+                ]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        let str_n = b.name(&["String"]);
+        let str_mk = b.name(&["String", "mk"]);
+        let str_rec = b.name(&["String", "rec"]);
+        let str_c = b.cnst(str_n, &[]);
+        let str_mk_c = b.cnst(str_mk, &[]);
+        let list0_char = b.app(b.cnst(list_n, &[LevelId::ZERO]), &[char_c]);
+        let str_mot = b.pi(&[str_c], sort_u);
+        let str_minor = b.pi(&[list0_char], b.app(b1, &[b.app(str_mk_c, &[b0])]));
+        let str_rec_ty = b.pi(&[str_mot, str_minor, str_c], b.app(b2, &[b0]));
+        let str_rhs = b.lam(&[str_mot, str_minor, list0_char], b.app(b1, &[b0]));
+        b.push_inductive_block(
+            vec![InductiveInfo {
+                name: str_n,
+                level_params: Box::new([]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([str_n]),
+                ctors: Box::new([str_mk]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: str_mk,
+                level_params: Box::new([]),
+                ty: b.pi(&[list0_char], str_c),
+                indep_ind: str_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: str_rec,
+                level_params: Box::new([u]),
+                ty: str_rec_ty,
+                all: Box::new([str_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: str_mk,
+                    nfields: 1,
+                    rhs: str_rhs,
+                }]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        let lit_a = b.0.borrow_mut().intern_str("a");
+        let use_lit = b.name(&["use_forged_char_of_nat"]);
+        b.push_decl(Decl::Definition {
+            name: use_lit,
+            level_params: Box::new([]),
+            ty: str_c,
+            val: lit_a,
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([use_lit]),
+        });
+        assert_rejected_all_threads(
+            &b.finish(),
+            CheckPolicy::StrictArena,
+            Some("INVALID_STRING_DECL"),
+            "forged Char.ofNat : Nat -> Nat with LitStr must reject",
+        );
+    }
+}
+
+#[test]
 fn m4_issue266_forged_eq_bad_ctor_rejected_before_quot() {
     // Attack: register a type-correct inductive `Eq.{u} (α : Sort u) (a : α) : α → Prop`
     // whose constructor is `Eq.bad : (b : α) → Eq α a b` (making every two values equal!),

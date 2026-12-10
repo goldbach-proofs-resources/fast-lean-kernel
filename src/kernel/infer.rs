@@ -1052,6 +1052,46 @@ fn is_sort_type0(pool: &mut ExprPool<'_>, expr: ExprId) -> bool {
     }
 }
 
+#[inline]
+fn is_sort_prop(pool: &mut ExprPool<'_>, expr: ExprId) -> bool {
+    let clean = pool.strip_mdata(expr);
+    match pool.get_expr(clean) {
+        Some(hot) if hot.tag == ExprTag::Sort => {
+            let lvl = LevelId(hot.a);
+            check_level_allowed(&pool.levels, lvl, &[]).is_ok() && pool.levels.is_zero(lvl)
+        }
+        _ => false,
+    }
+}
+
+#[inline]
+fn decl_as_constructor(d: &Decl) -> Option<&crate::types::ConstructorInfo> {
+    match d {
+        Decl::Constructor(info) => Some(info),
+        Decl::Axiom { .. }
+        | Decl::Definition { .. }
+        | Decl::Theorem { .. }
+        | Decl::Opaque { .. }
+        | Decl::Quot { .. }
+        | Decl::Inductive(_)
+        | Decl::Recursor(_) => None,
+    }
+}
+
+#[inline]
+fn decl_type_expr(d: &Decl) -> ExprId {
+    match d {
+        Decl::Axiom { ty, .. }
+        | Decl::Definition { ty, .. }
+        | Decl::Theorem { ty, .. }
+        | Decl::Opaque { ty, .. }
+        | Decl::Quot { ty, .. } => *ty,
+        Decl::Inductive(info) => info.ty,
+        Decl::Constructor(info) => info.ty,
+        Decl::Recursor(info) => info.ty,
+    }
+}
+
 fn validate_nat_lit_prereq(
     env: &KernelEnv<'_>,
     tc: &mut TcState<'_>,
@@ -1227,9 +1267,9 @@ fn validate_str_lit_prereq(
         ));
     }
 
-    // Accept both canonical Lean 4 `String` inductive shapes:
-    // 1. Lean 4.25+ / 4.36: `String.ofByteArray : (toByteArray : ByteArray) -> ByteArray.IsValidUTF8 toByteArray -> String`
-    // 2. Lean 4 <= 4.24: `String.mk` (or `String.ofList`) `: List.{0} Char -> String`
+    // Accept both canonical Lean 4 `String` inductive shapes, while validating companion
+    // declarations (`ByteArray`/`ByteArray.IsValidUTF8`, or `List`/`List.nil`/`List.cons`/`Char`/`Char.ofNat`)
+    // so forged companion types cannot manufacture 0-axiom `False` proofs in default mode.
     if crate::kernel::quot::name_matches_str_path(env.arena, ctor_name, &["String", "ofByteArray"])
         && ctor.num_fields == 2
     {
@@ -1237,8 +1277,7 @@ fn validate_str_lit_prereq(
         if let Some(h1) = tc.pool.get_expr(cty).filter(|h| h.tag == ExprTag::ForallE) {
             let dom0 = tc.pool.strip_mdata(ExprId(h1.a));
             let rest = tc.pool.strip_mdata(ExprId(h1.b));
-            let dom0_ok = matches!(
-                tc.pool.get_expr(dom0),
+            let ba_name = match tc.pool.get_expr(dom0) {
                 Some(dh)
                     if dh.tag == ExprTag::Const
                         && dh.c == 0
@@ -1246,38 +1285,125 @@ fn validate_str_lit_prereq(
                             env.arena,
                             NameId(dh.a),
                             &["ByteArray"],
-                        )
-            );
-            if dom0_ok {
+                        ) =>
+                {
+                    Some(NameId(dh.a))
+                }
+                _ => None,
+            };
+            if let Some(ba_n) = ba_name {
                 if let Some(h2) = tc.pool.get_expr(rest).filter(|h| h.tag == ExprTag::ForallE) {
                     let dom1 = tc.pool.strip_mdata(ExprId(h2.a));
                     let body = ExprId(h2.b);
-                    let dom1_ok = if let Some(ah) =
+                    let utf8_name = if let Some(ah) =
                         tc.pool.get_expr(dom1).filter(|h| h.tag == ExprTag::App)
                     {
                         let pred = tc.pool.strip_mdata(ExprId(ah.a));
                         let arg = tc.pool.strip_mdata(ExprId(ah.b));
-                        let pred_ok = matches!(
-                            tc.pool.get_expr(pred),
-                            Some(ph)
-                                if ph.tag == ExprTag::Const
-                                    && ph.c == 0
-                                    && crate::kernel::quot::name_matches_str_path(
-                                        env.arena,
-                                        NameId(ph.a),
-                                        &["ByteArray", "IsValidUTF8"],
-                                    )
-                        );
                         let arg_ok = matches!(
                             tc.pool.get_expr(arg),
                             Some(bh) if bh.tag == ExprTag::BVar && bh.a == 0
                         );
-                        pred_ok && arg_ok
+                        if arg_ok {
+                            match tc.pool.get_expr(pred) {
+                                Some(ph)
+                                    if ph.tag == ExprTag::Const
+                                        && ph.c == 0
+                                        && crate::kernel::quot::name_matches_str_path(
+                                            env.arena,
+                                            NameId(ph.a),
+                                            &["ByteArray", "IsValidUTF8"],
+                                        ) =>
+                                {
+                                    Some(NameId(ph.a))
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
                     } else {
-                        false
+                        None
                     };
-                    if dom1_ok && is_const_with_no_levels(&tc.pool, body, str_name) {
-                        return Ok(());
+                    if let Some(utf8_n) = utf8_name {
+                        let ba_ok = env
+                            .get_registered(tc.decl_cutoff, ba_n)
+                            .is_some_and(|d| match env.arena.get_decl(d) {
+                                Decl::Inductive(bi) => {
+                                    !bi.is_unsafe
+                                        && bi.level_params.is_empty()
+                                        && bi.num_params == 0
+                                        && bi.num_indices == 0
+                                        && bi.num_nested == 0
+                                        && bi.all.as_ref() == [ba_n]
+                                        && bi.ctors.len() == 1
+                                        && is_sort_type0(&mut tc.pool, bi.ty)
+                                }
+                                Decl::Axiom {
+                                    level_params,
+                                    ty,
+                                    is_unsafe,
+                                    ..
+                                } => {
+                                    !*is_unsafe
+                                        && level_params.is_empty()
+                                        && is_sort_type0(&mut tc.pool, *ty)
+                                }
+                                Decl::Definition { .. }
+                                | Decl::Theorem { .. }
+                                | Decl::Opaque { .. }
+                                | Decl::Quot { .. }
+                                | Decl::Constructor(_)
+                                | Decl::Recursor(_) => false,
+                            });
+                        let utf8_ok = env
+                            .get_registered(tc.decl_cutoff, utf8_n)
+                            .is_some_and(|d| match env.arena.get_decl(d) {
+                                Decl::Inductive(ui) => {
+                                    let ty_ok = tc
+                                        .pool
+                                        .get_expr(tc.pool.strip_mdata(ui.ty))
+                                        .filter(|h| h.tag == ExprTag::ForallE)
+                                        .is_some_and(|fh| {
+                                            is_const_with_no_levels(&tc.pool, ExprId(fh.a), ba_n)
+                                                && is_sort_prop(&mut tc.pool, ExprId(fh.b))
+                                        });
+                                    !ui.is_unsafe
+                                        && ui.level_params.is_empty()
+                                        && ui.num_params == 1
+                                        && ui.num_indices == 0
+                                        && ui.num_nested == 0
+                                        && ui.all.as_ref() == [utf8_n]
+                                        && ui.ctors.len() == 1
+                                        && ty_ok
+                                }
+                                Decl::Axiom {
+                                    level_params,
+                                    ty,
+                                    is_unsafe,
+                                    ..
+                                } => {
+                                    !*is_unsafe
+                                        && level_params.is_empty()
+                                        && tc
+                                            .pool
+                                            .get_expr(tc.pool.strip_mdata(*ty))
+                                            .filter(|h| h.tag == ExprTag::ForallE)
+                                            .is_some_and(|fh| {
+                                                is_const_with_no_levels(&tc.pool, ExprId(fh.a), ba_n)
+                                                    && is_sort_prop(&mut tc.pool, ExprId(fh.b))
+                                            })
+                                }
+                                Decl::Definition { .. }
+                                | Decl::Theorem { .. }
+                                | Decl::Opaque { .. }
+                                | Decl::Quot { .. }
+                                | Decl::Constructor(_)
+                                | Decl::Recursor(_) => false,
+                            });
+                        if ba_ok && utf8_ok && is_const_with_no_levels(&tc.pool, body, str_name) {
+                            return Ok(());
+                        }
                     }
                 }
             }
@@ -1295,7 +1421,7 @@ fn validate_str_lit_prereq(
                     if let Some(ah) = tc.pool.get_expr(dom0).filter(|h| h.tag == ExprTag::App) {
                         let list_head = tc.pool.strip_mdata(ExprId(ah.a));
                         let char_arg = ExprId(ah.b);
-                        let list_ok = match tc.pool.get_expr(list_head) {
+                        let list_head_ok = match tc.pool.get_expr(list_head) {
                             Some(lh)
                                 if lh.tag == ExprTag::Const
                                     && NameId(lh.a) == list_n
@@ -1311,7 +1437,120 @@ fn validate_str_lit_prereq(
                             }
                             _ => false,
                         };
-                        if list_ok && is_const_with_no_levels(&tc.pool, char_arg, char_n) {
+                        let list_decl_ok = env
+                            .get_registered(tc.decl_cutoff, list_n)
+                            .is_some_and(|d| match env.arena.get_decl(d) {
+                                Decl::Inductive(li) => {
+                                    let (Some(nil_n), Some(cons_n)) =
+                                        (env.well_known.list_nil, env.well_known.list_cons)
+                                    else {
+                                        return false;
+                                    };
+                                    let nil_ok = env
+                                        .get_registered(tc.decl_cutoff, nil_n)
+                                        .and_then(|d| decl_as_constructor(env.arena.get_decl(d)))
+                                        .is_some_and(|c| {
+                                            !c.is_unsafe
+                                                && c.indep_ind == list_n
+                                                && c.num_params == 1
+                                                && c.num_fields == 0
+                                        });
+                                    let cons_ok = env
+                                        .get_registered(tc.decl_cutoff, cons_n)
+                                        .and_then(|d| decl_as_constructor(env.arena.get_decl(d)))
+                                        .is_some_and(|c| {
+                                            !c.is_unsafe
+                                                && c.indep_ind == list_n
+                                                && c.num_params == 1
+                                                && c.num_fields == 2
+                                        });
+                                    !li.is_unsafe
+                                        && li.level_params.len() == 1
+                                        && li.num_params == 1
+                                        && li.num_indices == 0
+                                        && li.num_nested == 0
+                                        && li.all.as_ref() == [list_n]
+                                        && li.ctors.len() == 2
+                                        && li.ctors.contains(&nil_n)
+                                        && li.ctors.contains(&cons_n)
+                                        && nil_ok
+                                        && cons_ok
+                                }
+                                Decl::Axiom {
+                                    level_params,
+                                    is_unsafe,
+                                    ..
+                                } => !*is_unsafe && level_params.len() == 1,
+                                Decl::Definition { .. }
+                                | Decl::Theorem { .. }
+                                | Decl::Opaque { .. }
+                                | Decl::Quot { .. }
+                                | Decl::Constructor(_)
+                                | Decl::Recursor(_) => false,
+                            });
+                        let char_decl_ok = env
+                            .get_registered(tc.decl_cutoff, char_n)
+                            .is_some_and(|d| match env.arena.get_decl(d) {
+                                Decl::Inductive(ci) => {
+                                    !ci.is_unsafe
+                                        && ci.level_params.is_empty()
+                                        && ci.num_params == 0
+                                        && ci.num_indices == 0
+                                        && ci.num_nested == 0
+                                        && ci.all.as_ref() == [char_n]
+                                        && ci.ctors.len() == 1
+                                        && is_sort_type0(&mut tc.pool, ci.ty)
+                                }
+                                Decl::Axiom {
+                                    level_params,
+                                    ty,
+                                    is_unsafe,
+                                    ..
+                                } => {
+                                    !*is_unsafe
+                                        && level_params.is_empty()
+                                        && is_sort_type0(&mut tc.pool, *ty)
+                                }
+                                Decl::Definition { .. }
+                                | Decl::Theorem { .. }
+                                | Decl::Opaque { .. }
+                                | Decl::Quot { .. }
+                                | Decl::Constructor(_)
+                                | Decl::Recursor(_) => false,
+                            });
+                        let char_of_nat_ok = match env.well_known.char_of_nat {
+                            Some(con_n) => match env.get_registered(tc.decl_cutoff, con_n) {
+                                Some(con_did) => {
+                                    let Some(nat_n) = env.well_known.nat else {
+                                        return Err(KernelError::new(
+                                            "INVALID_STRING_DECL",
+                                            "Char.ofNat requires Nat to be registered",
+                                        ));
+                                    };
+                                    let con_ty =
+                                        tc.pool.strip_mdata(decl_type_expr(env.arena.get_decl(con_did)));
+                                    tc.pool
+                                        .get_expr(con_ty)
+                                        .filter(|h| h.tag == ExprTag::ForallE)
+                                        .is_some_and(|fh| {
+                                            is_const_with_no_levels(&tc.pool, ExprId(fh.a), nat_n)
+                                                && is_const_with_no_levels(
+                                                    &tc.pool,
+                                                    ExprId(fh.b),
+                                                    char_n,
+                                                )
+                                        })
+                                }
+                                None => true,
+                            },
+                            None => true,
+                        };
+                        if list_head_ok
+                            && list_decl_ok
+                            && char_decl_ok
+                            && char_of_nat_ok
+                            && is_const_with_no_levels(&tc.pool, char_arg, char_n)
+                        {
                             return Ok(());
                         }
                     }
@@ -1562,7 +1801,7 @@ fn infer_type_iter_inner<'a, const INFER_ONLY: bool>(
                         state = InferState::Return(ExprId(cached));
                         continue;
                     }
-                    if let Some(sc) = env.session_cache {
+                    if let Some(sc) = env.session_cache.filter(|_| tc.temp_inds.is_empty()) {
                         if (hot.flags & expr_flags::HAS_LEVEL_PARAM) == 0 {
                             if let Some(ce) = ClosedExprId::try_from_arena(env.arena, e) {
                                 if let Some(hit) = sc.get_infer_type(ce, tc.current_decl_id) {
@@ -1676,7 +1915,9 @@ fn infer_type_iter_inner<'a, const INFER_ONLY: bool>(
                                         cached_head_ty = Some(ExprId(cached_fn));
                                         break;
                                     }
-                                    if let Some(sc) = env.session_cache {
+                                    if let Some(sc) =
+                                        env.session_cache.filter(|_| tc.temp_inds.is_empty())
+                                    {
                                         if (eh.flags & expr_flags::HAS_LEVEL_PARAM) == 0 {
                                             if let Some(ce) =
                                                 ClosedExprId::try_from_arena(env.arena, cur_e)
@@ -3010,6 +3251,9 @@ mod tests {
         let succ_ty = arena.intern_forall(NameId::ANONYMOUS, nat_c, nat_c, BinderInfo::Default);
         let list_ty = arena.intern_forall(NameId::ANONYMOUS, sort_u_succ, sort_u_succ, BinderInfo::Default);
         let str_mk_ty = arena.intern_forall(NameId::ANONYMOUS, list_char, str_c, BinderInfo::Default);
+        let n_char_mk = arena.intern_name_str(n_char, "mk");
+        let n_list_nil = arena.intern_name_str(n_list, "nil");
+        let n_list_cons = arena.intern_name_str(n_list, "cons");
         let arena = finalize_arena(
             arena,
             vec![
@@ -3046,8 +3290,62 @@ mod tests {
                     num_fields: 1,
                     is_unsafe: false,
                 }),
-                Decl::Axiom { name: n_char, level_params: Box::new([]), ty: sort1, is_unsafe: false },
-                Decl::Axiom { name: n_list, level_params: Box::new([nu]), ty: list_ty, is_unsafe: false },
+                Decl::Inductive(crate::types::InductiveInfo {
+                    name: n_char,
+                    level_params: Box::new([]),
+                    ty: sort1,
+                    num_params: 0,
+                    num_indices: 0,
+                    all: Box::new([n_char]),
+                    ctors: Box::new([n_char_mk]),
+                    num_nested: 0,
+                    is_rec: false,
+                    is_unsafe: false,
+                    is_reflexive: false,
+                }),
+                Decl::Constructor(crate::types::ConstructorInfo {
+                    name: n_char_mk,
+                    level_params: Box::new([]),
+                    ty: char_c,
+                    indep_ind: n_char,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                }),
+                Decl::Inductive(crate::types::InductiveInfo {
+                    name: n_list,
+                    level_params: Box::new([nu]),
+                    ty: list_ty,
+                    num_params: 1,
+                    num_indices: 0,
+                    all: Box::new([n_list]),
+                    ctors: Box::new([n_list_nil, n_list_cons]),
+                    num_nested: 0,
+                    is_rec: true,
+                    is_unsafe: false,
+                    is_reflexive: false,
+                }),
+                Decl::Constructor(crate::types::ConstructorInfo {
+                    name: n_list_nil,
+                    level_params: Box::new([nu]),
+                    ty: prop,
+                    indep_ind: n_list,
+                    cidx: 0,
+                    num_params: 1,
+                    num_fields: 0,
+                    is_unsafe: false,
+                }),
+                Decl::Constructor(crate::types::ConstructorInfo {
+                    name: n_list_cons,
+                    level_params: Box::new([nu]),
+                    ty: prop,
+                    indep_ind: n_list,
+                    cidx: 1,
+                    num_params: 1,
+                    num_fields: 2,
+                    is_unsafe: false,
+                }),
                 Decl::Inductive(crate::types::InductiveInfo {
                     name: n_str,
                     level_params: Box::new([]),

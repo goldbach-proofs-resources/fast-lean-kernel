@@ -242,15 +242,22 @@ pub fn is_def_eq<'a>(
     tc.scratch.nbe_intern.clear_o1();
     tc.scratch.nbe_intern.enabled = true;
 
-    let v1 = whnf::intern_expr_to_val(env, &mut tc, t1)?;
-    let v2 = whnf::intern_expr_to_val(env, &mut tc, t2)?;
-    let mut ds = tc.scratch.take_defeq_val_scratch();
-    let res = is_def_eq_val_loop(env, &mut tc, v1, v2, &mut collector, &mut ds);
+    let res = match whnf::intern_expr_to_val(env, &mut tc, t1) {
+        Ok(v1) => match whnf::intern_expr_to_val(env, &mut tc, t2) {
+            Ok(v2) => {
+                let mut ds = tc.scratch.take_defeq_val_scratch();
+                let r = is_def_eq_val_loop(env, &mut tc, v1, v2, &mut collector, &mut ds);
+                tc.scratch.return_defeq_val_scratch(ds);
+                r
+            }
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(e),
+    };
 
     if res.is_err() {
         tc.local_ctx.pop_to(entry_ctx_len);
     }
-    tc.scratch.return_defeq_val_scratch(ds);
     tc.scratch.defeq_val_pair_buf.truncate(pair_mark);
     tc.scratch.val_buf.truncate(val_mark);
     tc.scratch.expr_buf.truncate(expr_mark);

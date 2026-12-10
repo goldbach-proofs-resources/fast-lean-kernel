@@ -4919,6 +4919,66 @@ fn check_common_header(
     check_header_without_dup(arena, name, level_params, exprs)
 }
 
+/// Exact iterative closedness check for expressions whose `u16` `loose_bvar_range`
+/// saturated at `u16::MAX` (65,535+ nested binders). Returns `true` iff any `BVar(idx)`
+/// escapes the enclosing binder depth (`idx >= depth`).
+#[cold]
+pub(crate) fn expr_has_loose_bvar_exact(arena: &GlobalArena, root: ExprId) -> bool {
+    let mut stack: Vec<(ExprId, u32)> = vec![(root, 0)];
+    // Memoizes the smallest binder depth at which a node was already proven closed.
+    // If a node has no escaping BVar at depth `d`, it also has none at any depth >= `d`.
+    let mut min_closed_depth: FxHashMap<ExprId, u32> = FxHashMap::default();
+    while let Some((e, depth)) = stack.pop() {
+        let Some(hot) = arena.expr_hot.get(e.0 as usize) else {
+            continue;
+        };
+        if hot.loose_bvar_range == 0 {
+            continue;
+        }
+        if hot.loose_bvar_range != u16::MAX && u32::from(hot.loose_bvar_range) <= depth {
+            continue;
+        }
+        if let Some(&d_prev) = min_closed_depth.get(&e) {
+            if d_prev <= depth {
+                continue;
+            }
+        }
+        min_closed_depth.insert(e, depth);
+        match hot.tag {
+            ExprTag::BVar => {
+                if hot.a >= depth {
+                    return true;
+                }
+            }
+            ExprTag::Sort
+            | ExprTag::Const
+            | ExprTag::LitNat
+            | ExprTag::LitStr
+            | ExprTag::FVar => {}
+            ExprTag::App => {
+                stack.push((ExprId(hot.a), depth));
+                stack.push((ExprId(hot.b), depth));
+            }
+            ExprTag::Lam | ExprTag::ForallE => {
+                stack.push((ExprId(hot.a), depth));
+                stack.push((ExprId(hot.b), depth.saturating_add(1)));
+            }
+            ExprTag::LetE => {
+                stack.push((ExprId(hot.a), depth));
+                stack.push((ExprId(hot.b), depth));
+                stack.push((ExprId(hot.c), depth.saturating_add(1)));
+            }
+            ExprTag::Proj => {
+                stack.push((ExprId(hot.c), depth));
+            }
+            ExprTag::MData => {
+                stack.push((ExprId(hot.a), depth));
+            }
+        }
+    }
+    false
+}
+
 fn check_header_without_dup(
     arena: &GlobalArena,
     name: NameId,
@@ -4967,7 +5027,9 @@ fn check_header_without_dup(
                 ),
             ));
         };
-        if hot.loose_bvar_range != 0 {
+        if hot.loose_bvar_range != 0
+            && (hot.loose_bvar_range != u16::MAX || expr_has_loose_bvar_exact(arena, e))
+        {
             return Err(KernelError::new(
                 "LOOSE_BVAR",
                 format!(

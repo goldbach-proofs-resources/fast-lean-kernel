@@ -1054,6 +1054,10 @@ pub(crate) fn unwrap_app_spine_into(
 
 /// Expand a `LitStr` expression by Unicode scalar values (`str::chars()`) into:
 /// `String.ofList (List.cons.{0} Char (Char.ofNat (LitNat codepoint)) ... (List.nil.{0} Char))`.
+///
+/// Validates companion declaration types (`Char.ofNat : Nat -> Char`, `String.ofList`/`String.mk : List.{0} Char -> String`,
+/// and canonical `List.nil`/`List.cons`/`Char` inductive metadata) before synthesizing the expansion so a forged
+/// declaration cannot inject an ill-typed term during WHNF/defeq reduction.
 pub(crate) fn expand_lit_str<'a>(
     env: &KernelEnv<'a>,
     tc: &mut TcState<'a>,
@@ -1062,22 +1066,148 @@ pub(crate) fn expand_lit_str<'a>(
     let s = tc.pool.get_str(str_expr)?;
     let codepoints: Vec<u32> = s.chars().map(|c| c as u32).collect();
 
+    let nat_n = env.well_known.nat?;
+    let str_n = env.well_known.string?;
+    let list_n = env.well_known.list?;
     let char_n = env.well_known.char_?;
     let char_of_nat_n = env.well_known.char_of_nat?;
     let list_nil_n = env.well_known.list_nil?;
     let list_cons_n = env.well_known.list_cons?;
-    if !env.is_registered(tc.decl_cutoff, char_n)
-        || !env.is_registered(tc.decl_cutoff, char_of_nat_n)
-        || !env.is_registered(tc.decl_cutoff, list_nil_n)
-        || !env.is_registered(tc.decl_cutoff, list_cons_n)
-    {
+
+    let is_const_no_lvls = |pool: &crate::kernel::expr_pool::ExprPool<'_>, e: ExprId, n: NameId| {
+        matches!(
+            pool.get_expr(pool.strip_mdata(e)),
+            Some(h) if h.tag == ExprTag::Const && NameId(h.a) == n && h.c == 0
+        )
+    };
+
+    // Validate `Char`, `List.nil`, `List.cons`, and `Char.ofNat : Nat -> Char`.
+    let char_ok = env
+        .get_registered(tc.decl_cutoff, char_n)
+        .is_some_and(|d| match env.arena.get_decl(d) {
+            Decl::Inductive(ci) => {
+                !ci.is_unsafe
+                    && ci.level_params.is_empty()
+                    && ci.num_params == 0
+                    && ci.num_indices == 0
+                    && ci.ctors.len() == 1
+            }
+            Decl::Axiom {
+                level_params,
+                is_unsafe,
+                ..
+            } => !*is_unsafe && level_params.is_empty(),
+            Decl::Definition { .. }
+            | Decl::Theorem { .. }
+            | Decl::Opaque { .. }
+            | Decl::Quot { .. }
+            | Decl::Constructor(_)
+            | Decl::Recursor(_) => false,
+        });
+    let nil_ok = env
+        .get_registered(tc.decl_cutoff, list_nil_n)
+        .is_some_and(|d| match env.arena.get_decl(d) {
+            Decl::Constructor(c) => {
+                !c.is_unsafe && c.indep_ind == list_n && c.num_params == 1 && c.num_fields == 0
+            }
+            Decl::Axiom {
+                level_params,
+                is_unsafe,
+                ..
+            } => !*is_unsafe && level_params.len() == 1,
+            Decl::Definition { .. }
+            | Decl::Theorem { .. }
+            | Decl::Opaque { .. }
+            | Decl::Quot { .. }
+            | Decl::Inductive(_)
+            | Decl::Recursor(_) => false,
+        });
+    let cons_ok = env
+        .get_registered(tc.decl_cutoff, list_cons_n)
+        .is_some_and(|d| match env.arena.get_decl(d) {
+            Decl::Constructor(c) => {
+                !c.is_unsafe && c.indep_ind == list_n && c.num_params == 1 && c.num_fields == 2
+            }
+            Decl::Axiom {
+                level_params,
+                is_unsafe,
+                ..
+            } => !*is_unsafe && level_params.len() == 1,
+            Decl::Definition { .. }
+            | Decl::Theorem { .. }
+            | Decl::Opaque { .. }
+            | Decl::Quot { .. }
+            | Decl::Inductive(_)
+            | Decl::Recursor(_) => false,
+        });
+    let decl_ty = |d: &Decl| -> ExprId {
+        match d {
+            Decl::Axiom { ty, .. }
+            | Decl::Definition { ty, .. }
+            | Decl::Theorem { ty, .. }
+            | Decl::Opaque { ty, .. }
+            | Decl::Quot { ty, .. } => *ty,
+            Decl::Inductive(info) => info.ty,
+            Decl::Constructor(info) => info.ty,
+            Decl::Recursor(info) => info.ty,
+        }
+    };
+    let char_of_nat_ok = env
+        .get_registered(tc.decl_cutoff, char_of_nat_n)
+        .is_some_and(|d| {
+            let ty = tc.pool.strip_mdata(decl_ty(env.arena.get_decl(d)));
+            tc.pool
+                .get_expr(ty)
+                .filter(|h| h.tag == ExprTag::ForallE)
+                .is_some_and(|fh| {
+                    is_const_no_lvls(&tc.pool, ExprId(fh.a), nat_n)
+                        && is_const_no_lvls(&tc.pool, ExprId(fh.b), char_n)
+                })
+        });
+    if !char_ok || !nil_ok || !cons_ok || !char_of_nat_ok {
         return None;
     }
 
+    let check_str_ctor_ty =
+        |pool: &mut crate::kernel::expr_pool::ExprPool<'_>, did: crate::types::DeclId| -> bool {
+            let ty = pool.strip_mdata(decl_ty(env.arena.get_decl(did)));
+        let Some(fh) = pool.get_expr(ty).filter(|h| h.tag == ExprTag::ForallE) else {
+            return false;
+        };
+        if !is_const_no_lvls(pool, ExprId(fh.b), str_n) {
+            return false;
+        }
+        let dom = pool.strip_mdata(ExprId(fh.a));
+        let Some(ah) = pool.get_expr(dom).filter(|h| h.tag == ExprTag::App) else {
+            return false;
+        };
+        let lhead = pool.strip_mdata(ExprId(ah.a));
+        let list_ok = matches!(
+            pool.get_expr(lhead),
+            Some(lh) if lh.tag == ExprTag::Const && NameId(lh.a) == list_n && lh.c == 1
+        ) && pool
+            .get_const_levels(lhead)
+            .and_then(|ls| ls.first().copied())
+            .is_some_and(|lvl| pool.levels.is_zero(lvl));
+        list_ok && is_const_no_lvls(pool, ExprId(ah.b), char_n)
+    };
+
     let str_ctor_fn = match env.well_known.string_of_list {
-        Some(n) if env.is_registered(tc.decl_cutoff, n) => n,
+        Some(n)
+            if env
+                .get_registered(tc.decl_cutoff, n)
+                .is_some_and(|did| check_str_ctor_ty(&mut tc.pool, did)) =>
+        {
+            n
+        }
         _ => match env.well_known.string_mk {
-            Some(n) if env.is_registered(tc.decl_cutoff, n) => n,
+            Some(n)
+                if env
+                    .get_registered(tc.decl_cutoff, n)
+                    .is_some_and(|did| check_str_ctor_ty(&mut tc.pool, did)) =>
+            {
+                n
+            }
             _ => return None,
         },
     };

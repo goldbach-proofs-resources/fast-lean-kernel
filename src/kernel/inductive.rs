@@ -4384,7 +4384,10 @@ pub fn check_inductive_block<'a>(
                 format!("ExprId({}) out of bounds in {}", e.0, name_to_string(arena, decl)),
             ));
         };
-        if hot.loose_bvar_range != 0 {
+        if hot.loose_bvar_range != 0
+            && (hot.loose_bvar_range != u16::MAX
+                || crate::kernel::decl::expr_has_loose_bvar_exact(arena, e))
+        {
             return Err(KernelError::new(
                 "LOOSE_BVAR",
                 format!(
