@@ -7,13 +7,14 @@ use fast_lean_kernel::daemon::{
 use fast_lean_kernel::io::check_file_with_config;
 use fast_lean_kernel::kernel::builtins_pin::{verify_builtins, BuiltinsPinWatchlist};
 use fast_lean_kernel::kernel::decl::{
-    check_arena_with_config, check_ndjson_bytes_with_config,
-    topo_sort_arena_range_with_upgrades, topo_sort_olean_arena, CheckConfig, CheckStats,
-    IncrementalCheckSession, StreamingOleanSession,
+    check_arena_with_config, topo_sort_arena_range_with_upgrades, topo_sort_olean_arena,
+    CheckConfig, CheckStats, IncrementalCheckSession, StreamingOleanSession,
 };
 use fast_lean_kernel::kernel::CheckPolicy;
 use fast_lean_kernel::parse::kproof::{load_kproof_overlay, load_kproof_overlay_daemon};
-use fast_lean_kernel::parse::ndjson::{parse_ndjson, read_ndjson_file_bounded};
+use fast_lean_kernel::parse::ndjson::{
+    parse_ndjson_file_bounded, parse_ndjson_reader_with_summary, NdjsonStreamSummary,
+};
 use fast_lean_kernel::parse::olean_fast::load_module_closure_parallel;
 use fast_lean_kernel::parse::olean_lazy::{
     load_closure_lazy_with_two_phase_hooks, LazyLoadOptions, LazyWaveContext, LazyWaveStage,
@@ -25,7 +26,7 @@ use fast_lean_kernel::parse::olean_loader::{
 use fast_lean_kernel::parse::olean_private::load_module_closure_with_private;
 use fast_lean_kernel::receipt::{
     diff_receipts, hash_file_handle, hash_file_streaming, is_compiler_trust_axiom,
-    is_standard_lean_axiom, pre_clean_output_path, sha256_hex, write_atomic, CanonicalExprHasher,
+    is_standard_lean_axiom, pre_clean_output_path, write_atomic, CanonicalExprHasher,
     FailureKind, ReceiptInput, ReceiptTarget, ReceiptV1, TaintSet, TimingSidecarV1,
     VerificationTaint, Verdict, VerifierInfo,
 };
@@ -2939,8 +2940,10 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn check_ndjson_bytes_for_audit(
-    bytes: &[u8],
+fn check_ndjson_parse_result_for_audit(
+    parse_result: Result<GlobalArena, KernelError>,
+    summary: &NdjsonStreamSummary,
+    empty_file_msg: &'static str,
     config: CheckConfig,
     verify_builtins_flag: bool,
     allowed: Option<&[String]>,
@@ -2955,19 +2958,21 @@ fn check_ndjson_bytes_for_audit(
     ReceiptData,
     Duration,
 ) {
-    if bytes
-        .iter()
-        .all(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-    {
-        return (
-            KernelOutcome::Rejected(KernelError::new("EMPTY_INPUT", "empty ndjson input")),
-            CheckStats::default(),
-            empty_audit_report(allowed, check_axioms_of),
-            ReceiptData::default(),
-            wall_start.map_or(Duration::ZERO, |t| t.elapsed()),
-        );
-    }
-    match parse_ndjson(bytes) {
+    match parse_result {
+        Ok(_) if !summary.has_records => {
+            let msg = if summary.bytes_read == 0 {
+                empty_file_msg
+            } else {
+                "empty ndjson input"
+            };
+            (
+                KernelOutcome::Rejected(KernelError::new("EMPTY_INPUT", msg)),
+                CheckStats::default(),
+                empty_audit_report(allowed, check_axioms_of),
+                ReceiptData::default(),
+                wall_start.map_or(Duration::ZERO, |t| t.elapsed()),
+            )
+        }
         Ok(arena) => {
             let (mut outcome, stats) = check_arena_with_config(&arena, config);
             enforce_builtins_pin(&arena, verify_builtins_flag, &mut outcome);
@@ -3034,52 +3039,35 @@ fn check_ndjson_file_for_audit(
     ReceiptData,
     Duration,
 ) {
-    let bytes = match read_ndjson_file_bounded(Path::new(path), DEFAULT_MAX_NDJSON_FILE_BYTES) {
-        Ok(b) => b,
-        Err(e) if e.code == "NDJSON_LIMIT" => {
-            return (
-                KernelOutcome::Rejected(e),
-                CheckStats::default(),
-                empty_audit_report(allowed, check_axioms_of),
-                Vec::new(),
-                ReceiptData::default(),
-                wall_start.elapsed(),
-            );
-        }
-        Err(e) => {
-            return (
-                KernelOutcome::Declined(format!("[{}] {}", e.code, e.detail)),
-                CheckStats::default(),
-                empty_audit_report(allowed, check_axioms_of),
-                Vec::new(),
-                ReceiptData::default(),
-                wall_start.elapsed(),
-            );
-        }
-    };
-    if bytes.is_empty() {
-        let total_wall = wall_start.elapsed();
-        let inputs = if include_inputs {
-            vec![ReceiptInput {
-                kind: "ndjson".to_string(),
-                path: canonical_input_file_path(path),
-                bytes: 0,
-                sha256: sha256_hex(b""),
-            }]
-        } else {
-            Vec::new()
+    let (parse_result, summary) =
+        match parse_ndjson_file_bounded(Path::new(path), DEFAULT_MAX_NDJSON_FILE_BYTES, include_inputs)
+        {
+            Ok(res) => res,
+            Err(e) if e.code == "NDJSON_LIMIT" => {
+                return (
+                    KernelOutcome::Rejected(e),
+                    CheckStats::default(),
+                    empty_audit_report(allowed, check_axioms_of),
+                    Vec::new(),
+                    ReceiptData::default(),
+                    wall_start.elapsed(),
+                );
+            }
+            Err(e) => {
+                return (
+                    KernelOutcome::Declined(format!("[{}] {}", e.code, e.detail)),
+                    CheckStats::default(),
+                    empty_audit_report(allowed, check_axioms_of),
+                    Vec::new(),
+                    ReceiptData::default(),
+                    wall_start.elapsed(),
+                );
+            }
         };
-        return (
-            KernelOutcome::Rejected(KernelError::new("EMPTY_INPUT", "empty file")),
-            CheckStats::default(),
-            empty_audit_report(allowed, check_axioms_of),
-            inputs,
-            ReceiptData::default(),
-            total_wall,
-        );
-    }
-    let (outcome, stats, audit, receipt_data, total_wall) = check_ndjson_bytes_for_audit(
-        &bytes,
+    let (outcome, stats, audit, receipt_data, total_wall) = check_ndjson_parse_result_for_audit(
+        parse_result,
+        &summary,
+        "empty file",
         config,
         verify_builtins_flag,
         allowed,
@@ -3092,8 +3080,8 @@ fn check_ndjson_file_for_audit(
         vec![ReceiptInput {
             kind: "ndjson".to_string(),
             path: canonical_input_file_path(path),
-            bytes: bytes.len() as u64,
-            sha256: sha256_hex(&bytes),
+            bytes: summary.bytes_read,
+            sha256: summary.sha256.unwrap_or_default(),
         }]
     } else {
         Vec::new()
@@ -3949,6 +3937,7 @@ struct NdjsonReadOutcome {
     total_wall: Duration,
 }
 
+#[cfg(test)]
 fn read_bounded_stdin<R: Read>(reader: &mut R, max_bytes: u64) -> Result<Vec<u8>, KernelOutcome> {
     let mut buf = Vec::new();
     if let Err(e) = reader
@@ -3968,6 +3957,24 @@ fn read_bounded_stdin<R: Read>(reader: &mut R, max_bytes: u64) -> Result<Vec<u8>
     Ok(buf)
 }
 
+fn check_ndjson_parse_result_plain(
+    parse_result: Result<GlobalArena, KernelError>,
+    summary: &NdjsonStreamSummary,
+    config: CheckConfig,
+) -> (KernelOutcome, CheckStats) {
+    match parse_result {
+        Ok(_) if !summary.has_records => (
+            KernelOutcome::Rejected(KernelError::new("EMPTY_INPUT", "empty ndjson input")),
+            CheckStats::default(),
+        ),
+        Ok(arena) => check_arena_with_config(&arena, config),
+        Err(e) if e.code == "UNIMPLEMENTED" => {
+            (KernelOutcome::Declined(e.detail), CheckStats::default())
+        }
+        Err(e) => (KernelOutcome::Rejected(e), CheckStats::default()),
+    }
+}
+
 fn read_ndjson_from_reader<R: Read>(
     reader: &mut R,
     config: CheckConfig,
@@ -3976,19 +3983,34 @@ fn read_ndjson_from_reader<R: Read>(
     allowed: Option<&[String]>,
     check_axioms_of: &[String],
 ) -> (KernelOutcome, CheckStats, Option<AxiomAuditReport>) {
-    let buf = match read_bounded_stdin(reader, DEFAULT_MAX_NDJSON_FILE_BYTES) {
-        Ok(b) => b,
-        Err(outcome) => {
+    let (parse_result, summary) = match parse_ndjson_reader_with_summary(
+        reader,
+        0,
+        DEFAULT_MAX_NDJSON_FILE_BYTES,
+        "<stdin>",
+        false,
+    ) {
+        Ok(res) => res,
+        Err(e) if e.code == "NDJSON_LIMIT" => {
             return (
-                outcome,
+                KernelOutcome::Rejected(e),
+                CheckStats::default(),
+                empty_audit_report(allowed, check_axioms_of),
+            );
+        }
+        Err(e) => {
+            return (
+                KernelOutcome::Declined(format!("[{}] {}", e.code, e.detail)),
                 CheckStats::default(),
                 empty_audit_report(allowed, check_axioms_of),
             );
         }
     };
     if audit_needed || verify_builtins_flag {
-        let (outcome, stats, audit, _, _) = check_ndjson_bytes_for_audit(
-            &buf,
+        let (outcome, stats, audit, _, _) = check_ndjson_parse_result_for_audit(
+            parse_result,
+            &summary,
+            "empty ndjson input",
             config,
             verify_builtins_flag,
             allowed,
@@ -3999,7 +4021,7 @@ fn read_ndjson_from_reader<R: Read>(
         );
         (outcome, stats, audit)
     } else {
-        let (outcome, stats) = check_ndjson_bytes_with_config(&buf, config);
+        let (outcome, stats) = check_ndjson_parse_result_plain(parse_result, &summary, config);
         (outcome, stats, None)
     }
 }
@@ -4035,11 +4057,27 @@ fn read_ndjson_from_reader_for_receipt<R: Read>(
             total_wall: wall_start.elapsed(),
         };
     }
-    let buf = match read_bounded_stdin(reader, DEFAULT_MAX_NDJSON_FILE_BYTES) {
-        Ok(b) => b,
-        Err(outcome) => {
+    let (parse_result, summary) = match parse_ndjson_reader_with_summary(
+        reader,
+        0,
+        DEFAULT_MAX_NDJSON_FILE_BYTES,
+        "<stdin>",
+        include_inputs,
+    ) {
+        Ok(res) => res,
+        Err(e) if e.code == "NDJSON_LIMIT" => {
             return NdjsonReadOutcome {
-                outcome,
+                outcome: KernelOutcome::Rejected(e),
+                stats: CheckStats::default(),
+                audit: empty_audit_report(allowed, check_axioms_of),
+                inputs: Vec::new(),
+                receipt_data: ReceiptData::default(),
+                total_wall: wall_start.elapsed(),
+            };
+        }
+        Err(e) => {
+            return NdjsonReadOutcome {
+                outcome: KernelOutcome::Declined(format!("[{}] {}", e.code, e.detail)),
                 stats: CheckStats::default(),
                 audit: empty_audit_report(allowed, check_axioms_of),
                 inputs: Vec::new(),
@@ -4050,8 +4088,10 @@ fn read_ndjson_from_reader_for_receipt<R: Read>(
     };
     let (outcome, stats, audit, receipt_data, total_wall) =
         if audit_needed || receipt_summary_needed || verify_builtins_flag {
-            check_ndjson_bytes_for_audit(
-                &buf,
+            check_ndjson_parse_result_for_audit(
+                parse_result,
+                &summary,
+                "empty ndjson input",
                 config,
                 verify_builtins_flag,
                 allowed,
@@ -4061,7 +4101,7 @@ fn read_ndjson_from_reader_for_receipt<R: Read>(
                 Some(wall_start),
             )
         } else {
-            let (outcome, stats) = check_ndjson_bytes_with_config(&buf, config);
+            let (outcome, stats) = check_ndjson_parse_result_plain(parse_result, &summary, config);
             (
                 outcome,
                 stats,
@@ -4075,8 +4115,8 @@ fn read_ndjson_from_reader_for_receipt<R: Read>(
         inputs.push(ReceiptInput {
             kind: "ndjson_stdin".to_string(),
             path: "<stdin>".to_string(),
-            bytes: buf.len() as u64,
-            sha256: sha256_hex(&buf),
+            bytes: summary.bytes_read,
+            sha256: summary.sha256.unwrap_or_default(),
         });
     }
     NdjsonReadOutcome {

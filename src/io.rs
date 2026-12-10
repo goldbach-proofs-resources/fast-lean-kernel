@@ -1,9 +1,9 @@
 //! Thin native-host file I/O adapter for NDJSON checking (`feature = "native-io"`).
 //!
 //! Keeps all filesystem paths and `std::fs` reads strictly outside `src/kernel/`,
-//! while delegating bounded `O_NOFOLLOW` regular-file reading to `parse::ndjson`.
+//! while delegating bounded streaming regular-file parsing to `parse::ndjson`.
 
-use crate::kernel::decl::{check_ndjson_bytes_with_config, CheckConfig, CheckStats};
+use crate::kernel::decl::{check_arena_with_config, CheckConfig, CheckStats};
 use crate::types::{KernelError, KernelOutcome};
 use std::path::Path;
 
@@ -12,11 +12,12 @@ pub fn check_file(path: &str) -> KernelOutcome {
 }
 
 pub fn check_file_with_config(path: &str, config: CheckConfig) -> (KernelOutcome, CheckStats) {
-    let bytes = match crate::parse::ndjson::read_ndjson_file_bounded(
+    let (parse_result, summary) = match crate::parse::ndjson::parse_ndjson_file_bounded(
         Path::new(path),
         crate::parse::olean_loader::DEFAULT_MAX_NDJSON_FILE_BYTES,
+        false,
     ) {
-        Ok(b) => b,
+        Ok(res) => res,
         Err(e) if e.code == "NDJSON_LIMIT" => {
             return (KernelOutcome::Rejected(e), CheckStats::default());
         }
@@ -27,11 +28,22 @@ pub fn check_file_with_config(path: &str, config: CheckConfig) -> (KernelOutcome
             );
         }
     };
-    if bytes.is_empty() {
-        return (
-            KernelOutcome::Rejected(KernelError::new("EMPTY_INPUT", "empty file")),
-            CheckStats::default(),
-        );
+    match parse_result {
+        Ok(_) if !summary.has_records => {
+            let msg = if summary.bytes_read == 0 {
+                "empty file"
+            } else {
+                "empty ndjson input"
+            };
+            (
+                KernelOutcome::Rejected(KernelError::new("EMPTY_INPUT", msg)),
+                CheckStats::default(),
+            )
+        }
+        Ok(arena) => check_arena_with_config(&arena, config),
+        Err(e) if e.code == "UNIMPLEMENTED" => {
+            (KernelOutcome::Declined(e.detail), CheckStats::default())
+        }
+        Err(e) => (KernelOutcome::Rejected(e), CheckStats::default()),
     }
-    check_ndjson_bytes_with_config(&bytes, config)
 }

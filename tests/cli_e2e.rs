@@ -1241,3 +1241,59 @@ fn e2e_receipt_diff_gate_and_corruption_handling() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn issue296_cli_strict_arena_and_receipt_accept_symlinked_ndjson_file() {
+    let dir = TempDir::new("issue296_symlink_ndjson");
+    let target = dir.path().join("real_corpus.ndjson");
+    let doc = concat!(
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"T\"}}\n",
+        "{\"ie\":0,\"sort\":0}\n",
+        "{\"axiom\":{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}\n",
+    );
+    std::fs::write(&target, doc).unwrap();
+    let link = dir.path().join("mounted_corpus.ndjson");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    // 1. Exact Arena invocation (`--strict-arena -j 4 <symlink>`) must exit 0.
+    let arena_out = run_bin(
+        &["--strict-arena", "-j", "4", link.to_str().unwrap()],
+        &[],
+        None,
+    );
+    assert_eq!(
+        arena_out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&arena_out.stdout),
+        String::from_utf8_lossy(&arena_out.stderr)
+    );
+
+    // 2. `--receipt-out` through the symlink must stream-compute exact SHA-256 and byte count.
+    let receipt_path = dir.path().join("symlink_receipt.json");
+    let receipt_out = run_bin(
+        &[
+            "--receipt-out",
+            receipt_path.to_str().unwrap(),
+            link.to_str().unwrap(),
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(
+        receipt_out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&receipt_out.stdout),
+        String::from_utf8_lossy(&receipt_out.stderr)
+    );
+    let receipt_text = std::fs::read_to_string(&receipt_path).unwrap();
+    let expected_sha = fast_lean_kernel::receipt::sha256_hex(doc.as_bytes());
+    assert!(
+        receipt_text.contains(&expected_sha),
+        "expected streaming sha256 {expected_sha} in receipt:\n{receipt_text}"
+    );
+}
+
+

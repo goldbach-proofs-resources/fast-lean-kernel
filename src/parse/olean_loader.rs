@@ -195,15 +195,13 @@ pub(super) fn unix_open_flags(nofollow: bool) -> i32 {
 
 /// Default maximum byte length allowed when reading a single `.olean` file (1 GiB).
 pub const DEFAULT_MAX_OLEAN_FILE_BYTES: u64 = 1024 * 1024 * 1024;
-/// Default maximum byte length allowed when reading a single `.ndjson` file (2 GiB).
-pub const DEFAULT_MAX_NDJSON_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Default maximum byte length allowed when reading a single `.ndjson` file (32 GiB).
+pub const DEFAULT_MAX_NDJSON_FILE_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 
-/// Open a regular file without following leaf symlinks (`O_NOFOLLOW`) or blocking on FIFOs
-/// (`O_NONBLOCK`, or Linux `O_PATH | O_NOFOLLOW` + `fstat` + `/proc/self/fd`), verifying
-/// `fstat` `is_file()`.
-pub fn open_regular_file_nofollow(
+fn open_regular_file_inner(
     path: &Path,
     io_err_code: &'static str,
+    follow_symlinks: bool,
 ) -> Result<(File, fs::Metadata)> {
     let io_err = |e: io::Error| KernelError::new(io_err_code, format!("{}: {e}", path.display()));
     #[cfg(all(
@@ -213,14 +211,19 @@ pub fn open_regular_file_nofollow(
     {
         use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
         const O_PATH: i32 = 0o10000000;
-        let nofollow = unix_open_flags(true) & !unix_open_flags(false);
+        let flags = if follow_symlinks {
+            O_PATH
+        } else {
+            let nofollow = unix_open_flags(true) & !unix_open_flags(false);
+            O_PATH | nofollow
+        };
         let handle = fs::OpenOptions::new()
             .read(true)
-            .custom_flags(O_PATH | nofollow)
+            .custom_flags(flags)
             .open(path)
             .map_err(io_err)?;
         let meta = handle.metadata().map_err(io_err)?;
-        if meta.file_type().is_symlink() {
+        if !follow_symlinks && meta.file_type().is_symlink() {
             return Err(KernelError::new(
                 io_err_code,
                 format!("{}: symbolic link rejected", path.display()),
@@ -248,20 +251,25 @@ pub fn open_regular_file_nofollow(
         use std::os::unix::fs::OpenOptionsExt;
         fs::OpenOptions::new()
             .read(true)
-            .custom_flags(unix_open_flags(true))
+            .custom_flags(unix_open_flags(!follow_symlinks))
             .open(path)
             .map_err(io_err)?
     };
     #[cfg(not(unix))]
     let file = {
-        let sym = fs::symlink_metadata(path).map_err(io_err)?;
-        if sym.file_type().is_symlink() {
-            return Err(KernelError::new(
-                io_err_code,
-                format!("{}: symbolic link rejected", path.display()),
-            ));
-        }
-        if !sym.is_file() {
+        let pre_meta = if follow_symlinks {
+            fs::metadata(path).map_err(io_err)?
+        } else {
+            let sym = fs::symlink_metadata(path).map_err(io_err)?;
+            if sym.file_type().is_symlink() {
+                return Err(KernelError::new(
+                    io_err_code,
+                    format!("{}: symbolic link rejected", path.display()),
+                ));
+            }
+            sym
+        };
+        if !pre_meta.is_file() {
             return Err(KernelError::new(
                 io_err_code,
                 format!("{}: not a regular file", path.display()),
@@ -279,16 +287,34 @@ pub fn open_regular_file_nofollow(
     Ok((file, meta))
 }
 
-/// Read a regular file safely into memory without following leaf symlinks (`O_NOFOLLOW`),
-/// without blocking on FIFOs (`O_NONBLOCK` / Linux `O_PATH | O_NOFOLLOW`), without `Mmap`
-/// concurrent-truncation `SIGBUS`, and strictly enforcing `max_bytes` both before and during read.
-pub fn read_regular_file_bounded(
+/// Open a regular file without following leaf symlinks (`O_NOFOLLOW`) or blocking on FIFOs
+/// (`O_NONBLOCK`, or Linux `O_PATH | O_NOFOLLOW` + `fstat` + `/proc/self/fd`), verifying
+/// `fstat` `is_file()`.
+pub fn open_regular_file_nofollow(
+    path: &Path,
+    io_err_code: &'static str,
+) -> Result<(File, fs::Metadata)> {
+    open_regular_file_inner(path, io_err_code, false)
+}
+
+/// Open a regular file while allowing symlinks that resolve to a regular file, without
+/// blocking on FIFOs (`O_NONBLOCK`, or Linux `O_PATH` + `fstat` + `/proc/self/fd`), and
+/// verifying `fstat` `is_file()` (rejecting directories, FIFOs, devices, and dangling links).
+pub fn open_regular_file_follow_symlinks(
+    path: &Path,
+    io_err_code: &'static str,
+) -> Result<(File, fs::Metadata)> {
+    open_regular_file_inner(path, io_err_code, true)
+}
+
+fn read_open_regular_file_bounded(
+    file: File,
+    meta: fs::Metadata,
     path: &Path,
     max_bytes: u64,
     io_err_code: &'static str,
     limit_err_code: &'static str,
 ) -> Result<Vec<u8>> {
-    let (file, meta) = open_regular_file_nofollow(path, io_err_code)?;
     if meta.len() > max_bytes {
         return Err(KernelError::new(
             limit_err_code,
@@ -318,6 +344,32 @@ pub fn read_regular_file_bounded(
         ));
     }
     Ok(bytes)
+}
+
+/// Read a regular file safely into memory without following leaf symlinks (`O_NOFOLLOW`),
+/// without blocking on FIFOs (`O_NONBLOCK` / Linux `O_PATH | O_NOFOLLOW`), without `Mmap`
+/// concurrent-truncation `SIGBUS`, and strictly enforcing `max_bytes` both before and during read.
+pub fn read_regular_file_bounded(
+    path: &Path,
+    max_bytes: u64,
+    io_err_code: &'static str,
+    limit_err_code: &'static str,
+) -> Result<Vec<u8>> {
+    let (file, meta) = open_regular_file_nofollow(path, io_err_code)?;
+    read_open_regular_file_bounded(file, meta, path, max_bytes, io_err_code, limit_err_code)
+}
+
+/// Read a regular file (following symlinks to regular files) safely into memory without
+/// blocking on FIFOs, without `Mmap` concurrent-truncation `SIGBUS`, and strictly enforcing
+/// `max_bytes` both before and during read.
+pub fn read_regular_file_bounded_follow_symlinks(
+    path: &Path,
+    max_bytes: u64,
+    io_err_code: &'static str,
+    limit_err_code: &'static str,
+) -> Result<Vec<u8>> {
+    let (file, meta) = open_regular_file_follow_symlinks(path, io_err_code)?;
+    read_open_regular_file_bounded(file, meta, path, max_bytes, io_err_code, limit_err_code)
 }
 
 pub(super) fn read_exact_file(mut file: File, file_len: u64, what: &str) -> Result<Vec<u8>> {

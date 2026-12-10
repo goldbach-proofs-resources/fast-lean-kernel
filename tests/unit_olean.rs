@@ -1131,7 +1131,17 @@ fn issue249_kproof_rejects_leaf_symlink_via_o_nofollow() {
 
 #[test]
 fn issue249_bounded_ndjson_file_reader_enforces_size_limit_and_regular_file() {
-    use fast_lean_kernel::parse::ndjson::read_ndjson_file_bounded;
+    use fast_lean_kernel::io::check_file;
+    use fast_lean_kernel::parse::ndjson::{parse_ndjson_file_bounded, read_ndjson_file_bounded};
+    use fast_lean_kernel::parse::olean_loader::DEFAULT_MAX_NDJSON_FILE_BYTES;
+    use fast_lean_kernel::types::KernelOutcome;
+
+    const {
+        assert!(
+            DEFAULT_MAX_NDJSON_FILE_BYTES >= 16 * 1024 * 1024 * 1024,
+            "DEFAULT_MAX_NDJSON_FILE_BYTES must cover cslib/mathlib corpora"
+        );
+    }
 
     let tmp = std::env::temp_dir().join(format!(
         "flk_issue249_ndjson_bounded_{}",
@@ -1143,25 +1153,87 @@ fn issue249_bounded_ndjson_file_reader_enforces_size_limit_and_regular_file() {
     // 1. Directory must be rejected as NDJSON_IO (not a regular file).
     let err_dir = read_ndjson_file_bounded(&tmp, 1024).expect_err("dir must be rejected");
     assert_eq!(err_dir.code, "NDJSON_IO", "got {err_dir:?}");
+    let err_dir_stream =
+        parse_ndjson_file_bounded(&tmp, 1024, false).expect_err("dir must be rejected");
+    assert_eq!(err_dir_stream.code, "NDJSON_IO", "got {err_dir_stream:?}");
 
     // 2. Oversized file must be rejected as NDJSON_LIMIT.
     let file = tmp.join("big.ndjson");
-    std::fs::write(&file, vec![b' '; 128]).expect("write big.ndjson");
+    let valid_doc = concat!(
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"T\"}}\n",
+        "{\"ie\":0,\"sort\":0}\n",
+        "{\"axiom\":{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}\n",
+    );
+    std::fs::write(&file, valid_doc).expect("write big.ndjson");
     let err_lim = read_ndjson_file_bounded(&file, 64).expect_err("oversized file must be rejected");
     assert_eq!(err_lim.code, "NDJSON_LIMIT", "got {err_lim:?}");
+    let err_lim_stream =
+        parse_ndjson_file_bounded(&file, 64, true).expect_err("oversized stream must be rejected");
+    assert_eq!(err_lim_stream.code, "NDJSON_LIMIT", "got {err_lim_stream:?}");
 
-    // 3. Regular file within bound succeeds.
-    let ok = read_ndjson_file_bounded(&file, 128).expect("regular file within limit should read");
-    assert_eq!(ok.len(), 128);
+    // 3. Regular file within bound succeeds (both buffered and streaming).
+    let len = valid_doc.len() as u64;
+    let ok = read_ndjson_file_bounded(&file, len).expect("regular file within limit should read");
+    assert_eq!(ok.len() as u64, len);
+    let (arena_res, summary) =
+        parse_ndjson_file_bounded(&file, len, true).expect("streaming parse within limit");
+    assert_eq!(arena_res.expect("valid ndjson").num_decls(), 1);
+    assert_eq!(summary.bytes_read, len);
+    assert!(summary.has_records);
+    assert_eq!(
+        summary.sha256.as_deref(),
+        Some(fast_lean_kernel::receipt::sha256_hex(valid_doc.as_bytes()).as_str())
+    );
 
-    // 4. On Unix, leaf symlinks must be rejected via O_NOFOLLOW.
+    // 4. On Unix (Issue #296): symlinks to regular NDJSON files are accepted (Arena mounts
+    //    pre-cached corpora via symlinks), while symlinks to dirs, dangling symlinks, and
+    //    FIFOs (direct or via symlink) remain rejected without blocking.
     #[cfg(unix)]
     {
-        let link = tmp.join("alias.ndjson");
-        std::os::unix::fs::symlink(&file, &link).expect("create symlink");
-        let err_sym = read_ndjson_file_bounded(&link, 1024)
-            .expect_err("symlink ndjson must be rejected via O_NOFOLLOW");
-        assert_eq!(err_sym.code, "NDJSON_IO", "got {err_sym:?}");
+        let link_file = tmp.join("alias.ndjson");
+        std::os::unix::fs::symlink(&file, &link_file).expect("create file symlink");
+        let ok_sym = read_ndjson_file_bounded(&link_file, 1024)
+            .expect("symlink to regular ndjson file must succeed");
+        assert_eq!(ok_sym, valid_doc.as_bytes());
+        let (sym_arena, sym_summary) = parse_ndjson_file_bounded(&link_file, 1024, false)
+            .expect("streaming parse through symlink to regular file must succeed");
+        assert_eq!(sym_arena.expect("valid symlinked ndjson").num_decls(), 1);
+        assert_eq!(sym_summary.bytes_read, len);
+        assert!(matches!(
+            check_file(link_file.to_str().expect("utf8 path")),
+            KernelOutcome::Accepted
+        ));
+
+        let link_dir = tmp.join("dir_alias.ndjson");
+        std::os::unix::fs::symlink(&tmp, &link_dir).expect("create dir symlink");
+        let err_sym_dir = parse_ndjson_file_bounded(&link_dir, 1024, false)
+            .expect_err("symlink to directory must be rejected");
+        assert_eq!(err_sym_dir.code, "NDJSON_IO", "got {err_sym_dir:?}");
+
+        let dangling = tmp.join("dangling.ndjson");
+        std::os::unix::fs::symlink(tmp.join("does_not_exist.ndjson"), &dangling)
+            .expect("create dangling symlink");
+        let err_dangling = parse_ndjson_file_bounded(&dangling, 1024, false)
+            .expect_err("dangling symlink must be rejected");
+        assert_eq!(err_dangling.code, "NDJSON_IO", "got {err_dangling:?}");
+
+        let fifo = tmp.join("pipe.ndjson");
+        let mkfifo_ok = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|s| s.success());
+        if mkfifo_ok {
+            let err_fifo = parse_ndjson_file_bounded(&fifo, 1024, false)
+                .expect_err("FIFO must be rejected without blocking");
+            assert_eq!(err_fifo.code, "NDJSON_IO", "got {err_fifo:?}");
+
+            let link_fifo = tmp.join("pipe_alias.ndjson");
+            std::os::unix::fs::symlink(&fifo, &link_fifo).expect("create fifo symlink");
+            let err_sym_fifo = parse_ndjson_file_bounded(&link_fifo, 1024, false)
+                .expect_err("symlink to FIFO must be rejected without blocking");
+            assert_eq!(err_sym_fifo.code, "NDJSON_IO", "got {err_sym_fifo:?}");
+        }
     }
 
     let _ = std::fs::remove_dir_all(&tmp);

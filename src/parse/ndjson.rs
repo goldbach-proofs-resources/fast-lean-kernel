@@ -8,14 +8,15 @@
 
 use crate::arena::intern::GlobalArena;
 use crate::types::*;
-use memchr::{memchr, memchr2};
+use memchr::{memchr, memchr2, memrchr};
 use num_bigint::BigUint;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 const UNSET_ID: u32 = u32::MAX;
-const DENSE_ID_LIMIT: usize = 1 << 24; // 16M dense entries max (~64 MB)
+const DENSE_ID_LIMIT: usize = 1 << 27; // 134M dense entries max (~512 MB)
 const MAX_DENSE_GAP: usize = 65_536;
 const MAX_SKIP_DEPTH: usize = 1024;
+const DEFAULT_STREAM_CHUNK_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
 
 /// Hybrid external-ID (`u64`) -> internal arena ID (`u32`) mapper.
 ///
@@ -2114,48 +2115,32 @@ impl NdjsonParser {
     }
 }
 
-/// Read an NDJSON file safely without following leaf symlinks (`O_NOFOLLOW`), without blocking
-/// on FIFOs (`O_NONBLOCK` / Linux `O_PATH | O_NOFOLLOW`), without `Mmap` concurrent-truncation
-/// `SIGBUS`, and strictly enforcing `max_bytes`.
-#[cfg(feature = "native-io")]
-pub fn read_ndjson_file_bounded(
-    path: &std::path::Path,
-    max_bytes: u64,
-) -> Result<Vec<u8>, KernelError> {
-    crate::parse::olean_loader::read_regular_file_bounded(
-        path,
-        max_bytes,
-        "NDJSON_IO",
-        "NDJSON_LIMIT",
-    )
+/// Summary metadata collected while streaming an NDJSON input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NdjsonStreamSummary {
+    pub bytes_read: u64,
+    pub has_records: bool,
+    pub sha256: Option<String>,
 }
 
-/// Read and parse a regular NDJSON file within `DEFAULT_MAX_NDJSON_FILE_BYTES`.
-#[cfg(feature = "native-io")]
-pub fn parse_ndjson_file(path: &std::path::Path) -> Result<GlobalArena, KernelError> {
-    let bytes = read_ndjson_file_bounded(
-        path,
-        crate::parse::olean_loader::DEFAULT_MAX_NDJSON_FILE_BYTES,
-    )?;
-    parse_ndjson(&bytes)
-}
-
-/// Parse raw `lean4export` v3.1.0 NDJSON bytes into a globally hash-consed `GlobalArena`.
-pub fn parse_ndjson(bytes: &[u8]) -> Result<GlobalArena, KernelError> {
-    let mut parser = NdjsonParser::with_input_len(bytes.len());
+fn parse_complete_slice(
+    parser: &mut NdjsonParser,
+    slice: &[u8],
+    line_no: &mut usize,
+    saw_non_ws: &mut bool,
+) -> Result<(), KernelError> {
     let mut offset = 0usize;
-    let mut line_no = 0usize;
-
-    while offset < bytes.len() {
-        line_no += 1;
-        let rest = &bytes[offset..];
-        if let Some(result) = parser.compact_line(rest, line_no) {
-            offset = bytes.len() - result?.len();
+    while offset < slice.len() {
+        *line_no += 1;
+        let rest = &slice[offset..];
+        if let Some(result) = parser.compact_line(rest, *line_no) {
+            *saw_non_ws = true;
+            offset = slice.len() - result?.len();
             continue;
         }
         let (raw_line, next_offset) = match memchr(b'\n', rest) {
             Some(nl) => (&rest[..nl], offset + nl + 1),
-            None => (rest, bytes.len()),
+            None => (rest, slice.len()),
         };
         offset = next_offset;
 
@@ -2166,9 +2151,241 @@ pub fn parse_ndjson(bytes: &[u8]) -> Result<GlobalArena, KernelError> {
         {
             continue;
         }
-        parser.parse_line(line, line_no)?;
+        *saw_non_ws = true;
+        parser.parse_line(line, *line_no)?;
+    }
+    Ok(())
+}
+
+fn parse_ndjson_reader_inner<R: std::io::Read>(
+    reader: &mut R,
+    size_hint: usize,
+    max_bytes: u64,
+    source_label: &str,
+    compute_sha256: bool,
+    chunk_size: usize,
+) -> Result<(Result<GlobalArena, KernelError>, NdjsonStreamSummary), KernelError> {
+    let chunk_size = chunk_size.max(1);
+    let mut parser = NdjsonParser::with_input_len(size_hint);
+    let initial_buf = if size_hint > 0 {
+        size_hint.saturating_add(1).min(chunk_size)
+    } else {
+        chunk_size.min(64 * 1024)
+    }
+    .max(1);
+    let mut buf = vec![0u8; initial_buf];
+    let mut valid = 0usize;
+    let mut total_bytes = 0u64;
+    let mut line_no = 0usize;
+    let mut saw_non_ws = false;
+    let mut hasher = compute_sha256.then(crate::receipt::Sha256::new);
+    let mut parse_err: Option<KernelError> = None;
+
+    loop {
+        if valid == buf.len() {
+            let target_grow = if buf.len() < chunk_size {
+                buf.len().saturating_mul(2).min(chunk_size) - buf.len()
+            } else {
+                buf.len().min(64 * 1024 * 1024).max(chunk_size)
+            };
+            let remaining_plus_one = max_bytes.saturating_sub(total_bytes).saturating_add(1);
+            let grow = target_grow
+                .min(usize::try_from(remaining_plus_one).unwrap_or(usize::MAX))
+                .max(1);
+            if buf.try_reserve(grow).is_err() {
+                return Err(KernelError::new(
+                    "NDJSON_LIMIT",
+                    format!("{source_label}: single NDJSON line exceeds available memory"),
+                ));
+            }
+            buf.resize(buf.len() + grow, 0);
+        }
+
+        let remaining_plus_one = max_bytes.saturating_sub(total_bytes).saturating_add(1);
+        let max_read = (buf.len() - valid)
+            .min(usize::try_from(remaining_plus_one).unwrap_or(usize::MAX));
+        let n = match reader.read(&mut buf[valid..valid + max_read]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(KernelError::new(
+                    "NDJSON_IO",
+                    format!("{source_label}: {e}"),
+                ));
+            }
+        };
+
+        total_bytes = total_bytes.saturating_add(n as u64);
+        if total_bytes > max_bytes {
+            return Err(KernelError::new(
+                "NDJSON_LIMIT",
+                format!("{source_label}: stream exceeds limit {max_bytes} bytes"),
+            ));
+        }
+
+        if let Some(h) = hasher.as_mut() {
+            h.update(&buf[valid..valid + n]);
+        }
+        valid += n;
+
+        if parse_err.is_some() {
+            valid = 0;
+            continue;
+        }
+
+        if let Some(last_nl) = memrchr(b'\n', &buf[..valid]) {
+            let split = last_nl + 1;
+            if let Err(err) = parse_complete_slice(
+                &mut parser,
+                &buf[..split],
+                &mut line_no,
+                &mut saw_non_ws,
+            ) {
+                if hasher.is_some() {
+                    parse_err = Some(err);
+                    valid = 0;
+                    if buf.len() > chunk_size.saturating_mul(2) {
+                        buf.truncate(chunk_size);
+                        buf.shrink_to_fit();
+                    }
+                    continue;
+                }
+                return Ok((
+                    Err(err),
+                    NdjsonStreamSummary {
+                        bytes_read: total_bytes,
+                        has_records: saw_non_ws,
+                        sha256: None,
+                    },
+                ));
+            }
+            let rem = valid - split;
+            if rem > 0 {
+                buf.copy_within(split..valid, 0);
+            }
+            valid = rem;
+            if buf.len() > chunk_size.saturating_mul(2) && valid <= chunk_size {
+                buf.truncate(chunk_size);
+                buf.shrink_to_fit();
+            }
+        }
     }
 
+    if parse_err.is_none() && valid > 0 {
+        if let Err(err) = parse_complete_slice(
+            &mut parser,
+            &buf[..valid],
+            &mut line_no,
+            &mut saw_non_ws,
+        ) {
+            parse_err = Some(err);
+        }
+    }
+
+    let summary = NdjsonStreamSummary {
+        bytes_read: total_bytes,
+        has_records: saw_non_ws,
+        sha256: hasher.map(|h| crate::receipt::bytes_to_hex(&h.finalize())),
+    };
+    let result = match parse_err {
+        Some(err) => Err(err),
+        None => Ok(parser.arena),
+    };
+    Ok((result, summary))
+}
+
+/// Stream-parse `lean4export` v3.1.0 NDJSON from any `Read` source in fixed-size chunks,
+/// enforcing `max_bytes` and optionally computing the incremental SHA-256 of the full stream.
+///
+/// Returns `Err` for transport/limit failures (`NDJSON_IO` / `NDJSON_LIMIT`), or `Ok((parse_result, summary))`
+/// so callers emitting verifiable receipts retain full-stream `bytes_read` and `sha256` even when
+/// `parse_result` is `Err(PARSE_ERROR)` or `summary.has_records` is `false`.
+pub fn parse_ndjson_reader_with_summary<R: std::io::Read>(
+    reader: &mut R,
+    size_hint: usize,
+    max_bytes: u64,
+    source_label: &str,
+    compute_sha256: bool,
+) -> Result<(Result<GlobalArena, KernelError>, NdjsonStreamSummary), KernelError> {
+    parse_ndjson_reader_inner(
+        reader,
+        size_hint,
+        max_bytes,
+        source_label,
+        compute_sha256,
+        DEFAULT_STREAM_CHUNK_BYTES,
+    )
+}
+
+/// Stream-parse `lean4export` v3.1.0 NDJSON from a `Read` source within `max_bytes`.
+pub fn parse_ndjson_reader<R: std::io::Read>(
+    reader: &mut R,
+    max_bytes: u64,
+) -> Result<GlobalArena, KernelError> {
+    let (res, _) = parse_ndjson_reader_with_summary(reader, 0, max_bytes, "<stream>", false)?;
+    res
+}
+
+/// Read an NDJSON regular file (following symlinks to regular files) safely into memory without
+/// blocking on FIFOs, without `Mmap` concurrent-truncation `SIGBUS`, and strictly enforcing `max_bytes`.
+#[cfg(feature = "native-io")]
+pub fn read_ndjson_file_bounded(
+    path: &std::path::Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>, KernelError> {
+    crate::parse::olean_loader::read_regular_file_bounded_follow_symlinks(
+        path,
+        max_bytes,
+        "NDJSON_IO",
+        "NDJSON_LIMIT",
+    )
+}
+
+/// Stream-parse a regular NDJSON file (following symlinks to regular files) within `max_bytes`,
+/// without ever holding the entire raw file in memory.
+#[cfg(feature = "native-io")]
+pub fn parse_ndjson_file_bounded(
+    path: &std::path::Path,
+    max_bytes: u64,
+    compute_sha256: bool,
+) -> Result<(Result<GlobalArena, KernelError>, NdjsonStreamSummary), KernelError> {
+    let (mut file, meta) =
+        crate::parse::olean_loader::open_regular_file_follow_symlinks(path, "NDJSON_IO")?;
+    if meta.len() > max_bytes {
+        return Err(KernelError::new(
+            "NDJSON_LIMIT",
+            format!(
+                "{}: file size {} exceeds limit {} bytes",
+                path.display(),
+                meta.len(),
+                max_bytes
+            ),
+        ));
+    }
+    let size_hint = usize::try_from(meta.len().min(max_bytes)).unwrap_or(usize::MAX);
+    let label = path.display().to_string();
+    parse_ndjson_reader_with_summary(&mut file, size_hint, max_bytes, &label, compute_sha256)
+}
+
+/// Stream-parse a regular NDJSON file (following symlinks to regular files) within
+/// `DEFAULT_MAX_NDJSON_FILE_BYTES`.
+#[cfg(feature = "native-io")]
+pub fn parse_ndjson_file(path: &std::path::Path) -> Result<GlobalArena, KernelError> {
+    let (res, _) = parse_ndjson_file_bounded(
+        path,
+        crate::parse::olean_loader::DEFAULT_MAX_NDJSON_FILE_BYTES,
+        false,
+    )?;
+    res
+}
+
+/// Parse raw `lean4export` v3.1.0 NDJSON bytes into a globally hash-consed `GlobalArena`.
+pub fn parse_ndjson(bytes: &[u8]) -> Result<GlobalArena, KernelError> {
+    let mut parser = NdjsonParser::with_input_len(bytes.len());
+    let mut line_no = 0usize;
+    let mut saw_non_ws = false;
+    parse_complete_slice(&mut parser, bytes, &mut line_no, &mut saw_non_ws)?;
     Ok(parser.arena)
 }
 
@@ -2536,5 +2753,133 @@ mod tests {
             let err = parse_ndjson(doc.as_bytes()).unwrap_err();
             assert_eq!(err.code, "PARSE_ERROR", "case={label}: {err:?}");
         }
+    }
+
+    #[test]
+    fn issue296_streaming_ndjson_matches_in_memory_across_chunk_boundaries() {
+        // Mix compact exporter-ordered lines, reordered lines, CRLF, blank lines, and EOF without '\n'.
+        let doc = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\r\n",
+            "\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"A\"}}\n",
+            "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"x\"}}\n",
+            "{\"il\":1,\"succ\":0}\n",
+            "{\"ie\":0,\"sort\":0}\n",
+            "{\"ie\":1,\"sort\":1}\n",
+            "{\"bvar\":0,\"ie\":2}\n",
+            "{\"app\":{\"arg\":0,\"fn\":0},\"ie\":3}\n",
+            "{\"lam\":{\"binderInfo\":\"default\",\"body\":2,\"name\":2,\"type\":0},\"ie\":4}\n",
+            "{\"forallE\":{\"binderInfo\":\"implicit\",\"body\":0,\"name\":2,\"type\":0},\"ie\":5}\n",
+            "   \t  \r\n",
+            "{\"def\":{\"all\":[1],\"hints\":{\"regular\":1},\"levelParams\":[],\"name\":1,\"safety\":\"safe\",\"type\":5,\"value\":4}}"
+        );
+        let raw = doc.as_bytes();
+        let expected = parse_ndjson(raw).expect("in-memory parse must succeed");
+        let expected_sha = crate::receipt::sha256_hex(raw);
+
+        for chunk_size in [1usize, 2, 7, 13, 31, 64, 256, 4096] {
+            let mut cursor = std::io::Cursor::new(raw);
+            let (arena_res, summary) =
+                parse_ndjson_reader_inner(&mut cursor, raw.len(), raw.len() as u64, "<test>", true, chunk_size)
+                    .unwrap_or_else(|e| panic!("chunk_size={chunk_size}: {e:?}"));
+            let arena = arena_res
+                .unwrap_or_else(|e| panic!("chunk_size={chunk_size} parse error: {e:?}"));
+            assert_eq!(arena.num_names(), expected.num_names(), "chunk_size={chunk_size}");
+            assert_eq!(arena.num_levels(), expected.num_levels(), "chunk_size={chunk_size}");
+            assert_eq!(arena.num_exprs(), expected.num_exprs(), "chunk_size={chunk_size}");
+            assert_eq!(arena.num_decls(), expected.num_decls(), "chunk_size={chunk_size}");
+            assert_eq!(summary.bytes_read, raw.len() as u64);
+            assert!(summary.has_records);
+            assert_eq!(summary.sha256.as_deref(), Some(expected_sha.as_str()));
+        }
+    }
+
+    #[test]
+    fn issue296_streaming_ndjson_long_line_empty_limit_and_error_digest() {
+        // 1. Single line significantly longer than chunk_size must grow, parse, and shrink cleanly.
+        let payload_str = "z".repeat(512);
+        let long_doc = format!(
+            "{{\"ie\":0,\"strVal\":\"{payload_str}\"}}\n{{\"ie\":1,\"sort\":0}}\n"
+        );
+        let long_bytes = long_doc.as_bytes();
+        let mut cursor = std::io::Cursor::new(long_bytes);
+        let (arena_res, summary) =
+            parse_ndjson_reader_inner(&mut cursor, 0, long_bytes.len() as u64, "<long>", true, 16)
+                .expect("long line within max_bytes should succeed");
+        let arena = arena_res.expect("long line must parse");
+        assert_eq!(arena.num_exprs(), 2);
+        assert_eq!(arena.cold_strings.len(), 1);
+        assert_eq!(arena.cold_strings[0].as_ref(), payload_str);
+        assert_eq!(summary.bytes_read, long_bytes.len() as u64);
+        assert_eq!(
+            summary.sha256.as_deref(),
+            Some(crate::receipt::sha256_hex(long_bytes).as_str())
+        );
+
+        // 2. Empty and whitespace-only streams report has_records = false with exact digest.
+        for empty in [b"".as_slice(), b"  \t\r\n \n".as_slice()] {
+            let mut cur = std::io::Cursor::new(empty);
+            let (res, sum) =
+                parse_ndjson_reader_inner(&mut cur, 0, 1024, "<empty>", true, 4)
+                    .expect("empty stream should not be transport error");
+            assert!(res.is_ok());
+            assert!(!sum.has_records);
+            assert_eq!(sum.bytes_read, empty.len() as u64);
+            assert_eq!(
+                sum.sha256.as_deref(),
+                Some(crate::receipt::sha256_hex(empty).as_str())
+            );
+        }
+
+        // 3. Exceeding max_bytes by even 1 byte mid-stream triggers NDJSON_LIMIT.
+        let mut over_cur = std::io::Cursor::new(long_bytes);
+        let err_lim = parse_ndjson_reader_inner(
+            &mut over_cur,
+            0,
+            (long_bytes.len() - 1) as u64,
+            "<limit>",
+            true,
+            16,
+        )
+        .expect_err("stream exceeding max_bytes must fail");
+        assert_eq!(err_lim.code, "NDJSON_LIMIT", "got {err_lim:?}");
+
+        // 4. Mid-stream parse error with compute_sha256=true drains to compute full-stream digest,
+        //    while compute_sha256=false stops early without reading the tail.
+        let bad_doc = b"{\"ie\":0,\"bvar\":0,\"ie\":1}\n{\"ie\":2,\"sort\":0}\n{\"ie\":3,\"sort\":0}\n";
+        let mut bad_cur_hash = std::io::Cursor::new(bad_doc.as_slice());
+        let (bad_res_hash, bad_sum_hash) =
+            parse_ndjson_reader_inner(&mut bad_cur_hash, 0, 1024, "<bad>", true, 16)
+                .expect("parse error should not be transport error");
+        assert_eq!(bad_res_hash.unwrap_err().code, "PARSE_ERROR");
+        assert_eq!(bad_sum_hash.bytes_read, bad_doc.len() as u64);
+        assert_eq!(
+            bad_sum_hash.sha256.as_deref(),
+            Some(crate::receipt::sha256_hex(bad_doc).as_str())
+        );
+
+        let mut bad_cur_fast = std::io::Cursor::new(bad_doc.as_slice());
+        let (bad_res_fast, bad_sum_fast) =
+            parse_ndjson_reader_inner(&mut bad_cur_fast, 0, 1024, "<bad>", false, 16)
+                .expect("parse error should not be transport error");
+        assert_eq!(bad_res_fast.unwrap_err().code, "PARSE_ERROR");
+        assert!(bad_sum_fast.sha256.is_none());
+        assert!(
+            bad_sum_fast.bytes_read < bad_doc.len() as u64,
+            "compute_sha256=false should short-circuit on first parse error"
+        );
+
+        // 5. Parse error followed by tail exceeding max_bytes still enforces NDJSON_LIMIT when hashing.
+        let mut bad_cur_over = std::io::Cursor::new(bad_doc.as_slice());
+        let err_bad_over = parse_ndjson_reader_inner(
+            &mut bad_cur_over,
+            0,
+            (bad_doc.len() - 1) as u64,
+            "<bad_over>",
+            true,
+            16,
+        )
+        .expect_err("draining oversized bad stream must still enforce NDJSON_LIMIT");
+        assert_eq!(err_bad_over.code, "NDJSON_LIMIT", "got {err_bad_over:?}");
     }
 }
