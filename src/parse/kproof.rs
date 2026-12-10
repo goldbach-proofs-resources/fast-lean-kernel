@@ -6,7 +6,9 @@
 
 use crate::arena::intern::GlobalArena;
 #[cfg(feature = "native-io")]
-use crate::parse::olean_loader::{merge_reexports, merge_reexports_daemon, ReexportMergeDelta};
+use crate::parse::olean_loader::{
+    merge_reexports, merge_reexports_daemon_with_demoted, ReexportMergeDelta,
+};
 use crate::types::{
     BinderInfo, ConstructorInfo, Decl, DefinitionSafety, ExprId, InductiveInfo, KernelError,
     LevelId, LevelNode, NameId, RecursorInfo, RecursorRule, ReducibilityHints,
@@ -415,6 +417,19 @@ pub fn load_kproof_overlay_daemon(
     arena: &mut GlobalArena,
     root_names: &mut Vec<NameId>,
 ) -> Result<(KProofStats, ReexportMergeDelta), KernelError> {
+    load_kproof_overlay_daemon_with_demoted(path, arena, root_names, None)
+}
+
+/// Like `load_kproof_overlay_daemon`, passing `demoted_theorem_slots` from `--lazy-proofs`
+/// so re-exported `.kproof` theorems/axioms match non-lazy semantics without overwriting
+/// demoted base theorem slots.
+#[cfg(feature = "native-io")]
+pub fn load_kproof_overlay_daemon_with_demoted(
+    path: &Path,
+    arena: &mut GlobalArena,
+    root_names: &mut Vec<NameId>,
+    demoted_theorem_slots: Option<&rustc_hash::FxHashSet<usize>>,
+) -> Result<(KProofStats, ReexportMergeDelta), KernelError> {
     let ckpt = arena.checkpoint();
     let root_names_before = root_names.len();
     let before = arena.num_decls();
@@ -429,7 +444,12 @@ pub fn load_kproof_overlay_daemon(
     };
     root_names.extend(arena.decls[before..].iter().map(Decl::name));
     let delta = if before > 0 {
-        match merge_reexports_daemon(arena, before, first_block) {
+        match merge_reexports_daemon_with_demoted(
+            arena,
+            before,
+            first_block,
+            demoted_theorem_slots,
+        ) {
             Ok(delta) => delta,
             Err(err) => {
                 arena.rollback(ckpt);

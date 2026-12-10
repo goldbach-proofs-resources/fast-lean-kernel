@@ -1601,10 +1601,28 @@ impl ReexportMergeDelta {
 /// - Identical base theorems/axioms are dropped without mutating `a.decls[..start]`.
 /// - Re-exported theorems with a different proof term are collected in `extra_theorems`.
 /// - Base `Axiom` -> `Theorem` upgrades are recorded in `upgraded_base_undo`.
+#[cfg(test)]
 pub(crate) fn merge_reexports_daemon(
     a: &mut GlobalArena,
     start: usize,
     first_block: usize,
+) -> Result<ReexportMergeDelta> {
+    merge_reexports_daemon_with_demoted(a, start, first_block, None)
+}
+
+/// Like `merge_reexports`, preserving `a.decls[..start]` for daemon rollback safety, and
+/// additionally accepting `demoted_theorem_slots` (base slots whose original `Decl::Theorem`
+/// proof bodies were verified and demoted to `Decl::Axiom` stubs by `--lazy-proofs`) so `.kproof`
+/// re-exports preserve exact parity with non-lazy mode:
+/// - A matching `.kproof` `Decl::Theorem` is queued into `extra_theorems` instead of overwriting
+///   the demoted base slot (preserving base stripped-proof axiom/`sorryAx` dependencies and
+///   accepting mutual-block re-exports).
+/// - A matching `.kproof` safe `Decl::Axiom` stub is subsumed without requiring `is_prop_cheap`.
+pub(crate) fn merge_reexports_daemon_with_demoted(
+    a: &mut GlobalArena,
+    start: usize,
+    first_block: usize,
+    demoted_theorem_slots: Option<&FxHashSet<usize>>,
 ) -> Result<ReexportMergeDelta> {
     let end = a.num_decls();
     if (start..end).all(|i| a.get_decl_id(a.decls[i].name()) == Some(DeclId(i as u32))) {
@@ -1644,6 +1662,50 @@ pub(crate) fn merge_reexports_daemon(
                         "olean_duplicate_constant",
                         a.format_name(name),
                     ));
+                }
+            } else if demoted_theorem_slots.is_some_and(|s| s.contains(&first)) {
+                match (&a.decls[cur], &a.decls[read]) {
+                    (
+                        Decl::Axiom {
+                            level_params: p,
+                            ty: base_ty,
+                            is_unsafe: false,
+                            ..
+                        },
+                        Decl::Theorem {
+                            level_params: q,
+                            ty: overlay_ty,
+                            ..
+                        },
+                    ) if p == q && base_ty == overlay_ty => {
+                        // Keep demoted base theorem slot intact so lazy stripped-proof deps stay
+                        // audited, and verify+audit the overlay proof via `extra_theorems`.
+                        steps.push(Step::ExtraThm);
+                    }
+                    (
+                        Decl::Axiom {
+                            level_params: p,
+                            ty: base_ty,
+                            is_unsafe: false,
+                            ..
+                        },
+                        Decl::Axiom {
+                            level_params: q,
+                            ty: overlay_ty,
+                            is_unsafe: false,
+                            ..
+                        },
+                    ) if p == q && base_ty == overlay_ty => {
+                        // A verified base theorem subsumes any matching safe Axiom stub
+                        // regardless of whether `is_prop_cheap` holds.
+                        steps.push(Step::Drop);
+                    }
+                    _ => {
+                        return Err(KernelError::new(
+                            "olean_duplicate_constant",
+                            a.format_name(name),
+                        ));
+                    }
                 }
             } else if subsumes(a, &a.decls[cur], &a.decls[read], read) {
                 // Identical base theorem/axiom (or base theorem subsuming overlay axiom): drop without mutating base.
@@ -2290,5 +2352,62 @@ mod tests {
         )
         .unwrap();
         assert_eq!(meta_srv.imports, ["PubA", "Shared", "ServerDep"]);
+    }
+
+    #[test]
+    fn issue300_merge_reexports_daemon_with_demoted_preserves_base_and_mutual_nonprop_parity() {
+        use crate::types::BinderInfo;
+        let mut a = GlobalArena::new();
+        let prop = a.intern_sort(LevelId::ZERO);
+        let b0 = a.intern_bvar(0);
+        // `∀ P : Prop, P → P` — not syntactically `is_prop_cheap` (body ends in BVar, not Sort 0).
+        let p_imp_p = a.intern_forall(NameId::ANONYMOUS, b0, b0, BinderInfo::Default);
+        let non_cheap_prop = a.intern_forall(NameId::ANONYMOUS, prop, p_imp_p, BinderInfo::Default);
+        let inner_lam = a.intern_lam(NameId::ANONYMOUS, b0, b0, BinderInfo::Default);
+        let proof_body = a.intern_lam(NameId::ANONYMOUS, prop, inner_lam, BinderInfo::Default);
+
+        let n_t = a.intern_name_str(NameId::ANONYMOUS, "BaseThm");
+        let n_u = a.intern_name_str(NameId::ANONYMOUS, "BaseMutualPeer");
+        // Base slot 0: demoted base theorem represented as a Decl::Axiom stub.
+        a.push_decl(Decl::Axiom {
+            name: n_t,
+            level_params: Box::default(),
+            ty: non_cheap_prop,
+            is_unsafe: false,
+        });
+        let mut demoted = FxHashSet::default();
+        demoted.insert(0usize);
+
+        // 1. Overlay re-exports `Theorem BaseThm` with mutual `all = [BaseThm, BaseMutualPeer]`.
+        let start = a.num_decls();
+        a.push_decl(Decl::Theorem {
+            name: n_t,
+            level_params: Box::default(),
+            ty: non_cheap_prop,
+            val: proof_body,
+            all: Box::new([n_t, n_u]),
+        });
+        let delta = merge_reexports_daemon_with_demoted(&mut a, start, 0, Some(&demoted))
+            .expect("demoted base theorem must accept mutual overlay theorem via extra_theorems");
+        assert!(
+            delta.upgraded_base_undo.is_empty(),
+            "must not overwrite demoted base theorem slot"
+        );
+        assert_eq!(delta.extra_theorems.len(), 1);
+        assert!(matches!(a.decls[0], Decl::Axiom { .. }));
+
+        // 2. Overlay re-exports `Axiom BaseThm` with non-is_prop_cheap type.
+        let start2 = a.num_decls();
+        a.push_decl(Decl::Axiom {
+            name: n_t,
+            level_params: Box::default(),
+            ty: non_cheap_prop,
+            is_unsafe: false,
+        });
+        let delta2 = merge_reexports_daemon_with_demoted(&mut a, start2, 0, Some(&demoted))
+            .expect("demoted base theorem must subsume matching safe Axiom stub");
+        assert!(delta2.extra_theorems.is_empty());
+        assert!(delta2.upgraded_base_undo.is_empty());
+        assert_eq!(a.num_decls(), start2);
     }
 }

@@ -11,7 +11,9 @@ use fast_lean_kernel::kernel::decl::{
     CheckConfig, CheckStats, IncrementalCheckSession, StreamingOleanSession,
 };
 use fast_lean_kernel::kernel::CheckPolicy;
-use fast_lean_kernel::parse::kproof::{load_kproof_overlay, load_kproof_overlay_daemon};
+use fast_lean_kernel::parse::kproof::{
+    load_kproof_overlay, load_kproof_overlay_daemon, load_kproof_overlay_daemon_with_demoted,
+};
 use fast_lean_kernel::parse::ndjson::{
     parse_ndjson_file_bounded, parse_ndjson_reader_with_summary, NdjsonStreamSummary,
 };
@@ -1445,6 +1447,13 @@ fn collect_transitive_axioms_core(
             Decl::Theorem { name, ty, val, .. } => {
                 push_expr(*ty, visited_expr_gen, &mut expr_stack);
                 push_expr(*val, visited_expr_gen, &mut expr_stack);
+                if let Some(deps) =
+                    lazy_axioms.and_then(|la| la.stripped_val_deps.get(&decl_idx))
+                {
+                    for &dep_idx in deps {
+                        push_decl(dep_idx, visited_decl_gen, &mut decl_stack);
+                    }
+                }
                 for_each_extra_theorem(*name, &mut |extra_ty, extra_val| {
                     push_expr(extra_ty, visited_expr_gen, &mut expr_stack);
                     push_expr(extra_val, visited_expr_gen, &mut expr_stack);
@@ -1725,6 +1734,17 @@ fn collect_sorry_declarations_with_lazy(
             Decl::Theorem { name, ty, val, .. } => {
                 push_expr(*ty, &mut expr_stamp, &mut expr_stack);
                 push_expr(*val, &mut expr_stamp, &mut expr_stack);
+                if let Some(deps) = lazy_axioms.and_then(|la| la.stripped_val_deps.get(&idx)) {
+                    for &dep_idx in deps {
+                        if dep_idx != idx
+                            && dep_idx < rev_adj.len()
+                            && dep_stamp[dep_idx] != stamp
+                        {
+                            dep_stamp[dep_idx] = stamp;
+                            rev_adj[dep_idx].push(idx);
+                        }
+                    }
+                }
                 if let Some(extras) = extra_theorems_by_name.get(name) {
                     for &(ety, eval) in extras {
                         push_expr(ety, &mut expr_stamp, &mut expr_stack);
@@ -2331,7 +2351,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
     let receipt_summary_needed = full_receipt || cli.json;
     let target_hashing_needed = full_receipt || !cli.check_axioms_of.is_empty();
     let track_theorem_val_deps =
-        full_receipt || !cli.check_axioms_of.is_empty() || !cli.kproof_files.is_empty();
+        receipt_summary_needed || !cli.check_axioms_of.is_empty() || !cli.kproof_files.is_empty();
     let receipt_opts = ReceiptCollectOpts {
         include_targets: target_hashing_needed,
         skip_sorry_scan: cli.lazy_proofs && !track_theorem_val_deps,
@@ -2491,10 +2511,11 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             for path in &cli.kproof_files {
                 attempted_kproof_paths.push(path.as_str());
                 let kproof_start = arena.num_decls();
-                let (kp_stats, merge_delta) = match load_kproof_overlay_daemon(
+                let (kp_stats, merge_delta) = match load_kproof_overlay_daemon_with_demoted(
                     Path::new(path),
                     &mut arena,
                     &mut kproof_root_names,
+                    axiom_tracker.as_ref().map(|t| &t.demoted_theorem_slots),
                 ) {
                     Ok(loaded) => loaded,
                     Err(err) => {
@@ -5389,6 +5410,78 @@ mod tests {
         assert!(
             matches!(err, KernelOutcome::Rejected(ref ke) if ke.code == "NDJSON_LIMIT"),
             "expected NDJSON_LIMIT, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn issue300_lazy_theorem_audit_retains_stripped_val_deps_even_when_slot_is_theorem() {
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_sort(fast_lean_kernel::types::LevelId::ZERO);
+        let n_sorry = arena.intern_name_str(NameId::ANONYMOUS, "sorryAx");
+        let n_bad_ax = arena.intern_name_str(NameId::ANONYMOUS, "DisallowedBaseAxiom");
+        let n_thm = arena.intern_name_str(NameId::ANONYMOUS, "ReexportedThm");
+        let e_clean_ty = arena.intern_forall(
+            NameId::ANONYMOUS,
+            prop,
+            prop,
+            fast_lean_kernel::types::BinderInfo::Default,
+        );
+        let b0 = arena.intern_bvar(0);
+        let e_clean_val = arena.intern_lam(
+            NameId::ANONYMOUS,
+            prop,
+            b0,
+            fast_lean_kernel::types::BinderInfo::Default,
+        );
+
+        arena.push_decl(Decl::Axiom {
+            name: n_sorry,
+            level_params: Box::default(),
+            ty: prop,
+            is_unsafe: false,
+        });
+        arena.push_decl(Decl::Axiom {
+            name: n_bad_ax,
+            level_params: Box::default(),
+            ty: prop,
+            is_unsafe: false,
+        });
+        // Slot 2 is a Decl::Theorem with a clean proof body, while LazyAxiomTracker still records
+        // stripped base-proof dependencies on `sorryAx` (0) and `DisallowedBaseAxiom` (1).
+        arena.push_decl(Decl::Theorem {
+            name: n_thm,
+            level_params: Box::default(),
+            ty: e_clean_ty,
+            val: e_clean_val,
+            all: Box::new([n_thm]),
+        });
+
+        let mut tracker = LazyAxiomTracker::new(true);
+        tracker.demoted_theorem_slots.insert(2);
+        tracker.stripped_val_deps.insert(2, vec![0, 1]);
+
+        let name_to_decls = build_name_to_decls(&arena);
+        let axioms = collect_transitive_axioms_with_lazy(
+            &arena,
+            &name_to_decls,
+            &[2],
+            Some(&tracker),
+            &[],
+        );
+        assert!(
+            axioms.iter().any(|a| a == "sorryAx"),
+            "must retain stripped sorryAx dep, got {axioms:?}"
+        );
+        assert!(
+            axioms.iter().any(|a| a == "DisallowedBaseAxiom"),
+            "must retain stripped DisallowedBaseAxiom dep, got {axioms:?}"
+        );
+
+        let sorries =
+            collect_sorry_declarations_with_lazy(&arena, &name_to_decls, &[2], Some(&tracker), &[]);
+        assert!(
+            sorries.iter().any(|s| s == "ReexportedThm"),
+            "must retain ReexportedThm in sorry_declarations, got {sorries:?}"
         );
     }
 }
