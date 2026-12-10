@@ -61,10 +61,12 @@ impl ElapsedTimer {
 fn resolve_effective_threads(requested: usize) -> usize {
     #[cfg(feature = "native-io")]
     {
+        let hw = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let ceiling = hw.clamp(16, 256);
         if requested == 0 {
-            std::thread::available_parallelism().map_or(1, |n| n.get())
+            hw.clamp(1, ceiling)
         } else {
-            requested
+            requested.clamp(1, ceiling)
         }
     }
     #[cfg(not(feature = "native-io"))]

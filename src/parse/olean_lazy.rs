@@ -16,8 +16,9 @@
 use super::{
     olean::{load_olean_into_arena, lower_private_parts},
     olean_loader::{
-        context, merge_reexports, metadata_with_private, open_regular_contained_file,
-        read_exact_file, LoadOptions, Metadata, OleanSearchPath, ResolveCache, Toolchain,
+        clamp_loader_threads, context, merge_reexports, metadata_with_private,
+        open_regular_contained_file, read_exact_file, LoadOptions, LoadedInputDigest, Metadata,
+        OleanSearchPath, ResolveCache, Toolchain,
     },
     olean_private::{open_sibling, read_sibling_bytes},
 };
@@ -254,12 +255,7 @@ pub fn plan_lazy_closure(
     num_threads: usize,
 ) -> Result<LazyClosurePlan> {
     let start = Instant::now();
-    let threads = if num_threads == 0 {
-        thread::available_parallelism().map_or(1, |n| n.get())
-    } else {
-        num_threads
-    }
-    .max(1);
+    let threads = clamp_loader_threads(num_threads);
     let cache = ResolveCache::new(search);
     let include_private = options.include_private;
 
@@ -281,7 +277,8 @@ pub fn plan_lazy_closure(
         let batch: Vec<String> = {
             let mut q = shared_queue.lock().expect("lazy discover queue");
             let mut items = Vec::new();
-            while items.len() < threads * 4 {
+            let batch_limit = threads.saturating_mul(4).max(1);
+            while items.len() < batch_limit {
                 if let Some(m) = q.0.pop_front() {
                     items.push(m);
                 } else {
@@ -293,25 +290,35 @@ pub fn plan_lazy_closure(
         if batch.is_empty() {
             break;
         }
-        let workers = threads.min(batch.len());
+        let workers = threads.min(batch.len()).max(1);
         let next_idx = std::sync::atomic::AtomicUsize::new(0);
         let batch_results: Vec<DiscoveryBatchSlot> =
             (0..workers).map(|_| Mutex::new(Vec::new())).collect();
 
+        let run_slot = |slot: &DiscoveryBatchSlot| {
+            let mut local = Vec::new();
+            loop {
+                let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(mod_name) = batch.get(i) else {
+                    break;
+                };
+                let res = inspect_module_metadata(&cache, mod_name, include_private);
+                local.push((mod_name.clone(), res));
+            }
+            slot.lock().expect("worker slot").extend(local);
+        };
+
         thread::scope(|scope| {
-            for slot in &batch_results {
-                scope.spawn(|| {
-                    let mut local = Vec::new();
-                    loop {
-                        let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(mod_name) = batch.get(i) else {
-                            break;
-                        };
-                        let res = inspect_module_metadata(&cache, mod_name, include_private);
-                        local.push((mod_name.clone(), res));
-                    }
-                    slot.lock().expect("worker slot").extend(local);
-                });
+            let mut peers = Vec::with_capacity(workers.saturating_sub(1));
+            for slot in &batch_results[1..] {
+                match thread::Builder::new().spawn_scoped(scope, || run_slot(slot)) {
+                    Ok(peer) => peers.push(peer),
+                    Err(_) => break,
+                }
+            }
+            run_slot(&batch_results[0]);
+            for peer in peers {
+                peer.join().expect("lazy discover worker panicked");
             }
         });
 
@@ -662,9 +669,14 @@ struct DecodedLazyModule {
     arena: GlobalArena,
     has_private: bool,
     total_bytes: u64,
+    digests: Vec<LoadedInputDigest>,
 }
 
-fn decode_lazy_module(entry: &LazyModuleEntry, include_private: bool) -> Result<DecodedLazyModule> {
+fn decode_lazy_module(
+    entry: &LazyModuleEntry,
+    include_private: bool,
+    collect_digests: bool,
+) -> Result<DecodedLazyModule> {
     let (resolved, pub_file, pub_len) =
         open_regular_contained_file(&entry.public_path, &entry.canonical_root, &entry.public_path)?;
     if resolved != entry.public_path {
@@ -724,6 +736,34 @@ fn decode_lazy_module(entry: &LazyModuleEntry, include_private: bool) -> Result<
             "module metadata changed between discovery and decode",
         ));
     }
+    let mut digests = Vec::new();
+    if collect_digests {
+        digests.push(LoadedInputDigest {
+            module: entry.name.clone(),
+            kind: "olean",
+            ext: "olean",
+            bytes: pub_bytes.len() as u64,
+            sha256: crate::receipt::sha256_hex(&pub_bytes),
+        });
+        if let Some(ref priv_bytes) = private {
+            digests.push(LoadedInputDigest {
+                module: entry.name.clone(),
+                kind: "olean_private",
+                ext: "olean.private",
+                bytes: priv_bytes.len() as u64,
+                sha256: crate::receipt::sha256_hex(priv_bytes),
+            });
+        }
+        if let Some(ref srv_bytes) = server {
+            digests.push(LoadedInputDigest {
+                module: entry.name.clone(),
+                kind: "olean_server",
+                ext: "olean.server",
+                bytes: srv_bytes.len() as u64,
+                sha256: crate::receipt::sha256_hex(srv_bytes),
+            });
+        }
+    }
     if let Some(priv_bytes) = private {
         let srv_bytes = server;
         let (arena, _constants, _upgrades) =
@@ -734,6 +774,7 @@ fn decode_lazy_module(entry: &LazyModuleEntry, include_private: bool) -> Result<
             total_bytes: (pub_bytes.len() as u64)
                 .saturating_add(priv_bytes.len() as u64)
                 .saturating_add(srv_bytes.as_ref().map_or(0, |v| v.len() as u64)),
+            digests,
         });
     }
     if let Some(srv_bytes) = server {
@@ -742,6 +783,7 @@ fn decode_lazy_module(entry: &LazyModuleEntry, include_private: bool) -> Result<
             arena,
             has_private: false,
             total_bytes: (pub_bytes.len() as u64).saturating_add(srv_bytes.len() as u64),
+            digests,
         });
     }
     let mut arena = GlobalArena::new();
@@ -750,6 +792,7 @@ fn decode_lazy_module(entry: &LazyModuleEntry, include_private: bool) -> Result<
         arena,
         has_private: false,
         total_bytes: pub_bytes.len() as u64,
+        digests,
     })
 }
 
@@ -757,13 +800,14 @@ fn decode_wave_modules(
     wave_entries: &[LazyModuleEntry],
     include_private: bool,
     threads: usize,
+    collect_digests: bool,
 ) -> Result<Vec<DecodedLazyModule>> {
     let worker_count = threads.min(wave_entries.len()).max(1);
     if worker_count == 1 {
         let mut shards = Vec::with_capacity(wave_entries.len());
         for entry in wave_entries {
             shards.push(
-                decode_lazy_module(entry, include_private)
+                decode_lazy_module(entry, include_private, collect_digests)
                     .map_err(|err| context(&entry.name, err))?,
             );
         }
@@ -775,17 +819,27 @@ fn decode_wave_modules(
     let next = std::sync::atomic::AtomicUsize::new(0);
     let shared_slots = Mutex::new(&mut decoded_slots);
 
+    let worker = || loop {
+        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let Some(entry) = wave_entries.get(i) else {
+            break;
+        };
+        let res = decode_lazy_module(entry, include_private, collect_digests)
+            .map_err(|err| context(&entry.name, err));
+        shared_slots.lock().expect("wave decode slot")[i] = Some(res);
+    };
+
     thread::scope(|scope| {
-        for _ in 0..worker_count {
-            scope.spawn(|| loop {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(entry) = wave_entries.get(i) else {
-                    break;
-                };
-                let res = decode_lazy_module(entry, include_private)
-                    .map_err(|err| context(&entry.name, err));
-                shared_slots.lock().expect("wave decode slot")[i] = Some(res);
-            });
+        let mut peers = Vec::with_capacity(worker_count.saturating_sub(1));
+        for _ in 1..worker_count {
+            match thread::Builder::new().spawn_scoped(scope, worker) {
+                Ok(peer) => peers.push(peer),
+                Err(_) => break,
+            }
+        }
+        worker();
+        for peer in peers {
+            peer.join().expect("lazy wave decode worker panicked");
         }
     });
 
@@ -1282,12 +1336,7 @@ where
     F: FnMut(&GlobalArena, &LazyWaveContext<'_>) -> Result<()>,
 {
     let total_start = Instant::now();
-    let threads = if num_threads == 0 {
-        thread::available_parallelism().map_or(1, |n| n.get())
-    } else {
-        num_threads
-    }
-    .max(1);
+    let threads = clamp_loader_threads(num_threads);
 
     let plan = plan_lazy_closure(search, entries, options, threads)?;
     let waves = partition_into_waves(&plan.load_order, options.wave_budget_bytes);
@@ -1308,7 +1357,7 @@ where
 
         // 1. Decode only this wave's modules (inline on 1 worker, parallel otherwise),
         //    releasing raw file bytes immediately.
-        let shards = decode_wave_modules(wave_entries, options.include_private, threads)?;
+        let shards = decode_wave_modules(wave_entries, options.include_private, threads, false)?;
         let mut wave_bytes = 0u64;
         for m in &shards {
             wave_bytes = wave_bytes.saturating_add(m.total_bytes);
@@ -1447,18 +1496,36 @@ pub fn load_closure_lazy_with_two_phase_hooks<F>(
     entries: &[impl AsRef<str>],
     options: &LazyLoadOptions,
     num_threads: usize,
+    on_stage: F,
+) -> Result<(GlobalArena, LazyClosureSummary)>
+where
+    F: FnMut(&GlobalArena, LazyWaveStage<'_>) -> Result<()>,
+{
+    load_closure_lazy_with_two_phase_hooks_and_digests(
+        search,
+        entries,
+        options,
+        num_threads,
+        None,
+        on_stage,
+    )
+}
+
+/// Two-phase streaming wave loader that also optionally collects exact SHA-256 digests of every
+/// decoded `.olean`/sidecar buffer in each wave for zero-TOCTOU receipt generation.
+pub fn load_closure_lazy_with_two_phase_hooks_and_digests<F>(
+    search: &OleanSearchPath,
+    entries: &[impl AsRef<str>],
+    options: &LazyLoadOptions,
+    num_threads: usize,
+    mut digests: Option<&mut Vec<LoadedInputDigest>>,
     mut on_stage: F,
 ) -> Result<(GlobalArena, LazyClosureSummary)>
 where
     F: FnMut(&GlobalArena, LazyWaveStage<'_>) -> Result<()>,
 {
     let total_start = Instant::now();
-    let threads = if num_threads == 0 {
-        thread::available_parallelism().map_or(1, |n| n.get())
-    } else {
-        num_threads
-    }
-    .max(1);
+    let threads = clamp_loader_threads(num_threads);
 
     let plan = plan_lazy_closure(search, entries, options, threads)?;
     let waves = partition_into_waves(&plan.load_order, options.wave_budget_bytes);
@@ -1479,12 +1546,20 @@ where
 
         // 1. Decode only this wave's modules (inline on 1 worker, parallel otherwise),
         //    releasing raw file bytes immediately.
-        let shards = decode_wave_modules(wave_entries, options.include_private, threads)?;
+        let mut shards = decode_wave_modules(
+            wave_entries,
+            options.include_private,
+            threads,
+            digests.is_some(),
+        )?;
         let mut wave_bytes = 0u64;
-        for m in &shards {
+        for m in &mut shards {
             wave_bytes = wave_bytes.saturating_add(m.total_bytes);
             if m.has_private {
                 summary.private_files_loaded += 1;
+            }
+            if let Some(out) = digests.as_deref_mut() {
+                out.append(&mut m.digests);
             }
         }
         summary.total_bytes = summary.total_bytes.saturating_add(wave_bytes);

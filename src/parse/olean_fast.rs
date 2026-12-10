@@ -2,8 +2,9 @@
 use super::{
     olean::load_olean_into_arena,
     olean_loader::{
-        check_prop_cheap, context, merge_reexports_range, metadata, DeferredPropCheck, LoadOptions,
-        Metadata, ModuleClosureSummary, OleanSearchPath, PropCheck, ResolveCache,
+        check_prop_cheap, clamp_loader_threads, context, merge_reexports_range, metadata,
+        DeferredPropCheck, LoadOptions, LoadedInputDigest, Metadata, ModuleClosureSummary,
+        OleanSearchPath, PropCheck, ResolveCache,
     },
 };
 use crate::{arena::intern::{DeclMeta, GlobalArena}, types::*};
@@ -36,6 +37,7 @@ pub(super) fn discover(
     threads: usize,
     read: impl Fn(&str) -> Result<Buffered> + Sync,
 ) -> Files {
+    let threads = clamp_loader_threads(threads);
     let mut scheduled = HashSet::new();
     let mut queue = VecDeque::new();
     for entry in entries {
@@ -1273,12 +1275,20 @@ pub fn load_module_closure_parallel(
     options: LoadOptions,
     num_threads: usize,
 ) -> Result<(GlobalArena, ModuleClosureSummary)> {
+    load_module_closure_parallel_with_digests(search, entries, options, num_threads, None)
+}
+
+/// Read each reachable file once, optionally recording exact SHA-256 digests of the decoded
+/// `.olean` buffers for zero-TOCTOU receipt generation.
+pub fn load_module_closure_parallel_with_digests(
+    search: &OleanSearchPath,
+    entries: &[impl AsRef<str>],
+    options: LoadOptions,
+    num_threads: usize,
+    digests: Option<&mut Vec<LoadedInputDigest>>,
+) -> Result<(GlobalArena, ModuleClosureSummary)> {
     let start = Instant::now();
-    let threads = if num_threads == 0 {
-        thread::available_parallelism().map_or(1, |n| n.get())
-    } else {
-        num_threads
-    };
+    let threads = clamp_loader_threads(num_threads);
     let cache = ResolveCache::new(search);
     let mut files = discover(entries, threads, |n| read(&cache, n));
     let load_order = postorder(&files, entries, options)?;
@@ -1291,13 +1301,26 @@ pub fn load_module_closure_parallel(
         jobs.push(file.bytes);
     }
     drop(files);
-    let merged = load_and_merge_ranges(
+    let digest_sink = digests
+        .as_ref()
+        .map(|_| Mutex::new(Vec::<LoadedInputDigest>::with_capacity(load_order.len())));
+    let merged_res = load_and_merge_ranges(
         &load_order,
         jobs,
         threads,
         |bytes| bytes.len().max(4096),
-        |_idx, bytes| {
+        |idx, bytes| {
             let len = bytes.len() as u64;
+            if let Some(sink) = digest_sink.as_ref() {
+                let sha256 = crate::receipt::sha256_hex(&bytes);
+                sink.lock().expect("public digest sink").push(LoadedInputDigest {
+                    module: load_order[idx].clone(),
+                    kind: "olean",
+                    ext: "olean",
+                    bytes: len,
+                    sha256,
+                });
+            }
             let mut local = GlobalArena::new();
             let stats = load_olean_into_arena(&bytes, &mut local)?;
             Ok(DecodedShard {
@@ -1316,7 +1339,11 @@ pub fn load_module_closure_parallel(
                 (public_bytes / 1600).min(2 << 20),
             )
         },
-    )?;
+    );
+    if let (Some(out), Some(sink)) = (digests, digest_sink) {
+        out.extend(sink.into_inner().expect("public digest sink"));
+    }
+    let merged = merged_res?;
     let end = Instant::now();
     let summary = ModuleClosureSummary {
         modules: load_order.len(),

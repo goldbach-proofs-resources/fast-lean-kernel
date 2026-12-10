@@ -4,7 +4,8 @@ use super::{
     olean::{load_olean_into_arena, lower_private_parts},
     olean_fast::{discover, load_and_merge_ranges, postorder, Buffered, DecodedShard, Remap},
     olean_loader::{
-        metadata_with_private, LoadOptions, ModuleClosureSummary, OleanSearchPath, ResolveCache,
+        clamp_loader_threads, metadata_with_private, LoadOptions, LoadedInputDigest,
+        ModuleClosureSummary, OleanSearchPath, ResolveCache, DEFAULT_MAX_OLEAN_FILE_BYTES,
     },
 };
 use crate::{arena::intern::GlobalArena, types::*};
@@ -15,7 +16,6 @@ use std::{
     ops::Deref,
     path::{Path, PathBuf},
     sync::Mutex,
-    thread,
     time::Instant,
 };
 
@@ -75,6 +75,12 @@ pub(crate) fn open_sibling(public: &Path, extension: &str) -> Result<Option<(Fil
                             "sidecar is not a regular file",
                         ));
                     }
+                    if meta.len() > DEFAULT_MAX_OLEAN_FILE_BYTES {
+                        return Err(invalid(&format!(
+                            "{extension} sidecar size {} exceeds limit {DEFAULT_MAX_OLEAN_FILE_BYTES} bytes",
+                            meta.len()
+                        )));
+                    }
                     let file = File::open(fd).map_err(io_error)?;
                     return Ok(Some((file, meta.len())));
                 }
@@ -112,6 +118,12 @@ pub(crate) fn open_sibling(public: &Path, extension: &str) -> Result<Option<(Fil
             "olean_io",
             format!("{} is not a regular file", path.display()),
         ));
+    }
+    if meta.len() > DEFAULT_MAX_OLEAN_FILE_BYTES {
+        return Err(invalid(&format!(
+            "{extension} sidecar size {} exceeds limit {DEFAULT_MAX_OLEAN_FILE_BYTES} bytes",
+            meta.len()
+        )));
     }
     Ok(Some((file, meta.len())))
 }
@@ -158,6 +170,11 @@ fn read_sibling_bytes_with_identity(
     };
     let meta = file.metadata().map_err(io_error)?;
     let ident = FileIdentity::from_metadata(&meta);
+    if raw_len > DEFAULT_MAX_OLEAN_FILE_BYTES {
+        return Err(invalid(&format!(
+            "{extension} sidecar size {raw_len} exceeds limit {DEFAULT_MAX_OLEAN_FILE_BYTES} bytes"
+        )));
+    }
     let len = usize::try_from(raw_len).map_err(|_| invalid("sidecar length overflow"))?;
     let mut bytes = Vec::new();
     bytes
@@ -289,7 +306,12 @@ impl SidecarExpectation {
     }
 }
 
-fn load_parts(file: Buffered, expected: SidecarExpectation) -> Result<DecodedShard> {
+fn load_parts(
+    module: &str,
+    file: Buffered,
+    expected: SidecarExpectation,
+    digest_sink: Option<&Mutex<Vec<LoadedInputDigest>>>,
+) -> Result<DecodedShard> {
     let private_loaded = read_sibling_bytes_with_identity(&file.path, "olean.private")?;
     let server_loaded = read_sibling_bytes_with_identity(&file.path, "olean.server")?;
     let private_id = private_loaded.as_ref().map(|(_, id)| *id);
@@ -341,6 +363,36 @@ fn load_parts(file: Buffered, expected: SidecarExpectation) -> Result<DecodedSha
             "olean_changed_since_discovery",
             "module sidecar metadata changed between discovery and decode",
         ));
+    }
+
+    if let Some(sink) = digest_sink {
+        let mut batch = Vec::with_capacity(1 + usize::from(private.is_some()) + usize::from(server.is_some()));
+        batch.push(LoadedInputDigest {
+            module: module.to_owned(),
+            kind: "olean",
+            ext: "olean",
+            bytes: file.bytes.len() as u64,
+            sha256: crate::receipt::sha256_hex(&file.bytes),
+        });
+        if let Some(ref priv_bytes) = private {
+            batch.push(LoadedInputDigest {
+                module: module.to_owned(),
+                kind: "olean_private",
+                ext: "olean.private",
+                bytes: priv_bytes.len() as u64,
+                sha256: crate::receipt::sha256_hex(priv_bytes),
+            });
+        }
+        if let Some(ref srv_bytes) = server {
+            batch.push(LoadedInputDigest {
+                module: module.to_owned(),
+                kind: "olean_server",
+                ext: "olean.server",
+                bytes: srv_bytes.len() as u64,
+                sha256: crate::receipt::sha256_hex(srv_bytes),
+            });
+        }
+        sink.lock().expect("private digest sink").extend(batch);
     }
 
     if let Some(private) = private {
@@ -476,6 +528,19 @@ pub fn load_module_closure_with_private(
     )
 }
 
+/// Decode each module's related regions on one worker and merge modules in public import order,
+/// optionally recording exact SHA-256 digests of the decoded `.olean`/sidecar buffers for zero-TOCTOU
+/// receipt generation.
+pub fn load_module_closure_with_private_with_digests(
+    search: &OleanSearchPath,
+    entries: &[impl AsRef<str>],
+    options: LoadOptions,
+    num_threads: usize,
+    digests: Option<&mut Vec<LoadedInputDigest>>,
+) -> Result<(GlobalArena, PrivateClosureSummary)> {
+    load_module_closure_with_private_inner(search, entries, options, num_threads, digests, || {})
+}
+
 #[doc(hidden)]
 pub fn load_module_closure_with_private_with_after_discovery_hook<F: FnOnce()>(
     search: &OleanSearchPath,
@@ -484,12 +549,19 @@ pub fn load_module_closure_with_private_with_after_discovery_hook<F: FnOnce()>(
     num_threads: usize,
     after_discovery: F,
 ) -> Result<(GlobalArena, PrivateClosureSummary)> {
+    load_module_closure_with_private_inner(search, entries, options, num_threads, None, after_discovery)
+}
+
+fn load_module_closure_with_private_inner<F: FnOnce()>(
+    search: &OleanSearchPath,
+    entries: &[impl AsRef<str>],
+    options: LoadOptions,
+    num_threads: usize,
+    digests: Option<&mut Vec<LoadedInputDigest>>,
+    after_discovery: F,
+) -> Result<(GlobalArena, PrivateClosureSummary)> {
     let start = Instant::now();
-    let threads = if num_threads == 0 {
-        thread::available_parallelism().map_or(1, |n| n.get())
-    } else {
-        num_threads
-    };
+    let threads = clamp_loader_threads(num_threads);
     struct PrivateJob {
         file: Buffered,
         sidecar: SidecarExpectation,
@@ -567,12 +639,15 @@ pub fn load_module_closure_with_private_with_after_discovery_hook<F: FnOnce()>(
 
     let module_count = load_order.len();
     let prealloc_budget = available_prealloc_budget();
-    let merged = load_and_merge_ranges(
+    let digest_sink = digests
+        .as_ref()
+        .map(|_| Mutex::new(Vec::<LoadedInputDigest>::with_capacity(module_count)));
+    let merged_res = load_and_merge_ranges(
         &load_order,
         jobs,
         threads,
         |job| job.total_bytes.min(usize::MAX as u64).max(4096) as usize,
-        |_idx, job| load_parts(job.file, job.sidecar),
+        |idx, job| load_parts(&load_order[idx], job.file, job.sidecar, digest_sink.as_ref()),
         |_has_private| {
             estimate_closure_capacities(
                 module_count,
@@ -581,7 +656,11 @@ pub fn load_module_closure_with_private_with_after_discovery_hook<F: FnOnce()>(
                 prealloc_budget,
             )
         },
-    )?;
+    );
+    if let (Some(out), Some(sink)) = (digests, digest_sink) {
+        out.extend(sink.into_inner().expect("private digest sink"));
+    }
+    let merged = merged_res?;
 
     let end = Instant::now();
     let base = ModuleClosureSummary {

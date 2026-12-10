@@ -6123,3 +6123,76 @@ fn redteam_issue250_linux_sandbox_dir_landlock_and_seccomp_enforced() {
     assert_accepted(&combo_lines[0], "combined --sandbox-dir + --kproof-root");
     assert_error(&combo_lines[1], "combined --sandbox-dir + --kproof-root outside denial");
 }
+
+#[cfg(unix)]
+#[test]
+fn redteam_issue301_kproof_root_pinned_open_blocks_intermediate_dir_escape_and_fifo() {
+    use fast_lean_kernel::parse::olean_loader::open_regular_file_within_roots;
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new("issue301-kproof-root-pinned");
+    let root = dir.path().join("root");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(root.join("sub")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    let inside_kp = root.join("sub").join("ok.kproof");
+    fs::write(&inside_kp, build_pure_kproof("Pin301", "ok")).unwrap();
+    let outside_kp = outside.join("secret.kproof");
+    fs::write(&outside_kp, build_pure_kproof("Out301", "secret")).unwrap();
+
+    // Intermediate directory symlink inside root pointing outside root.
+    let evil_sub = root.join("evil_sub");
+    symlink(&outside, &evil_sub).expect("create intermediate symlink");
+
+    // FIFO inside root must be rejected immediately without hanging.
+    let fifo_kp = root.join("trap.kproof");
+    let mkfifo = Command::new("mkfifo").arg(&fifo_kp).status().unwrap();
+    assert!(mkfifo.success(), "mkfifo failed");
+
+    let canon_root = fs::canonicalize(&root).unwrap();
+    let in_root = |p: &Path| p.starts_with(&canon_root) && p != canon_root;
+
+    // 1. Library pinned open accepts valid contained regular file and rejects escape + FIFO.
+    let (resolved, _f, meta) = open_regular_file_within_roots(&inside_kp, in_root, "kproof_io")
+        .expect("contained regular file must open");
+    assert!(in_root(&resolved));
+    assert!(meta.is_file());
+
+    let esc_err = open_regular_file_within_roots(&evil_sub.join("secret.kproof"), in_root, "kproof_io")
+        .expect_err("intermediate dir symlink escaping root must be rejected");
+    assert_eq!(esc_err.code, "kproof_io");
+
+    let fifo_err = open_regular_file_within_roots(&fifo_kp, in_root, "kproof_io")
+        .expect_err("FIFO inside root must be rejected without blocking");
+    assert_eq!(fifo_err.code, "kproof_io");
+
+    // 2. End-to-end `--serve-kproof --kproof-root` rejects intermediate dir symlink & FIFO without hang.
+    let script = concat!(
+        "{\"id\":\"ok\",\"kproof\":\"sub/ok.kproof\"}\n",
+        "{\"id\":\"evil-dir\",\"kproof\":\"evil_sub/secret.kproof\"}\n",
+        "{\"id\":\"fifo\",\"kproof\":\"trap.kproof\"}\n",
+        "{\"cmd\":\"shutdown\"}\n",
+    );
+    let out = run_bin(
+        &["--serve-kproof", "--kproof-root", root.to_str().unwrap()],
+        Some(script.as_bytes()),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines = parse_jsonl(&out);
+    assert_eq!(lines.len(), 4, "lines={lines:?}");
+    assert_accepted(&lines[0], "valid sub/ok.kproof inside --kproof-root");
+    assert_error(&lines[1], "intermediate dir symlink escape");
+    assert_error(&lines[2], "FIFO inside --kproof-root");
+    assert_eq!(
+        lines[1].get("error").and_then(JsonVal::as_str),
+        lines[2].get("error").and_then(JsonVal::as_str),
+        "both denials must return the same sanitized error"
+    );
+}
+

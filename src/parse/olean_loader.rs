@@ -197,6 +197,29 @@ pub(super) fn unix_open_flags(nofollow: bool) -> i32 {
 pub const DEFAULT_MAX_OLEAN_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 /// Default maximum byte length allowed when reading a single `.ndjson` file (32 GiB).
 pub const DEFAULT_MAX_NDJSON_FILE_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+/// Upper bound on parallel loader worker threads to avoid unbounded allocation or thread storms.
+pub(super) const MAX_LOADER_THREADS: usize = 256;
+
+/// Resolve and clamp loader worker thread count to a safe host-aware range (`1..=hw.clamp(16, 256)`).
+pub(super) fn clamp_loader_threads(num_threads: usize) -> usize {
+    let hw = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let ceiling = hw.clamp(16, MAX_LOADER_THREADS);
+    if num_threads == 0 {
+        hw.clamp(1, ceiling)
+    } else {
+        num_threads.clamp(1, ceiling)
+    }
+}
+
+/// Cryptographic digest of an exact `.olean` or sidecar byte buffer decoded into an arena.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LoadedInputDigest {
+    pub module: String,
+    pub kind: &'static str,
+    pub ext: &'static str,
+    pub bytes: u64,
+    pub sha256: String,
+}
 
 fn open_regular_file_inner(
     path: &Path,
@@ -307,7 +330,9 @@ pub fn open_regular_file_follow_symlinks(
     open_regular_file_inner(path, io_err_code, true)
 }
 
-fn read_open_regular_file_bounded(
+/// Read an already-opened regular file safely into memory, strictly enforcing `max_bytes` both
+/// before and during read without relying on `Mmap`.
+pub fn read_open_regular_file_bounded(
     file: File,
     meta: fs::Metadata,
     path: &Path,
@@ -344,6 +369,65 @@ fn read_open_regular_file_bounded(
         ));
     }
     Ok(bytes)
+}
+
+/// Open a regular file while pinning its inode (on Linux via `O_PATH` + `/proc/self/fd`) and
+/// verifying that its resolved canonical path satisfies `is_within_roots` before opening for I/O.
+/// Eliminates intermediate-directory symlink swap TOCTOU between path validation and open.
+pub fn open_regular_file_within_roots(
+    candidate: &Path,
+    is_within_roots: impl Fn(&Path) -> bool,
+    io_err_code: &'static str,
+) -> Result<(PathBuf, File, fs::Metadata)> {
+    let io_err =
+        |e: io::Error| KernelError::new(io_err_code, format!("{}: {e}", candidate.display()));
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+        const O_PATH: i32 = 0o10000000;
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_PATH)
+            .open(candidate)
+            .map_err(io_err)?;
+        let fd_path = PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()));
+        if let Ok(resolved) = fs::read_link(&fd_path) {
+            if !is_within_roots(&resolved) {
+                return Err(KernelError::new(
+                    io_err_code,
+                    format!("{}: path escapes allowed root", candidate.display()),
+                ));
+            }
+            let meta = handle.metadata().map_err(io_err)?;
+            if !meta.is_file() {
+                return Err(KernelError::new(
+                    io_err_code,
+                    format!("{}: not a regular file", candidate.display()),
+                ));
+            }
+            match fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(unix_open_flags(false))
+                .open(&fd_path)
+            {
+                Ok(file) => return Ok((resolved, file, meta)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io_err(e)),
+            }
+        }
+    }
+    let resolved = fs::canonicalize(candidate).map_err(io_err)?;
+    if !is_within_roots(&resolved) {
+        return Err(KernelError::new(
+            io_err_code,
+            format!("{}: path escapes allowed root", candidate.display()),
+        ));
+    }
+    let (file, meta) = open_regular_file_nofollow(&resolved, io_err_code)?;
+    Ok((resolved, file, meta))
 }
 
 /// Read a regular file safely into memory without following leaf symlinks (`O_NOFOLLOW`),

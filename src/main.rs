@@ -12,25 +12,32 @@ use fast_lean_kernel::kernel::decl::{
 };
 use fast_lean_kernel::kernel::CheckPolicy;
 use fast_lean_kernel::parse::kproof::{
-    load_kproof_overlay, load_kproof_overlay_daemon, load_kproof_overlay_daemon_with_demoted,
+    load_kproof_overlay_bytes, load_kproof_overlay_daemon_bytes,
+    load_kproof_overlay_daemon_with_demoted_bytes, read_kproof_file_bounded,
+    DEFAULT_MAX_KPROOF_FILE_BYTES,
 };
 use fast_lean_kernel::parse::ndjson::{
     parse_ndjson_file_bounded, parse_ndjson_reader_with_summary, NdjsonStreamSummary,
 };
-use fast_lean_kernel::parse::olean_fast::load_module_closure_parallel;
+use fast_lean_kernel::parse::olean_fast::{
+    load_module_closure_parallel, load_module_closure_parallel_with_digests,
+};
 use fast_lean_kernel::parse::olean_lazy::{
-    load_closure_lazy_with_two_phase_hooks, LazyLoadOptions, LazyWaveContext, LazyWaveStage,
+    load_closure_lazy_with_two_phase_hooks_and_digests, LazyLoadOptions, LazyWaveContext,
+    LazyWaveStage,
 };
 use fast_lean_kernel::parse::olean_loader::{
-    LoadOptions, ModuleClosureSummary, OleanSearchPath, ReexportMergeDelta,
+    open_regular_file_nofollow, open_regular_file_within_roots, read_open_regular_file_bounded,
+    LoadOptions, LoadedInputDigest, ModuleClosureSummary, OleanSearchPath, ReexportMergeDelta,
     DEFAULT_MAX_NDJSON_FILE_BYTES,
 };
-use fast_lean_kernel::parse::olean_private::load_module_closure_with_private;
+use fast_lean_kernel::parse::olean_private::{
+    load_module_closure_with_private, load_module_closure_with_private_with_digests,
+};
 use fast_lean_kernel::receipt::{
-    diff_receipts, hash_file_handle, hash_file_streaming, is_compiler_trust_axiom,
-    is_standard_lean_axiom, pre_clean_output_path, write_atomic, CanonicalExprHasher,
-    FailureKind, ReceiptInput, ReceiptTarget, ReceiptV1, TaintSet, TimingSidecarV1,
-    VerificationTaint, Verdict, VerifierInfo,
+    diff_receipts, is_compiler_trust_axiom, is_standard_lean_axiom, pre_clean_output_path,
+    sha256_hex, write_atomic, CanonicalExprHasher, FailureKind, ReceiptInput, ReceiptTarget,
+    ReceiptV1, TaintSet, TimingSidecarV1, VerificationTaint, Verdict, VerifierInfo,
 };
 use fast_lean_kernel::types::{
     Decl, ExprId, ExprTag, KernelError, KernelOutcome, NameId, NameNode,
@@ -509,11 +516,15 @@ fn build_search_path(cli_paths: &[String]) -> OleanSearchPath {
     OleanSearchPath::new(roots)
 }
 
+const MAX_CLI_THREADS: usize = 256;
+
 fn effective_thread_count(requested: usize) -> usize {
+    let hw = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let ceiling = hw.clamp(16, MAX_CLI_THREADS);
     if requested == 0 {
-        std::thread::available_parallelism().map_or(1, |n| n.get())
+        hw.clamp(1, ceiling)
     } else {
-        requested
+        requested.clamp(1, ceiling)
     }
 }
 
@@ -1924,7 +1935,7 @@ fn collect_receipt_data(
         for &idx in target_roots {
             if let Some(decl) = arena.decls.get(idx) {
                 out.push(ReceiptTarget {
-                    name: arena.format_name(decl.name()),
+                    name: format_receipt_target_name(arena, decl.name()),
                     type_sha256: hasher.decl_type_sha256(arena, decl),
                 });
             }
@@ -1940,6 +1951,15 @@ fn collect_receipt_data(
         targets,
         axioms,
         sorry_declarations,
+    }
+}
+
+fn format_receipt_target_name(arena: &GlobalArena, id: NameId) -> String {
+    let name = arena.format_name(id);
+    if name.is_empty() {
+        "[empty]".to_string()
+    } else {
+        name
     }
 }
 
@@ -2006,67 +2026,27 @@ fn canonical_input_file_path(raw: &str) -> String {
     normalize_slash_path(p)
 }
 
-fn collect_olean_inputs(
-    search: &OleanSearchPath,
-    modules: &[String],
-    include_private: bool,
+fn append_olean_digests_to_receipt(
+    digests: Vec<LoadedInputDigest>,
     out: &mut Vec<ReceiptInput>,
 ) {
-    let mut seen = HashSet::new();
-    for mod_name in modules {
-        if !seen.insert(mod_name.as_str()) {
-            continue;
-        }
-        let Ok(pub_path) = search.resolve(mod_name) else {
-            continue;
-        };
-        if let Ok(file) = File::open(&pub_path) {
-            if let Ok((bytes, sha256)) = hash_file_handle(file) {
-                out.push(ReceiptInput {
-                    kind: "olean".to_string(),
-                    path: canonical_olean_input_path(mod_name, "olean"),
-                    bytes,
-                    sha256,
-                });
-            }
-        }
-        if include_private {
-            let pub_parent = pub_path.parent().and_then(|p| fs::canonicalize(p).ok());
-            for (ext, kind) in [
-                ("olean.private", "olean_private"),
-                ("olean.server", "olean_server"),
-            ] {
-                let sib = pub_path.with_extension(ext);
-                let Ok(canon) = fs::canonicalize(&sib) else {
-                    continue;
-                };
-                if pub_parent.is_none() || canon.parent().map(Path::to_path_buf) != pub_parent {
-                    continue;
-                }
-                if let Ok(file) = File::open(&canon) {
-                    if let Ok((bytes, sha256)) = hash_file_handle(file) {
-                        out.push(ReceiptInput {
-                            kind: kind.to_string(),
-                            path: canonical_olean_input_path(mod_name, ext),
-                            bytes,
-                            sha256,
-                        });
-                    }
-                }
-            }
-        }
+    for d in digests {
+        out.push(ReceiptInput {
+            kind: d.kind.to_string(),
+            path: canonical_olean_input_path(&d.module, d.ext),
+            bytes: d.bytes,
+            sha256: d.sha256,
+        });
     }
 }
 
-fn record_kproof_input(path: &str, out: &mut Vec<ReceiptInput>) {
-    if let Ok((bytes, sha256)) = hash_file_streaming(Path::new(path)) {
-        out.push(ReceiptInput {
-            kind: "kproof".to_string(),
-            path: canonical_input_file_path(path),
-            bytes,
-            sha256,
-        });
-    }
+fn record_kproof_bytes_input(path: &str, bytes: &[u8], out: &mut Vec<ReceiptInput>) {
+    out.push(ReceiptInput {
+        kind: "kproof".to_string(),
+        path: canonical_input_file_path(path),
+        bytes: bytes.len() as u64,
+        sha256: sha256_hex(bytes),
+    });
 }
 
 fn loader_error_outcome(err: KernelError) -> KernelOutcome {
@@ -2366,8 +2346,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
     let mut kproof_parse_ms = 0.0f64;
     let mut receipt_inputs: Vec<ReceiptInput> = Vec::new();
     let olean_search = (!cli.olean_modules.is_empty()).then(|| build_search_path(&cli.lean_paths));
-    let mut olean_modules_for_receipt: Vec<String> = Vec::new();
-    let mut attempted_kproof_paths: Vec<&str> = Vec::new();
+    let mut olean_digests: Vec<LoadedInputDigest> = Vec::new();
 
     let (outcome, stats, audit, receipt_data, total_wall) = (|| {
         if cli.lazy_proofs {
@@ -2381,7 +2360,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 include_private: true,
             };
             let config = CheckConfig {
-                num_threads: req_threads,
+                num_threads: eff_threads,
                 policy,
                 ..CheckConfig::default()
             };
@@ -2391,7 +2370,6 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 (receipt_summary_needed || audit_needed || !cli.kproof_files.is_empty())
                     .then(|| LazyAxiomTracker::new(track_theorem_val_deps));
             let mut hook_outcome: Option<KernelOutcome> = None;
-            let mut loaded_modules: Vec<String> = Vec::new();
             let mut partial_waves = 0usize;
             let mut partial_modules = 0usize;
             let mut partial_thms_stripped = 0usize;
@@ -2399,18 +2377,16 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             let mut partial_retained_exprs = 0usize;
             let mut partial_reclaimed_exprs = 0usize;
 
-            let lazy_res = load_closure_lazy_with_two_phase_hooks(
+            let lazy_res = load_closure_lazy_with_two_phase_hooks_and_digests(
                 search,
                 &cli.olean_modules,
                 &lazy_opts,
-                req_threads,
+                eff_threads,
+                full_receipt.then_some(&mut olean_digests),
                 |wave_arena, stage| match stage {
                     LazyWaveStage::Durable(dctx) => {
                         partial_waves = dctx.wave_index + 1;
                         partial_modules += dctx.module_names.len();
-                        if full_receipt {
-                            loaded_modules.extend(dctx.module_names.iter().cloned());
-                        }
                         partial_retained_exprs = wave_arena.num_exprs();
                         partial_peak_exprs = partial_peak_exprs.max(partial_retained_exprs);
 
@@ -2485,9 +2461,6 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                         loading_time: total_wall
                             .saturating_sub(stats.dag_time + stats.check_time),
                     });
-                    if full_receipt {
-                        olean_modules_for_receipt = loaded_modules;
-                    }
                     let outcome = hook_outcome.unwrap_or_else(|| loader_error_outcome(err));
                     return (
                         outcome,
@@ -2499,20 +2472,26 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 }
             }
 
-            if full_receipt {
-                olean_modules_for_receipt = loaded_modules;
-            }
-
             let delta_decl_start = arena.num_decls();
             let mut all_upgraded_indices = Vec::new();
             let mut kproof_root_names = Vec::new();
             let mut extra_theorems = Vec::new();
             let mut outcome = KernelOutcome::Accepted;
             for path in &cli.kproof_files {
-                attempted_kproof_paths.push(path.as_str());
                 let kproof_start = arena.num_decls();
-                let (kp_stats, merge_delta) = match load_kproof_overlay_daemon_with_demoted(
-                    Path::new(path),
+                let kproof_bytes =
+                    match read_kproof_file_bounded(Path::new(path), DEFAULT_MAX_KPROOF_FILE_BYTES) {
+                        Ok(bytes) => bytes,
+                        Err(err) => {
+                            outcome = loader_error_outcome(err);
+                            break;
+                        }
+                    };
+                if full_receipt {
+                    record_kproof_bytes_input(path, &kproof_bytes, &mut receipt_inputs);
+                }
+                let (kp_stats, merge_delta) = match load_kproof_overlay_daemon_with_demoted_bytes(
+                    &kproof_bytes,
                     &mut arena,
                     &mut kproof_root_names,
                     axiom_tracker.as_ref().map(|t| &t.demoted_theorem_slots),
@@ -2610,26 +2589,25 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
         if let Some(search) = olean_search.as_ref() {
             let load_res: Result<(GlobalArena, ModuleClosureSummary), KernelError> =
                 if cli.public_only {
-                    load_module_closure_parallel(
+                    load_module_closure_parallel_with_digests(
                         search,
                         &cli.olean_modules,
                         LoadOptions::default(),
-                        req_threads,
+                        eff_threads,
+                        full_receipt.then_some(&mut olean_digests),
                     )
                 } else {
-                    load_module_closure_with_private(
+                    load_module_closure_with_private_with_digests(
                         search,
                         &cli.olean_modules,
                         LoadOptions::default(),
-                        req_threads,
+                        eff_threads,
+                        full_receipt.then_some(&mut olean_digests),
                     )
                     .map(|(loaded, priv_summary)| (loaded, priv_summary.base))
                 };
             match load_res {
                 Ok((loaded, summary)) => {
-                    if full_receipt {
-                        olean_modules_for_receipt = summary.load_order.clone();
-                    }
                     arena = loaded;
                     load_summary = Some(summary);
                 }
@@ -2669,7 +2647,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 return (outcome, stats, audit, receipt_data, total_wall);
             }
             let base_config = CheckConfig {
-                num_threads: req_threads,
+                num_threads: eff_threads,
                 policy,
                 ..CheckConfig::default()
             };
@@ -2710,12 +2688,18 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             let mut all_upgraded_indices: Vec<usize> = Vec::new();
             let mut all_extra_theorems: Vec<Decl> = Vec::new();
             for path in &cli.kproof_files {
-                attempted_kproof_paths.push(path.as_str());
-                match load_kproof_overlay_daemon(
-                    Path::new(path),
-                    &mut arena,
-                    &mut kproof_root_names,
-                ) {
+                let load_res = read_kproof_file_bounded(Path::new(path), DEFAULT_MAX_KPROOF_FILE_BYTES)
+                    .and_then(|kproof_bytes| {
+                        if full_receipt {
+                            record_kproof_bytes_input(path, &kproof_bytes, &mut receipt_inputs);
+                        }
+                        load_kproof_overlay_daemon_bytes(
+                            &kproof_bytes,
+                            &mut arena,
+                            &mut kproof_root_names,
+                        )
+                    });
+                match load_res {
                     Ok((kp_stats, merge_delta)) => {
                         kproof_modules.push(kp_stats.header.module_name);
                         kproof_parse_ms += kp_stats.parse_ms;
@@ -2770,7 +2754,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
 
             let (mut outcome, delta_stats) = session.check_delta_with_policy(
                 &arena,
-                req_threads,
+                eff_threads,
                 &all_extra_theorems,
                 &all_upgraded_indices,
                 CheckPolicy::StrictArena,
@@ -2836,8 +2820,14 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
         }
 
         for path in &cli.kproof_files {
-            attempted_kproof_paths.push(path.as_str());
-            match load_kproof_overlay(Path::new(path), &mut arena, &mut kproof_root_names) {
+            let load_res = read_kproof_file_bounded(Path::new(path), DEFAULT_MAX_KPROOF_FILE_BYTES)
+                .and_then(|kproof_bytes| {
+                    if full_receipt {
+                        record_kproof_bytes_input(path, &kproof_bytes, &mut receipt_inputs);
+                    }
+                    load_kproof_overlay_bytes(&kproof_bytes, &mut arena, &mut kproof_root_names)
+                });
+            match load_res {
                 Ok(kp_stats) => {
                     kproof_modules.push(kp_stats.header.module_name);
                     kproof_parse_ms += kp_stats.parse_ms;
@@ -2881,7 +2871,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
         }
 
         let config = CheckConfig {
-            num_threads: req_threads,
+            num_threads: eff_threads,
             policy,
             ..CheckConfig::default()
         };
@@ -2916,17 +2906,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
     })();
 
     if full_receipt {
-        if let Some(search) = olean_search.as_ref() {
-            collect_olean_inputs(
-                search,
-                &olean_modules_for_receipt,
-                cli.lazy_proofs || !cli.public_only,
-                &mut receipt_inputs,
-            );
-        }
-        for path in attempted_kproof_paths {
-            record_kproof_input(path, &mut receipt_inputs);
-        }
+        append_olean_digests_to_receipt(olean_digests, &mut receipt_inputs);
     }
 
     let label = build_run_label(mode, &cli.olean_modules, &cli.kproof_files, &kproof_modules);
@@ -3202,16 +3182,18 @@ fn canonical_path_within_root(canon_path: &Path, canon_root: &Path) -> bool {
     }
 }
 
-fn resolve_daemon_kproof_path(
+fn open_daemon_kproof_file(
     raw: &str,
     kproof_roots: &[PathBuf],
-) -> Result<PathBuf, &'static str> {
+) -> Result<(PathBuf, File, fs::Metadata), &'static str> {
     if raw.is_empty() || raw.as_bytes().contains(&0) {
         return Err(SANITIZED_KPROOF_IO_ERROR);
     }
     let req_path = Path::new(raw);
     if kproof_roots.is_empty() {
-        return Ok(req_path.to_path_buf());
+        let (file, meta) = open_regular_file_nofollow(req_path, "kproof_io")
+            .map_err(|_| SANITIZED_KPROOF_IO_ERROR)?;
+        return Ok((req_path.to_path_buf(), file, meta));
     }
 
     let mut has_prefix_or_root = false;
@@ -3223,16 +3205,15 @@ fn resolve_daemon_kproof_path(
         }
     }
 
-    if req_path.is_absolute() {
-        let canon = std::fs::canonicalize(req_path).map_err(|_| SANITIZED_KPROOF_IO_ERROR)?;
-        if kproof_roots
+    let in_any_root = |resolved: &Path| {
+        kproof_roots
             .iter()
-            .any(|root| canonical_path_within_root(&canon, root))
-            && std::fs::metadata(&canon).is_ok_and(|m| m.is_file())
-        {
-            return Ok(canon);
-        }
-        return Err(SANITIZED_KPROOF_IO_ERROR);
+            .any(|root| canonical_path_within_root(resolved, root))
+    };
+
+    if req_path.is_absolute() {
+        return open_regular_file_within_roots(req_path, in_any_root, "kproof_io")
+            .map_err(|_| SANITIZED_KPROOF_IO_ERROR);
     }
 
     if has_prefix_or_root {
@@ -3241,26 +3222,17 @@ fn resolve_daemon_kproof_path(
 
     for root in kproof_roots {
         let candidate = root.join(req_path);
-        if let Ok(canon) = std::fs::canonicalize(&candidate) {
-            if canonical_path_within_root(&canon, root)
-                && std::fs::metadata(&canon).is_ok_and(|m| m.is_file())
-            {
-                return Ok(canon);
-            }
+        if let Ok(opened) = open_regular_file_within_roots(
+            &candidate,
+            |resolved| canonical_path_within_root(resolved, root),
+            "kproof_io",
+        ) {
+            return Ok(opened);
         }
     }
 
-    if let Ok(canon) = std::fs::canonicalize(req_path) {
-        if kproof_roots
-            .iter()
-            .any(|root| canonical_path_within_root(&canon, root))
-            && std::fs::metadata(&canon).is_ok_and(|m| m.is_file())
-        {
-            return Ok(canon);
-        }
-    }
-
-    Err(SANITIZED_KPROOF_IO_ERROR)
+    open_regular_file_within_roots(req_path, in_any_root, "kproof_io")
+        .map_err(|_| SANITIZED_KPROOF_IO_ERROR)
 }
 
 fn clamp_daemon_request_threads(requested: Option<usize>, ceiling: usize) -> usize {
@@ -3651,28 +3623,36 @@ impl KProofDaemonBackend {
 impl DaemonBackend for KProofDaemonBackend {
     fn check_kproof(&mut self, req: &CheckRequest) -> CheckResponse {
         let started = Instant::now();
-        let resolved_path = match resolve_daemon_kproof_path(&req.kproof, &self.kproof_roots) {
-            Ok(p) => p,
-            Err(sanitized) => {
-                let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-                return CheckResponse {
-                    outcome: CheckOutcome::Error,
-                    decls: 0,
-                    elapsed_ms,
-                    parse_ms: 0,
-                    used_axioms: Vec::new(),
-                    disallowed_axioms: Vec::new(),
-                    error: Some(sanitized.to_string()),
-                };
-            }
-        };
+        let (resolved_path, kproof_file, kproof_meta) =
+            match open_daemon_kproof_file(&req.kproof, &self.kproof_roots) {
+                Ok(opened) => opened,
+                Err(sanitized) => {
+                    let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                    return CheckResponse {
+                        outcome: CheckOutcome::Error,
+                        decls: 0,
+                        elapsed_ms,
+                        parse_ms: 0,
+                        used_axioms: Vec::new(),
+                        disallowed_axioms: Vec::new(),
+                        error: Some(sanitized.to_string()),
+                    };
+                }
+            };
 
         let mut kproof_root_names = Vec::new();
-        let (kp_stats, merge_delta) = match load_kproof_overlay_daemon(
+        let load_res = read_open_regular_file_bounded(
+            kproof_file,
+            kproof_meta,
             &resolved_path,
-            &mut self.arena,
-            &mut kproof_root_names,
-        ) {
+            DEFAULT_MAX_KPROOF_FILE_BYTES,
+            "kproof_io",
+            "kproof_limit",
+        )
+        .and_then(|bytes| {
+            load_kproof_overlay_daemon_bytes(&bytes, &mut self.arena, &mut kproof_root_names)
+        });
+        let (kp_stats, merge_delta) = match load_res {
             Ok(loaded) => loaded,
             Err(err) => {
                 let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
@@ -3811,7 +3791,7 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
         }
     };
     let sandbox_dir = match cli.sandbox_dir.as_deref() {
-        Some(raw) => match sandbox_linux::validate_sandbox_dir(raw) {
+        Some(raw) => match sandbox_linux::pin_sandbox_dir(raw) {
             Ok(dir) => Some(dir),
             Err(msg) => {
                 eprintln!("error: {msg}");
@@ -3893,7 +3873,7 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
         kproof_roots,
     );
 
-    if let Some(dir) = sandbox_dir.as_deref() {
+    if let Some(dir) = sandbox_dir {
         if let Err(msg) = sandbox_linux::apply_sandbox(dir) {
             eprintln!("error: {msg}");
             process::exit(2);
@@ -4199,7 +4179,7 @@ fn main() {
     let eff_threads = effective_thread_count(req_threads);
     let policy = cli.policy.unwrap_or(CheckPolicy::StrictArena);
     let config = CheckConfig {
-        num_threads: req_threads,
+        num_threads: eff_threads,
         policy,
         ..CheckConfig::default()
     };

@@ -352,6 +352,18 @@ struct InductiveBlockAcc {
     recs: Vec<RecursorInfo>,
 }
 
+/// Read a `.kproof` file safely into memory, rejecting leaf symlinks (`O_NOFOLLOW`), non-regular
+/// files (FIFOs, sockets, devices, directories), and files exceeding `max_bytes`.
+#[cfg(feature = "native-io")]
+pub fn read_kproof_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, KernelError> {
+    crate::parse::olean_loader::read_regular_file_bounded(
+        path,
+        max_bytes,
+        "kproof_io",
+        "kproof_limit",
+    )
+}
+
 /// Load a `.kproof` binary bundle from `path` into `arena`, enforcing that `path` is a
 /// regular file within `DEFAULT_MAX_KPROOF_FILE_BYTES`.
 #[cfg(feature = "native-io")]
@@ -368,20 +380,16 @@ pub fn load_kproof_file_with_max_bytes(
     max_bytes: u64,
     arena: &mut GlobalArena,
 ) -> Result<KProofStats, KernelError> {
-    let bytes = crate::parse::olean_loader::read_regular_file_bounded(
-        path,
-        max_bytes,
-        "kproof_io",
-        "kproof_limit",
-    )?;
+    let bytes = read_kproof_file_bounded(path, max_bytes)?;
     load_kproof_bytes(&bytes, arena)
 }
 
-/// Append a bundle, retaining its declaration names for axiom auditing across re-export merges.
-/// Any load or re-export merge failure atomically rolls back `arena` and `root_names`.
+/// Append an in-memory `.kproof` bundle, retaining its declaration names for axiom auditing across
+/// re-export merges. Any load or re-export merge failure atomically rolls back `arena` and
+/// `root_names`.
 #[cfg(feature = "native-io")]
-pub fn load_kproof_overlay(
-    path: &Path,
+pub fn load_kproof_overlay_bytes(
+    bytes: &[u8],
     arena: &mut GlobalArena,
     root_names: &mut Vec<NameId>,
 ) -> Result<KProofStats, KernelError> {
@@ -389,7 +397,7 @@ pub fn load_kproof_overlay(
     let root_names_before = root_names.len();
     let before = arena.num_decls();
     let first_block = arena.inductive_blocks.len();
-    let stats = match load_kproof_file(path, arena) {
+    let stats = match load_kproof_bytes(bytes, arena) {
         Ok(stats) => stats,
         Err(err) => {
             arena.rollback(ckpt);
@@ -408,24 +416,37 @@ pub fn load_kproof_overlay(
     Ok(stats)
 }
 
-/// Append a bundle onto a pre-verified base arena without permanently mutating base declarations,
-/// returning any extra re-exported theorems or base-axiom upgrade undo records for daemon rollback.
+/// Append a bundle, retaining its declaration names for axiom auditing across re-export merges.
 /// Any load or re-export merge failure atomically rolls back `arena` and `root_names`.
 #[cfg(feature = "native-io")]
-pub fn load_kproof_overlay_daemon(
+pub fn load_kproof_overlay(
     path: &Path,
     arena: &mut GlobalArena,
     root_names: &mut Vec<NameId>,
-) -> Result<(KProofStats, ReexportMergeDelta), KernelError> {
-    load_kproof_overlay_daemon_with_demoted(path, arena, root_names, None)
+) -> Result<KProofStats, KernelError> {
+    let bytes = read_kproof_file_bounded(path, DEFAULT_MAX_KPROOF_FILE_BYTES)?;
+    load_kproof_overlay_bytes(&bytes, arena, root_names)
 }
 
-/// Like `load_kproof_overlay_daemon`, passing `demoted_theorem_slots` from `--lazy-proofs`
+/// Append an in-memory `.kproof` bundle onto a pre-verified base arena without permanently mutating
+/// base declarations, returning any extra re-exported theorems or base-axiom upgrade undo records
+/// for daemon rollback. Any load or re-export merge failure atomically rolls back `arena` and
+/// `root_names`.
+#[cfg(feature = "native-io")]
+pub fn load_kproof_overlay_daemon_bytes(
+    bytes: &[u8],
+    arena: &mut GlobalArena,
+    root_names: &mut Vec<NameId>,
+) -> Result<(KProofStats, ReexportMergeDelta), KernelError> {
+    load_kproof_overlay_daemon_with_demoted_bytes(bytes, arena, root_names, None)
+}
+
+/// Like `load_kproof_overlay_daemon_bytes`, passing `demoted_theorem_slots` from `--lazy-proofs`
 /// so re-exported `.kproof` theorems/axioms match non-lazy semantics without overwriting
 /// demoted base theorem slots.
 #[cfg(feature = "native-io")]
-pub fn load_kproof_overlay_daemon_with_demoted(
-    path: &Path,
+pub fn load_kproof_overlay_daemon_with_demoted_bytes(
+    bytes: &[u8],
     arena: &mut GlobalArena,
     root_names: &mut Vec<NameId>,
     demoted_theorem_slots: Option<&rustc_hash::FxHashSet<usize>>,
@@ -434,7 +455,7 @@ pub fn load_kproof_overlay_daemon_with_demoted(
     let root_names_before = root_names.len();
     let before = arena.num_decls();
     let first_block = arena.inductive_blocks.len();
-    let stats = match load_kproof_file(path, arena) {
+    let stats = match load_kproof_bytes(bytes, arena) {
         Ok(stats) => stats,
         Err(err) => {
             arena.rollback(ckpt);
@@ -461,6 +482,32 @@ pub fn load_kproof_overlay_daemon_with_demoted(
         ReexportMergeDelta::default()
     };
     Ok((stats, delta))
+}
+
+/// Like `load_kproof_overlay_daemon`, passing `demoted_theorem_slots` from `--lazy-proofs`
+/// so re-exported `.kproof` theorems/axioms match non-lazy semantics without overwriting
+/// demoted base theorem slots.
+#[cfg(feature = "native-io")]
+pub fn load_kproof_overlay_daemon_with_demoted(
+    path: &Path,
+    arena: &mut GlobalArena,
+    root_names: &mut Vec<NameId>,
+    demoted_theorem_slots: Option<&rustc_hash::FxHashSet<usize>>,
+) -> Result<(KProofStats, ReexportMergeDelta), KernelError> {
+    let bytes = read_kproof_file_bounded(path, DEFAULT_MAX_KPROOF_FILE_BYTES)?;
+    load_kproof_overlay_daemon_with_demoted_bytes(&bytes, arena, root_names, demoted_theorem_slots)
+}
+
+/// Append a bundle onto a pre-verified base arena without permanently mutating base declarations,
+/// returning any extra re-exported theorems or base-axiom upgrade undo records for daemon rollback.
+/// Any load or re-export merge failure atomically rolls back `arena` and `root_names`.
+#[cfg(feature = "native-io")]
+pub fn load_kproof_overlay_daemon(
+    path: &Path,
+    arena: &mut GlobalArena,
+    root_names: &mut Vec<NameId>,
+) -> Result<(KProofStats, ReexportMergeDelta), KernelError> {
+    load_kproof_overlay_daemon_with_demoted(path, arena, root_names, None)
 }
 
 /// Load a `"KPRF\x01"` binary bundle from in-memory `bytes` into `arena`.

@@ -12,13 +12,21 @@
 //!    stdio/pipe `read`/`write`, `fstat`/`newfstatat`/`statx`/`close`, `clock_gettime`/
 //!    `getrandom`, and `exit`/`exit_group`/`rt_sigreturn`.
 
-use std::path::{Path, PathBuf};
+/// A validated, inode-pinned `--sandbox-dir` opened before `.olean` preloading so swapping the
+/// directory path for a symlink during preload cannot redirect Landlock confinement.
+pub struct PinnedSandboxDir {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    dir_file: std::fs::File,
+}
 
-/// Validate and canonicalize `--sandbox-dir` before `.olean` preloading.
+/// Validate, canonicalize, and inode-pin `--sandbox-dir` before `.olean` preloading.
 ///
 /// Preserves valid leading/trailing whitespace in existing directory names while rejecting
 /// empty, whitespace-only, NUL-containing, missing, or non-directory paths.
-pub fn validate_sandbox_dir(raw: &str) -> Result<PathBuf, String> {
+pub fn pin_sandbox_dir(raw: &str) -> Result<PinnedSandboxDir, String> {
     if raw.is_empty() || raw.trim().is_empty() || raw.as_bytes().contains(&0) {
         return Err("--sandbox-dir requires a non-empty directory path".to_string());
     }
@@ -26,21 +34,25 @@ pub fn validate_sandbox_dir(raw: &str) -> Result<PathBuf, String> {
     {
         Err("--sandbox-dir is only supported on Linux".to_string())
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     {
-        let canon = std::fs::canonicalize(Path::new(raw))
-            .map_err(|e| format!("invalid --sandbox-dir {raw:?}: {e}"))?;
-        let meta = std::fs::metadata(&canon)
-            .map_err(|e| format!("invalid --sandbox-dir {raw:?}: {e}"))?;
-        if !meta.is_dir() {
-            return Err(format!("--sandbox-dir is not a directory: {raw:?}"));
-        }
-        Ok(canon)
+        Err("--sandbox-dir is only supported on Linux x86_64 and aarch64".to_string())
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        let dir_file = linux_impl::pin_sandbox_dir_inner(raw)?;
+        Ok(PinnedSandboxDir { dir_file })
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn apply_sandbox(_sandbox_dir: &Path) -> Result<(), String> {
+pub fn apply_sandbox(_sandbox_dir: PinnedSandboxDir) -> Result<(), String> {
     Err("--sandbox-dir is only supported on Linux".to_string())
 }
 
@@ -48,7 +60,7 @@ pub fn apply_sandbox(_sandbox_dir: &Path) -> Result<(), String> {
     target_os = "linux",
     not(any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
-pub fn apply_sandbox(_sandbox_dir: &Path) -> Result<(), String> {
+pub fn apply_sandbox(_sandbox_dir: PinnedSandboxDir) -> Result<(), String> {
     Err("--sandbox-dir is only supported on Linux x86_64 and aarch64".to_string())
 }
 
@@ -56,8 +68,8 @@ pub fn apply_sandbox(_sandbox_dir: &Path) -> Result<(), String> {
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-pub fn apply_sandbox(sandbox_dir: &Path) -> Result<(), String> {
-    linux_impl::apply_sandbox_inner(sandbox_dir)
+pub fn apply_sandbox(sandbox_dir: PinnedSandboxDir) -> Result<(), String> {
+    linux_impl::apply_sandbox_inner(sandbox_dir.dir_file)
 }
 
 #[cfg(all(
@@ -65,7 +77,7 @@ pub fn apply_sandbox(sandbox_dir: &Path) -> Result<(), String> {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod linux_impl {
-    use std::fs::OpenOptions;
+    use std::fs::{File, OpenOptions};
     use std::io;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
@@ -97,6 +109,7 @@ mod linux_impl {
     const SYS_LANDLOCK_RESTRICT_SELF: usize = 446;
 
     const EPERM: u32 = 1;
+    const ENOTDIR: i32 = 20;
     const ENOSYS: u32 = 38;
     const MAX_KERNEL_ERRNO: isize = 4095;
 
@@ -121,6 +134,8 @@ mod linux_impl {
     #[cfg(target_arch = "x86_64")]
     mod arch {
         pub const AUDIT_ARCH: u32 = 0xC000_003E; // EM_X86_64 (62) | 64BIT | LE
+        pub const O_DIRECTORY: i32 = 0o0200000;
+        pub const O_NOFOLLOW: i32 = 0o0400000;
         pub const SYS_CLOSE: usize = 3;
         pub const SYS_PRCTL: usize = 157;
         pub const SYS_SETRLIMIT: usize = 160;
@@ -198,6 +213,8 @@ mod linux_impl {
     #[cfg(target_arch = "aarch64")]
     mod arch {
         pub const AUDIT_ARCH: u32 = 0xC000_00B7; // EM_AARCH64 (183) | 64BIT | LE
+        pub const O_DIRECTORY: i32 = 0o0040000;
+        pub const O_NOFOLLOW: i32 = 0o0100000;
         pub const SYS_CLOSE: usize = 57;
         pub const SYS_PRCTL: usize = 167;
         pub const SYS_SETRLIMIT: usize = 164;
@@ -403,7 +420,30 @@ mod linux_impl {
             .map_err(|e| format!("failed to enable PR_SET_NO_NEW_PRIVS: {e}"))
     }
 
-    fn apply_landlock(sandbox_dir: &Path) -> Result<(), String> {
+    pub(super) fn pin_sandbox_dir_inner(raw: &str) -> Result<File, String> {
+        let canon = std::fs::canonicalize(Path::new(raw))
+            .map_err(|e| format!("invalid --sandbox-dir {raw:?}: {e}"))?;
+        let dir_file = OpenOptions::new()
+            .read(true)
+            .custom_flags(O_PATH | arch::O_NOFOLLOW | arch::O_DIRECTORY)
+            .open(&canon)
+            .map_err(|e| {
+                if e.raw_os_error() == Some(ENOTDIR) {
+                    format!("--sandbox-dir is not a directory: {raw:?}")
+                } else {
+                    format!("invalid --sandbox-dir {raw:?}: {e}")
+                }
+            })?;
+        let meta = dir_file
+            .metadata()
+            .map_err(|e| format!("invalid --sandbox-dir {raw:?}: {e}"))?;
+        if !meta.is_dir() {
+            return Err(format!("--sandbox-dir is not a directory: {raw:?}"));
+        }
+        Ok(dir_file)
+    }
+
+    fn apply_landlock(dir_file: File) -> Result<(), String> {
         let abi = syscall(
             SYS_LANDLOCK_CREATE_RULESET,
             [0, 0, LANDLOCK_CREATE_RULESET_VERSION, 0, 0, 0],
@@ -442,16 +482,6 @@ mod linux_impl {
         .map_err(|e| format!("landlock_create_ruleset failed: {e}"))?;
         let ruleset_guard = FdGuard(ruleset_fd);
 
-        let dir_file = OpenOptions::new()
-            .read(true)
-            .custom_flags(O_PATH)
-            .open(sandbox_dir)
-            .map_err(|e| {
-                format!(
-                    "failed to open --sandbox-dir {} with O_PATH: {e}",
-                    sandbox_dir.display()
-                )
-            })?;
         let path_beneath = LandlockPathBeneathAttr {
             allowed_access: LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR,
             parent_fd: dir_file.as_raw_fd(),
@@ -638,10 +668,10 @@ mod linux_impl {
         .map_err(|e| format!("prctl(PR_SET_SECCOMP) failed: {e}"))
     }
 
-    pub(super) fn apply_sandbox_inner(sandbox_dir: &Path) -> Result<(), String> {
+    pub(super) fn apply_sandbox_inner(dir_file: File) -> Result<(), String> {
         set_core_dump_limit_zero()?;
         set_no_new_privs()?;
-        apply_landlock(sandbox_dir)?;
+        apply_landlock(dir_file)?;
         apply_seccomp_filter()?;
         Ok(())
     }

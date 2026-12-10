@@ -222,7 +222,9 @@ pub fn hash_file_handle(file: File) -> io::Result<(u64, String)> {
 
 #[cfg(feature = "native-io")]
 pub fn hash_file_streaming(path: &Path) -> io::Result<(u64, String)> {
-    let file = File::open(path)?;
+    let (file, _meta) =
+        crate::parse::olean_loader::open_regular_file_follow_symlinks(path, "receipt_io")
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.detail))?;
     hash_file_handle(file)
 }
 
@@ -1281,14 +1283,9 @@ impl ReceiptV1 {
 
     #[cfg(feature = "native-io")]
     pub fn from_file(path: &Path) -> Result<Self, String> {
-        let file = File::open(path)
-            .map_err(|e| format!("cannot open receipt {}: {e}", path.display()))?;
-        let meta = file
-            .metadata()
-            .map_err(|e| format!("cannot stat receipt {}: {e}", path.display()))?;
-        if !meta.is_file() {
-            return Err(format!("receipt {} is not a regular file", path.display()));
-        }
+        let (file, meta) =
+            crate::parse::olean_loader::open_regular_file_follow_symlinks(path, "receipt_io")
+                .map_err(|e| format!("cannot open receipt {}: {}", path.display(), e.detail))?;
         if meta.len() > MAX_RECEIPT_FILE_BYTES {
             return Err(format!(
                 "receipt {} exceeds maximum size {} bytes",

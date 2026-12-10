@@ -1296,4 +1296,203 @@ fn issue296_cli_strict_arena_and_receipt_accept_symlinked_ndjson_file() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn issue301_kproof_receipt_out_rejects_fifo_and_symlink_without_hang_or_leak() {
+    let dir = TempDir::new("issue301_kproof_fifo_symlink");
+
+    // 1. FIFO passed to `--kproof ... --receipt-out` must fail fast without hanging.
+    let fifo_path = dir.path().join("trap.kproof");
+    let mkfifo = Command::new("mkfifo").arg(&fifo_path).status().unwrap();
+    assert!(mkfifo.success(), "mkfifo failed");
+
+    let fifo_receipt = dir.path().join("fifo_receipt.json");
+    let out = run_bin(
+        &[
+            "--kproof",
+            fifo_path.to_str().unwrap(),
+            "--receipt-out",
+            fifo_receipt.to_str().unwrap(),
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "FIFO --kproof must decline immediately: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let fifo_rcpt = fast_lean_kernel::receipt::ReceiptV1::from_file(&fifo_receipt)
+        .expect("fifo receipt must be valid JSON");
+    assert!(
+        fifo_rcpt.inputs.is_empty(),
+        "rejected FIFO must not be re-opened or recorded in receipt.inputs: {:?}",
+        fifo_rcpt.inputs
+    );
+
+    // 2. Symlink passed to `--kproof ... --receipt-out` must not leak target file hash/size.
+    let secret_target = dir.path().join("secret_outside.bin");
+    let secret_bytes = b"TOP-SECRET-CONTENT-NEVER-LEAK-HASH";
+    std::fs::write(&secret_target, secret_bytes).unwrap();
+    let secret_sha = fast_lean_kernel::receipt::sha256_hex(secret_bytes);
+    let sym_kproof = dir.path().join("link.kproof");
+    std::os::unix::fs::symlink(&secret_target, &sym_kproof).unwrap();
+
+    let sym_receipt = dir.path().join("sym_receipt.json");
+    let sym_out = run_bin(
+        &[
+            "--kproof",
+            sym_kproof.to_str().unwrap(),
+            "--receipt-out",
+            sym_receipt.to_str().unwrap(),
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(
+        sym_out.status.code(),
+        Some(2),
+        "symlink --kproof must decline: stdout={} stderr={}",
+        String::from_utf8_lossy(&sym_out.stdout),
+        String::from_utf8_lossy(&sym_out.stderr)
+    );
+    let sym_text = std::fs::read_to_string(&sym_receipt).unwrap();
+    assert!(
+        !sym_text.contains(&secret_sha),
+        "rejected symlink target SHA-256 leaked into receipt:\n{sym_text}"
+    );
+    let sym_rcpt = fast_lean_kernel::receipt::ReceiptV1::from_file(&sym_receipt).unwrap();
+    assert!(sym_rcpt.inputs.is_empty(), "{:?}", sym_rcpt.inputs);
+}
+
+#[cfg(unix)]
+#[test]
+fn issue301_diff_receipt_rejects_fifo_without_hang() {
+    let dir = TempDir::new("issue301_diff_receipt_fifo");
+    let doc = concat!(
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"T\"}}\n",
+        "{\"ie\":0,\"sort\":0}\n",
+        "{\"axiom\":{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}\n",
+    );
+    let ndjson = dir.write_file("valid.ndjson", doc.as_bytes());
+    let valid_receipt = dir.path().join("valid.receipt.json");
+    let gen = run_bin(
+        &[
+            "--receipt-out",
+            valid_receipt.to_str().unwrap(),
+            ndjson.to_str().unwrap(),
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(gen.status.code(), Some(0));
+
+    let fifo_path = dir.path().join("receipt.fifo");
+    let mkfifo = Command::new("mkfifo").arg(&fifo_path).status().unwrap();
+    assert!(mkfifo.success(), "mkfifo failed");
+
+    let diff_out = run_bin(
+        &[
+            "--diff-receipt",
+            fifo_path.to_str().unwrap(),
+            valid_receipt.to_str().unwrap(),
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(
+        diff_out.status.code(),
+        Some(2),
+        "--diff-receipt on FIFO must error immediately without hanging: stderr={}",
+        String::from_utf8_lossy(&diff_out.stderr)
+    );
+}
+
+#[test]
+fn issue301_empty_name_declaration_receipt_roundtrips_cleanly() {
+    let dir = TempDir::new("issue301_empty_name_receipt");
+    // Declares a valid definition with Name.str .anonymous "" (empty formatted name).
+    let doc = concat!(
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"\"}}\n",
+        "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"x\"}}\n",
+        "{\"ie\":0,\"sort\":0}\n",
+        "{\"ie\":1,\"bvar\":0}\n",
+        "{\"ie\":2,\"forallE\":{\"name\":2,\"type\":0,\"body\":0,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":3,\"lam\":{\"name\":2,\"type\":0,\"body\":1,\"binderInfo\":\"default\"}}\n",
+        "{\"def\":{\"name\":1,\"levelParams\":[],\"type\":2,\"value\":3,\"hints\":\"abbrev\",\"safety\":\"safe\",\"all\":[1]}}\n",
+    );
+    let ndjson = dir.write_file("empty_name.ndjson", doc.as_bytes());
+    let receipt_path = dir.path().join("empty_name.receipt.json");
+    let out = run_bin(
+        &[
+            "--receipt-out",
+            receipt_path.to_str().unwrap(),
+            ndjson.to_str().unwrap(),
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let receipt = fast_lean_kernel::receipt::ReceiptV1::from_file(&receipt_path)
+        .expect("emitted receipt for empty-name decl must validate cleanly");
+    assert_eq!(receipt.validate_invariants(), Ok(()));
+    assert_eq!(receipt.targets.len(), 1);
+    assert_eq!(receipt.targets[0].name, "[empty]");
+
+    let diff = run_bin(
+        &[
+            "--diff-receipt",
+            receipt_path.to_str().unwrap(),
+            receipt_path.to_str().unwrap(),
+            "--no-regressions",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(
+        diff.status.code(),
+        Some(0),
+        "self-diff must pass: stdout={} stderr={}",
+        String::from_utf8_lossy(&diff.stdout),
+        String::from_utf8_lossy(&diff.stderr)
+    );
+}
+
+#[test]
+fn issue301_extreme_threads_flag_clamped_without_abort() {
+    let dir = TempDir::new("issue301_extreme_threads");
+    let doc = concat!(
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"x\"}}\n",
+        "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"idProp\"}}\n",
+        "{\"ie\":0,\"sort\":0}\n",
+        "{\"ie\":1,\"bvar\":0}\n",
+        "{\"ie\":2,\"forallE\":{\"name\":1,\"type\":0,\"body\":0,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":3,\"lam\":{\"name\":1,\"type\":0,\"body\":1,\"binderInfo\":\"default\"}}\n",
+        "{\"def\":{\"name\":2,\"levelParams\":[],\"type\":2,\"value\":3,\"hints\":\"abbrev\",\"safety\":\"safe\",\"all\":[2]}}\n",
+    );
+    let ndjson = dir.write_file("ok.ndjson", doc.as_bytes());
+    for huge_j in ["1000000000000", "4611686018427387904"] {
+        let out = run_bin(&["-j", huge_j, ndjson.to_str().unwrap()], &[], None);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "extreme -j {huge_j} must clamp instead of aborting: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+
 
