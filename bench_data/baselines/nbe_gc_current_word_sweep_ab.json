@@ -1,0 +1,386 @@
+{
+  "timestamp": "2026-12-11T09:57:19.777000+00:00",
+  "label": "GC word-batched sweep on current value backend",
+  "baseline_commit": "41d90a1e8789f1fe0aa4ec28b46d4fc12b4d62ec",
+  "candidate_source_diff_sha256": "aae5a96f7bceba6387ef89d630f27ad6de81e8d5b095f5e0183919a8a5b94d46",
+  "first_measurement_source_diff_sha256": "2ada09a57353b38be85977520b9e111f80758f34056c331f9d4dcd27af303d57",
+  "difference": "Only the new cfg(test) free-list boundary/reference test was added after the first measurements. Both CLI and slice binary hashes remain identical across the runs.",
+  "host": {
+    "os": "Linux",
+    "kernel": "6.18.58.1-microsoft-standard-WSL2",
+    "machine": "x86_64",
+    "logical_cpus": 14,
+    "cpu": "Intel(R) Core(TM) Ultra 5 225H"
+  },
+  "method": {
+    "rounds": 1,
+    "threads": 1,
+    "address_space_limit_gib": 4,
+    "cargo": "release --locked",
+    "rustflags": "",
+    "instructions_available": false,
+    "baseline": "Unmodified latest official main, including PR252/295/304/305/306; not Lean C++ or an older Rust kernel.",
+    "interpretation": "Single adjacent observations. Filesystem warming affects loader/whole-process time. Kernel time is reported separately; no confidence interval or general fastest-checker claim."
+  },
+  "arena_pairs": [
+    {
+      "case": "magma-list-deep-n36",
+      "variant": "baseline",
+      "exit": 0,
+      "wall": 0.81,
+      "user": 0.74,
+      "sys": 0.02,
+      "rss_kib": 54224,
+      "binary_sha256": "2331a73d1dfc69492bd9b11116bb23a9fae01d03403150f014a0d3e41b8cb191"
+    },
+    {
+      "case": "magma-list-deep-n36",
+      "variant": "candidate",
+      "exit": 0,
+      "wall": 0.74,
+      "user": 0.69,
+      "sys": 0.01,
+      "rss_kib": 52756,
+      "binary_sha256": "74d1691b5c482b0bd451f7a9875c6447da238a19d106c9e06b261db580a0c40c"
+    },
+    {
+      "case": "gf3-matrix-product",
+      "variant": "candidate",
+      "exit": 0,
+      "wall": 0.49,
+      "user": 0.41,
+      "sys": 0.03,
+      "rss_kib": 19904,
+      "binary_sha256": "74d1691b5c482b0bd451f7a9875c6447da238a19d106c9e06b261db580a0c40c"
+    },
+    {
+      "case": "gf3-matrix-product",
+      "variant": "baseline",
+      "exit": 0,
+      "wall": 0.46,
+      "user": 0.36,
+      "sys": 0.05,
+      "rss_kib": 19692,
+      "binary_sha256": "2331a73d1dfc69492bd9b11116bb23a9fae01d03403150f014a0d3e41b8cb191"
+    },
+    {
+      "case": "grind-field-kernel-cancel",
+      "variant": "baseline",
+      "exit": 0,
+      "wall": 2.88,
+      "user": 2.44,
+      "sys": 0.3,
+      "rss_kib": 50360,
+      "binary_sha256": "2331a73d1dfc69492bd9b11116bb23a9fae01d03403150f014a0d3e41b8cb191"
+    },
+    {
+      "case": "grind-field-kernel-cancel",
+      "variant": "candidate",
+      "exit": 0,
+      "wall": 2.73,
+      "user": 2.3,
+      "sys": 0.37,
+      "rss_kib": 51912,
+      "binary_sha256": "74d1691b5c482b0bd451f7a9875c6447da238a19d106c9e06b261db580a0c40c"
+    },
+    {
+      "case": "magma-list-pair-n21",
+      "variant": "baseline",
+      "exit": 0,
+      "wall": 2.31,
+      "user": 1.98,
+      "sys": 0.29,
+      "rss_kib": 447640,
+      "binary_sha256": "2331a73d1dfc69492bd9b11116bb23a9fae01d03403150f014a0d3e41b8cb191"
+    },
+    {
+      "case": "magma-list-pair-n21",
+      "variant": "candidate",
+      "exit": 0,
+      "wall": 2.18,
+      "user": 1.93,
+      "sys": 0.2,
+      "rss_kib": 447548,
+      "binary_sha256": "74d1691b5c482b0bd451f7a9875c6447da238a19d106c9e06b261db580a0c40c"
+    },
+    {
+      "case": "shared-subterm",
+      "variant": "candidate",
+      "exit": 0,
+      "wall": 0.04,
+      "user": 0.0,
+      "sys": 0.0,
+      "rss_kib": 10016,
+      "binary_sha256": "74d1691b5c482b0bd451f7a9875c6447da238a19d106c9e06b261db580a0c40c"
+    },
+    {
+      "case": "shared-subterm",
+      "variant": "baseline",
+      "exit": 0,
+      "wall": 0.04,
+      "user": 0.0,
+      "sys": 0.01,
+      "rss_kib": 10064,
+      "binary_sha256": "2331a73d1dfc69492bd9b11116bb23a9fae01d03403150f014a0d3e41b8cb191"
+    }
+  ],
+  "primary_slices": [
+    {
+      "module": "Init.Data.String.Lemmas.Decode",
+      "target": "_private.Init.Data.String.Lemmas.Decode.0.String.utf8EncodeChar_lt_utf8EncodeChar_of_utf8Size_lt",
+      "variant": "baseline",
+      "exit": 0,
+      "binary_sha256": "3b0fa4ec1a0659c1c501b1159efceb7b01575e19c2d1ba1e85b96582b7684b95",
+      "kernel_ms": 2469.5991940000004,
+      "wall": 3.83,
+      "user": 3.18,
+      "sys": 0.25,
+      "rss_kib": 149236,
+      "stdout": "LOADED exprs=2894681 expr_capacity=3034357 names=200392 levels=341\nSLICE targets=[\"_private.Init.Data.String.Lemmas.Decode.0.String.utf8EncodeChar_lt_utf8EncodeChar_of_utf8Size_lt\"] loaded_decls=34684 retained_decls=2660 excluded_extra_proofs=0 load_s=1.190 prep_s=0.126\nOUTCOME Accepted STATS CheckStats { total_decls: 2660, safe_checked: 2660, inductive_blocks: 102, unsafe_skipped: 0, trust_axioms: 0, dag_nodes: 2431, dag_edges: 33498, ideal_weighted_speedup: 14.74605332397825, cache_stats: CacheStats { hits: 3275, misses: 142378, inserts: 3137, evictions: 0 }, dag_time: 7.59573ms, check_time: 2.469599194s }\nSLOW _private.Init.Data.String.Lemmas.Decode.0.String.utf8EncodeChar_lt_utf8EncodeChar_of_utf8Size_lt 2126.463ms\nSLOW _private.Init.Data.Nat.Bitwise.Lemmas.0.Nat.two_pow_succ_sub_succ_div_two._proof_1_1 16.090ms\nSLOW _private.Init.Data.BitVec.Lemmas.0.BitVec.extractLsb'_append_eq_ite._proof_1_6 14.230ms\nSLOW _private.Init.Data.String.Lemmas.Decode.0.String.helper._proof_1_4 8.989ms\nSLOW List.lex_eq_true_iff_exists 8.074ms\nSLOW _private.Init.Data.Nat.Bitwise.Lemmas.0.Nat.testBit_two_pow_sub_succ._proof_1_3 7.503ms\nSLOW Lean.Omega.Constraint.combine_sat 7.497ms\nSLOW _private.Init.Data.String.Lemmas.Decode.0.String.helper._proof_1_3 7.150ms\nSLOW Nat.Internal.Linear.Poly.of_denote_eq_cancelAux 6.629ms\nSLOW Nat.Internal.Linear.Poly.denote_eq_cancelAux 6.003ms\nSLOW _private.Init.Data.BitVec.Lemmas.0.BitVec.extractLsb'_append_eq_ite._proof_1_8 5.508ms\nSLOW Nat.Internal.Linear.Poly.denote_le_cancelAux 4.898ms\n"
+    },
+    {
+      "module": "Init.Data.String.Lemmas.Decode",
+      "target": "_private.Init.Data.String.Lemmas.Decode.0.String.utf8EncodeChar_lt_utf8EncodeChar_of_utf8Size_lt",
+      "variant": "candidate",
+      "exit": 0,
+      "binary_sha256": "78deb09998d69ba72ae39c2ef1e78d30c3b9d1aae16da77256ba6eca3f8d9f30",
+      "kernel_ms": 2027.421016,
+      "wall": 3.01,
+      "user": 2.77,
+      "sys": 0.17,
+      "rss_kib": 149576,
+      "stdout": "LOADED exprs=2894681 expr_capacity=3034357 names=200392 levels=341\nSLICE targets=[\"_private.Init.Data.String.Lemmas.Decode.0.String.utf8EncodeChar_lt_utf8EncodeChar_of_utf8Size_lt\"] loaded_decls=34684 retained_decls=2660 excluded_extra_proofs=0 load_s=0.825 prep_s=0.124\nOUTCOME Accepted STATS CheckStats { total_decls: 2660, safe_checked: 2660, inductive_blocks: 102, unsafe_skipped: 0, trust_axioms: 0, dag_nodes: 2431, dag_edges: 33498, ideal_weighted_speedup: 14.74605332397825, cache_stats: CacheStats { hits: 3275, misses: 142378, inserts: 3137, evictions: 0 }, dag_time: 7.534642ms, check_time: 2.027421016s }\nSLOW _private.Init.Data.String.Lemmas.Decode.0.String.utf8EncodeChar_lt_utf8EncodeChar_of_utf8Size_lt 1703.851ms\nSLOW _private.Init.Data.Nat.Bitwise.Lemmas.0.Nat.two_pow_succ_sub_succ_div_two._proof_1_1 16.024ms\nSLOW _private.Init.Data.BitVec.Lemmas.0.BitVec.extractLsb'_append_eq_ite._proof_1_6 12.009ms\nSLOW List.lex_eq_true_iff_exists 8.776ms\nSLOW _private.Init.Data.Nat.Bitwise.Lemmas.0.Nat.testBit_two_pow_sub_succ._proof_1_3 7.575ms\nSLOW _private.Init.Data.String.Lemmas.Decode.0.String.helper._proof_1_3 7.190ms\nSLOW _private.Init.Data.String.Lemmas.Decode.0.String.helper._proof_1_4 6.825ms\nSLOW _private.Init.Data.BitVec.Lemmas.0.BitVec.extractLsb'_append_eq_ite._proof_1_8 5.506ms\nSLOW Nat 4.792ms\nSLOW Lean.Omega.Constraint.combine_sat 4.200ms\nSLOW Nat.Internal.Linear.Poly.of_denote_eq_cancelAux 4.188ms\nSLOW Nat.Internal.Linear.Poly.of_denote_le_cancelAux 3.902ms\n"
+    },
+    {
+      "module": "Conjectures.Goldbach.FinitePostBoundaryPrimeBlock",
+      "target": "_private.Conjectures.Goldbach.FinitePostBoundaryPrimeBlock.0.PostBoundaryCertificates.prime_4000000000000000037",
+      "variant": "baseline",
+      "exit": 0,
+      "binary_sha256": "3b0fa4ec1a0659c1c501b1159efceb7b01575e19c2d1ba1e85b96582b7684b95",
+      "kernel_ms": 961.306448,
+      "wall": 22.48,
+      "user": 13.36,
+      "sys": 4.0,
+      "rss_kib": 1206932,
+      "stdout": "LOADED exprs=22405524 expr_capacity=40244483 names=2547092 levels=4322\nSLICE targets=[\"_private.Conjectures.Goldbach.FinitePostBoundaryPrimeBlock.0.PostBoundaryCertificates.prime_4000000000000000037\"] loaded_decls=316823 retained_decls=7648 excluded_extra_proofs=8 load_s=19.797 prep_s=1.580\nOUTCOME Accepted STATS CheckStats { total_decls: 7648, safe_checked: 7648, inductive_blocks: 326, unsafe_skipped: 0, trust_axioms: 0, dag_nodes: 6942, dag_edges: 86246, ideal_weighted_speedup: 27.230737391747326, cache_stats: CacheStats { hits: 5759, misses: 218037, inserts: 4607, evictions: 0 }, dag_time: 88.411829ms, check_time: 961.306448ms }\nSLOW List.eraseP_append_left._f 9.492ms\nSLOW _private.Init.Data.Nat.Lemmas.0.Nat.sub_lt_sub_iff_right._proof_1_1 7.493ms\nSLOW _private.Init.Grind.Ring.Basic.0.Lean.Grind.Ring.intCast_nat_sub._proof_1_2 7.331ms\nSLOW Nat.Internal.Linear.Poly.denote_le_cancelAux 6.043ms\nSLOW _private.Mathlib.Data.List.Perm.Lattice.0.List.Perm.bagInter_right._proof_1_3 5.364ms\nSLOW Nat.Internal.Linear.Poly.of_denote_eq_cancelAux 5.362ms\nSLOW Lean.Omega.Constraint.combine_sat 4.993ms\nSLOW Nat.Internal.Linear.Poly.of_denote_le_cancelAux 4.702ms\nSLOW _private.Mathlib.Order.Interval.Finset.Nat.0.Nat.instLocallyFiniteOrder._proof_8 4.630ms\nSLOW Nat.Internal.Linear.Poly.denote_eq_cancelAux 4.511ms\nSLOW _private.Init.Grind.Ring.Basic.0.Lean.Grind.Ring.intCast_nat_sub._proof_1_3 4.431ms\nSLOW _private.Init.Data.Nat.Lemmas.0.Nat.lt_sub_iff_add_lt'._proof_1_1 4.147ms\n"
+    },
+    {
+      "module": "Conjectures.Goldbach.FinitePostBoundaryPrimeBlock",
+      "target": "_private.Conjectures.Goldbach.FinitePostBoundaryPrimeBlock.0.PostBoundaryCertificates.prime_4000000000000000037",
+      "variant": "candidate",
+      "exit": 0,
+      "binary_sha256": "78deb09998d69ba72ae39c2ef1e78d30c3b9d1aae16da77256ba6eca3f8d9f30",
+      "kernel_ms": 794.672157,
+      "wall": 14.29,
+      "user": 12.17,
+      "sys": 2.14,
+      "rss_kib": 1207380,
+      "stdout": "LOADED exprs=22405524 expr_capacity=40244483 names=2547092 levels=4322\nSLICE targets=[\"_private.Conjectures.Goldbach.FinitePostBoundaryPrimeBlock.0.PostBoundaryCertificates.prime_4000000000000000037\"] loaded_decls=316823 retained_decls=7648 excluded_extra_proofs=8 load_s=11.814 prep_s=1.546\nOUTCOME Accepted STATS CheckStats { total_decls: 7648, safe_checked: 7648, inductive_blocks: 326, unsafe_skipped: 0, trust_axioms: 0, dag_nodes: 6942, dag_edges: 86246, ideal_weighted_speedup: 27.230737391747326, cache_stats: CacheStats { hits: 5759, misses: 218037, inserts: 4607, evictions: 0 }, dag_time: 84.34694ms, check_time: 794.672157ms }\nSLOW _private.Init.Data.Nat.Lemmas.0.Nat.sub_lt_sub_iff_right._proof_1_1 8.100ms\nSLOW _private.Init.Grind.Ring.Basic.0.Lean.Grind.Ring.intCast_nat_sub._proof_1_2 6.855ms\nSLOW List.perm_inv_core 5.882ms\nSLOW Lean.Omega.Constraint.combine_sat 5.177ms\nSLOW Nat.Internal.Linear.Poly.of_denote_le_cancelAux 5.071ms\nSLOW _private.Mathlib.Data.List.Perm.Lattice.0.List.Perm.bagInter_right._proof_1_3 4.682ms\nSLOW Nat.powMod._unary._proof_1 4.450ms\nSLOW Nat.Internal.Linear.Poly.of_denote_eq_cancelAux 3.980ms\nSLOW Nat.Internal.Linear.Poly.denote_eq_cancelAux 3.962ms\nSLOW Nat 3.784ms\nSLOW Nat.Internal.Linear.Poly.denote_le_cancelAux 3.757ms\nSLOW _private.Init.Data.Nat.Mod.0.Nat.mul_lt_mul_left._proof_1_1 3.405ms\n"
+    }
+  ],
+  "init": [
+    {
+      "variant": "baseline",
+      "exit": 0,
+      "binary_sha256": "2331a73d1dfc69492bd9b11116bb23a9fae01d03403150f014a0d3e41b8cb191",
+      "wall": 25.11,
+      "user": 23.47,
+      "sys": 0.49,
+      "rss_kib": 134688,
+      "report": {
+        "module": "Init",
+        "mode": "olean",
+        "constants": 66150,
+        "decls": 66150,
+        "wall_s": 24.805532,
+        "elapsed_ms": 24805.532,
+        "peak_rss_mib": 131.531,
+        "ok": true,
+        "outcome": "accepted",
+        "exit_code": 0,
+        "policy": "olean_library",
+        "threads": 1,
+        "modules_loaded": 668,
+        "load_s": 3.549123,
+        "dag_s": 1.21026,
+        "check_s": 19.583306,
+        "safe_checked": 66107,
+        "inductive_blocks": 606,
+        "unsafe_skipped": 138,
+        "trust_axioms": 0,
+        "dag_nodes": 64714,
+        "dag_edges": 81071,
+        "ideal_weighted_speedup": 48.807,
+        "cache_hits": 274349,
+        "cache_misses": 4474649,
+        "modules": [
+          "Init"
+        ],
+        "lazy_proofs": true,
+        "wave_budget_mib": 8,
+        "waves": 50,
+        "theorems_stripped": 45588,
+        "peak_exprs": 1349246,
+        "retained_exprs": 1225602,
+        "reclaimed_exprs": 5461321,
+        "allowed_axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "disallowed_axioms": [],
+        "used_axioms": [],
+        "checked_axiom_roots": 1,
+        "verdict": "tainted_verified",
+        "tainted": true,
+        "taint_reasons": [
+          "olean_library_unsafe_skipped",
+          "lazy_proofs_partial"
+        ],
+        "axioms": [],
+        "sorry_declarations": [],
+        "failure_kind": null,
+        "failure_reason": null
+      }
+    },
+    {
+      "variant": "candidate",
+      "exit": 0,
+      "binary_sha256": "74d1691b5c482b0bd451f7a9875c6447da238a19d106c9e06b261db580a0c40c",
+      "wall": 22.83,
+      "user": 23.07,
+      "sys": 0.25,
+      "rss_kib": 146580,
+      "report": {
+        "module": "Init",
+        "mode": "olean",
+        "constants": 66150,
+        "decls": 66150,
+        "wall_s": 23.188045,
+        "elapsed_ms": 23188.045,
+        "peak_rss_mib": 143.145,
+        "ok": true,
+        "outcome": "accepted",
+        "exit_code": 0,
+        "policy": "olean_library",
+        "threads": 1,
+        "modules_loaded": 668,
+        "load_s": 2.450278,
+        "dag_s": 1.196962,
+        "check_s": 19.049405,
+        "safe_checked": 66107,
+        "inductive_blocks": 606,
+        "unsafe_skipped": 138,
+        "trust_axioms": 0,
+        "dag_nodes": 64714,
+        "dag_edges": 81071,
+        "ideal_weighted_speedup": 48.807,
+        "cache_hits": 274349,
+        "cache_misses": 4474649,
+        "modules": [
+          "Init"
+        ],
+        "lazy_proofs": true,
+        "wave_budget_mib": 8,
+        "waves": 50,
+        "theorems_stripped": 45588,
+        "peak_exprs": 1349246,
+        "retained_exprs": 1225602,
+        "reclaimed_exprs": 5461321,
+        "allowed_axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "disallowed_axioms": [],
+        "used_axioms": [],
+        "checked_axiom_roots": 1,
+        "verdict": "tainted_verified",
+        "tainted": true,
+        "taint_reasons": [
+          "olean_library_unsafe_skipped",
+          "lazy_proofs_partial"
+        ],
+        "axioms": [],
+        "sorry_declarations": [],
+        "failure_kind": null,
+        "failure_reason": null
+      }
+    }
+  ],
+  "validation": {
+    "release_tests": {
+      "passed": 694,
+      "failed": 0,
+      "ignored": 29
+    },
+    "clippy_all_targets_warnings_denied": true,
+    "wasm32_no_default_features": true,
+    "static_checks": [
+      {
+        "command": [
+          "python3",
+          "scripts/audit_repo_hygiene.py",
+          "--strict"
+        ],
+        "exit": 0,
+        "output": "# Repository hygiene audit\n\n| Check | Status | Findings |\n|---|---|---:|\n| Cargo dependencies | PASS | 0 |\n| Rust unsafe | PASS | 0 |\n| Secret patterns | PASS | 0 |\n| Python scripts | PASS | 0 |\n| Shell scripts | PASS | 0 |\n"
+      },
+      {
+        "command": [
+          "python3",
+          "scripts/check_repo_docs.py"
+        ],
+        "exit": 0,
+        "output": "59 scripts (55 Python, 4 shell), 0 syntax errors\n22 documents, 303 resolved references, 0 missing references\n"
+      },
+      {
+        "command": [
+          "python3",
+          "scripts/validate_baselines_schema.py",
+          "--root",
+          "bench_data",
+          "--strict"
+        ],
+        "exit": 0,
+        "output": "Bench data validation: PASS (checked_files=49, passed=49, failed=0, warnings=0, ok=True)\n\n| File | Kind | Status | Detail |\n|---|---|---|---|\n| baselines/arena_leaderboard_ref.json | baseline | PASS | ok |\n| baselines/composite_level_instantiation_ab.json | baseline | PASS | ok |\n| baselines/issue238_ed31908_win_1t_flk.json | baseline | PASS | ok |\n| baselines/issue238_ed31908_win_1t_leck.json | baseline | PASS | ok |\n| baselines/m3_demo2_48c_arena238.json | baseline | PASS | ok |\n| baselines/m3_demo2_48c_olean_vs_leck.json | baseline | PASS | ok |\n| baselines/m3_demo2_48c_profile238.json | baseline | PASS | ok |\n| baselines/m4_infra_48c_4way_pk.json | baseline | PASS | ok |\n| baselines/m4_infra_48c_leck_fresh.json | baseline | PASS | ok |\n| baselines/m4_infra_48c_olean_suite.json | baseline | PASS | ok |\n| baselines/m4_infra_48c_profile238.json | baseline | PASS | ok |\n| baselines/m4_infra_perf_init.json | baseline | PASS | ok |\n| baselines/m4_infra_perf_magma.json | baseline | PASS | ok |\n| baselines/m4_infra_perf_proj.json | baseline | PASS | ok |\n| baselines/m4_wave1_48c_arena238.json | baseline | PASS | ok |\n| baselines/m4_wave1_48c_olean_suite.json | baseline | PASS | ok |\n| baselines/m4_wave1_48c_profile238.json | baseline | PASS | ok |\n| baselines/m4_wave1_perf_app_lam.json | baseline | PASS | ok |\n| baselines/m4_wave1_perf_grind_cancel.json | baseline | PASS | ok |\n| baselines/m4_wave1_perf_magma.json | baseline | PASS | ok |\n| baselines/m4_wave1_perf_unfold_fb.json | baseline | PASS | ok |\n| baselines/m4_wave2a_48c_arena238.json | baseline | PASS | ok |\n| baselines/m4_wave2a_48c_init_matrix.json | baseline | PASS | ok |\n| baselines/m4_wave2a_48c_olean_suite.json | baseline | PASS | ok |\n| baselines/m4_wave2a_48c_olean_vs_leck.json | baseline | PASS | ok |\n| baselines/m4_wave2a_48c_profile238.json | baseline | PASS | ok |\n| baselines/m4_wave2b_32c_arena238.json | baseline | PASS | ok |\n| baselines/m4_wave2b_32c_profile238.json | baseline | PASS | ok |\n| baselines/m4_wave3_48c_microbench.json | baseline | PASS | ok |\n| baselines/m5_cp08_32c_arena238.json | baseline | PASS | ok |\n| baselines/m5_cp08_32c_profile238.json | baseline | PASS | ok |\n| baselines/m5_cp08_olean_lazy_rss.json | baseline_lazy_rss | PASS | ok |\n| baselines/m5_head_32c_arena238.json | baseline | PASS | ok |\n| baselines/m5_head_32c_olean_lazy_rss.json | baseline_lazy_rss | PASS | ok |\n| baselines/m5_head_32c_profile238_1t.json | baseline | PASS | ok |\n| baselines/m5_head_32c_profile238_4t.json | baseline | PASS | ok |\n| baselines/m5_head_48c_arena238.json | baseline | PASS | ok |\n| baselines/m5_head_48c_profile238_1t.json | baseline | PASS | ok |\n| baselines/m5_head_48c_profile238_4t.json | baseline | PASS | ok |\n| baselines/m5_issue171_ab.json | baseline | PASS | ok |\n| baselines/m5_issue237_239_ab.json | baseline | PASS | ok |\n| baselines/m5_issue238_48c_cp08_vs_head_ab.json | baseline | PASS | ok |\n| baselines/m5_pr252_32c_3way_ab.json | baseline | PASS | ok |\n| baselines/m5_pr289_32c_cp08_vs_head_ab.json | baseline | PASS | ok |\n| budgets/m4_48c_default.json | budget | PASS | ok |\n| budgets/m5_32c_default.json | budget | PASS | ok |\n| history.jsonl | history | PASS | ok |\n| manifests/issue238-3efc637b/sources.json | generic | PASS | ok |\n| manifests/issue238-3efc637b/windows-large.json | generic | PASS | ok |\n"
+      }
+    ],
+    "arena_266": {
+      "1t": {
+        "total": 266,
+        "bad_pass": 98,
+        "bad_total": 98,
+        "good_pass": 140,
+        "good_total": 140,
+        "unsound_false_accept": 0,
+        "declined": 0,
+        "timeouts": 0,
+        "crashes": 0,
+        "wall_s": 6.465,
+        "ok": true
+      },
+      "4t": {
+        "total": 266,
+        "bad_pass": 98,
+        "bad_total": 98,
+        "good_pass": 140,
+        "good_total": 140,
+        "unsound_false_accept": 0,
+        "declined": 0,
+        "timeouts": 0,
+        "crashes": 0,
+        "wall_s": 5.267,
+        "ok": true
+      }
+    }
+  },
+  "limitations": [
+    "No consistent whole-process memory saving: Init RSS increases from 134688 to 146580 KiB in this observation.",
+    "GF3 wall/user time regresses in the short pair.",
+    "Goldbach selects 7648 primary safe dependencies, retains all loaded ASTs and explicitly excludes 8 unrelated alternate proof copies. Production CLI copy checking is unchanged.",
+    "Init is production end-to-end lazy proof verification: 668 modules, same 66107 safe checks including proof copies, 138 unsafe skips by OleanLibrary policy, 0 compiler-trust axioms; requested Nat.add_comm audit accepted. Not whole Mathlib or whole Goldbach verification.",
+    "First full release test attempt failed because DrvFS does not support FIFO. The unchanged binaries passed after using native Linux /opt/flk-test-tmp inside this workspace's D-backed WSL VHD.",
+    "Official guard-mutation review and independent Linux instruction-count comparison remain for upstream review; no official CI result claimed."
+  ]
+}

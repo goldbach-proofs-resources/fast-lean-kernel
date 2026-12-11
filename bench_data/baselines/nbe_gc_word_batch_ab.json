@@ -1,0 +1,478 @@
+{
+  "schema": "fast-lean-kernel-gc-word-batch-ab-v1",
+  "generated_utc": "2026-12-09T00:18:17.5782842Z",
+  "host": {
+    "system": "Linux",
+    "kernel": "6.18.58.1-microsoft-standard-WSL2",
+    "cpus": 14,
+    "machine": "x86_64",
+    "model": "Intel(R) Core(TM) Ultra 5 225H"
+  },
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "rustflags": "",
+  "source": {
+    "upstream_base": "319d50321ee7673a85966afca40479432fd10569",
+    "integration_baseline": "12d46acaa8d9490d5f615817072a2804c350267a",
+    "integration_candidate": "87e961c5b16385b95915a0beb35329fa43e115cf",
+    "candidate_parent": "621b1e1a6427e6b58274fca5ae0d3926e3eb9f12",
+    "candidate_diff_sha256": "8600689c4fb9c4182d61d6629bf9e18bfa7c209bc18565cbb7b413ba01752f27",
+    "changed_source": "src/kernel/nbe_gc.rs",
+    "scope": "Isolates only batched free-list construction on the existing integration, which already contains earlier GC changes, compiler-partial compatibility, NbE application/body-cache/value optimizations and composite-level substitution caching. Not a standalone main-versus-entire-PR timing."
+  },
+  "method": {
+    "pairs": 1,
+    "workers": 1,
+    "limit_gib": 4,
+    "short_timeout_s": 60,
+    "goldbach_timeout_s": 180,
+    "order": "Short cases alternate order by case; Goldbach baseline then candidate.",
+    "units": "External wall/user/sys seconds and process max RSS KiB; Goldbach kernel check_time separately excludes eager loading and preparation.",
+    "instructions": null,
+    "limitations": "Hardware instructions unavailable in WSL. Software CPU samples are not instruction counts. Single observations, not medians, confidence intervals, or leaderboard claims."
+  },
+  "arena": {
+    "flags": [
+      "--strict-arena",
+      "-j",
+      "1"
+    ],
+    "binary_sha256": {
+      "baseline": "956f8a6f15710e6a35e2f7cc3c90f1e85c63aa2424c6df6f970fcc33e22c1056",
+      "candidate": "b8111d913328f1f7f0895b913357df86d105f947225a0c90cb626d3b3a71159a"
+    },
+    "rows": [
+      {
+        "case": "magma-list-deep-n36",
+        "variant": "baseline",
+        "exit": 0,
+        "time": {
+          "wall": 4.57,
+          "user": 4.46,
+          "sys": 0.06,
+          "rss_kib": 319056
+        }
+      },
+      {
+        "case": "magma-list-deep-n36",
+        "variant": "candidate",
+        "exit": 0,
+        "time": {
+          "wall": 4.07,
+          "user": 4.0,
+          "sys": 0.09,
+          "rss_kib": 319720
+        }
+      },
+      {
+        "case": "gf3-matrix-product",
+        "variant": "candidate",
+        "exit": 0,
+        "time": {
+          "wall": 0.4,
+          "user": 0.35,
+          "sys": 0.02,
+          "rss_kib": 19872
+        }
+      },
+      {
+        "case": "gf3-matrix-product",
+        "variant": "baseline",
+        "exit": 0,
+        "time": {
+          "wall": 0.39,
+          "user": 0.36,
+          "sys": 0.0,
+          "rss_kib": 19752
+        }
+      },
+      {
+        "case": "grind-field-kernel-cancel",
+        "variant": "baseline",
+        "exit": 0,
+        "time": {
+          "wall": 2.55,
+          "user": 2.45,
+          "sys": 0.05,
+          "rss_kib": 17396
+        }
+      },
+      {
+        "case": "grind-field-kernel-cancel",
+        "variant": "candidate",
+        "exit": 0,
+        "time": {
+          "wall": 2.49,
+          "user": 2.39,
+          "sys": 0.07,
+          "rss_kib": 17568
+        }
+      }
+    ],
+    "validation": "All 238 available local samples pass: 98 bad rejected and 140 good accepted. Not the complete 266 official corpus."
+  },
+  "goldbach": {
+    "module": "Conjectures.Goldbach.FinitePostBoundaryPrimeBlock",
+    "target": "_private.Conjectures.Goldbach.FinitePostBoundaryPrimeBlock.0.PostBoundaryCertificates.prime_4000000000000000037",
+    "lean_commit": "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9",
+    "mathlib_commit": "fc4f59e5",
+    "slice_source_sha256": "0e83cf0d5c21ff18b3bb78e99340939185bbe28cc3752e8f239803f351edcb33",
+    "scope": "Primary certificate and dependency diagnostic: 7648 safe declarations, zero unsafe skipping/trust, eight unrelated alternate proof copies explicitly excluded. Full imported AST remains resident. Not full-module verification or production lazy-loader RSS. Eager filesystem warmup is not an optimization gain.",
+    "rows": [
+      {
+        "variant": "baseline",
+        "exit": 0,
+        "binary_sha256": "3cc5718f2714d6da814676e03b574fb68e85ed8cfcfa59104cc5741cffa56f89",
+        "time": {
+          "wall": 18.27,
+          "user": 11.73,
+          "sys": 2.45,
+          "rss_kib": 1202388
+        },
+        "stdout": "LOADED exprs=22405524 expr_capacity=40244483 names=2547092 levels=4322\nSLICE targets=[\"_private.Conjectures.Goldbach.FinitePostBoundaryPrimeBlock.0.PostBoundaryCertificates.prime_4000000000000000037\"] loaded_decls=316823 retained_decls=7648 excluded_extra_proofs=8 load_s=16.207 prep_s=1.150\nOUTCOME Accepted STATS CheckStats { total_decls: 7648, safe_checked: 7648, inductive_blocks: 326, unsafe_skipped: 0, trust_axioms: 0, dag_nodes: 6942, dag_edges: 86246, ideal_weighted_speedup: 27.230737391747326, cache_stats: CacheStats { hits: 10907, misses: 255869, inserts: 5113, evictions: 0 }, dag_time: 83.226762ms, check_time: 784.966651ms }\nSLOW _private.Init.Grind.Ring.Basic.0.Lean.Grind.Ring.intCast_nat_sub._proof_1_2 8.858ms\nSLOW _private.Init.Data.Nat.Lemmas.0.Nat.sub_lt_sub_iff_right._proof_1_1 8.535ms\nSLOW _private.Init.Data.Nat.Lemmas.0.Nat.lt_sub_iff_add_lt'._proof_1_1 6.577ms\nSLOW Nat.Internal.Linear.Poly.of_denote_le_cancelAux 6.048ms\nSLOW _private.Mathlib.Data.List.Perm.Lattice.0.List.Perm.bagInter_right._proof_1_3 5.567ms\nSLOW _private.Init.Grind.Ring.Basic.0.Lean.Grind.Ring.intCast_nat_sub._proof_1_3 5.424ms\nSLOW _private.Init.Data.Nat.PowMod.0.Nat.powMod_def._proof_1_4 5.309ms\nSLOW Nat.powMod._unary._proof_1 5.273ms\nSLOW Nat.Internal.Linear.Poly.of_denote_eq_cancelAux 5.143ms\nSLOW _private.Init.Data.Nat.Mod.0.Nat.mul_lt_mul_left._proof_1_1 4.982ms\nSLOW Nat.Internal.Linear.Poly.denote_eq_cancelAux 4.557ms\nSLOW _private.Init.Data.Nat.Sqrt.Lemmas.0.Nat.sqrt.iter_sq_le._proof_1_2 4.544ms\n",
+        "stderr": ""
+      },
+      {
+        "variant": "candidate",
+        "exit": 0,
+        "binary_sha256": "56cbb15606cdcccd535f795e90aed1d11cb3d0eac1d42bcb5db38e7295d3fb86",
+        "time": {
+          "wall": 12.19,
+          "user": 10.9,
+          "sys": 1.26,
+          "rss_kib": 1202496
+        },
+        "stdout": "LOADED exprs=22405524 expr_capacity=40244483 names=2547092 levels=4322\nSLICE targets=[\"_private.Conjectures.Goldbach.FinitePostBoundaryPrimeBlock.0.PostBoundaryCertificates.prime_4000000000000000037\"] loaded_decls=316823 retained_decls=7648 excluded_extra_proofs=8 load_s=10.164 prep_s=1.161\nOUTCOME Accepted STATS CheckStats { total_decls: 7648, safe_checked: 7648, inductive_blocks: 326, unsafe_skipped: 0, trust_axioms: 0, dag_nodes: 6942, dag_edges: 86246, ideal_weighted_speedup: 27.230737391747326, cache_stats: CacheStats { hits: 10907, misses: 255869, inserts: 5113, evictions: 0 }, dag_time: 81.224168ms, check_time: 731.895122ms }\nSLOW _private.Init.Data.Nat.Lemmas.0.Nat.sub_lt_sub_iff_right._proof_1_1 8.448ms\nSLOW _private.Init.Grind.Ring.Basic.0.Lean.Grind.Ring.intCast_nat_sub._proof_1_2 8.293ms\nSLOW _private.Init.Data.Nat.PowMod.0.Nat.powMod_def._proof_1_4 6.449ms\nSLOW _private.Init.Data.Nat.Lemmas.0.Nat.lt_sub_iff_add_lt'._proof_1_1 6.188ms\nSLOW Nat.powMod._unary._proof_1 5.861ms\nSLOW _private.Init.Data.Nat.Mod.0.Nat.mul_lt_mul_left._proof_1_1 5.551ms\nSLOW Nat.Internal.Linear.Poly.of_denote_eq_cancelAux 5.478ms\nSLOW Nat.Internal.Linear.Poly.denote_le_cancelAux 5.416ms\nSLOW Nat.Internal.Linear.Poly.of_denote_le_cancelAux 5.353ms\nSLOW _private.Init.Grind.Ring.Basic.0.Lean.Grind.Ring.intCast_nat_sub._proof_1_3 5.345ms\nSLOW _private.Mathlib.Data.List.Perm.Lattice.0.List.Perm.bagInter_right._proof_1_3 4.658ms\nSLOW Nat.Internal.Linear.Poly.denote_eq_cancelAux 4.583ms\n",
+        "stderr": ""
+      }
+    ]
+  },
+  "summary": {
+    "magma_wall_s": [
+      4.57,
+      4.07
+    ],
+    "grind_wall_s": [
+      2.55,
+      2.49
+    ],
+    "gf3_wall_s": [
+      0.39,
+      0.4
+    ],
+    "goldbach_check_ms": [
+      784.966651,
+      731.895122
+    ],
+    "conclusion": "About 11% lower Magma wall time and 7% lower Goldbach diagnostic kernel time in this pair. RSS essentially flat/slightly higher; no process RAM saving or universal improvement claimed."
+  },
+  "rejected_allocator_experiments": [
+    {
+      "experiment": "bitmap-free-runs-01",
+      "binary_sha256": {
+        "baseline": "956f8a6f15710e6a35e2f7cc3c90f1e85c63aa2424c6df6f970fcc33e22c1056",
+        "candidate": "ccc23c7e70087326b2a0da9102d410cbf382ed176bc3a9e1a652f66b65e147f9"
+      },
+      "rounds": 1,
+      "rows": [
+        {
+          "case": "magma-list-deep-n36",
+          "variant": "baseline",
+          "exit": 0,
+          "time": {
+            "wall": 4.63,
+            "user": 4.34,
+            "sys": 0.21,
+            "rss_kib": 319012
+          }
+        },
+        {
+          "case": "magma-list-deep-n36",
+          "variant": "candidate",
+          "exit": 0,
+          "time": {
+            "wall": 5.57,
+            "user": 5.38,
+            "sys": 0.18,
+            "rss_kib": 317600
+          }
+        },
+        {
+          "case": "gf3-matrix-product",
+          "variant": "candidate",
+          "exit": 0,
+          "time": {
+            "wall": 0.45,
+            "user": 0.38,
+            "sys": 0.04,
+            "rss_kib": 20048
+          }
+        },
+        {
+          "case": "gf3-matrix-product",
+          "variant": "baseline",
+          "exit": 0,
+          "time": {
+            "wall": 0.51,
+            "user": 0.47,
+            "sys": 0.01,
+            "rss_kib": 19740
+          }
+        },
+        {
+          "case": "grind-field-kernel-cancel",
+          "variant": "baseline",
+          "exit": 0,
+          "time": {
+            "wall": 2.96,
+            "user": 2.8,
+            "sys": 0.1,
+            "rss_kib": 17484
+          }
+        },
+        {
+          "case": "grind-field-kernel-cancel",
+          "variant": "candidate",
+          "exit": 0,
+          "time": {
+            "wall": 3.46,
+            "user": 3.43,
+            "sys": 0.04,
+            "rss_kib": 16828
+          }
+        }
+      ],
+      "decision": "Rejected for CPU regression on another workload; not included in the final allocator."
+    },
+    {
+      "experiment": "bitmap-free-runs-02",
+      "binary_sha256": {
+        "baseline": "956f8a6f15710e6a35e2f7cc3c90f1e85c63aa2424c6df6f970fcc33e22c1056",
+        "candidate": "7c3dc67ed054e478742ffb2791367d6340c32e536f61ffbb17356a1f44effb34"
+      },
+      "rounds": 1,
+      "rows": [
+        {
+          "case": "magma-list-deep-n36",
+          "variant": "baseline",
+          "exit": 0,
+          "time": {
+            "wall": 4.86,
+            "user": 4.72,
+            "sys": 0.1,
+            "rss_kib": 318980
+          }
+        },
+        {
+          "case": "magma-list-deep-n36",
+          "variant": "candidate",
+          "exit": 0,
+          "time": {
+            "wall": 4.65,
+            "user": 4.48,
+            "sys": 0.14,
+            "rss_kib": 317660
+          }
+        },
+        {
+          "case": "gf3-matrix-product",
+          "variant": "candidate",
+          "exit": 0,
+          "time": {
+            "wall": 0.42,
+            "user": 0.37,
+            "sys": 0.04,
+            "rss_kib": 20048
+          }
+        },
+        {
+          "case": "gf3-matrix-product",
+          "variant": "baseline",
+          "exit": 0,
+          "time": {
+            "wall": 0.39,
+            "user": 0.37,
+            "sys": 0.0,
+            "rss_kib": 19776
+          }
+        },
+        {
+          "case": "grind-field-kernel-cancel",
+          "variant": "baseline",
+          "exit": 0,
+          "time": {
+            "wall": 2.54,
+            "user": 2.53,
+            "sys": 0.03,
+            "rss_kib": 17476
+          }
+        },
+        {
+          "case": "grind-field-kernel-cancel",
+          "variant": "candidate",
+          "exit": 0,
+          "time": {
+            "wall": 3.12,
+            "user": 3.07,
+            "sys": 0.03,
+            "rss_kib": 16928
+          }
+        }
+      ],
+      "decision": "Rejected for CPU regression on another workload; not included in the final allocator."
+    },
+    {
+      "experiment": "bitmap-free-word-03",
+      "binary_sha256": {
+        "baseline": "956f8a6f15710e6a35e2f7cc3c90f1e85c63aa2424c6df6f970fcc33e22c1056",
+        "candidate": "2cf1fe30a25905159ec526a644a2eb4c5ea58146c55d97ecf77d40a546327f7a"
+      },
+      "rounds": 1,
+      "rows": [
+        {
+          "case": "magma-list-deep-n36",
+          "variant": "baseline",
+          "exit": 0,
+          "time": {
+            "wall": 4.55,
+            "user": 4.35,
+            "sys": 0.11,
+            "rss_kib": 319008
+          }
+        },
+        {
+          "case": "magma-list-deep-n36",
+          "variant": "candidate",
+          "exit": 0,
+          "time": {
+            "wall": 4.32,
+            "user": 4.15,
+            "sys": 0.12,
+            "rss_kib": 317500
+          }
+        },
+        {
+          "case": "gf3-matrix-product",
+          "variant": "candidate",
+          "exit": 0,
+          "time": {
+            "wall": 0.45,
+            "user": 0.37,
+            "sys": 0.05,
+            "rss_kib": 20088
+          }
+        },
+        {
+          "case": "gf3-matrix-product",
+          "variant": "baseline",
+          "exit": 0,
+          "time": {
+            "wall": 0.4,
+            "user": 0.37,
+            "sys": 0.01,
+            "rss_kib": 19808
+          }
+        },
+        {
+          "case": "grind-field-kernel-cancel",
+          "variant": "baseline",
+          "exit": 0,
+          "time": {
+            "wall": 2.57,
+            "user": 2.47,
+            "sys": 0.05,
+            "rss_kib": 17452
+          }
+        },
+        {
+          "case": "grind-field-kernel-cancel",
+          "variant": "candidate",
+          "exit": 0,
+          "time": {
+            "wall": 2.59,
+            "user": 2.52,
+            "sys": 0.03,
+            "rss_kib": 16960
+          }
+        }
+      ],
+      "decision": "Rejected for CPU regression on another workload; not included in the final allocator."
+    },
+    {
+      "experiment": "bitmap-free-box-04",
+      "binary_sha256": {
+        "baseline": "956f8a6f15710e6a35e2f7cc3c90f1e85c63aa2424c6df6f970fcc33e22c1056",
+        "candidate": "834a69e3f25858efc2ad0073b0f248b17e63b79528b9b1c0153ad606ac28c2f1"
+      },
+      "rounds": 1,
+      "rows": [
+        {
+          "case": "magma-list-deep-n36",
+          "variant": "baseline",
+          "exit": 0,
+          "time": {
+            "wall": 4.44,
+            "user": 4.22,
+            "sys": 0.1,
+            "rss_kib": 318972
+          }
+        },
+        {
+          "case": "magma-list-deep-n36",
+          "variant": "candidate",
+          "exit": 0,
+          "time": {
+            "wall": 5.18,
+            "user": 4.98,
+            "sys": 0.13,
+            "rss_kib": 317572
+          }
+        },
+        {
+          "case": "gf3-matrix-product",
+          "variant": "candidate",
+          "exit": 0,
+          "time": {
+            "wall": 0.42,
+            "user": 0.37,
+            "sys": 0.02,
+            "rss_kib": 19880
+          }
+        },
+        {
+          "case": "gf3-matrix-product",
+          "variant": "baseline",
+          "exit": 0,
+          "time": {
+            "wall": 0.39,
+            "user": 0.35,
+            "sys": 0.02,
+            "rss_kib": 19696
+          }
+        },
+        {
+          "case": "grind-field-kernel-cancel",
+          "variant": "baseline",
+          "exit": 0,
+          "time": {
+            "wall": 2.57,
+            "user": 2.47,
+            "sys": 0.06,
+            "rss_kib": 17456
+          }
+        },
+        {
+          "case": "grind-field-kernel-cancel",
+          "variant": "candidate",
+          "exit": 0,
+          "time": {
+            "wall": 3.38,
+            "user": 3.31,
+            "sys": 0.04,
+            "rss_kib": 17016
+          }
+        }
+      ],
+      "decision": "Rejected for CPU regression on another workload; not included in the final allocator."
+    }
+  ]
+}

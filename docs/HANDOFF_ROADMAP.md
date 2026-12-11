@@ -1,5 +1,11 @@
 # 续跑留档与下次唤醒 Roadmap (`HANDOFF_ROADMAP.md`)
 
+## 2026-12-11：PR #244 的最新主线兼容更新（待官方审核）
+
+`perf/gc-word-sweep-current` 基于官方 `41d90a1`，仅迁移仍未被 #252 覆盖的 GC 按 word 批量清扫及死 Copy 槽免清零；不覆盖新的弱缓存、根追踪、回收预算或安全门禁。已过 694 项 release 测试（29 项显式忽略）、Clippy 零告警、WASM 纯核构建及 1T/4T 各 266 个 Arena 夹具；其中 98 bad 全拒绝、140 good 全通过，另外 28 个夹具满足退出码契约。
+
+同机一次 A/B：Goldbach 的 7,648 个主证明依赖检查 `961.31 → 794.67 ms`；字符串切片 `2469.60 → 2027.42 ms`；生产 `Init` 内核 `19.583 → 19.049 s`。`Init` RSS 同时 `131.5 → 143.1 MiB`，GF3 小样本也变慢，不能称通用加速或省内存。Goldbach 切片保留全导入 AST，并明确排除 8 个无关备用证明，不代表全模块验证。完整数据与限制见 `bench_data/baselines/nbe_gc_current_word_sweep_ab.json`。这些是本地待审结果；下方 32C 实测和 Arena 发布基线仍固定在各表明示的 `174fbb2`，不将本轮本地测量冒充新发布成绩。
+
 > **用途**：本文件是 `fast-lean-kernel` 项目的**唯一进度事实源（SSOT）与跨会话唤醒记忆**。  
 > **对齐基线**：`origin/main @ 174fbb2`（2026-12-09，全仓工程主线闭环：已完成 Wave-A 全量健全性、`#289` NbE GC 性能修复、`#216` Goldbach 接入文档、`#287` KProof DAG 缩减器、`#249` 输入抗歧义与 44 原语锁固、`#248` 最小 2 层 TCB 与 `wasm32` 零 I/O 门禁、`#250` 多内核差分仲裁与 Linux Landlock/seccomp 自沙箱、`#171` 值域 `is_def_eq_val` + 24B `NbeVal`，并在 32C AMD EPYC 9754 上完成三方同机实测与 Arena **10/10 GO** 锁定）。  
 > **反形式主义红线**：全体角色（0/1/2/3/4/5/J 号）必须严格遵守 [`docs/agents/ROLE_0_LEAD.md`](./agents/ROLE_0_LEAD.md) 第 3 节与 [`docs/agents/TEAM_CHARTER.md`](./agents/TEAM_CHARTER.md) 铁律 4——**禁止空钩子假验证、禁止跨机混比与隐藏更强对手、禁止累加串行 RSS、禁止刷碎片脚本与零实测合入、负面结果（超时/OOM/回退）必须如实落盘**。

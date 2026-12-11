@@ -94,6 +94,39 @@ fn for_each_dead_bit(bits: &[u64], n: usize, mut f: impl FnMut(usize)) {
     }
 }
 
+/// Rebuild the stable-handle free list in word-sized batches. The mark bitmap
+/// keeps zero padding, so only this view masks the last word; live-bit users
+/// and ephemeron reachability retain their original representation.
+#[cold]
+#[inline(never)]
+fn write_free_handles(bits: &[u64], n: usize, floor: usize, free: &mut Vec<u32>) {
+    free.clear();
+    let count = n - bitset_count_ones(bits);
+    if free.capacity() == 0 {
+        free.reserve_exact(count);
+    } else {
+        free.reserve(count);
+    }
+    let mut partial = [0u32; 64];
+    for (index, &word) in bits.iter().enumerate() {
+        let remaining = n - index * 64;
+        let valid = if remaining >= 64 { u64::MAX } else { (1u64 << remaining) - 1 };
+        let mut dead = !word & valid;
+        if dead == 0 { continue; }
+        let base = floor + index * 64;
+        if dead == u64::MAX {
+            free.extend((0..64).map(|bit| (base + bit) as u32));
+        } else {
+            let len = dead.count_ones() as usize;
+            for id in &mut partial[..len] {
+                *id = (base + dead.trailing_zeros() as usize) as u32;
+                dead &= dead - 1;
+            }
+            free.extend_from_slice(&partial[..len]);
+        }
+    }
+}
+
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn drain_mark_queue(
@@ -348,24 +381,18 @@ impl Collector {
         }
         // Rebuild each free set, including holes left from a previous collection.
         // Handles of live nodes never change, preserving thunk and cache identity.
-        tc.nbe.reuse_slots().vals.clear();
-        tc.nbe.reuse_slots().envs.clear();
-        tc.nbe.reuse_slots().spines.clear();
-        for_each_dead_bit(vals, n_vals, |i| {
-            let i = i + self.floor.vals;
-            *tc.nbe.vals.get_mut(i as u32) = NbeVal::Sort(LevelId::ZERO);
-            tc.nbe.reuse_slots().vals.push(i as u32);
-        });
-        for_each_dead_bit(envs, n_envs, |i| {
-            let i = i + self.floor.envs;
-            *tc.nbe.envs.get_mut(i as u32) = NbeEnvFrame { prev: EMPTY_ENV, ..NbeEnvFrame::default() };
-            tc.nbe.reuse_slots().envs.push(i as u32);
-        });
-        for_each_dead_bit(spines, n_spines, |i| {
-            let i = i + self.floor.spines;
-            *tc.nbe.spines.get_mut(i as u32) = NbeSpine { prev: EMPTY_SPINE, ..NbeSpine::default() };
-            tc.nbe.reuse_slots().spines.push(i as u32);
-        });
+        // These three payloads are Copy and own no resources. Dead payloads are
+        // never traced, caches are invalidated below, and allocation overwrites
+        // a recycled slot before publishing its handle. Avoid dirtying every
+        // dead node merely to replace it again on the next allocation.
+        fn assert_copy<T: Copy>() {}
+        assert_copy::<NbeVal>();
+        assert_copy::<NbeEnvFrame>();
+        assert_copy::<NbeSpine>();
+        let free = tc.nbe.reuse_slots();
+        write_free_handles(vals, n_vals, self.floor.vals, &mut free.vals);
+        write_free_handles(envs, n_envs, self.floor.envs, &mut free.envs);
+        write_free_handles(spines, n_spines, self.floor.spines, &mut free.spines);
         let recycled_any = !tc.nbe.reuse_slots().vals.is_empty()
             || !tc.nbe.reuse_slots().envs.is_empty()
             || !tc.nbe.reuse_slots().spines.is_empty();
@@ -458,6 +485,40 @@ fn trace_value(value: &NbeVal, pending: &mut Vec<Root>, bigs: &mut [u64], big_fl
 mod tests {
     use super::*;
     use crate::arena::intern::GlobalArena;
+
+    #[test]
+    fn batched_sweep_matches_slot_reference_and_preserves_reuse_order() {
+        let mut free = vec![u32::MAX; 17];
+        for n in [0, 1, 2, 63, 64, 65, 127, 128, 129, 4097, 1_000_000] {
+            for floor in [0, 37, u32::MAX as usize - n] {
+                for pattern in 0..4 {
+                    let mut bits = Vec::new();
+                    bitset_reset(&mut bits, n);
+                    let mut expected = Vec::new();
+                    for i in 0..n {
+                        let live = match pattern {
+                            0 => false,
+                            1 => true,
+                            2 => i % 3 == 0,
+                            _ => (i.wrapping_mul(0x9e3779b1) ^ (i >> 3)) & 7 == 0,
+                        };
+                        if live {
+                            bitset_set(&mut bits, i);
+                        } else {
+                            expected.push((floor + i) as u32);
+                        }
+                    }
+                    write_free_handles(&bits, n, floor, &mut free);
+                    assert_eq!(free, expected, "n={n} floor={floor} pattern={pattern}");
+                    assert_eq!(bitset_count_ones(&bits), n - expected.len());
+                    while let Some(id) = expected.pop() {
+                        assert_eq!(free.pop(), Some(id));
+                    }
+                    assert!(free.is_empty());
+                }
+            }
+        }
+    }
 
     #[test]
     fn large_prefix_small_live_suffix_collection_cost() {
