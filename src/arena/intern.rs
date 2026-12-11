@@ -21,6 +21,8 @@ fn alloc_arena_id() -> u64 {
 
 // Re-verify frozen 16-byte cache-line layout invariant.
 const _: () = assert!(std::mem::size_of::<ExprHot>() == 16);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<NameNode>() == 16);
 
 const EMPTY_SLOT: u32 = u32::MAX;
 // Reserve the all-ones index so a packed entry can never equal EMPTY_SLOT.
@@ -291,11 +293,12 @@ fn dec_loose(r: u16) -> u16 {
 
 #[inline]
 fn hash_name_str(parent: NameId, s: &str) -> u64 {
-    let mut h = FxHasher::default();
-    1u8.hash(&mut h);
-    parent.0.hash(&mut h);
-    s.as_bytes().hash(&mut h);
-    mix64(h.finish())
+    hash_name_str_component(parent, NameString::hash_text(s))
+}
+
+#[inline]
+fn hash_name_str_component(parent: NameId, component_hash: u64) -> u64 {
+    mix64(component_hash.rotate_left(27) ^ parent.0 as u64 ^ 0x9e37_79b9_7f4a_7c15)
 }
 
 #[inline]
@@ -311,7 +314,7 @@ fn hash_name_num(parent: NameId, n: u64) -> u64 {
 fn hash_name_node(node: &NameNode) -> u64 {
     match node {
         NameNode::Anonymous => 0,
-        NameNode::Str { parent, s } => hash_name_str(*parent, s),
+        NameNode::Str { parent, s } => hash_name_str_component(*parent, s.cached_hash()),
         NameNode::Num { parent, n } => hash_name_num(*parent, *n),
     }
 }
@@ -662,6 +665,11 @@ pub struct GlobalArena {
 
     // Compact 4-byte-per-slot open-addressing hash-cons tables.
     name_table: InternTable,
+    // Non-owning component dictionary. Sparse representative NameIds are
+    // recorded in creation order so rollback removes exactly new components
+    // without retaining any Arc or scanning every surviving name.
+    name_components: InternTable,
+    component_names: Vec<NameId>,
     level_table: InternTable,
     expr_table: InternTable,
     /// Monotonically assigned, non-reusable identity for cross-arena cache isolation.
@@ -712,6 +720,8 @@ impl GlobalArena {
             extra_theorems: Vec::new(),
             format_version: None,
             name_table: InternTable::with_capacity(names_cap),
+            name_components: InternTable::default(),
+            component_names: Vec::new(),
             level_table: InternTable::with_capacity(levels_cap),
             expr_table: InternTable::with_capacity(exprs_cap),
             arena_id: alloc_arena_id(),
@@ -746,15 +756,28 @@ impl GlobalArena {
     pub fn intern_name(&mut self, node: NameNode) -> NameId {
         match node {
             NameNode::Anonymous => NameId::ANONYMOUS,
-            NameNode::Str { parent, s } => self.intern_name_str_boxed(parent, s),
+            NameNode::Str { parent, s } => self.intern_name_str_shared(parent, s),
             NameNode::Num { parent, n } => self.intern_name_num(parent, n),
         }
     }
 
     /// Zero-allocation-on-hit interning for `NameNode::Str`.
     pub fn intern_name_str(&mut self, parent: NameId, s: &str) -> NameId {
+        self.intern_name_str_with(parent, s, NameString::hash_text(s), || s.into())
+    }
+
+    /// Reuse a decoded component on misses without copying its bytes. Exact
+    /// full-name hits still avoid even an Arc clone/drop pair.
+    pub(crate) fn intern_shared_name_str(&mut self, parent: NameId, s: &NameString) -> NameId {
+        self.intern_name_str_with(parent, s, s.cached_hash(), || s.clone())
+    }
+
+    fn intern_name_str_with(
+        &mut self, parent: NameId, s: &str, component_hash: u64,
+        make_component: impl FnOnce() -> NameString,
+    ) -> NameId {
         debug_assert!((parent.0 as usize) < self.names.len());
-        let h = hash_name_str(parent, s);
+        let h = hash_name_str_component(parent, component_hash);
         let names = &self.names;
         let empty_idx = match self.name_table.find_or_slot(h, |slot| {
             matches!(
@@ -766,19 +789,24 @@ impl GlobalArena {
             Err(idx) => idx,
         };
         let id = self.names.len() as u32;
+        let component_hash = mix64(component_hash);
+        let shared = self.lookup_name_component(component_hash, s);
+        let new_component = shared.is_none();
+        let component = shared.unwrap_or_else(make_component);
         self.names.push(NameNode::Str {
             parent,
-            s: s.into(),
+            s: component,
         });
+        if new_component { self.insert_name_component(component_hash, NameId(id)); }
         let names = &self.names;
         self.name_table
             .insert_at_or_grow(empty_idx, h, id, |slot| hash_name_node(&names[slot as usize]));
         NameId(id)
     }
 
-    fn intern_name_str_boxed(&mut self, parent: NameId, s: Box<str>) -> NameId {
+    fn intern_name_str_shared(&mut self, parent: NameId, s: NameString) -> NameId {
         debug_assert!((parent.0 as usize) < self.names.len());
-        let h = hash_name_str(parent, &s);
+        let h = hash_name_str_component(parent, s.cached_hash());
         let names = &self.names;
         let empty_idx = match self.name_table.find_or_slot(h, |slot| {
             matches!(
@@ -790,11 +818,63 @@ impl GlobalArena {
             Err(idx) => idx,
         };
         let id = self.names.len() as u32;
+        let component_hash = mix64(s.cached_hash());
+        let shared = self.lookup_name_component(component_hash, &s);
+        let new_component = shared.is_none();
+        let s = shared.unwrap_or(s);
         self.names.push(NameNode::Str { parent, s });
+        if new_component { self.insert_name_component(component_hash, NameId(id)); }
         let names = &self.names;
         self.name_table
             .insert_at_or_grow(empty_idx, h, id, |slot| hash_name_node(&names[slot as usize]));
         NameId(id)
+    }
+
+    #[inline]
+    fn lookup_name_component(&self, hash: u64, component: &str) -> Option<NameString> {
+        let id = self.name_components.find(hash, |id| {
+            matches!(&self.names[id as usize], NameNode::Str { s, .. } if s.as_ref() == component)
+        })?;
+        let NameNode::Str { s, .. } = &self.names[id as usize] else { unreachable!("string component") };
+        Some(s.clone())
+    }
+
+    fn insert_name_component(&mut self, hash: u64, id: NameId) {
+        let names = &self.names;
+        self.name_components.insert_unique(hash, id.0, |slot| {
+            let NameNode::Str { s, .. } = &names[slot as usize] else { unreachable!("string component") };
+            mix64(s.cached_hash())
+        });
+        self.component_names.push(id);
+    }
+
+    fn rollback_name_components(&mut self, name_cutoff: usize) {
+        let keep = self.component_names.partition_point(|id| (id.0 as usize) < name_cutoff);
+        if keep == self.component_names.len() { return; }
+        let names = &self.names;
+        let hash = |slot: u32| {
+            let NameNode::Str { s, .. } = &names[slot as usize] else { unreachable!("string component") };
+            mix64(s.cached_hash())
+        };
+        if keep == 0 {
+            self.name_components.clear_slots();
+        } else if (self.component_names.len() - keep).saturating_mul(2) >= self.name_components.len {
+            self.name_components.clear_slots();
+            for &id in &self.component_names[..keep] {
+                self.name_components.insert_unique(hash(id.0), id.0, hash);
+            }
+        } else {
+            for &id in &self.component_names[keep..] {
+                self.name_components.remove(hash(id.0), id.0, hash);
+            }
+        }
+        self.component_names.truncate(keep);
+        self.name_components.maybe_shrink_after_rollback(hash);
+        if self.component_names.capacity() > 65_536
+            && self.component_names.len().saturating_mul(8) < self.component_names.capacity()
+        {
+            self.component_names.shrink_to(keep.max(64));
+        }
     }
 
     /// Intern `NameNode::Num`.
@@ -2155,6 +2235,7 @@ impl GlobalArena {
             }
         }
 
+        self.rollback_name_components(ckpt.names_len);
         self.names.truncate(ckpt.names_len);
         self.levels.truncate(ckpt.levels_len);
         self.level_has_param.truncate(ckpt.levels_len);
@@ -2200,6 +2281,92 @@ impl GlobalArena {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn name_components_share_bytes_without_merging_parents_or_hash_collisions() {
+        let mut arena = GlobalArena::new();
+        let a = arena.intern_name_str(NameId::ANONYMOUS, "A");
+        let b = arena.intern_name_str(NameId::ANONYMOUS, "B");
+        let c = arena.intern_name_str(NameId::ANONYMOUS, "C");
+        let component = "_hygCtx_α_🚀";
+        let na = arena.intern_name_str(a, component);
+        let nb = arena.intern_name_str(b, component);
+        let NameNode::Str { s: sa, .. } = arena.get_name(na) else { panic!("string name") };
+        let NameNode::Str { s: sb, .. } = arena.get_name(nb) else { panic!("string name") };
+        assert!(sa.ptr_eq(sb), "different parents should share component allocation");
+        assert_ne!(na, nb);
+        assert_ne!(arena.get_name(na), arena.get_name(nb));
+        assert_eq!(arena.lookup_name_str(a, component), Some(na));
+        assert_eq!(arena.lookup_name_str(b, component), Some(nb));
+
+        // Remove fingerprints to force exact byte comparisons on a bucket collision.
+        arena.name_components.widen_ids(u32::MAX - 1);
+        let mask = arena.name_components.slots.len() - 1;
+        let slot = mix64(NameString::hash_text(component)) as usize & mask;
+        let collision = (0..10_000).map(|n| format!("component_{n}"))
+            .find(|s| mix64(NameString::hash_text(s)) as usize & mask == slot).unwrap();
+        let other = arena.intern_name(NameNode::Str { parent: b, s: collision.as_str().into() });
+        let nc = arena.intern_name_str(c, component);
+        assert_eq!(arena.format_name(other), format!("B.{collision}"));
+        assert_eq!(arena.format_name(nc), format!("C.{component}"));
+        assert_ne!(other, nc);
+        assert_eq!(arena.intern_name(NameNode::Str { parent: c, s: component.into() }), nc);
+        let decoded: NameString = "unique_decoded_component".into();
+        let from_loader = arena.intern_shared_name_str(a, &decoded);
+        let NameNode::Str { s, .. } = arena.get_name(from_loader) else { panic!("string name") };
+        assert!(s.ptr_eq(&decoded), "decoder-to-arena transfer must not copy bytes");
+    }
+
+    #[test]
+    fn name_component_dictionary_does_not_retain_rolled_back_strings() {
+        let mut arena = GlobalArena::new();
+        let parent = arena.intern_name_str(NameId::ANONYMOUS, "base");
+        let checkpoint = arena.checkpoint();
+        for n in 0..128 {
+            let text = format!("unique_request_{n}");
+            let name = arena.intern_name_str(parent, &text);
+            let NameNode::Str { s, .. } = arena.get_name(name) else { panic!("string name") };
+            let weak = s.downgrade();
+            arena.rollback(checkpoint);
+            assert!(weak.upgrade().is_none(), "component dictionary must not own discarded data");
+            assert_eq!(arena.names.len(), checkpoint.names_len);
+            assert_eq!(arena.lookup_name_str(parent, &text), None);
+            let replacement = arena.intern_name_str(parent, "replacement");
+            assert_eq!(replacement, name, "rollback should reuse the same name slot");
+            assert_eq!(arena.format_name(replacement), "base.replacement");
+            arena.rollback(checkpoint);
+        }
+    }
+
+    #[test]
+    fn sparse_name_components_survive_small_and_bulk_rollbacks() {
+        let mut arena = GlobalArena::new();
+        let mut representatives = Vec::new();
+        for n in 0..500 {
+            let parent = arena.intern_name_num(NameId::ANONYMOUS, n);
+            let name = arena.intern_name_str(parent, &format!("component_{}", n % 37));
+            if n < 37 { representatives.push(name); }
+        }
+        let checkpoint = arena.checkpoint();
+        for added in [4, 500] {
+            let mut discarded = Vec::new();
+            for n in 0..added {
+                let id = arena.intern_name_str(NameId::ANONYMOUS, &format!("temporary_{n}"));
+                let NameNode::Str { s, .. } = arena.get_name(id) else { panic!("string name") };
+                discarded.push(s.downgrade());
+            }
+            arena.rollback(checkpoint);
+            assert!(discarded.iter().all(|s| s.upgrade().is_none()));
+            for (n, &base) in representatives.iter().enumerate() {
+                let parent = arena.intern_name_num(NameId::ANONYMOUS, 1000 + n as u64);
+                let copy = arena.intern_name_str(parent, &format!("component_{n}"));
+                let NameNode::Str { s: first, .. } = arena.get_name(base) else { panic!("string name") };
+                let NameNode::Str { s: second, .. } = arena.get_name(copy) else { panic!("string name") };
+                assert!(first.ptr_eq(second), "rollback must preserve old sparse representatives");
+            }
+            arena.rollback(checkpoint);
+        }
+    }
 
     #[test]
     fn packed_fingerprints_filter_candidates_but_still_check_exact_ids() {

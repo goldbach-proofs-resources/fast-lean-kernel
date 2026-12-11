@@ -5,6 +5,80 @@
 //! compile against these exact handles, 16-byte hot layout, and traits.
 
 use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::ops::Deref;
+use std::sync::Arc;
+use rustc_hash::FxHasher;
+
+/// Thin, immutable shared storage for a hierarchical name component.
+/// The content hash is computed once; equality still checks the actual bytes.
+#[derive(Clone)]
+pub struct NameString(Arc<NameStringData>);
+
+pub(crate) struct NameStringData {
+    hash: u64,
+    text: Box<str>,
+}
+
+impl NameString {
+    #[inline]
+    pub(crate) fn hash_text(text: &str) -> u64 {
+        let mut h = FxHasher::default();
+        text.as_bytes().hash(&mut h);
+        h.finish()
+    }
+
+    #[inline]
+    pub(crate) fn cached_hash(&self) -> u64 { self.0.hash }
+
+    #[cfg(test)]
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) }
+
+    #[cfg(test)]
+    pub(crate) fn downgrade(&self) -> std::sync::Weak<NameStringData> { Arc::downgrade(&self.0) }
+}
+
+impl From<Box<str>> for NameString {
+    fn from(text: Box<str>) -> Self {
+        Self(Arc::new(NameStringData { hash: Self::hash_text(&text), text }))
+    }
+}
+
+impl From<&str> for NameString {
+    fn from(text: &str) -> Self { Self::from(Box::<str>::from(text)) }
+}
+
+impl From<String> for NameString {
+    fn from(text: String) -> Self { Self::from(text.into_boxed_str()) }
+}
+
+impl Deref for NameString {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str { &self.0.text }
+}
+
+impl AsRef<str> for NameString {
+    #[inline]
+    fn as_ref(&self) -> &str { self }
+}
+
+impl PartialEq for NameString {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.cached_hash() == other.cached_hash() && self.as_ref() == other.as_ref()
+    }
+}
+
+impl Eq for NameString {}
+
+impl Hash for NameString {
+    fn hash<H: Hasher>(&self, state: &mut H) { self.as_ref().hash(state); }
+}
+
+impl fmt::Debug for NameString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { fmt::Debug::fmt(self.as_ref(), f) }
+}
 
 /// Compact 32-bit interned handle for hierarchical Lean `Name`.
 /// `NameId(0)` is always `Name::Anonymous`.
@@ -65,7 +139,9 @@ pub struct SpineId(pub u32);
 #[derive(Clone, Eq, PartialEq, Hash, Debug)]
 pub enum NameNode {
     Anonymous,
-    Str { parent: NameId, s: Box<str> },
+    /// Immutable component bytes may be shared across different parents.
+    /// Equality and hashing remain structural, not allocation-identity based.
+    Str { parent: NameId, s: NameString },
     Num { parent: NameId, n: u64 },
 }
 

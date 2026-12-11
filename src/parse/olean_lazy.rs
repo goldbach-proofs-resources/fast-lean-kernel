@@ -499,7 +499,7 @@ impl SelectiveRemap {
                 }
                 NameNode::Str { parent, s } => {
                     let p = NameId(self.names[parent.0 as usize]);
-                    dst.intern_name_str(p, s)
+                    dst.intern_shared_name_str(p, s)
                 }
             };
             self.names[nid.0 as usize] = interned.0;
