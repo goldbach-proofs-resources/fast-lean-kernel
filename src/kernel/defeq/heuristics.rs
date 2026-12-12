@@ -645,12 +645,10 @@ pub(super) fn proj_val_may_reduce_to_struct_ctor(
 ) -> bool {
     for _ in 0..4 {
         match *tc.nbe.get_val(sv) {
-            NbeVal::NeutralProj {
-                struct_name: s,
-                struct_val,
-                spine,
-                ..
-            } if spine == EMPTY_SPINE => {
+            NbeVal::NeutralProj { struct_name: s, pair, .. }
+                if tc.nbe.get_spine(pair).prev == EMPTY_SPINE =>
+            {
+                let struct_val = tc.nbe.get_spine(pair).arg;
                 struct_name = s;
                 sv = struct_val;
             }
@@ -737,14 +735,11 @@ pub(super) fn proj_val_head_should_reduce_before_delta(
     proj_val: ValId,
     other_val: ValId,
 ) -> bool {
-    let NbeVal::NeutralProj {
-        struct_name,
-        struct_val,
-        ..
-    } = *tc.nbe.get_val(proj_val)
+    let NbeVal::NeutralProj { struct_name, pair, .. } = *tc.nbe.get_val(proj_val)
     else {
         return false;
     };
+    let struct_val = tc.nbe.get_spine(pair).arg;
     if let Some(other_head) = unwrap_val_head_const(tc, other_val) {
         if Some(other_head) == env.well_known.nat_succ
             || env.well_known.nat_bin_op(other_head).is_some()
@@ -1861,9 +1856,8 @@ pub(super) fn is_val_truly_cheap(env: &KernelEnv<'_>, tc: &TcState<'_>, root: Va
                     c = n.prev;
                 }
             }
-            NbeVal::NeutralProj {
-                struct_val, spine, ..
-            } => {
+            NbeVal::NeutralProj { pair, .. } => {
+                let whnf::NbeSpine { arg: struct_val, prev: spine } = *tc.nbe.get_spine(pair);
                 if sp >= stack.len() {
                     return false;
                 }
@@ -1921,22 +1915,16 @@ pub(super) fn is_val_cheap_or_ctor_proj(
             expr,
             &mut tc.scratch.expr_buf,
         ),
-        NbeVal::NeutralProj {
-            struct_name,
-            struct_val,
-            spine,
-            ..
-        } if spine == EMPTY_SPINE
-            && proj_val_may_reduce_to_struct_ctor(env, tc, struct_name, struct_val) =>
+        NbeVal::NeutralProj { struct_name, pair, .. }
+            if tc.nbe.get_spine(pair).prev == EMPTY_SPINE
+                && proj_val_may_reduce_to_struct_ctor(env, tc, struct_name, tc.nbe.get_spine(pair).arg) =>
         {
-            let mut inner = struct_val;
+            let mut inner = tc.nbe.get_spine(pair).arg;
             for _ in 0..4 {
                 match *tc.nbe.get_val(inner) {
-                    NbeVal::NeutralProj {
-                        struct_val: sv,
-                        spine: sp,
-                        ..
-                    } if sp == EMPTY_SPINE => inner = sv,
+                    NbeVal::NeutralProj { pair, .. } if tc.nbe.get_spine(pair).prev == EMPTY_SPINE => {
+                        inner = tc.nbe.get_spine(pair).arg;
+                    }
                     NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) | NbeVal::Thunk { .. } => break,
                 }
             }
@@ -2242,11 +2230,14 @@ pub(super) fn is_val_pure_nat_lit(env: &KernelEnv<'_>, tc: &mut TcState<'_>, roo
                 NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::Sort(_) => {}
                 NbeVal::NeutralBVar { .. } | NbeVal::LitStr(_) => return false,
                 NbeVal::Lam {
-                    body, env: l_env, ..
+                    expr: lam_expr, env: l_env, ..
                 } => {
                     if !allow_binder {
                         return false;
                     }
+                    let Some(body) = whnf::lam_body(&tc.pool, lam_expr) else {
+                        return false;
+                    };
                     let l_env_len = if l_env == EMPTY_ENV {
                         0
                     } else {
@@ -2320,9 +2311,8 @@ pub(super) fn is_val_pure_nat_lit(env: &KernelEnv<'_>, tc: &mut TcState<'_>, roo
                         c = n.prev;
                     }
                 }
-                NbeVal::NeutralProj {
-                    struct_val, spine, ..
-                } => {
+                NbeVal::NeutralProj { pair, .. } => {
+                    let whnf::NbeSpine { arg: struct_val, prev: spine } = *tc.nbe.get_spine(pair);
                     push_pure_nat_work(
                         &mut stack,
                         &mut sp,

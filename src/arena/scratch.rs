@@ -5,7 +5,8 @@
 use crate::kernel::defeq::DefEqValScratch;
 use crate::kernel::infer::InferScratch;
 use crate::kernel::whnf::{
-    NbeFastCache, NbeInternTables, NbeLevelStore, ReadbackScratch, WhnfEvalScratch,
+    NbeEnvFrame, NbeFastCache, NbeInternTables, NbeLevelStore, NbeSpine, NbeVal, ReadbackScratch,
+    WhnfEvalScratch,
 };
 use crate::types::{EnvId, ExprId, LevelId, SpineId, ValId};
 use num_bigint::BigUint;
@@ -432,6 +433,45 @@ pub struct TypedBumpArena<V, E, S> {
     allocations: u64,
 }
 
+pub(crate) const SMALL_NAT_COUNT: usize = 32;
+
+/// Normal, immutable arena nodes pinned before any evaluator/rollback mark.
+/// TcState installs them once per worker and preserves them across resets. They carry
+/// no environment, universe substitution, delta mode, or mutable memo state.
+impl TypedBumpArena<NbeVal, NbeEnvFrame, NbeSpine> {
+    pub(crate) fn init_small_nat_prefix(&mut self) {
+        assert!(self.vals.is_empty(), "numeric prefix requires an empty arena");
+        for n in 0..SMALL_NAT_COUNT as u64 {
+            let id = self.alloc_val(NbeVal::LitNatSmall(n));
+            debug_assert_eq!(id.0, n as u32);
+        }
+    }
+
+    /// Clear declaration-local nodes and metadata without rebuilding immutable
+    /// leaves. No retained value can refer into the cleared Env/Spine pools.
+    pub(crate) fn reset_small_nat_arena(&mut self) {
+        if self.vals.len() < SMALL_NAT_COUNT {
+            // A caller can also clear the public bump arena independently.
+            self.clear();
+            self.init_small_nat_prefix();
+        }
+        self.clear_preserving_values(SMALL_NAT_COUNT);
+        self.shrink_preserving_values(SMALL_NAT_COUNT);
+    }
+
+    #[inline]
+    pub(crate) fn alloc_small_nat(&mut self, n: u64) -> ValId {
+        // Never trust an index alone if a caller has cleared the public arena.
+        if n < SMALL_NAT_COUNT as u64
+            && matches!(self.vals.items.get(n as usize), Some(NbeVal::LitNatSmall(m)) if *m == n)
+            && (self.reuse.write_floor >= SMALL_NAT_COUNT || self.reuse.vals.is_empty())
+        {
+            return ValId(n as u32);
+        }
+        self.alloc_val(NbeVal::LitNatSmall(n))
+    }
+}
+
 /// Free handles belong to one evaluator invocation only. Nested evaluators
 /// suspend the outer lists so they cannot reuse slots below their rollback mark.
 #[derive(Clone, Debug, Default)]
@@ -588,18 +628,30 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
 
     #[inline]
     pub fn clear(&mut self) {
+        self.clear_preserving_values(0);
+    }
+
+    // A nonempty prefix is permitted only for immutable scalar leaves with no
+    // cross-pool references, installed before any invocation-local marks.
+    #[inline]
+    fn clear_preserving_values(&mut self, keep: usize) {
+        debug_assert!(keep <= self.vals.len());
         self.reuse.vals.clear();
         self.prefix_writes.clear();
         self.reuse.envs.clear();
         self.reuse.spines.clear();
         self.reuse.write_floor = 0;
         self.reuse.write_start = 0;
-        self.vals.clear();
+        self.vals.rollback(keep);
         self.envs.clear();
         self.spines.clear();
     }
 
     pub fn shrink_if_bloated(&mut self) {
+        self.shrink_preserving_values(0);
+    }
+
+    fn shrink_preserving_values(&mut self, keep: usize) {
         // If any backing pool exceeds the threshold and will be cleared/shrunk,
         // clear all three pools and reuse/journal metadata together so no surviving
         // Env/Spine/Val holds dangling cross-pool handles (`ValId`/`EnvId`/`SpineId`).
@@ -607,8 +659,10 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
             || self.envs.capacity() > 65_536
             || self.spines.capacity() > 65_536
         {
-            self.clear();
-            self.vals.shrink_to_if_gt(65_536, 16_384);
+            self.clear_preserving_values(keep);
+            if self.vals.capacity() > 65_536 {
+                self.vals.items.shrink_to(16_384);
+            }
             self.envs.shrink_to_if_gt(65_536, 16_384);
             self.spines.shrink_to_if_gt(65_536, 16_384);
         }

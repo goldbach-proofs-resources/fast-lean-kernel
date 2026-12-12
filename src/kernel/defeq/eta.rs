@@ -84,7 +84,6 @@ pub(super) fn enter_lam_eta_val<'a>(
 ) -> Result<DefEqValState, KernelError> {
     let NbeVal::Lam {
         expr: lam_expr,
-        body: body1,
         env: env1,
         lsubst: ls1,
     } = lam_copy
@@ -94,6 +93,10 @@ pub(super) fn enter_lam_eta_val<'a>(
     let Some(lhot) = tc.pool.get_expr(lam_expr) else {
         return Ok(DefEqValState::Return(false));
     };
+    if lhot.tag != ExprTag::Lam {
+        return Ok(DefEqValState::Return(false));
+    }
+    let body1 = ExprId(lhot.b);
     let dom1_raw = ExprId(lhot.a);
     let info1 = tc
         .pool
@@ -264,15 +267,7 @@ pub(super) fn enter_structure_eta_val<'a>(
             let _ = unwrap_val_spine_into(tc, ctor_spine);
             let rhs_mark = tc.scratch.val_buf.len();
             for i in 0..nf {
-                let p_val = whnf::intern_val(
-                    tc,
-                    NbeVal::NeutralProj {
-                        struct_name: ind_name,
-                        field_idx: i as u32,
-                        struct_val: non_ctor,
-                        spine: EMPTY_SPINE,
-                    },
-                );
+                let p_val = whnf::alloc_projection(tc, ind_name, i as u32, non_ctor, EMPTY_SPINE, true);
                 tc.scratch.val_buf.push(p_val);
             }
             let pairs = build_val_pairs_with_prefix_cheap_first_into(
@@ -336,15 +331,7 @@ pub(super) fn enter_structure_eta_val<'a>(
         let _ = unwrap_val_spine_into(tc, ctor_spine);
         let rhs_mark = tc.scratch.val_buf.len();
         for i in 0..nf {
-            let p_val = whnf::intern_val(
-                tc,
-                NbeVal::NeutralProj {
-                    struct_name: ind_name,
-                    field_idx: i as u32,
-                    struct_val: non_ctor,
-                    spine: EMPTY_SPINE,
-                },
-            );
+            let p_val = whnf::alloc_projection(tc, ind_name, i as u32, non_ctor, EMPTY_SPINE, true);
             tc.scratch.val_buf.push(p_val);
         }
         let pairs = build_val_pairs_with_prefix_cheap_first_into(

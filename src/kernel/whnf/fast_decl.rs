@@ -499,7 +499,8 @@ pub(crate) fn rec_val_is_non_recursive(
                 let minor_val = tc.nbe.get_spine(cur_sp).arg;
                 let need = field_count as usize + 1;
                 let ok = match *tc.nbe.get_val(minor_val) {
-                    NbeVal::Lam { body, .. } => minor_expr_ih_unused(&tc.pool, body, need - 1),
+                    NbeVal::Lam { expr, .. } => lam_body(&tc.pool, expr)
+                        .is_some_and(|body| minor_expr_ih_unused(&tc.pool, body, need - 1)),
                     NbeVal::Thunk { expr, .. } => minor_expr_ih_unused(&tc.pool, expr, need),
                     NbeVal::Sort(_) | NbeVal::Pi { .. } | NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) => false,
                 };

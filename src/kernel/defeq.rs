@@ -885,19 +885,11 @@ fn is_def_eq_val_loop<'a>(
 
                     // Same-head `NeutralProj` shortcut.
                     (
-                        NbeVal::NeutralProj {
-                            struct_name: s1,
-                            field_idx: f1,
-                            struct_val: sv1,
-                            spine: sp1,
-                        },
-                        NbeVal::NeutralProj {
-                            struct_name: s2,
-                            field_idx: f2,
-                            struct_val: sv2,
-                            spine: sp2,
-                        },
+                        NbeVal::NeutralProj { struct_name: s1, field_idx: f1, pair: p1 },
+                        NbeVal::NeutralProj { struct_name: s2, field_idx: f2, pair: p2 },
                     ) if s1 == s2 && f1 == f2 => {
+                        let whnf::NbeSpine { arg: sv1, prev: sp1 } = *tc.nbe.get_spine(p1);
+                        let whnf::NbeSpine { arg: sv2, prev: sp2 } = *tc.nbe.get_spine(p2);
                         let v_mark = tc.scratch.val_buf.len();
                         let a1_len = unwrap_val_spine_into(tc, sp1);
                         let a1_end = tc.scratch.val_buf.len();
@@ -1645,19 +1637,11 @@ fn is_def_eq_val_loop<'a>(
                         }
                     }
                     (
-                        NbeVal::NeutralProj {
-                            struct_name: s1,
-                            field_idx: f1,
-                            struct_val: sv1,
-                            spine: sp1,
-                        },
-                        NbeVal::NeutralProj {
-                            struct_name: s2,
-                            field_idx: f2,
-                            struct_val: sv2,
-                            spine: sp2,
-                        },
+                        NbeVal::NeutralProj { struct_name: s1, field_idx: f1, pair: p1 },
+                        NbeVal::NeutralProj { struct_name: s2, field_idx: f2, pair: p2 },
                     ) if s1 == s2 && f1 == f2 => {
+                        let whnf::NbeSpine { arg: sv1, prev: sp1 } = *tc.nbe.get_spine(p1);
+                        let whnf::NbeSpine { arg: sv2, prev: sp2 } = *tc.nbe.get_spine(p2);
                         let v_mark = tc.scratch.val_buf.len();
                         let a1_len = unwrap_val_spine_into(tc, sp1);
                         let a1_end = tc.scratch.val_buf.len();

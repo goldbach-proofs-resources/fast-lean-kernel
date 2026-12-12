@@ -445,10 +445,7 @@ fn trace_value(value: &NbeVal, pending: &mut Vec<Root>, bigs: &mut [u64], big_fl
         | NbeVal::MemoConst { spine, .. }
         | NbeVal::NeutralFVar { spine, .. }
         | NbeVal::NeutralBVar { spine, .. } => pending.push(Root::Spine(*spine)),
-        NbeVal::NeutralProj { struct_val, spine, .. } => {
-            pending.push(Root::Val(*struct_val));
-            pending.push(Root::Spine(*spine));
-        }
+        NbeVal::NeutralProj { pair, .. } => pending.push(Root::Spine(*pair)),
         NbeVal::LitNatBig(id) => mark_big(bigs, big_floor, *id),
         NbeVal::Sort(_) | NbeVal::LitNatSmall(_) | NbeVal::LitStr(_) => {},
     }
@@ -478,7 +475,7 @@ mod tests {
         let samples = take_samples();
         assert_eq!(samples.len(), 4);
         for sample in &samples {
-            assert_eq!(sample.prefix_protected, 1_000_000);
+            assert_eq!(sample.prefix_protected, 1_000_032);
             assert_eq!(sample.prefix_scanned, 0);
             assert_eq!(sample.live_slots, 1);
             assert!(sample.suffix_slots <= 65_537);
@@ -517,6 +514,49 @@ mod tests {
     }
 
     #[test]
+    fn projection_pair_stays_live_through_a_nested_prefix_write() {
+        let arena = GlobalArena::new();
+        let mut tc = TcState::new(&arena);
+        let prefix = tc.nbe.alloc_val(NbeVal::Sort(LevelId::ZERO));
+        let outer_scope = tc.nbe.begin_reuse_scope();
+        let mut outer = Collector::new(&tc);
+        let inner_scope = tc.nbe.begin_reuse_scope();
+        let mut inner = Collector::new(&tc);
+        let object = intern_val(&mut tc, NbeVal::LitNatSmall(u64::MAX));
+        let arg = intern_val(&mut tc, NbeVal::LitNatSmall(93));
+        let tail = intern_spine(&mut tc, arg, EMPTY_SPINE);
+        let name = NameId(u32::MAX);
+        let proj = alloc_projection(&mut tc, name, u32::MAX, object, tail, true);
+        let mark = tc.nbe.mark();
+        assert_eq!(alloc_projection(&mut tc, name, u32::MAX, object, tail, true), proj);
+        assert_eq!(tc.nbe.mark(), mark);
+        assert_ne!(alloc_projection(&mut tc, name, 0, object, tail, true), proj);
+        let raw = alloc_projection(&mut tc, name, u32::MAX, object, tail, false);
+        tc.scratch.nbe_intern.enabled = true;
+        assert_eq!(reintern_val_dag(&mut tc, raw), proj);
+        *tc.nbe.get_val_mut(prefix) = *tc.nbe.get_val(proj);
+        let cache = GenMap::with_capacity_pow2(16);
+        let state = EvalState::ReturnVal(prefix);
+        inner.collect(&mut tc, &state, &[], &cache, &cache);
+        tc.nbe.end_reuse_scope(inner_scope);
+        outer.collect(&mut tc, &state, &[], &cache, &cache);
+        let NbeVal::NeutralProj { pair, field_idx, struct_name } = *tc.nbe.get_val(prefix) else {
+            panic!("expected a projection");
+        };
+        assert_eq!((struct_name, field_idx), (name, u32::MAX));
+        for id in [pair, tail] {
+            assert!(!tc.nbe.reuse_slots().spines.contains(&id.0));
+        }
+        for id in [object, arg] {
+            assert!(!tc.nbe.reuse_slots().vals.contains(&id.0));
+        }
+        assert_eq!(tc.nbe.get_spine(pair).arg, object);
+        assert_eq!(tc.nbe.get_spine(pair).prev, tail);
+        assert_eq!(tc.nbe.get_spine(tail).arg, arg);
+        tc.nbe.end_reuse_scope(outer_scope);
+    }
+
+    #[test]
     fn traces_mutated_prefix_closures_caches_frames_and_reused_handles() {
         let arena = GlobalArena::new();
         let mut tc = TcState::new(&arena);
@@ -531,9 +571,7 @@ mod tests {
         };
         let arg = tc.nbe.alloc_val(NbeVal::Sort(LevelId(2)));
         let spine = tc.nbe.alloc_spine(NbeSpine { arg, prev: EMPTY_SPINE });
-        let projected = tc.nbe.alloc_val(NbeVal::NeutralProj {
-            struct_name: NameId::ANONYMOUS, field_idx: 0, struct_val: prefix, spine,
-        });
+        let projected = alloc_projection(&mut tc, NameId::ANONYMOUS, 0, prefix, spine, false);
         let cached = tc.nbe.alloc_val(NbeVal::Sort(LevelId(3)));
         let in_frame = tc.nbe.alloc_val(NbeVal::Sort(LevelId(4)));
         let buffered = tc.nbe.alloc_val(NbeVal::Sort(LevelId(6)));

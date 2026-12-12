@@ -2,6 +2,99 @@ use super::*;
 use crate::arena::intern::GlobalArena;
 use crate::types::{LevelNode, QuotKind, ReducibilityHints};
 
+#[test]
+fn small_nat_prefix_is_shared_across_modes_and_never_recycled() {
+    let arena = GlobalArena::new();
+    let mut tc = TcState::new(&arena);
+    let reuse = tc.nbe.begin_reuse_scope();
+    let mut collector = gc::Collector::new(&tc);
+    let before = tc.nbe.mark();
+    for n in 0..32 {
+        let expected = ValId(n as u32);
+        for _ in 0..100 {
+            assert_eq!(alloc_val_mode::<false>(&mut tc, NbeVal::LitNatSmall(n)), expected);
+            assert_eq!(alloc_val_mode::<true>(&mut tc, NbeVal::LitNatSmall(n)), expected);
+            assert_eq!(intern_val(&mut tc, NbeVal::LitNatSmall(n)), expected);
+            assert_eq!(alloc_nat_val(&mut tc, NatVal::Small(n)), expected);
+        }
+    }
+    assert_eq!(tc.nbe.mark(), before);
+    let outside = tc.nbe.alloc_small_nat(32);
+    assert_ne!(tc.nbe.alloc_small_nat(32), outside);
+    let largest = tc.nbe.alloc_small_nat(u64::MAX);
+    assert!(matches!(tc.nbe.get_val(largest), NbeVal::LitNatSmall(u64::MAX)));
+    for _ in 0..1_000 {
+        tc.nbe.alloc_val(NbeVal::Sort(LevelId::ZERO));
+    }
+    let empty = GenMap::with_capacity_pow2(16);
+    collector.collect(&mut tc, &EvalState::ReturnVal(ValId(7)), &[], &empty, &empty);
+    assert!(tc.nbe.reuse_slots().vals.iter().all(|&id| id >= 32));
+    for _ in 0..1_100 {
+        tc.nbe.alloc_val(NbeVal::Sort(LevelId::ZERO));
+    }
+    for n in 0..32 {
+        assert!(matches!(tc.nbe.get_val(ValId(n)), NbeVal::LitNatSmall(m) if *m == n as u64));
+    }
+    tc.nbe.end_reuse_scope(reuse);
+}
+
+#[test]
+fn small_nat_prefix_survives_nested_error_rollback_and_decl_reset() {
+    let arena = GlobalArena::new();
+    let (env, mut tc) = setup_env(&arena);
+    let prefix = tc.nbe.mark();
+    let outer = tc.nbe.begin_reuse_scope();
+    let mark = tc.nbe.mark();
+    let inner = tc.nbe.begin_reuse_scope();
+    let seven = tc.nbe.alloc_small_nat(7);
+    let temporary = tc.nbe.alloc_small_nat(32);
+    assert!(eval_and_readback_with_rollback(
+        &env, &mut tc, DeltaMode::Full, ExprId(u32::MAX),
+    ).is_err());
+    tc.nbe.end_reuse_scope(inner);
+    tc.nbe.rollback(mark);
+    assert_eq!(tc.nbe.alloc_val(NbeVal::Sort(LevelId::ZERO)), temporary);
+    assert_eq!(tc.nbe.alloc_small_nat(7), seven);
+    assert!(matches!(tc.nbe.get_val(seven), NbeVal::LitNatSmall(7)));
+    tc.nbe.end_reuse_scope(outer);
+    // Also exercise the bloat-shrink path, which clears the pools again.
+    for _ in 0..70_000 {
+        tc.nbe.alloc_val(NbeVal::Sort(LevelId::ZERO));
+    }
+    let allocations = tc.nbe.allocations();
+    tc.reset_for_decl(&env, &[]);
+    assert_eq!(tc.nbe.allocations(), allocations, "reset must not rebuild numeric leaves");
+    assert_eq!(tc.nbe.mark(), prefix);
+    for n in 0..32 {
+        assert_eq!(tc.nbe.alloc_small_nat(n), ValId(n as u32));
+        assert!(matches!(tc.nbe.get_val(ValId(n as u32)), NbeVal::LitNatSmall(m) if *m == n));
+    }
+    // Bloat in either non-value pool must still preserve the scalar prefix,
+    // while dropping every environment/spine and their free/journal metadata.
+    for pool in 0..2 {
+        for _ in 0..70_000 {
+            if pool == 0 {
+                tc.nbe.alloc_env(NbeEnvFrame { val: seven, prev: EMPTY_ENV, len: 1 });
+            } else {
+                tc.nbe.alloc_spine(NbeSpine { arg: seven, prev: EMPTY_SPINE });
+            }
+        }
+        let allocations = tc.nbe.allocations();
+        tc.reset_for_decl(&env, &[]);
+        assert_eq!(tc.nbe.mark(), prefix);
+        assert_eq!(tc.nbe.allocations(), allocations);
+        assert!(tc.nbe.reuse_slots().vals.is_empty());
+        assert!(tc.nbe.reuse_slots().envs.is_empty());
+        assert!(tc.nbe.reuse_slots().spines.is_empty());
+    }
+    let allocations = tc.nbe.allocations();
+    for _ in 0..1_000 {
+        tc.reset_for_decl(&env, &[]);
+        assert_eq!(tc.nbe.alloc_small_nat(7), seven);
+    }
+    assert_eq!(tc.nbe.allocations(), allocations);
+}
+
 fn big_nat_pressure_probe(node_only: bool) {
     let mut arena = GlobalArena::new();
     let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
@@ -113,7 +206,7 @@ fn automatic_gc_crosses_threshold_with_suspended_outer_prefix() {
     let samples = gc::take_samples();
     assert!(!samples.is_empty(), "must cross the automatic GC threshold");
     for sample in &samples {
-        assert_eq!(sample.prefix_protected, 600_000);
+        assert_eq!(sample.prefix_protected, 600_032);
         assert_eq!(sample.prefix_scanned, 0);
         assert!(sample.live_slots <= sample.suffix_slots);
         assert_eq!(sample.used_limb_bytes_before, 0);
@@ -137,6 +230,103 @@ fn empty_spine_append_preserves_handles_without_allocating() {
         assert_eq!(result_len, len);
         assert_eq!(tc.nbe.mark(), before);
     }
+}
+
+#[test]
+fn open_application_descent_preserves_capture_metadata_and_universe_instantiation() {
+    let mut arena = GlobalArena::new();
+    let prop = arena.intern_sort(LevelId::ZERO);
+    let p = arena.intern_name_str(NameId::ANONYMOUS, "P");
+    let q = arena.intern_name_str(NameId::ANONYMOUS, "Q");
+    for name in [p, q] {
+        arena.push_decl(Decl::Axiom { name, level_params: Box::new([]), ty: prop, is_unsafe: false });
+    }
+    let p_expr = arena.intern_const(p, &[]);
+    let q_expr = arena.intern_const(q, &[]);
+    let b0 = arena.intern_bvar(0);
+    let mut roots = Vec::new();
+    for selected in [2, 1, 0] {
+        let mut function = arena.intern_bvar(selected);
+        for _ in 0..3 { function = arena.intern_lam(NameId::ANONYMOUS, prop, function, BinderInfo::Default); }
+        let mut body = arena.intern_app(function, b0);
+        body = arena.intern_mdata(body);
+        body = arena.intern_app(body, q_expr);
+        body = arena.intern_app(body, b0);
+        let outer = arena.intern_lam(NameId::ANONYMOUS, prop, body, BinderInfo::Default);
+        roots.push((arena.intern_app(outer, p_expr), if selected == 1 { q_expr } else { p_expr }));
+    }
+    let u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+    let param = arena.intern_level(LevelNode::Param(u));
+    let succ = arena.intern_level(LevelNode::Succ(param));
+    let domain = arena.intern_sort(succ);
+    let argument = arena.intern_sort(param);
+    let b1 = arena.intern_bvar(1);
+    let inner = arena.intern_lam(NameId::ANONYMOUS, domain, b1, BinderInfo::Default);
+    let function = arena.intern_lam(NameId::ANONYMOUS, domain, inner, BinderInfo::Default);
+    let applied = arena.intern_app(function, argument);
+    let applied = arena.intern_app(applied, argument);
+    let poly = arena.intern_name_str(NameId::ANONYMOUS, "polyApplication");
+    arena.push_decl(Decl::Definition {
+        name: poly, level_params: Box::new([u]), ty: domain, val: applied,
+        hints: ReducibilityHints::Abbrev, safety: DefinitionSafety::Safe, all: Box::new([poly]),
+    });
+    assert!(matches!(crate::kernel::decl::check_arena(&arena), crate::types::KernelOutcome::Accepted));
+    let poly_zero = arena.intern_const(poly, &[LevelId::ZERO]);
+    let one = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let sort_one = arena.intern_sort(one);
+    let poly_one = arena.intern_const(poly, &[one]);
+    let (env, mut tc) = setup_env(&arena);
+    for (root, expected) in roots {
+        let inferred = infer::infer_type(&env, &mut tc, root).unwrap();
+        assert_expr_struct_eq(&tc.pool, inferred, prop);
+        let reduced = whnf(&env, &mut tc, root).unwrap();
+        assert_expr_struct_eq(&tc.pool, reduced, expected);
+        let reduced = whnf_core(&env, &mut tc, root).unwrap();
+        assert_expr_struct_eq(&tc.pool, reduced, expected);
+    }
+    for (root, expected) in [(poly_zero, prop), (poly_one, sort_one)] {
+        let reduced = whnf(&env, &mut tc, root).unwrap();
+        assert_expr_struct_eq(&tc.pool, reduced, expected);
+    }
+}
+
+#[test]
+fn long_open_application_descent_collects_before_finishing_the_spine() {
+    const ARITY: usize = 70_000;
+    let mut arena = GlobalArena::new();
+    let one = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let domain = arena.intern_sort(one);
+    let prop = arena.intern_sort(LevelId::ZERO);
+    let name = arena.intern_name_str(NameId::ANONYMOUS, "longFunction");
+    let mut ty = domain;
+    for _ in 0..ARITY { ty = arena.intern_forall(NameId::ANONYMOUS, domain, ty, BinderInfo::Default); }
+    arena.push_decl(Decl::Axiom { name, level_params: Box::new([]), ty, is_unsafe: false });
+    let mut body = arena.intern_const(name, &[]);
+    let b0 = arena.intern_bvar(0);
+    for i in 0..ARITY {
+        body = arena.intern_app(body, b0);
+        if i % 4096 == 0 { body = arena.intern_mdata(body); }
+    }
+    let function = arena.intern_lam(NameId::ANONYMOUS, domain, body, BinderInfo::Default);
+    let root = arena.intern_app(function, prop);
+    let (env, mut tc) = setup_env(&arena);
+    for _ in 0..17 { tc.nbe.alloc_val(NbeVal::Sort(LevelId::ZERO)); }
+    gc::take_samples();
+    let result = eval_to_val(&env, &mut tc, DeltaMode::Full, root, false).unwrap();
+    let NbeVal::ConstLazy { name: got_name, mut spine, .. } = *tc.nbe.get_val(result) else {
+        panic!("expected a neutral application");
+    };
+    assert_eq!(got_name, name);
+    for _ in 0..ARITY {
+        let frame = tc.nbe.get_spine(spine);
+        assert!(matches!(tc.nbe.get_val(frame.arg), NbeVal::Sort(LevelId::ZERO)));
+        spine = frame.prev;
+    }
+    assert_eq!(spine, EMPTY_SPINE);
+    let samples = gc::take_samples();
+    assert!(!samples.is_empty(), "batch descent must respect GC pressure");
+    assert!(samples[0].suffix_slots < ARITY, "collect before the whole spine is allocated");
+    assert_eq!(samples[0].prefix_protected, SMALL_NAT_COUNT + 17);
 }
 
 fn finalize_arena(mut arena: GlobalArena, decls: Vec<Decl>) -> GlobalArena {
@@ -4607,7 +4797,6 @@ fn canonicalize_val_guards_has_fvar_thunks_and_closures() {
         &mut tc,
         NbeVal::Lam {
             expr: lam_fv,
-            body: app_fv,
             env: EMPTY_ENV,
             lsubst: EMPTY_LEVEL_SUBST,
         },
@@ -4623,7 +4812,6 @@ fn canonicalize_val_guards_has_fvar_thunks_and_closures() {
         &mut tc,
         NbeVal::Lam {
             expr: lam_closed,
-            body: app_closed,
             env: EMPTY_ENV,
             lsubst: EMPTY_LEVEL_SUBST,
         },

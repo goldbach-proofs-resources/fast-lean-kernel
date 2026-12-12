@@ -6,7 +6,7 @@ use num_traits::ToPrimitive;
 use rustc_hash::FxHashMap;
 
 use crate::arena::intern::NativeNatBinOp;
-use crate::arena::scratch::{GenMap, TypedBumpArena};
+use crate::arena::scratch::{GenMap, TypedBumpArena, SMALL_NAT_COUNT};
 use crate::kernel::expr_pool::{ExprPool, SCRATCH_EXPR_BIT};
 use crate::kernel::nat_fast::{
     big_rem_u64, big_shr_to_u128, big_shr_to_u64, big_to_u128, gcd_big_ref, gcd_u64, mul_big_ref,
@@ -793,12 +793,14 @@ pub(crate) struct ValSliceRef {
     pub len: u32,
 }
 
+// A byte tag followed by the byte-sized delta mode leaves room for three
+// full-width handles. Keep alloc_delta first on both lazy variants.
+#[repr(u8)]
 #[derive(Copy, Clone, Debug)]
 pub enum NbeVal {
     Sort(LevelId),
     Lam {
         expr: ExprId,
-        body: ExprId,
         env: EnvId,
         lsubst: LevelSubstId,
     },
@@ -815,10 +817,10 @@ pub enum NbeVal {
     /// Call-by-need lazy constant application (used by `SingleRecMinor` so unused recursive calls
     /// never execute while multi-use recursive calls like `List.brecOn` share their WHNF in-place).
     MemoConst {
+        alloc_delta: DeltaMode,
         name: NameId,
         levels: LevelSliceId,
         spine: SpineId,
-        alloc_delta: DeltaMode,
     },
     NeutralFVar {
         fvar: FVarId,
@@ -831,21 +833,62 @@ pub enum NbeVal {
         spine: SpineId,
     },
     NeutralProj {
+        // A nonempty spine whose head is the projected object. Its tail
+        // contains only arguments applied to the projection result.
+        pair: SpineId,
         struct_name: NameId,
         field_idx: u32,
-        struct_val: ValId,
-        spine: SpineId,
     },
     LitNatSmall(u64),
     /// Index into `ScratchArena::big_nats` (canonically strictly `> u64::MAX`).
     LitNatBig(u32),
     LitStr(ExprId),
     Thunk {
+        alloc_delta: DeltaMode,
         expr: ExprId,
         env: EnvId,
         lsubst: LevelSubstId,
-        alloc_delta: DeltaMode,
     },
+}
+
+#[inline]
+pub(crate) fn lam_body(pool: &ExprPool<'_>, expr: ExprId) -> Option<ExprId> {
+    let hot = pool.get_expr(expr)?;
+    (hot.tag == ExprTag::Lam).then_some(ExprId(hot.b))
+}
+
+#[inline]
+pub(crate) fn alloc_projection(
+    tc: &mut TcState<'_>,
+    struct_name: NameId,
+    field_idx: u32,
+    struct_val: ValId,
+    spine: SpineId,
+    intern: bool,
+) -> ValId {
+    let pair = if intern {
+        intern_spine(tc, struct_val, spine)
+    } else {
+        tc.nbe.alloc_spine(NbeSpine { arg: struct_val, prev: spine })
+    };
+    let val = NbeVal::NeutralProj { struct_name, field_idx, pair };
+    if intern {
+        intern_val(tc, val)
+    } else {
+        tc.nbe.alloc_val(val)
+    }
+}
+
+#[inline]
+fn alloc_projection_mode<const INTERN: bool>(
+    tc: &mut TcState<'_>,
+    struct_name: NameId,
+    field_idx: u32,
+    struct_val: ValId,
+    spine: SpineId,
+) -> ValId {
+    let intern = INTERN && tc.scratch.nbe_intern.enabled;
+    alloc_projection(tc, struct_name, field_idx, struct_val, spine, intern)
 }
 
 #[derive(Copy, Clone, Debug, Default)]
@@ -861,7 +904,7 @@ pub struct NbeSpine {
     pub prev: SpineId,
 }
 
-const _: () = assert!(std::mem::size_of::<NbeVal>() <= 24);
+const _: () = assert!(std::mem::size_of::<NbeVal>() == 16);
 const _: () = assert!(std::mem::size_of::<NbeEnvFrame>() == 12);
 const _: () = assert!(std::mem::size_of::<NbeSpine>() == 8);
 
@@ -1676,6 +1719,11 @@ use readback::*;
 
 #[inline(always)]
 fn alloc_val_mode<const INTERN: bool>(tc: &mut TcState<'_>, v: NbeVal) -> ValId {
+    if let NbeVal::LitNatSmall(n) = v {
+        if n < SMALL_NAT_COUNT as u64 {
+            return tc.nbe.alloc_small_nat(n);
+        }
+    }
     if !INTERN || !tc.scratch.nbe_intern.enabled {
         return tc.nbe.alloc_val(v);
     }
@@ -1694,6 +1742,9 @@ pub(crate) fn intern_val(tc: &mut TcState<'_>, v: NbeVal) -> ValId {
             id
         }
         NbeVal::LitNatSmall(n) => {
+            if n < SMALL_NAT_COUNT as u64 {
+                return tc.nbe.alloc_small_nat(n);
+            }
             if let Some(&id) = tc.scratch.nbe_intern.nat_small_intern.get(&n) {
                 return id;
             }
@@ -1769,12 +1820,8 @@ pub(crate) fn intern_val(tc: &mut TcState<'_>, v: NbeVal) -> ValId {
             tc.scratch.nbe_intern.bvar_intern.insert(key, id);
             id
         }
-        NbeVal::NeutralProj {
-            struct_name,
-            field_idx,
-            struct_val,
-            spine,
-        } => {
+        NbeVal::NeutralProj { struct_name, field_idx, pair } => {
+            let NbeSpine { arg: struct_val, prev: spine } = *tc.nbe.get_spine(pair);
             let key = (struct_name, field_idx, struct_val, spine);
             if let Some(&id) = tc.scratch.nbe_intern.proj_intern.get(&key) {
                 return id;
@@ -1920,9 +1967,8 @@ pub(super) fn reintern_val_dag(tc: &mut TcState<'_>, root: ValId) -> ValId {
                             stack.push(Task::VisitEnv(env));
                         }
                     }
-                    NbeVal::NeutralProj {
-                        struct_val, spine, ..
-                    } => {
+                    NbeVal::NeutralProj { pair, .. } => {
+                        let NbeSpine { arg: struct_val, prev: spine } = *tc.nbe.get_spine(pair);
                         stack.push(Task::FinishVal(vid));
                         stack.push(Task::VisitVal(struct_val));
                         if spine != EMPTY_SPINE {
@@ -1966,7 +2012,6 @@ pub(super) fn reintern_val_dag(tc: &mut TcState<'_>, root: ValId) -> ValId {
                     }
                     NbeVal::Lam {
                         expr,
-                        body,
                         env,
                         lsubst,
                     } => {
@@ -1979,7 +2024,6 @@ pub(super) fn reintern_val_dag(tc: &mut TcState<'_>, root: ValId) -> ValId {
                             tc,
                             NbeVal::Lam {
                                 expr,
-                                body,
                                 env: e,
                                 lsubst,
                             },
@@ -2034,27 +2078,15 @@ pub(super) fn reintern_val_dag(tc: &mut TcState<'_>, root: ValId) -> ValId {
                         };
                         intern_val(tc, NbeVal::NeutralBVar { idx, spine: sp })
                     }
-                    NbeVal::NeutralProj {
-                        struct_name,
-                        field_idx,
-                        struct_val,
-                        spine,
-                    } => {
+                    NbeVal::NeutralProj { struct_name, field_idx, pair } => {
+                        let NbeSpine { arg: struct_val, prev: spine } = *tc.nbe.get_spine(pair);
                         let sv = val_map[&struct_val];
                         let sp = if spine == EMPTY_SPINE {
                             EMPTY_SPINE
                         } else {
                             spine_map[&spine]
                         };
-                        intern_val(
-                            tc,
-                            NbeVal::NeutralProj {
-                                struct_name,
-                                field_idx,
-                                struct_val: sv,
-                                spine: sp,
-                            },
-                        )
+                        alloc_projection(tc, struct_name, field_idx, sv, sp, true)
                     }
                 };
                 val_map.insert(vid, mapped);
@@ -2211,22 +2243,10 @@ pub(crate) fn apply_val_to_arg_intern(
                 },
             ))
         }
-        NbeVal::NeutralProj {
-            struct_name,
-            field_idx,
-            struct_val,
-            spine,
-        } => {
+        NbeVal::NeutralProj { struct_name, field_idx, pair } => {
+            let NbeSpine { arg: struct_val, prev: spine } = *tc.nbe.get_spine(pair);
             let (combined, _) = concat_spines_mode::<true>(tc, spine, arg_sp, 1);
-            Some(intern_val(
-                tc,
-                NbeVal::NeutralProj {
-                    struct_name,
-                    field_idx,
-                    struct_val,
-                    spine: combined,
-                },
-            ))
+            Some(alloc_projection(tc, struct_name, field_idx, struct_val, combined, true))
         }
         NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) | NbeVal::Thunk { .. } => None,
     }
@@ -2665,7 +2685,7 @@ fn alloc_big_nat_val(tc: &mut TcState<'_>, b: BigUint) -> ValId {
 #[inline]
 fn alloc_nat_val(tc: &mut TcState<'_>, val: NatVal) -> ValId {
     match val {
-        NatVal::Small(n) => tc.nbe.alloc_val(NbeVal::LitNatSmall(n)),
+        NatVal::Small(n) => tc.nbe.alloc_small_nat(n),
         NatVal::Big(b) => alloc_big_nat_val(tc, b),
     }
 }
@@ -2855,7 +2875,6 @@ fn alloc_lazy_arg<const INTERN: bool>(
                 tc,
                 NbeVal::Lam {
                     expr: arg_id,
-                    body: ExprId(ah.b),
                     env: arg_env,
                     lsubst: arg_lsubst,
                 },

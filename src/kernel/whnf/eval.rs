@@ -30,11 +30,8 @@ pub(crate) fn eval_val_to_whnf<'a>(
         | NbeVal::LitStr(_)
         | NbeVal::NeutralFVar { .. }
         | NbeVal::NeutralBVar { .. } => return Ok(val),
-        NbeVal::NeutralProj {
-            struct_name,
-            struct_val,
-            ..
-        } => {
+        NbeVal::NeutralProj { struct_name, pair, .. } => {
+            let struct_val = tc.nbe.get_spine(pair).arg;
             if mode == DeltaMode::Off
                 || is_proj_struct_irreducible(env, tc, struct_name, struct_val)
             {
@@ -427,15 +424,11 @@ pub(crate) fn step_proj_val_once_whnf_core<'a>(
     collector: &mut NbeCollector,
     mut defeq_gc: Option<&mut DefEqGcRoots<'_>>,
 ) -> Result<Option<ValId>, KernelError> {
-    let NbeVal::NeutralProj {
-        struct_name,
-        field_idx,
-        struct_val,
-        spine,
-    } = *tc.nbe.get_val(val)
+    let NbeVal::NeutralProj { struct_name, field_idx, pair } = *tc.nbe.get_val(val)
     else {
         return Ok(None);
     };
+    let NbeSpine { arg: struct_val, prev: spine } = *tc.nbe.get_spine(pair);
     let spine_len = compute_spine_len(tc, spine);
     let val_mark = tc.scratch.val_buf.len();
     let prev_intern = tc.scratch.nbe_intern.enabled;
@@ -607,19 +600,33 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                 match hot.tag {
                     ExprTag::MData => unreachable!("strip_mdata stripped MData"),
                     ExprTag::App => {
-                        let fn_id = ExprId(hot.a);
-                        let arg_id = ExprId(hot.b);
-                        let arg_val = alloc_lazy_arg::<INTERN>(
-                            env, tc, arg_id, env_id, env_len, lsubst, delta,
-                        )?;
-                        spine = alloc_spine_mode::<INTERN>(
-                            tc,
-                            NbeSpine {
-                                arg: arg_val,
-                                prev: spine,
-                            },
-                        );
-                        spine_len += 1;
+                        // A nonempty spine bypasses the global WHNF cache. Open or
+                        // universe-dependent prefixes also bypass closed_memo, so
+                        // keep descending without redispatching an identical state.
+                        let mut fn_id;
+                        loop {
+                            fn_id = ExprId(hot.a);
+                            let arg = alloc_lazy_arg::<INTERN>(
+                                env, tc, ExprId(hot.b), env_id, env_len, lsubst, delta,
+                            )?;
+                            spine = alloc_spine_mode::<INTERN>(tc, NbeSpine { arg, prev: spine });
+                            spine_len += 1;
+                            // Only the outer loop may collect, once the state owns
+                            // the entire spine. Stop at the same pressure boundary.
+                            if collector.as_deref().is_some_and(|gc| gc.due(tc)) {
+                                break;
+                            }
+                            let Some(next) = tc.pool.get_expr(fn_id) else {
+                                break;
+                            };
+                            if next.tag != ExprTag::App
+                                || (next.loose_bvar_range == 0
+                                    && next.flags & expr_flags::HAS_LEVEL_PARAM == 0)
+                            {
+                                break;
+                            }
+                            hot = next;
+                        }
                         state = EvalState::EvalExpr {
                             expr: fn_id,
                             env: env_id,
@@ -729,7 +736,6 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                 tc,
                                 NbeVal::Lam {
                                     expr,
-                                    body: ExprId(hot.b),
                                     env: c_env,
                                     lsubst: c_lsubst,
                                 },
@@ -983,7 +989,6 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                 }
                 NbeVal::Lam {
                     expr: lam_expr,
-                    body,
                     env: mut c_env,
                     lsubst,
                 } => {
@@ -1022,6 +1027,9 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                 len: c_env_len,
                             },
                         );
+                        let body = lam_body(&tc.pool, lam_expr).ok_or_else(|| {
+                            KernelError::new("INVALID_EXPR", "invalid lambda closure expression")
+                        })?;
                         let mut cur = tc.pool.strip_mdata(body);
                         while cur_spine_len > 0 {
                             let cur_hot = tc.pool.get_expr(cur).ok_or_else(|| {
@@ -1118,12 +1126,8 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                         state = EvalState::ReturnVal(nv);
                     }
                 }
-                NbeVal::NeutralProj {
-                    struct_name,
-                    field_idx,
-                    struct_val,
-                    spine: old_spine,
-                } => {
+                NbeVal::NeutralProj { struct_name, field_idx, pair } => {
+                    let NbeSpine { arg: struct_val, prev: old_spine } = *tc.nbe.get_spine(pair);
                     if delta != DeltaMode::Off
                         && !is_proj_struct_irreducible(env, tc, struct_name, struct_val)
                     {
@@ -1154,15 +1158,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                     } else {
                         let (combined, _) =
                             concat_spines_mode::<INTERN>(tc, old_spine, spine, spine_len);
-                        let nv = alloc_val_mode::<INTERN>(
-                            tc,
-                            NbeVal::NeutralProj {
-                                struct_name,
-                                field_idx,
-                                struct_val,
-                                spine: combined,
-                            },
-                        );
+                        let nv = alloc_projection_mode::<INTERN>(tc, struct_name, field_idx, struct_val, combined);
                         state = EvalState::ReturnVal(nv);
                     }
                 }
@@ -2236,15 +2232,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                         } else {
                             ret_val
                         };
-                        let stuck = alloc_val_mode::<INTERN>(
-                            tc,
-                            NbeVal::NeutralProj {
-                                struct_name,
-                                field_idx,
-                                struct_val: ret_val,
-                                spine,
-                            },
-                        );
+                        let stuck = alloc_projection_mode::<INTERN>(tc, struct_name, field_idx, ret_val, spine);
                         state = EvalState::ReturnVal(stuck);
                     }
 
@@ -2293,15 +2281,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                         } else {
                             ret_val
                         };
-                        let stuck = alloc_val_mode::<INTERN>(
-                            tc,
-                            NbeVal::NeutralProj {
-                                struct_name,
-                                field_idx,
-                                struct_val: ret_val,
-                                spine,
-                            },
-                        );
+                        let stuck = alloc_projection_mode::<INTERN>(tc, struct_name, field_idx, ret_val, spine);
                         state = EvalState::ReturnVal(stuck);
                     }
 

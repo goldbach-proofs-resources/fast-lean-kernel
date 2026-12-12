@@ -563,12 +563,8 @@ pub(super) fn infer_val_type_fast<'a>(
             let fvar_ty = decl.ty;
             peel_pi_spine_val(env, tc, fvar_ty, EMPTY_ENV, 0, EMPTY_LEVEL_SUBST, spine)
         }
-        NbeVal::NeutralProj {
-            struct_name,
-            field_idx,
-            struct_val,
-            spine,
-        } => {
+        NbeVal::NeutralProj { struct_name, field_idx, pair } => {
+            let whnf::NbeSpine { arg: struct_val, prev: spine } = *tc.nbe.get_spine(pair);
             let Some(ind_meta) = env.get_ind_meta(tc.decl_cutoff, struct_name) else {
                 return Ok(None);
             };
@@ -693,15 +689,7 @@ pub(super) fn infer_val_type_fast<'a>(
                     cur_env = EMPTY_ENV;
                     cur_env_len = 0;
                 } else {
-                    let prev_proj = whnf::intern_val(
-                        tc,
-                        NbeVal::NeutralProj {
-                            struct_name,
-                            field_idx: f,
-                            struct_val,
-                            spine: EMPTY_SPINE,
-                        },
-                    );
+                    let prev_proj = whnf::alloc_projection(tc, struct_name, f, struct_val, EMPTY_SPINE, true);
                     cur_env_len += 1;
                     cur_env = whnf::intern_env(tc, prev_proj, cur_env, cur_env_len);
                 }

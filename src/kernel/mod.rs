@@ -1442,7 +1442,7 @@ pub struct TcState<'a> {
 
 impl<'a> TcState<'a> {
     pub fn new(arena: &'a GlobalArena) -> Self {
-        Self {
+        let mut state = Self {
             pool: ExprPool::new(arena),
             local_ctx: LocalCtx::new(),
             scratch: ScratchArena::new(),
@@ -1452,7 +1452,9 @@ impl<'a> TcState<'a> {
             decl_cutoff: u32::MAX,
             current_decl_id: DeclId(0),
             reentry_depth: 0,
-        }
+        };
+        state.nbe.init_small_nat_prefix();
+        state
     }
 
     /// Configure prefix visibility cutoff and session-cache timestamp for a declaration/block.
@@ -1472,8 +1474,7 @@ impl<'a> TcState<'a> {
         self.local_ctx.shrink_if_bloated();
         self.scratch.reset_o1();
         self.scratch.shrink_if_bloated();
-        self.nbe.clear();
-        self.nbe.shrink_if_bloated();
+        self.nbe.reset_small_nat_arena();
         self.temp_inds.clear();
         self.allowed_level_params.clear();
         self.allowed_level_params

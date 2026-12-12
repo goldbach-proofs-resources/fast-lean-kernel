@@ -460,12 +460,8 @@ pub(super) fn readback_val_inner<'a>(
                             }
                         }
                     }
-                    NbeVal::NeutralProj {
-                        struct_name,
-                        field_idx,
-                        struct_val,
-                        spine,
-                    } => {
+                    NbeVal::NeutralProj { struct_name, field_idx, pair } => {
+                        let NbeSpine { arg: struct_val, prev: spine } = *tc.nbe.get_spine(pair);
                         let spine_vals = push_spine_to_val_buf(tc, spine);
                         stack.push(RbTask::FinishApp {
                             val_id: vid,
