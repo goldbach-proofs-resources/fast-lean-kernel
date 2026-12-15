@@ -10,7 +10,7 @@ pub(super) fn is_unfoldable_def(env: &KernelEnv<'_>, cutoff: u32, name: NameId) 
         Decl::Definition {
             safety: DefinitionSafety::Safe,
             ..
-        }
+        } | Decl::Theorem { .. }
     )
 }
 
@@ -219,7 +219,7 @@ pub(super) fn should_try_args_before_unfold(
             hints: ReducibilityHints::Opaque,
             safety: DefinitionSafety::Safe,
             ..
-        }
+        } | Decl::Theorem { .. }
     )
 }
 
@@ -1135,7 +1135,8 @@ pub(super) fn is_truly_cheap_expr(
 
 /// Core reducibility priority computation for a `Const(name)` applied to `spine_len` args:
 /// `Abbrev` > saturated non-recursive eliminator-wrapper `Regular` > `Regular(h)` descending `h`
-/// > `Definition(Opaque)`. `Theorem` is never delta-unfolded (matches official Lean 4 kernel).
+/// \> `Definition(Opaque)` / `Theorem` (matches Lean 4 `has_value(false)` + `Opaque` hints).
+/// `Decl::Opaque` is never delta-unfolded.
 #[inline]
 pub(super) fn delta_priority_for_const(
     env: &KernelEnv<'_>,
@@ -1195,7 +1196,8 @@ pub(super) fn delta_priority_for_const(
             }
             ReducibilityHints::Opaque => Some((1, 0, non_nat_op)),
         },
-        Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => None,
+        Decl::Theorem { .. } => Some((1, 0, non_nat_op)),
+        Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => None,
     }
 }
 

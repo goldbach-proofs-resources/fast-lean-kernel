@@ -131,7 +131,7 @@ pub(crate) fn eval_val_to_whnf<'a>(
     res
 }
 
-/// Unfolds ONE safe `Definition` head of `val` directly in `NbeVal` and immediately
+/// Unfolds ONE safe `Definition` or `Theorem` head of `val` directly in `NbeVal` and immediately
 /// reduces the result to `whnf_core` (`DeltaMode::Off`) without `readback_val` or `ExprPool` subst.
 pub(crate) fn unfold_val_one_step_whnf_core<'a>(
     env: &KernelEnv<'a>,
@@ -157,8 +157,11 @@ pub(crate) fn unfold_val_one_step_whnf_core<'a>(
             val,
             safety: DefinitionSafety::Safe,
             ..
+        }
+        | Decl::Theorem {
+            level_params, val, ..
         } => (level_params.as_ref(), *val),
-        Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => return Ok(None),
+        Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => return Ok(None),
     };
     let const_ls_len = const_ls.len(&tc.scratch.nbe_levels);
     if const_ls_len != level_params.len() {
@@ -1878,7 +1881,8 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                     }
                 }
 
-                // 4. Delta unfolding (safe `Definition` ONLY when `delta != Off`; never `Theorem`).
+                // 4. Delta unfolding (safe `Definition` and `Theorem` when `delta != Off`;
+                // `Theorem` carries `Opaque` reducibility hints so it unfolds only in `Full`, never `AbbrevStrict`).
                 if delta != DeltaMode::Off {
                     if let Some(decl_id) = env.get_registered(tc.decl_cutoff, name) {
                         let unfold_info = match env.arena.get_decl(decl_id) {
@@ -1893,6 +1897,9 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                             {
                                 Some((level_params.as_ref(), *val))
                             }
+                            Decl::Theorem {
+                                level_params, val, ..
+                            } if delta == DeltaMode::Full => Some((level_params.as_ref(), *val)),
                             Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => None,
                         };
                         if let Some((level_params, val_expr)) = unfold_info {

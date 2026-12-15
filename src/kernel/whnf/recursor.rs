@@ -979,6 +979,19 @@ pub(super) fn try_structure_eta_recursor<'a>(
     Ok(Some((ind_name, rule.nfields)))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum KLikeResult {
+    /// Major type matches the unique nullary constructor's type: K-like reduction applies.
+    Reduced,
+    /// Major is closed, its WHNF type has the right inductive head/levels and matching
+    /// parameters, and at least one index is not defeq to the unique constructor's index.
+    /// By subject reduction, no well-typed major can reduce to that constructor.
+    DefiniteStuck,
+    /// Inconclusive (open term, ill-typed/non-inductive head, or parameter mismatch):
+    /// fall back to evaluating `major`.
+    Inconclusive,
+}
+
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_k_like_rec_step<'a, const INTERN: bool>(
@@ -998,8 +1011,10 @@ pub(super) fn try_k_like_rec_step<'a, const INTERN: bool>(
         start: args.start,
         len: rec.num_params,
     };
-    if !try_k_like_reduction(env, tc, rec, const_ls, param_slice, major_val)? {
-        return Ok(None);
+    match try_k_like_reduction(env, tc, rec, const_ls, param_slice, major_val)? {
+        KLikeResult::Reduced => {}
+        KLikeResult::DefiniteStuck => return Ok(Some(RecStep::Stuck)),
+        KLikeResult::Inconclusive => return Ok(None),
     }
     let prefix_count = (rec.num_params + rec.num_motives + rec.num_minors) as usize;
     Ok(Some(dispatch_fast_rec_rule::<INTERN>(
@@ -1029,14 +1044,14 @@ pub(super) fn try_k_like_reduction<'a>(
     rec_ls: LevelSliceId,
     param_slice: ValSliceRef,
     major_val: ValId,
-) -> Result<bool, KernelError> {
+) -> Result<KLikeResult, KernelError> {
     if rec.rules.len() != 1 || rec.rules[0].nfields != 0 || rec.all.len() != 1 {
-        return Ok(false);
+        return Ok(KLikeResult::Inconclusive);
     }
     let ind_name = rec.all[0];
     let ctor_name = rec.rules[0].ctor;
     let Some(ctor_info) = env.get_ctor(tc.decl_cutoff, ctor_name) else {
-        return Ok(false);
+        return Ok(KLikeResult::Inconclusive);
     };
 
     let mut ctor_app = {
@@ -1061,7 +1076,7 @@ pub(super) fn try_k_like_reduction<'a>(
         .is_some_and(|h| h.loose_bvar_range != 0)
     {
         // Open term from positivity check: cannot call `infer_type`.
-        return Ok(false);
+        return Ok(KLikeResult::Inconclusive);
     }
 
     for i in 0..param_slice.len as usize {
@@ -1072,7 +1087,7 @@ pub(super) fn try_k_like_reduction<'a>(
             .get_expr(pe)
             .is_some_and(|h| h.loose_bvar_range != 0)
         {
-            return Ok(false);
+            return Ok(KLikeResult::Inconclusive);
         }
         ctor_app = tc.pool.mk_app(ctor_app, pe);
     }
@@ -1085,11 +1100,59 @@ pub(super) fn try_k_like_reduction<'a>(
     let ctor_ty_whnf = tc.pool.strip_mdata(ctor_ty_w);
 
     let m_mark = tc.scratch.expr_buf.len();
-    let res = try_k_like_compare_types(env, tc, rec, ind_name, major_ty_whnf, ctor_ty_whnf, m_mark);
+    let mut index_mismatch_span: Option<(usize, usize)> = None;
+    let res = try_k_like_compare_types(
+        env,
+        tc,
+        rec,
+        ind_name,
+        major_ty_whnf,
+        ctor_ty_whnf,
+        m_mark,
+        &mut index_mismatch_span,
+    );
+    let out = match res {
+        Ok(true) => Ok(KLikeResult::Reduced),
+        Ok(false) => {
+            if let Some((c_mark, np)) = index_mismatch_span {
+                // Head, arity, and universe levels matched, and an index failed defeq.
+                // Confirm parameters match as well before concluding `DefiniteStuck`.
+                let mut params_res: Result<bool, KernelError> = Ok(true);
+                for r in 0..np {
+                    let ma = tc.scratch.expr_buf[m_mark + r];
+                    let ca = tc.scratch.expr_buf[c_mark + r];
+                    if ma != ca {
+                        match defeq::is_def_eq(env, tc, ma, ca) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                params_res = Ok(false);
+                                break;
+                            }
+                            Err(e) => {
+                                params_res = Err(e);
+                                break;
+                            }
+                        }
+                    }
+                }
+                params_res.map(|matched| {
+                    if matched {
+                        KLikeResult::DefiniteStuck
+                    } else {
+                        KLikeResult::Inconclusive
+                    }
+                })
+            } else {
+                Ok(KLikeResult::Inconclusive)
+            }
+        }
+        Err(e) => Err(e),
+    };
     tc.scratch.expr_buf.truncate(m_mark);
-    res
+    out
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn try_k_like_compare_types<'a>(
     env: &KernelEnv<'a>,
     tc: &mut TcState<'a>,
@@ -1098,6 +1161,7 @@ pub(super) fn try_k_like_compare_types<'a>(
     major_ty_whnf: ExprId,
     ctor_ty_whnf: ExprId,
     m_mark: usize,
+    index_mismatch_span: &mut Option<(usize, usize)>,
 ) -> Result<bool, KernelError> {
     let m_head = unwrap_app_spine_into(&tc.pool, major_ty_whnf, &mut tc.scratch.expr_buf)?;
     let c_mark = tc.scratch.expr_buf.len();
@@ -1122,6 +1186,7 @@ pub(super) fn try_k_like_compare_types<'a>(
     }
 
     let np = (rec.num_params as usize).min(m_len);
+    *index_mismatch_span = Some((c_mark, np));
     for r in np..m_len {
         let ma = tc.scratch.expr_buf[m_mark + r];
         let ca = tc.scratch.expr_buf[c_mark + r];
@@ -1129,6 +1194,7 @@ pub(super) fn try_k_like_compare_types<'a>(
             return Ok(false);
         }
     }
+    *index_mismatch_span = None;
     for r in 0..np {
         let ma = tc.scratch.expr_buf[m_mark + r];
         let ca = tc.scratch.expr_buf[c_mark + r];

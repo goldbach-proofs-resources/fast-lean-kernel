@@ -7287,6 +7287,16 @@ fn issue270_theorem_opacity_proof_irrelevance_and_k_like_end_to_end_parallel() {
             all: Box::new([t_thm_n]),
         });
 
+        let t_opq_n = b.name(&["t_opaque"]);
+        b.arena.push_decl(Decl::Opaque {
+            name: t_opq_n,
+            level_params: Box::new([]),
+            ty: box_c,
+            val: box_mk_intro,
+            is_unsafe: false,
+            all: Box::new([t_opq_n]),
+        });
+
         let eq_0 = b.cnst(eq_n, &[LevelId::ZERO]);
         let refl_0 = b.cnst(refl_n, &[LevelId::ZERO]);
         let eq_1 = b.cnst(eq_n, &[l1]);
@@ -7296,6 +7306,7 @@ fn issue270_theorem_opacity_proof_irrelevance_and_k_like_end_to_end_parallel() {
         let box_rec_1 = b.cnst(box_rec_n, &[l1]);
         let t_def_c = b.cnst(t_def_n, &[]);
         let t_thm_c = b.cnst(t_thm_n, &[]);
+        let t_opq_c = b.cnst(t_opq_n, &[]);
         let lit0 = b.arena.intern_nat_u64(0);
         let lit42 = b.arena.intern_nat_u64(42);
         let mot_box_nat = b.lam(&[box_c], nat_c);
@@ -7352,11 +7363,26 @@ fn issue270_theorem_opacity_proof_irrelevance_and_k_like_end_to_end_parallel() {
             all: Box::new([ok_k_n]),
         });
 
-        (b, box_rec_1, mot_box_nat, minor_42, t_thm_c, eq_1, refl_1, nat_c, lit42)
+        // 4. Non-K large-eliminating `Box.rec.{1}` on a `Decl::Theorem` major (`t_thm`) MUST unfold
+        //    `t_thm` to `Box.mk True.intro` (matches official Lean 4 `constant_info::has_value(false)`
+        //    and Mathlib's `Rat.instEncodable._proof_3` where `@And.rec.{1}` eliminates `_proof_1`).
+        let rec_thm = b.app(box_rec_1, &[mot_box_nat, minor_42, t_thm_c]);
+        let ok_thm_ty = b.app(eq_1, &[nat_c, rec_thm, lit42]);
+        let ok_thm_val = b.app(refl_1, &[nat_c, lit42]);
+        let ok_thm_n = b.name(&["ok_rec_unfolds_theorem_major"]);
+        b.arena.push_decl(Decl::Theorem {
+            name: ok_thm_n,
+            level_params: Box::new([]),
+            ty: ok_thm_ty,
+            val: ok_thm_val,
+            all: Box::new([ok_thm_n]),
+        });
+
+        (b, box_rec_1, mot_box_nat, minor_42, t_opq_c, eq_1, refl_1, nat_c, lit42)
     };
 
-    // Valid arena (Definition unfold + Proof Irrelevance + K-like on Theorem) passes across 1 & 4 threads.
-    let (mut b, box_rec_1, mot_box_nat, minor_42, t_thm_c, eq_1, refl_1, nat_c, lit42) = build_base();
+    // Valid arena (Definition unfold + Proof Irrelevance + K-like on Theorem + non-K rec on Theorem) passes across 1 & 4 threads.
+    let (mut b, box_rec_1, mot_box_nat, minor_42, t_opq_c, eq_1, refl_1, nat_c, lit42) = build_base();
     for threads in [1usize, 4] {
         let out = check_arena_parallel(&b.arena, threads);
         assert!(
@@ -7365,13 +7391,13 @@ fn issue270_theorem_opacity_proof_irrelevance_and_k_like_end_to_end_parallel() {
         );
     }
 
-    // Now add a theorem that DEPENDS on delta-unfolding `t_thm` (a `Decl::Theorem`) inside non-K `Box.rec`:
-    // `Eq Nat (Box.rec.{1} (fun _ => Nat) (fun _ => 42) t_thm) 42 := Eq.refl Nat 42`.
-    // Official Lean 4 kernel NEVER unfolds `Decl::Theorem`, so this MUST be rejected!
-    let rec_thm = b.app(box_rec_1, &[mot_box_nat, minor_42, t_thm_c]);
-    let bad_ty = b.app(eq_1, &[nat_c, rec_thm, lit42]);
+    // Now add a theorem that DEPENDS on delta-unfolding `t_opaque` (a `Decl::Opaque`) inside non-K `Box.rec`:
+    // `Eq Nat (Box.rec.{1} (fun _ => Nat) (fun _ => 42) t_opaque) 42 := Eq.refl Nat 42`.
+    // Official Lean 4 kernel NEVER unfolds `Decl::Opaque` (`has_value(false) == false`), so this MUST be rejected!
+    let rec_opq = b.app(box_rec_1, &[mot_box_nat, minor_42, t_opq_c]);
+    let bad_ty = b.app(eq_1, &[nat_c, rec_opq, lit42]);
     let bad_val = b.app(refl_1, &[nat_c, lit42]);
-    let bad_n = b.name(&["bad_relies_on_theorem_unfold"]);
+    let bad_n = b.name(&["bad_relies_on_opaque_unfold"]);
     b.arena.push_decl(Decl::Theorem {
         name: bad_n,
         level_params: Box::new([]),
@@ -7383,7 +7409,174 @@ fn issue270_theorem_opacity_proof_irrelevance_and_k_like_end_to_end_parallel() {
         let out = check_arena_parallel(&b.arena, threads);
         assert!(
             matches!(out, KernelOutcome::Rejected(ref e) if e.code == "TYPE_MISMATCH"),
-            "threads={threads}: relying on Decl::Theorem delta-unfold must be Rejected(TYPE_MISMATCH), got {out:?}"
+            "threads={threads}: relying on Decl::Opaque delta-unfold must be Rejected(TYPE_MISMATCH), got {out:?}"
+        );
+    }
+}
+
+#[test]
+fn rat_inst_encodable_and_rec_unfolds_theorem_major() {
+    // Regression test for `navier-stokes-euler` (`Rat.instEncodable._proof_3`):
+    // Under Lean 4's kernel (`constant_info::has_value(false)`), a large-eliminating
+    // non-K recursor (`@And.rec.{1}`) or projection (`And.1`) applied to a `Decl::Theorem`
+    // major premise (`mkAndProof x := And.intro True.intro True.intro`) MUST unfold the
+    // theorem to expose `And.intro` and reduce. Meanwhile `Decl::Opaque` stays irreducible.
+    let build = |use_opaque: bool| {
+        let mut b = Builder::new();
+        let (nat_n, _zero_n, _succ_n, _nat_rec_n) = b.add_nat();
+        let (true_n, intro_n) = b.add_true();
+        let (eq_n, refl_n) = b.add_eq();
+
+        let prop = b.prop();
+        let l1 = b.l_succ(LevelId::ZERO);
+        let u = b.name(&["u"]);
+        let lu = b.l_param(u);
+        let sort_u = b.sort(lu);
+
+        let nat_c = b.cnst(nat_n, &[]);
+        let true_c = b.cnst(true_n, &[]);
+        let intro_c = b.cnst(intro_n, &[]);
+
+        // `inductive And (a b : Prop) : Prop | intro (left : a) (right : b) : And a b`
+        let and_n = b.name(&["And"]);
+        let and_intro_n = b.name(&["And", "intro"]);
+        let and_rec_n = b.name(&["And", "rec"]);
+        let and_c = b.cnst(and_n, &[]);
+        let and_intro_c = b.cnst(and_intro_n, &[]);
+        let and_rec_1 = b.cnst(and_rec_n, &[l1]);
+
+        let b0 = b.bvar(0);
+        let b1 = b.bvar(1);
+        let b2 = b.bvar(2);
+        let b3 = b.bvar(3);
+        let b4 = b.bvar(4);
+
+        let and_ty = b.pi(&[prop, prop], prop);
+        // `And.intro : (a b : Prop) -> a -> b -> And a b`
+        let and_ab_intro = b.app(and_c, &[b3, b2]);
+        let intro_ty = b.pi(&[prop, prop, b1, b1], and_ab_intro);
+
+        // `And.rec.{u} : (a b : Prop) -> (motive : And a b -> Sort u) ->
+        //   (intro : (left : a) -> (right : b) -> motive (And.intro a b left right)) ->
+        //   (t : And a b) -> motive t`
+        let and_ab_for_mot = b.app(and_c, &[b1, b0]);
+        let mot_ty = b.pi(&[and_ab_for_mot], sort_u);
+        let intro_applied = b.app(and_intro_c, &[b4, b3, b1, b0]);
+        let minor_ret = b.app(b2, &[intro_applied]);
+        let minor_ty = b.pi(&[b2, b2], minor_ret);
+        let and_ab_for_t = b.app(and_c, &[b3, b2]);
+        let rec_ret = b.app(b2, &[b0]);
+        let rec_ty = b.pi(&[prop, prop, mot_ty, minor_ty, and_ab_for_t], rec_ret);
+
+        // Rule RHS: `fun a b motive intro left right => intro left right`
+        let rhs_body = b.app(b2, &[b1, b0]);
+        let rhs = b.lam(&[prop, prop, mot_ty, minor_ty, b3, b3], rhs_body);
+
+        b.arena.push_inductive_block(
+            vec![InductiveInfo {
+                name: and_n,
+                level_params: Box::new([]),
+                ty: and_ty,
+                num_params: 2,
+                num_indices: 0,
+                all: Box::new([and_n]),
+                ctors: Box::new([and_intro_n]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: and_intro_n,
+                level_params: Box::new([]),
+                ty: intro_ty,
+                indep_ind: and_n,
+                cidx: 0,
+                num_params: 2,
+                num_fields: 2,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: and_rec_n,
+                level_params: Box::new([u]),
+                ty: rec_ty,
+                all: Box::new([and_n]),
+                num_params: 2,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: and_intro_n,
+                    nfields: 2,
+                    rhs,
+                }]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        let and_tt = b.app(and_c, &[true_c, true_c]);
+        let mk_and_ty = b.pi(&[nat_c], and_tt);
+        let mk_and_body = b.app(and_intro_c, &[true_c, true_c, intro_c, intro_c]);
+        let mk_and_val = b.lam(&[nat_c], mk_and_body);
+        let mk_and_n = b.name(&["mkAndProof"]);
+        if use_opaque {
+            b.arena.push_decl(Decl::Opaque {
+                name: mk_and_n,
+                level_params: Box::new([]),
+                ty: mk_and_ty,
+                val: mk_and_val,
+                is_unsafe: false,
+                all: Box::new([mk_and_n]),
+            });
+        } else {
+            b.arena.push_decl(Decl::Theorem {
+                name: mk_and_n,
+                level_params: Box::new([]),
+                ty: mk_and_ty,
+                val: mk_and_val,
+                all: Box::new([mk_and_n]),
+            });
+        }
+
+        // `test_and_rec : (x : Nat) ->
+        //    Eq.{1} Nat (@And.rec.{1} True True (fun _ => Nat) (fun _ _ => x) (mkAndProof x)) x
+        //  := fun x => Eq.refl.{1} Nat x`
+        let eq_1 = b.cnst(eq_n, &[l1]);
+        let refl_1 = b.cnst(refl_n, &[l1]);
+        let mk_and_c = b.cnst(mk_and_n, &[]);
+        let mk_and_x = b.app(mk_and_c, &[b0]);
+        let mot = b.lam(&[and_tt], nat_c);
+        // Inside `fun (_ : True) (_ : True) => x`, `x` is at `BVar(2)`.
+        let minor = b.lam(&[true_c, true_c], b2);
+        let rec_app = b.app(and_rec_1, &[true_c, true_c, mot, minor, mk_and_x]);
+        let eq_body = b.app(eq_1, &[nat_c, rec_app, b0]);
+        let eq_ty = b.pi(&[nat_c], eq_body);
+        let refl_body = b.app(refl_1, &[nat_c, b0]);
+        let eq_val = b.lam(&[nat_c], refl_body);
+        let test_n = b.name(&["test_and_rec"]);
+        b.arena.push_decl(Decl::Theorem {
+            name: test_n,
+            level_params: Box::new([]),
+            ty: eq_ty,
+            val: eq_val,
+            all: Box::new([test_n]),
+        });
+        b.arena
+    };
+
+    let arena_thm = build(false);
+    let arena_opq = build(true);
+    for threads in [1usize, 4] {
+        let out_thm = check_arena_parallel(&arena_thm, threads);
+        assert!(
+            matches!(out_thm, KernelOutcome::Accepted),
+            "threads={threads}: And.rec.{{1}} over Decl::Theorem major must be Accepted, got {out_thm:?}"
+        );
+        let out_opq = check_arena_parallel(&arena_opq, threads);
+        assert!(
+            matches!(out_opq, KernelOutcome::Rejected(ref e) if e.code == "TYPE_MISMATCH"),
+            "threads={threads}: And.rec.{{1}} over Decl::Opaque major must be Rejected(TYPE_MISMATCH), got {out_opq:?}"
         );
     }
 }

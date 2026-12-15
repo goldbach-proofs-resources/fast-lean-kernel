@@ -3236,6 +3236,24 @@ fn whnf_k_like_skips_huge_major_unfold_and_preserves_soundness() {
     let ax_good_11_ty = mk_eq_app(&mut arena, eq_1, nat_c, lit1, lit1);
     let ax_wrap_ty = arena.intern_app(wrap_c, lit1);
 
+    // `hugeBadEqProof : (n : Nat) -> Eq Nat 1 2` whose body runs a 10^9-step `Nat.rec`
+    // returning `axBadIdx`. A mismatched-index `Eq.rec` MUST stay stuck in O(1) via
+    // `KLikeResult::DefiniteStuck` without unfolding `hugeBadEqProof`.
+    let n_huge_bad_eq = arena.intern_name_str(NameId::ANONYMOUS, "hugeBadEqProof");
+    let ax_bad_idx_c = arena.intern_const(n_ax_bad_idx, &[]);
+    let huge_bad_ty = arena.intern_forall(nx, nat_c, ax_bad_idx_ty, BinderInfo::Default);
+    let huge_bad_val = {
+        let nr_0 = arena.intern_const(n_nat_rec, &[LevelId::ZERO]);
+        let mot = arena.intern_lam(nx, nat_c, ax_bad_idx_ty, BinderInfo::Default);
+        let step_inner = arena.intern_lam(nx, ax_bad_idx_ty, b0, BinderInfo::Default);
+        let step = arena.intern_lam(nx, nat_c, step_inner, BinderInfo::Default);
+        let t1 = arena.intern_app(nr_0, mot);
+        let t2 = arena.intern_app(t1, ax_bad_idx_c);
+        let t3 = arena.intern_app(t2, step);
+        let t4 = arena.intern_app(t3, b0);
+        arena.intern_lam(nx, nat_c, t4, BinderInfo::Default)
+    };
+
     let decls = vec![
         Decl::Inductive(crate::types::InductiveInfo {
             name: n_nat,
@@ -3407,6 +3425,13 @@ fn whnf_k_like_skips_huge_major_unfold_and_preserves_soundness() {
             ty: ax_bad_idx_ty,
             is_unsafe: false,
         },
+        Decl::Theorem {
+            name: n_huge_bad_eq,
+            level_params: Box::new([]),
+            ty: huge_bad_ty,
+            val: huge_bad_val,
+            all: Box::new([n_huge_bad_eq]),
+        },
         Decl::Axiom {
             name: n_ax_good_11,
             level_params: Box::new([]),
@@ -3545,6 +3570,19 @@ fn whnf_k_like_skips_huge_major_unfold_and_preserves_soundness() {
         tc.pool.mk_app(t3, ax_wrap_e)
     };
     assert_eq!(whnf(&env, &mut tc, wr).unwrap(), wr);
+
+    // 9. Performance + soundness: mismatched-index `Eq.rec` with a `Decl::Theorem` major
+    //    whose body runs a `10^9`-step `Nat.rec` must return stuck immediately via
+    //    `KLikeResult::DefiniteStuck` without unfolding `hugeBadEqProof`.
+    let huge_bad_c = tc.pool.mk_const(n_huge_bad_eq, &[]);
+    let huge_bad_n = tc.pool.mk_app(huge_bad_c, big_n);
+    let rec_huge_bad = mk_eq_rec_e(&mut tc.pool, lit1_e, mot_1_bool, true_e, lit2_e, huge_bad_n);
+    assert_eq!(whnf(&env, &mut tc, rec_huge_bad).unwrap(), rec_huge_bad);
+    assert_eq!(
+        whnf_core(&env, &mut tc, rec_huge_bad).unwrap(),
+        rec_huge_bad
+    );
+    assert!(!defeq::is_def_eq(&env, &mut tc, rec_huge_bad, true_e).unwrap());
 }
 
 #[test]
@@ -4660,12 +4698,13 @@ fn p1_4_nbe_level_store_overflow_dedup_rollback_and_arena_epoch_invalidation() {
 }
 
 #[test]
-fn issue270_theorem_never_delta_unfolded_and_proof_irrel_works() {
+fn theorem_delta_unfolds_like_opaque_hint_and_decl_opaque_never_unfolds() {
     let mut arena = GlobalArena::new();
     let n_true = arena.intern_name_str(NameId::ANONYMOUS, "True");
     let n_intro = arena.intern_name_str(n_true, "intro");
     let n_thm = arena.intern_name_str(NameId::ANONYMOUS, "myThm");
     let n_thm_fn = arena.intern_name_str(NameId::ANONYMOUS, "myThmFn");
+    let n_opq = arena.intern_name_str(NameId::ANONYMOUS, "myOpaque");
     let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
     let prop = arena.intern_sort(LevelId::ZERO);
     let true_c = arena.intern_const(n_true, &[]);
@@ -4701,6 +4740,14 @@ fn issue270_theorem_never_delta_unfolded_and_proof_irrel_works() {
             val: fn_val,
             all: Box::new([n_thm_fn]),
         },
+        Decl::Opaque {
+            name: n_opq,
+            level_params: Box::new([]),
+            ty: true_c,
+            val: intro_c,
+            is_unsafe: false,
+            all: Box::new([n_opq]),
+        },
     ];
     let arena = finalize_arena(arena, decls);
     let (env, mut tc) = setup_env(&arena);
@@ -4708,23 +4755,36 @@ fn issue270_theorem_never_delta_unfolded_and_proof_irrel_works() {
     let thm_c = tc.pool.mk_const(n_thm, &[]);
     let thm_fn_c = tc.pool.mk_const(n_thm_fn, &[]);
     let thm_fn_app = tc.pool.mk_app(thm_fn_c, intro_c);
+    let opq_c = tc.pool.mk_const(n_opq, &[]);
     let beta_thm = {
         let lam = tc.pool.mk_lam(n_x, prop, thm_c, BinderInfo::Default);
         tc.pool.mk_app(lam, prop)
     };
 
-    // `whnf` and `unfold_definition_step` must NEVER delta-unfold `Decl::Theorem`!
-    assert_eq!(whnf(&env, &mut tc, thm_c).unwrap(), thm_c);
-    assert_eq!(whnf(&env, &mut tc, thm_fn_app).unwrap(), thm_fn_app);
-    assert_eq!(whnf(&env, &mut tc, beta_thm).unwrap(), thm_c);
-    assert_eq!(unfold_definition_step(&env, &mut tc, thm_c).unwrap(), None);
+    // Matching official Lean 4 (`constant_info::has_value(false)` + `get_hints() == Opaque`):
+    // `whnf_core` and `whnf_abbrev` do NOT unfold `Decl::Theorem`,
+    // whereas full `whnf` and `unfold_definition_step` DO unfold `Decl::Theorem`.
+    assert_eq!(whnf_core(&env, &mut tc, thm_c).unwrap(), thm_c);
+    assert_eq!(whnf_abbrev(&env, &mut tc, thm_c).unwrap(), thm_c);
+    assert_eq!(whnf(&env, &mut tc, thm_c).unwrap(), intro_c);
+    assert_eq!(whnf(&env, &mut tc, thm_fn_app).unwrap(), intro_c);
+    assert_eq!(whnf(&env, &mut tc, beta_thm).unwrap(), intro_c);
     assert_eq!(
-        unfold_definition_step(&env, &mut tc, thm_fn_app).unwrap(),
-        None
+        unfold_definition_step(&env, &mut tc, thm_c).unwrap(),
+        Some(intro_c)
     );
-    // `is_def_eq` still equates `myThm` and `True.intro` via Proof Irrelevance!
+    assert!(unfold_definition_step(&env, &mut tc, thm_fn_app)
+        .unwrap()
+        .is_some());
+
+    // `Decl::Opaque` must NEVER be delta-unfolded even in full `whnf` or `unfold_definition_step`.
+    assert_eq!(whnf(&env, &mut tc, opq_c).unwrap(), opq_c);
+    assert_eq!(unfold_definition_step(&env, &mut tc, opq_c).unwrap(), None);
+
+    // `is_def_eq` still equates `myThm`, `myOpaque`, and `True.intro` via Proof Irrelevance.
     assert!(defeq::is_def_eq(&env, &mut tc, thm_c, intro_c).unwrap());
     assert!(defeq::is_def_eq(&env, &mut tc, thm_fn_app, intro_c).unwrap());
+    assert!(defeq::is_def_eq(&env, &mut tc, opq_c, intro_c).unwrap());
 }
 
 fn mk_arena_apps(arena: &mut GlobalArena, mut f: ExprId, args: &[ExprId]) -> ExprId {

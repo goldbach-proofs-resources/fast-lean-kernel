@@ -1226,6 +1226,9 @@ fn is_already_whnf_fast<'a>(
                             {
                                 return None;
                             }
+                            Decl::Theorem { .. } if mode == DeltaMode::Full => {
+                                return None;
+                            }
                             Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => {}
                         }
                     }
@@ -1445,6 +1448,9 @@ fn is_body_head_guaranteed_whnf(
                             {
                                 return false;
                             }
+                            Decl::Theorem { .. } if mode == DeltaMode::Full => {
+                                return false;
+                            }
                             Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => {}
                         }
                     }
@@ -1457,8 +1463,8 @@ fn is_body_head_guaranteed_whnf(
 }
 
 /// Full Weak Head Normal Form reduction:
-/// beta, zeta (including let-`FVar`s), delta (safe `Definition` with dead-arg skipping;
-/// never unfolds `Theorem`, matching official Lean 4 kernel),
+/// beta, zeta (including let-`FVar`s), delta (safe `Definition` and `Theorem`, never `Opaque`,
+/// matching official Lean 4 `constant_info::has_value(false)`),
 /// iota (including K-like), `Quot`, `Proj` (including `LitStr`), 1+14 native `Nat`, `Nat.succ(LitNat)`.
 ///
 /// Results are memoized in `tc.scratch.whnf_cache` (which MUST ONLY hold full `whnf` results).
@@ -1561,9 +1567,9 @@ pub(crate) fn whnf_proj_one_step<'a>(
     eval_and_readback_with_rollback_impl(env, &mut tc, DeltaMode::Off, e, true)
 }
 
-/// Single delta-unfolding step for safe `Decl::Definition` heads.
-/// Never unfolds `Decl::Theorem`, `Decl::Opaque`, `Decl::Axiom`, `Constructor`, `Inductive`,
-/// `Recursor`, or `Quot` (matches official Lean 4 kernel).
+/// Single delta-unfolding step for safe `Decl::Definition` and `Decl::Theorem` heads.
+/// Never unfolds `Decl::Opaque`, `Decl::Axiom`, `Constructor`, `Inductive`,
+/// `Recursor`, or `Quot` (matching official Lean 4 `constant_info::has_value(false)`).
 /// Uses `DeclMeta::used_args` / `lam_arity` to peel leading lambdas and skip dead arguments.
 pub fn unfold_definition_step<'a>(
     env: &KernelEnv<'a>,
@@ -1608,8 +1614,11 @@ fn unfold_definition_step_inner<'a>(
             val,
             safety: DefinitionSafety::Safe,
             ..
+        }
+        | Decl::Theorem {
+            level_params, val, ..
         } => (level_params.as_ref(), *val),
-        Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => return Ok(None),
+        Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => return Ok(None),
     };
 
     let ls_id = {
@@ -3393,7 +3402,6 @@ fn is_proj_struct_irreducible(
                     env.arena.get_decl(did),
                     Decl::Axiom { .. }
                         | Decl::Opaque { .. }
-                        | Decl::Theorem { .. }
                         | Decl::Inductive(_)
                         | Decl::Quot { .. }
                 );
