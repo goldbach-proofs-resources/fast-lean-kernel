@@ -117,6 +117,13 @@ pub(crate) const NATIVE_DEPTH_LIMIT: u32 = 20;
 #[cfg(not(debug_assertions))]
 pub(crate) const NATIVE_DEPTH_LIMIT: u32 = 96;
 
+/// Hard cap on native OS-stack recursion (`self.depth`) to prevent `SIGABRT` stack
+/// overflow across mutually recursive subsystems even under default 1–8 MiB stacks.
+#[cfg(debug_assertions)]
+pub(crate) const MAX_NATIVE_OS_DEPTH: u32 = 128;
+#[cfg(not(debug_assertions))]
+pub(crate) const MAX_NATIVE_OS_DEPTH: u32 = 1024;
+
 /// Hard semantic depth cap (even on heap-backed iteration) to guard pathological inputs.
 pub(crate) const MAX_SEMANTIC_DEPTH: u32 = 65_536;
 
@@ -818,11 +825,49 @@ impl<'a> Check<'a> {
         if self.steps >= self.budget {
             return Err(V2Error::BudgetExhausted);
         }
-        if self.depth >= MAX_SEMANTIC_DEPTH {
+        if self.depth >= MAX_NATIVE_OS_DEPTH {
+            if self.budget != u64::MAX {
+                return Err(V2Error::BudgetExhausted);
+            }
             return Err(V2Error::declined("checker recursion depth limit"));
         }
         self.depth += 1;
         Ok(())
+    }
+
+    /// Account for one native OS-stack frame AND one logical step (for recursive `eval`/`replace`/`infer`).
+    #[inline]
+    pub(crate) fn with_native_frame<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        self.start()?;
+        let res = f(self);
+        self.depth -= 1;
+        res
+    }
+
+    /// Account for one native OS-stack frame WITHOUT inflating `self.steps`, so speculative
+    /// step budgets remain calibrated while mutual recursion stays bounded by `MAX_NATIVE_OS_DEPTH`.
+    #[inline(always)]
+    pub(crate) fn with_depth_guard<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        if self.depth >= MAX_NATIVE_OS_DEPTH {
+            return Err(self.semantic_depth_exceeded());
+        }
+        self.depth += 1;
+        let res = f(self);
+        self.depth -= 1;
+        res
+    }
+
+    /// Error returned when an iterative driver reaches `MAX_SEMANTIC_DEPTH`.
+    /// Under a speculative budget (`self.budget != u64::MAX`), cleanly aborts speculation
+    /// via `BudgetExhausted` instead of declining the enclosing declaration.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn semantic_depth_exceeded(&self) -> V2Error {
+        if self.budget != u64::MAX {
+            V2Error::BudgetExhausted
+        } else {
+            V2Error::declined("checker recursion depth limit")
+        }
     }
 
     #[inline(always)]
@@ -1103,6 +1148,11 @@ impl<'a> Check<'a> {
     /// Heap-backed iterative `eval` fallback triggered only when `self.depth >= NATIVE_DEPTH_LIMIT`.
     #[cold]
     fn eval_iter(&mut self, root_e: E, root_env: Env) -> R<V> {
+        self.with_depth_guard(|this| this.eval_iter_inner(root_e, root_env))
+    }
+
+    #[cold]
+    fn eval_iter_inner(&mut self, root_e: E, root_env: Env) -> R<V> {
         enum Frame {
             App {
                 e: E,
@@ -1158,7 +1208,7 @@ impl<'a> Check<'a> {
 
         'dispatch: loop {
             if stack.len() as u32 + self.depth >= MAX_SEMANTIC_DEPTH {
-                return Err(V2Error::declined("checker recursion depth limit"));
+                return Err(self.semantic_depth_exceeded());
             }
             self.steps += 1;
             if self.steps >= self.budget {
@@ -1432,50 +1482,53 @@ impl<'a> Check<'a> {
         if self.depth >= NATIVE_DEPTH_LIMIT {
             return self.replace_iter(v, local, arg);
         }
-        self.start()?;
-        let r = match self.node(v) {
+        let r = self.with_native_frame(|this| match this.node(v) {
             Val::App(f, ..) => {
-                let mut xs = self.args(v);
-                let g = self.replace(f, local, arg)?;
+                let mut xs = this.args(v);
+                let g = this.replace(f, local, arg)?;
                 for x in xs.iter_mut() {
-                    *x = self.replace(*x, local, arg)?;
+                    *x = this.replace(*x, local, arg)?;
                 }
-                self.apps(g, &xs)
+                Ok(this.apps(g, &xs))
             }
             Val::Proj(n, i, x) => {
-                let nx = self.replace(x, local, arg)?;
-                self.v(Val::Proj(n, i, nx))
+                let nx = this.replace(x, local, arg)?;
+                Ok(this.v(Val::Proj(n, i, nx)))
             }
             Val::Lam(d, s) => {
-                let nd = self.replace(d, local, arg)?;
-                let ns = self.replace_scope(s, local, arg)?;
-                self.v(Val::Lam(nd, ns))
+                let nd = this.replace(d, local, arg)?;
+                let ns = this.replace_scope(s, local, arg)?;
+                Ok(this.v(Val::Lam(nd, ns)))
             }
             Val::Pi(d, s) => {
-                let nd = self.replace(d, local, arg)?;
-                let ns = self.replace_scope(s, local, arg)?;
-                self.v(Val::Pi(nd, ns))
+                let nd = this.replace(d, local, arg)?;
+                let ns = this.replace_scope(s, local, arg)?;
+                Ok(this.v(Val::Pi(nd, ns)))
             }
             Val::Let(d, x, b) => {
-                let nd = self.replace(d, local, arg)?;
-                let nx = self.replace(x, local, arg)?;
-                let nb = self.replace(b, local, arg)?;
-                self.v(Val::Let(nd, nx, nb))
+                let nd = this.replace(d, local, arg)?;
+                let nx = this.replace(x, local, arg)?;
+                let nb = this.replace(b, local, arg)?;
+                Ok(this.v(Val::Let(nd, nx, nb)))
             }
             Val::Sort(_)
             | Val::Local(..)
             | Val::Const(..)
             | Val::Small(_)
             | Val::Big(_)
-            | Val::Str(_) => v,
-        };
-        self.depth -= 1;
+            | Val::Str(_) => Ok(v),
+        })?;
         self.h.replaced.insert((v, local, arg), r);
         Ok(r)
     }
 
     #[cold]
     fn replace_iter(&mut self, root: V, local: V, arg: V) -> R<V> {
+        self.with_depth_guard(|this| this.replace_iter_inner(root, local, arg))
+    }
+
+    #[cold]
+    fn replace_iter_inner(&mut self, root: V, local: V, arg: V) -> R<V> {
         enum Frame {
             App {
                 orig: V,
@@ -1544,7 +1597,7 @@ impl<'a> Check<'a> {
 
         'dispatch: loop {
             if stack.len() as u32 + self.depth >= MAX_SEMANTIC_DEPTH {
-                return Err(V2Error::declined("replace recursion depth limit"));
+                return Err(self.semantic_depth_exceeded());
             }
             self.steps += 1;
             if self.steps >= self.budget {

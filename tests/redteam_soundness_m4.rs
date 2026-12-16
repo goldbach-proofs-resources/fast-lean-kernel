@@ -8900,3 +8900,439 @@ fn m4_issue249_major1_forged_string_oflist_and_char_ofnat_proves_eq_hello_empty(
         .expect_err("MAJOR-1: verify_builtins must reject forged String.ofList / Char.ofNat");
     assert_eq!(err.code, "BUILTIN_PIN_VIOLATION", "got {err:?}");
 }
+
+/// Regression test for PR #317 compute.rs K-reduction soundness traps:
+/// 1. Closed `Quot.mk R (Nat -> Nat)` vs `Quot.mk R (Bool -> Bool)` must NOT K-reduce.
+/// 2. Closed `Quot.mk R Prop` vs `Quot.mk R (Nat -> Nat)` must NOT K-reduce.
+/// 3. Zero-axiom `∀ h : Quot.mk R (Nat -> Nat) = Quot.mk R (Bool -> Bool), Nat.add 0 (Eq.rec ...) = 1`
+///    must NOT accept `fun h => rfl`.
+/// 4. Zero-axiom `∀ h : Eq Type Nat Bool, Nat.add 0 (Eq.rec ...) = 1` must NOT accept `fun h => rfl`.
+/// 5. Forged `def Nat : Type 1 := Type 0` + `inductive Fam : Nat -> Type 0` must NOT trigger `Cell::Family`.
+/// 6. Universe-polymorphic `Phantom.{0}` vs `Phantom.{1}` inside `Quot.mk` must NOT K-reduce.
+#[test]
+fn m4_issue316_compute_k_reduction_soundness_regressions() {
+    // Cases 1, 2, 3, 4, 6 on canonical prelude environment.
+    let build_base = || {
+        let b = Builder::new();
+        let (nat_n, _, _, _) = b.add_nat();
+        let (bool_n, _, btrue_n, _) = b.add_bool();
+        let (true_n, _) = b.add_true();
+        let (eq_n, eq_refl_n, eq_rec_n) = b.add_eq();
+        let (quot_n, quot_mk_n, _, _) = b.add_quot_suite(eq_n);
+        let ops = b.add_nat_14_ops(nat_n, bool_n);
+        (
+            b, nat_n, bool_n, btrue_n, true_n, eq_n, eq_refl_n, eq_rec_n, quot_n, quot_mk_n,
+            ops.add,
+        )
+    };
+
+    // Case 1: Closed `Quot.mk R (Nat -> Nat)` vs `Quot.mk R (Bool -> Bool)`.
+    {
+        let (b, nat_n, bool_n, btrue_n, true_n, eq_n, eq_refl_n, eq_rec_n, quot_n, quot_mk_n, _) =
+            build_base();
+        let l1 = b.l_succ(LevelId::ZERO);
+        let l2 = b.l_succ(l1);
+        let type0 = b.sort(l1);
+        let nat_c = b.cnst(nat_n, &[]);
+        let bool_c = b.cnst(bool_n, &[]);
+        let btrue_c = b.cnst(btrue_n, &[]);
+        let true_c = b.cnst(true_n, &[]);
+        let r_n = b.name(&["R1"]);
+        b.push_decl(Decl::Definition {
+            name: r_n,
+            level_params: Box::new([]),
+            ty: b.pi(&[type0, type0], b.prop()),
+            val: b.lam(&[type0, type0], true_c),
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([r_n]),
+        });
+        let r_c = b.cnst(r_n, &[]);
+        let quot_t = b.app(b.cnst(quot_n, &[l2]), &[type0, r_c]);
+        let lhs = b.app(b.cnst(quot_mk_n, &[l2]), &[type0, r_c, b.pi(&[nat_c], nat_c)]);
+        let rhs = b.app(b.cnst(quot_mk_n, &[l2]), &[type0, r_c, b.pi(&[bool_c], bool_c)]);
+        let h_n = b.name(&["h1"]);
+        b.push_decl(Decl::Axiom {
+            name: h_n,
+            level_params: Box::new([]),
+            ty: b.app(b.cnst(eq_n, &[l2]), &[quot_t, lhs, rhs]),
+            is_unsafe: false,
+        });
+        let mot = b.lam(&[quot_t, b.app(b.cnst(eq_n, &[l2]), &[quot_t, lhs, b.bvar(0)])], bool_c);
+        let bad = b.app(
+            b.cnst(eq_rec_n, &[l1, l2]),
+            &[quot_t, lhs, mot, btrue_c, rhs, b.cnst(h_n, &[])],
+        );
+        let thm_n = b.name(&["bad_quot_pi"]);
+        b.push_decl(Decl::Theorem {
+            name: thm_n,
+            level_params: Box::new([]),
+            ty: b.app(b.cnst(eq_n, &[l1]), &[bool_c, bad, btrue_c]),
+            val: b.app(b.cnst(eq_refl_n, &[l1]), &[bool_c, btrue_c]),
+            all: Box::new([thm_n]),
+        });
+        assert_rejected_all_threads(
+            &b.finish(),
+            CheckPolicy::StrictArena,
+            Some("TYPE_MISMATCH"),
+            "Quot.mk R (Nat->Nat) vs Quot.mk R (Bool->Bool) must not K-reduce",
+        );
+    }
+
+    // Case 2: Closed `Quot.mk R Prop` vs `Quot.mk R (Nat -> Nat)`.
+    {
+        let (b, nat_n, bool_n, btrue_n, true_n, eq_n, eq_refl_n, eq_rec_n, quot_n, quot_mk_n, _) =
+            build_base();
+        let l1 = b.l_succ(LevelId::ZERO);
+        let l2 = b.l_succ(l1);
+        let type0 = b.sort(l1);
+        let nat_c = b.cnst(nat_n, &[]);
+        let bool_c = b.cnst(bool_n, &[]);
+        let btrue_c = b.cnst(btrue_n, &[]);
+        let true_c = b.cnst(true_n, &[]);
+        let r_n = b.name(&["R2"]);
+        b.push_decl(Decl::Definition {
+            name: r_n,
+            level_params: Box::new([]),
+            ty: b.pi(&[type0, type0], b.prop()),
+            val: b.lam(&[type0, type0], true_c),
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([r_n]),
+        });
+        let r_c = b.cnst(r_n, &[]);
+        let quot_t = b.app(b.cnst(quot_n, &[l2]), &[type0, r_c]);
+        let lhs = b.app(b.cnst(quot_mk_n, &[l2]), &[type0, r_c, b.prop()]);
+        let rhs = b.app(b.cnst(quot_mk_n, &[l2]), &[type0, r_c, b.pi(&[nat_c], nat_c)]);
+        let h_n = b.name(&["h2"]);
+        b.push_decl(Decl::Axiom {
+            name: h_n,
+            level_params: Box::new([]),
+            ty: b.app(b.cnst(eq_n, &[l2]), &[quot_t, lhs, rhs]),
+            is_unsafe: false,
+        });
+        let mot = b.lam(&[quot_t, b.app(b.cnst(eq_n, &[l2]), &[quot_t, lhs, b.bvar(0)])], bool_c);
+        let bad = b.app(
+            b.cnst(eq_rec_n, &[l1, l2]),
+            &[quot_t, lhs, mot, btrue_c, rhs, b.cnst(h_n, &[])],
+        );
+        let thm_n = b.name(&["bad_quot_sort"]);
+        b.push_decl(Decl::Theorem {
+            name: thm_n,
+            level_params: Box::new([]),
+            ty: b.app(b.cnst(eq_n, &[l1]), &[bool_c, bad, btrue_c]),
+            val: b.app(b.cnst(eq_refl_n, &[l1]), &[bool_c, btrue_c]),
+            all: Box::new([thm_n]),
+        });
+        assert_rejected_all_threads(
+            &b.finish(),
+            CheckPolicy::StrictArena,
+            Some("TYPE_MISMATCH"),
+            "Quot.mk R Prop vs Quot.mk R (Nat->Nat) must not K-reduce",
+        );
+    }
+
+    // Case 3: Zero-axiom `∀ h, Nat.add 0 (Eq.rec (Quot.mk (Nat->Nat)) ... h) = 1 := fun h => rfl`.
+    {
+        let (b, nat_n, bool_n, _, true_n, eq_n, eq_refl_n, eq_rec_n, quot_n, quot_mk_n, add_n) =
+            build_base();
+        let l1 = b.l_succ(LevelId::ZERO);
+        let l2 = b.l_succ(l1);
+        let type0 = b.sort(l1);
+        let nat_c = b.cnst(nat_n, &[]);
+        let bool_c = b.cnst(bool_n, &[]);
+        let true_c = b.cnst(true_n, &[]);
+        let n0 = b.0.borrow_mut().intern_nat_u64(0);
+        let n1 = b.0.borrow_mut().intern_nat_u64(1);
+        let r_n = b.name(&["R3"]);
+        b.push_decl(Decl::Definition {
+            name: r_n,
+            level_params: Box::new([]),
+            ty: b.pi(&[type0, type0], b.prop()),
+            val: b.lam(&[type0, type0], true_c),
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([r_n]),
+        });
+        let r_c = b.cnst(r_n, &[]);
+        let quot_t = b.app(b.cnst(quot_n, &[l2]), &[type0, r_c]);
+        let lhs = b.app(b.cnst(quot_mk_n, &[l2]), &[type0, r_c, b.pi(&[nat_c], nat_c)]);
+        let rhs = b.app(b.cnst(quot_mk_n, &[l2]), &[type0, r_c, b.pi(&[bool_c], bool_c)]);
+        let eq_lr = b.app(b.cnst(eq_n, &[l2]), &[quot_t, lhs, rhs]);
+        let mot = b.lam(&[quot_t, b.app(b.cnst(eq_n, &[l2]), &[quot_t, lhs, b.bvar(0)])], nat_c);
+        let rec_app = b.app(
+            b.cnst(eq_rec_n, &[l1, l2]),
+            &[quot_t, lhs, mot, n1, rhs, b.bvar(0)],
+        );
+        let add_app = b.app(b.cnst(add_n, &[]), &[n0, rec_app]);
+        let thm_n = b.name(&["zero_ax_quot_pi"]);
+        b.push_decl(Decl::Theorem {
+            name: thm_n,
+            level_params: Box::new([]),
+            ty: b.pi(&[eq_lr], b.app(b.cnst(eq_n, &[l1]), &[nat_c, add_app, n1])),
+            val: b.lam(&[eq_lr], b.app(b.cnst(eq_refl_n, &[l1]), &[nat_c, n1])),
+            all: Box::new([thm_n]),
+        });
+        assert_rejected_all_threads(
+            &b.finish(),
+            CheckPolicy::StrictArena,
+            Some("TYPE_MISMATCH"),
+            "zero-axiom Quot.mk Pi short-probe must reject",
+        );
+    }
+
+    // Case 4: Zero-axiom `∀ h : Eq Type Nat Bool, Nat.add 0 (Eq.rec Nat ... Bool h) = 1`.
+    {
+        let (b, nat_n, bool_n, _, _, eq_n, eq_refl_n, eq_rec_n, _, _, add_n) = build_base();
+        let l1 = b.l_succ(LevelId::ZERO);
+        let l2 = b.l_succ(l1);
+        let type0 = b.sort(l1);
+        let nat_c = b.cnst(nat_n, &[]);
+        let bool_c = b.cnst(bool_n, &[]);
+        let n0 = b.0.borrow_mut().intern_nat_u64(0);
+        let n1 = b.0.borrow_mut().intern_nat_u64(1);
+        let eq_nb = b.app(b.cnst(eq_n, &[l2]), &[type0, nat_c, bool_c]);
+        let mot = b.lam(&[type0, b.app(b.cnst(eq_n, &[l2]), &[type0, nat_c, b.bvar(0)])], nat_c);
+        let rec_app = b.app(
+            b.cnst(eq_rec_n, &[l1, l2]),
+            &[type0, nat_c, mot, n1, bool_c, b.bvar(0)],
+        );
+        let add_app = b.app(b.cnst(add_n, &[]), &[n0, rec_app]);
+        let thm_n = b.name(&["zero_ax_nat_bool"]);
+        b.push_decl(Decl::Theorem {
+            name: thm_n,
+            level_params: Box::new([]),
+            ty: b.pi(&[eq_nb], b.app(b.cnst(eq_n, &[l1]), &[nat_c, add_app, n1])),
+            val: b.lam(&[eq_nb], b.app(b.cnst(eq_refl_n, &[l1]), &[nat_c, n1])),
+            all: Box::new([thm_n]),
+        });
+        assert_rejected_all_threads(
+            &b.finish(),
+            CheckPolicy::StrictArena,
+            Some("TYPE_MISMATCH"),
+            "zero-axiom Eq Type Nat Bool must not equate via compute",
+        );
+    }
+
+    // Case 5: Forged `def Nat : Type 1 := Type 0` + `inductive Fam (x : Nat) : Type 0`.
+    {
+        let b = Builder::new();
+        let (bool_n, _, btrue_n, _) = b.add_bool();
+        let (eq_n, eq_refl_n, eq_rec_n) = b.add_eq();
+        let l1 = b.l_succ(LevelId::ZERO);
+        let l2 = b.l_succ(l1);
+        let type0 = b.sort(l1);
+        let type1 = b.sort(l2);
+        let u = b.name(&["u"]);
+        let lu = b.l_param(u);
+        let sort_u = b.sort(lu);
+        let bool_c = b.cnst(bool_n, &[]);
+        let btrue_c = b.cnst(btrue_n, &[]);
+
+        let nat_n = b.name(&["Nat"]);
+        b.push_decl(Decl::Definition {
+            name: nat_n,
+            level_params: Box::new([]),
+            ty: type1,
+            val: type0,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([nat_n]),
+        });
+        let nat_c = b.cnst(nat_n, &[]);
+        let fam_n = b.name(&["Fam"]);
+        let fam_mk_n = b.name(&["Fam", "mk"]);
+        let fam_rec_n = b.name(&["Fam", "rec"]);
+        let fam_c = b.cnst(fam_n, &[]);
+        let fam_mk_c = b.cnst(fam_mk_n, &[]);
+        let fam_mot = b.pi(&[b.app(fam_c, &[b.bvar(0)])], sort_u);
+        let fam_min = b.app(b.bvar(0), &[b.app(fam_mk_c, &[b.bvar(1)])]);
+        let fam_rec_ty = b.pi(
+            &[nat_c, fam_mot, fam_min, b.app(fam_c, &[b.bvar(2)])],
+            b.app(b.bvar(2), &[b.bvar(0)]),
+        );
+        let fam_rhs = b.lam(&[nat_c, fam_mot, fam_min], b.bvar(0));
+        b.push_inductive_block(
+            vec![InductiveInfo {
+                name: fam_n,
+                level_params: Box::new([]),
+                ty: b.pi(&[nat_c], type0),
+                num_params: 1,
+                num_indices: 0,
+                all: Box::new([fam_n]),
+                ctors: Box::new([fam_mk_n]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: fam_mk_n,
+                level_params: Box::new([]),
+                ty: b.pi(&[nat_c], b.app(fam_c, &[b.bvar(0)])),
+                indep_ind: fam_n,
+                cidx: 0,
+                num_params: 1,
+                num_fields: 0,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: fam_rec_n,
+                level_params: Box::new([u]),
+                ty: fam_rec_ty,
+                all: Box::new([fam_n]),
+                num_params: 1,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: fam_mk_n,
+                    nfields: 0,
+                    rhs: fam_rhs,
+                }]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        let lhs = b.app(fam_c, &[b.pi(&[bool_c], bool_c)]);
+        let rhs = b.app(fam_c, &[b.pi(&[bool_c, bool_c], bool_c)]);
+        let h_n = b.name(&["h_fam"]);
+        b.push_decl(Decl::Axiom {
+            name: h_n,
+            level_params: Box::new([]),
+            ty: b.app(b.cnst(eq_n, &[l2]), &[type0, lhs, rhs]),
+            is_unsafe: false,
+        });
+        let mot = b.lam(&[type0, b.app(b.cnst(eq_n, &[l2]), &[type0, lhs, b.bvar(0)])], bool_c);
+        let bad = b.app(
+            b.cnst(eq_rec_n, &[l1, l2]),
+            &[type0, lhs, mot, btrue_c, rhs, b.cnst(h_n, &[])],
+        );
+        let thm_n = b.name(&["bad_forged_nat_fam"]);
+        b.push_decl(Decl::Theorem {
+            name: thm_n,
+            level_params: Box::new([]),
+            ty: b.app(b.cnst(eq_n, &[l1]), &[bool_c, bad, btrue_c]),
+            val: b.app(b.cnst(eq_refl_n, &[l1]), &[bool_c, btrue_c]),
+            all: Box::new([thm_n]),
+        });
+        assert_rejected_all_threads(
+            &b.finish(),
+            CheckPolicy::StrictArena,
+            Some("TYPE_MISMATCH"),
+            "forged `def Nat := Type 0` must never activate Cell::Family K-reduction",
+        );
+    }
+
+    // Case 6: Universe-polymorphic `Phantom.{0}` vs `Phantom.{1}` inside `Quot.mk`.
+    {
+        let (b, _, bool_n, btrue_n, true_n, eq_n, eq_refl_n, eq_rec_n, quot_n, quot_mk_n, _) =
+            build_base();
+        let l0 = LevelId::ZERO;
+        let l1 = b.l_succ(l0);
+        let l2 = b.l_succ(l1);
+        let type0 = b.sort(l1);
+        let u = b.name(&["u"]);
+        let v = b.name(&["v"]);
+        let lu = b.l_param(u);
+        let lv = b.l_param(v);
+        let sort_v = b.sort(lv);
+        let bool_c = b.cnst(bool_n, &[]);
+        let btrue_c = b.cnst(btrue_n, &[]);
+        let true_c = b.cnst(true_n, &[]);
+
+        let ph_n = b.name(&["Phantom"]);
+        let ph_mk_n = b.name(&["Phantom", "mk"]);
+        let ph_rec_n = b.name(&["Phantom", "rec"]);
+        let ph_u = b.cnst(ph_n, &[lu]);
+        let ph_mk_u = b.cnst(ph_mk_n, &[lu]);
+        let ph_mot = b.pi(&[ph_u], sort_v);
+        let ph_min = b.app(b.bvar(0), &[ph_mk_u]);
+        let ph_rec_ty = b.pi(&[ph_mot, ph_min, ph_u], b.app(b.bvar(2), &[b.bvar(0)]));
+        let ph_rhs = b.lam(&[ph_mot, ph_min], b.bvar(0));
+        b.push_inductive_block(
+            vec![InductiveInfo {
+                name: ph_n,
+                level_params: Box::new([u]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([ph_n]),
+                ctors: Box::new([ph_mk_n]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: ph_mk_n,
+                level_params: Box::new([u]),
+                ty: ph_u,
+                indep_ind: ph_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: ph_rec_n,
+                level_params: Box::new([v, u]),
+                ty: ph_rec_ty,
+                all: Box::new([ph_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: ph_mk_n,
+                    nfields: 0,
+                    rhs: ph_rhs,
+                }]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        let r_n = b.name(&["R6"]);
+        b.push_decl(Decl::Definition {
+            name: r_n,
+            level_params: Box::new([]),
+            ty: b.pi(&[type0, type0], b.prop()),
+            val: b.lam(&[type0, type0], true_c),
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([r_n]),
+        });
+        let r_c = b.cnst(r_n, &[]);
+        let quot_t = b.app(b.cnst(quot_n, &[l2]), &[type0, r_c]);
+        let lhs = b.app(b.cnst(quot_mk_n, &[l2]), &[type0, r_c, b.cnst(ph_n, &[l0])]);
+        let rhs = b.app(b.cnst(quot_mk_n, &[l2]), &[type0, r_c, b.cnst(ph_n, &[l1])]);
+        let h_n = b.name(&["h6"]);
+        b.push_decl(Decl::Axiom {
+            name: h_n,
+            level_params: Box::new([]),
+            ty: b.app(b.cnst(eq_n, &[l2]), &[quot_t, lhs, rhs]),
+            is_unsafe: false,
+        });
+        let mot = b.lam(&[quot_t, b.app(b.cnst(eq_n, &[l2]), &[quot_t, lhs, b.bvar(0)])], bool_c);
+        let bad = b.app(
+            b.cnst(eq_rec_n, &[l1, l2]),
+            &[quot_t, lhs, mot, btrue_c, rhs, b.cnst(h_n, &[])],
+        );
+        let thm_n = b.name(&["bad_quot_poly_phantom"]);
+        b.push_decl(Decl::Theorem {
+            name: thm_n,
+            level_params: Box::new([]),
+            ty: b.app(b.cnst(eq_n, &[l1]), &[bool_c, bad, btrue_c]),
+            val: b.app(b.cnst(eq_refl_n, &[l1]), &[bool_c, btrue_c]),
+            all: Box::new([thm_n]),
+        });
+        assert_rejected_all_threads(
+            &b.finish(),
+            CheckPolicy::StrictArena,
+            Some("TYPE_MISMATCH"),
+            "Quot.mk R Phantom.{0} vs Quot.mk R Phantom.{1} must not K-reduce",
+        );
+    }
+}

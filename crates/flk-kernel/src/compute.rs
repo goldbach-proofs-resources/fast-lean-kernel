@@ -144,6 +144,8 @@ enum Cell {
     App(T, T),
     Proj(u32, T),
     Data(Name, Fields),
+    Family(Name, T),
+    TypeConst(Name),
     Slot(T, T),
     Evacuated(T, T, T),
     Wide(u64),
@@ -174,6 +176,7 @@ enum Need {
     Rec(u32),
     Quot,
     KLeft,
+    FieldLeft(T),
     KRight(T),
 }
 
@@ -418,6 +421,8 @@ impl GcState<'_> {
             | Cell::Lam(..)
             | Cell::App(..)
             | Cell::Proj(..)
+            | Cell::Family(..)
+            | Cell::TypeConst(_)
             | Cell::Slot(..)
             | Cell::Evacuated(..)
             | Cell::Wide(_)
@@ -456,6 +461,8 @@ impl GcState<'_> {
                 | Cell::App(..)
                 | Cell::Proj(..)
                 | Cell::Data(..)
+                | Cell::Family(..)
+                | Cell::TypeConst(_)
                 | Cell::Wide(_)
                 | Cell::Big(_)
                 | Cell::Saved(_)
@@ -653,6 +660,8 @@ impl<'a> Machine<'a> {
             | Cell::App(..)
             | Cell::Proj(..)
             | Cell::Data(..)
+            | Cell::Family(..)
+            | Cell::TypeConst(_)
             | Cell::Slot(..)
             | Cell::Evacuated(..)
             | Cell::Big(_)
@@ -686,6 +695,8 @@ impl<'a> Machine<'a> {
             | Cell::App(..)
             | Cell::Proj(..)
             | Cell::Data(..)
+            | Cell::Family(..)
+            | Cell::TypeConst(_)
             | Cell::Slot(..)
             | Cell::Evacuated(..)
             | Cell::Alias(_)
@@ -709,6 +720,13 @@ impl<'a> Machine<'a> {
     }
 
     fn translate_val(&mut self, c: &Check<'_>, root: V) -> Option<T> {
+        self.translate_val_depth(c, root, 256)
+    }
+
+    fn translate_val_depth(&mut self, c: &Check<'_>, root: V, rem_depth: u32) -> Option<T> {
+        if rem_depth == 0 {
+            return None;
+        }
         if let Some(&t) = self.s.val_memo.get(&root) {
             return Some(t);
         }
@@ -718,7 +736,9 @@ impl<'a> Machine<'a> {
         let t = match c.node(root) {
             Val::Small(k) => self.num(k)?,
             Val::Big(i) => self.bigint(c.big(i).clone())?,
-            Val::Sort(_) | Val::Pi(..) => self.num(0)?,
+            // Erased types (`Sort`/`Pi`) MUST map to sentinel `0` (never `self.num(0)`),
+            // so `same_endpoint` can never equate distinct types or confuse them with `0 : Nat`.
+            Val::Sort(_) | Val::Pi(..) => 0,
             Val::Local(..) => {
                 if self.short_probe {
                     0
@@ -741,16 +761,16 @@ impl<'a> Machine<'a> {
                     SYM_TAG | n
                 }
             }
-            Val::Let(_, _, body) => self.translate_val(c, body)?,
+            Val::Let(_, _, body) => self.translate_val_depth(c, body, rem_depth - 1)?,
             Val::Proj(_, idx, x) => {
-                let inner = self.translate_val(c, x)?;
+                let inner = self.translate_val_depth(c, x, rem_depth - 1)?;
                 self.alloc(Cell::Proj(idx, inner))?
             }
             Val::Lam(_, scope) => {
                 if (scope.0 & super::ABS) != 0 {
                     return None;
                 }
-                let env_t = self.translate_env(c, scope.1)?;
+                let env_t = self.translate_env(c, scope.1, rem_depth - 1)?;
                 self.alloc(Cell::Lam(scope.0, env_t))?
             }
             Val::App(head, _, _) => {
@@ -761,9 +781,9 @@ impl<'a> Machine<'a> {
                     }
                 }
                 let args = c.slice(root);
-                let mut acc = self.translate_val(c, head)?;
+                let mut acc = self.translate_val_depth(c, head, rem_depth - 1)?;
                 for &a in args {
-                    let at = self.translate_val(c, a)?;
+                    let at = self.translate_val_depth(c, a, rem_depth - 1)?;
                     acc = self.alloc(Cell::App(acc, at))?;
                 }
                 acc
@@ -773,7 +793,7 @@ impl<'a> Machine<'a> {
         Some(t)
     }
 
-    fn translate_env(&mut self, c: &Check<'_>, env: super::Env) -> Option<T> {
+    fn translate_env(&mut self, c: &Check<'_>, env: super::Env, rem_depth: u32) -> Option<T> {
         let mut slots = Vec::new();
         let mut cur = env;
         while c.h.env[cur as usize].slot != 0 {
@@ -784,9 +804,9 @@ impl<'a> Machine<'a> {
         let mut t_env = 0u32;
         for &slot in slots.iter().rev() {
             let v = if slot == 1 {
-                self.num(0)?
+                0
             } else {
-                self.translate_val(c, slot)?
+                self.translate_val_depth(c, slot, rem_depth)?
             };
             t_env = self.alloc(Cell::Slot(v, t_env))?;
         }
@@ -910,6 +930,8 @@ impl<'a> Machine<'a> {
                         | Cell::Lam(..)
                         | Cell::App(..)
                         | Cell::Proj(..)
+                        | Cell::Family(..)
+                        | Cell::TypeConst(_)
                         | Cell::Slot(..)
                         | Cell::Evacuated(..)
                         | Cell::Alias(_)
@@ -1006,9 +1028,15 @@ impl<'a> Machine<'a> {
                 self.push_frame(Need::KRight(val));
                 Some(Control::Atom(rhs))
             }
+            Need::FieldLeft(rhs) => {
+                self.push_frame(Need::KRight(val));
+                Some(Control::Atom(rhs))
+            }
             Need::KRight(lhs) => {
                 if !self.same_endpoint(lhs, val) {
-                    return None;
+                    let (fa, fb) = self.nat_wrapper_fields(lhs, val)?;
+                    self.push_frame(Need::FieldLeft(fb));
+                    return Some(Control::Atom(fa));
                 }
                 let minor = self.s.args.pop()?;
                 Some(Control::Atom(minor))
@@ -1016,7 +1044,153 @@ impl<'a> Machine<'a> {
         }
     }
 
+    /// True iff `self.prim.nat` has canonical `Nat : Type 0` inductive shape (`Nat.zero`, `Nat.succ`)
+    /// and all three declarations are already in scope (`< self.limit`).
+    #[inline]
+    fn has_canonical_nat(&self) -> bool {
+        if !self.prim.nat_canonical {
+            return false;
+        }
+        let in_scope = |n: Name| {
+            self.p
+                .by_name
+                .get(n as usize)
+                .is_some_and(|&ix| ix < self.limit)
+        };
+        in_scope(self.prim.nat) && in_scope(self.prim.zero) && in_scope(self.prim.succ)
+    }
+
+    /// Recognizes a fully applied constant whose registered type ends syntactically in `Sort 0` (`Prop`).
+    fn is_syntactic_prop_type(&self, mut ty: E) -> bool {
+        let mut args = 0usize;
+        loop {
+            let h = self.p.expr(ty);
+            if h.tag() == TAG_APP {
+                ty = h.a();
+                args += 1;
+                if args > 1024 {
+                    return false;
+                }
+            } else {
+                break;
+            }
+        }
+        let head = self.p.expr(ty);
+        if head.tag() != TAG_CONST {
+            return false;
+        }
+        let Some(&ix) = self.p.by_name.get(head.a() as usize) else {
+            return false;
+        };
+        if ix >= self.limit {
+            return false;
+        }
+        let mut cur = self.p.decls[ix as usize].ty;
+        for _ in 0..args {
+            let h = self.p.expr(cur);
+            if h.tag() != TAG_PI {
+                return false;
+            }
+            cur = h.b();
+        }
+        let end = self.p.expr(cur);
+        end.tag() == TAG_SORT && end.b() == 0
+    }
+
+    /// Extracts the single `Nat` data field pair from two equal-head `Nat`-wrapper constructors
+    /// (e.g. `Fin.mk val isLt`, where all other fields are syntactically in `Prop`) or two
+    /// equal-head monomorphic `Nat -> Sort _` inductive families (e.g. `Fin n`).
+    fn nat_wrapper_fields(&self, x: T, y: T) -> Option<(T, T)> {
+        let x = self.deref(x);
+        let y = self.deref(y);
+        if x == 0 || y == 0 || (x & KIND) != 0 || (y & KIND) != 0 {
+            return None;
+        }
+        if !self.has_canonical_nat() {
+            return None;
+        }
+        if let (Cell::Family(n, a), Cell::Family(m, b)) =
+            (self.s.cells[x as usize], self.s.cells[y as usize])
+        {
+            return (n == m).then_some((a, b));
+        }
+        let nat_n = self.prim.nat;
+        let (Cell::Data(n, fa), Cell::Data(m, fb)) =
+            (self.s.cells[x as usize], self.s.cells[y as usize])
+        else {
+            return None;
+        };
+        if n != m || fa.len != fb.len {
+            return None;
+        }
+        let ix = *self.p.by_name.get(n as usize)?;
+        if ix >= self.limit {
+            return None;
+        }
+        let ctor = self.p.ctor(n)?;
+        let mut t = self.p.decls[ix as usize].ty;
+        for _ in 0..ctor.params {
+            let h = self.p.expr(t);
+            if h.tag() != TAG_PI {
+                return None;
+            }
+            t = h.b();
+        }
+        let mut data_idx: Option<usize> = None;
+        for i in 0..ctor.fields {
+            let h = self.p.expr(t);
+            if h.tag() != TAG_PI {
+                return None;
+            }
+            let dom = h.a();
+            let dh = self.p.expr(dom);
+            if data_idx.is_none()
+                && dh.tag() == TAG_CONST
+                && dh.a() == nat_n
+                && self.p.lists.get(dh.b()).is_empty()
+            {
+                // Fields in `Cell::Data` are stored in reverse order (last field at offset 0).
+                data_idx = (ctor.fields as usize).checked_sub(1 + i as usize);
+            } else if !self.is_syntactic_prop_type(dom) {
+                return None;
+            }
+            t = h.b();
+        }
+        let idx = data_idx?;
+        let sa = fa.slice(&self.s.packed);
+        let sb = fb.slice(&self.s.packed);
+        Some((*sa.get(idx)?, *sb.get(idx)?))
+    }
+
     fn same_endpoint(&self, a: T, b: T) -> bool {
+        let mut work: Option<Vec<(T, T)>> = None;
+        let mut visited = 0usize;
+        let mut cur = (a, b);
+        loop {
+            let mut next = None;
+            if !self.same_endpoint_one(cur.0, cur.1, &mut next, &mut work, &mut visited) {
+                return false;
+            }
+            if let Some(pair) = next {
+                cur = pair;
+                continue;
+            }
+            let Some(pair) = work.as_mut().and_then(Vec::pop) else {
+                return true;
+            };
+            cur = pair;
+        }
+    }
+
+    fn same_endpoint_one(
+        &self,
+        a: T,
+        b: T,
+        next: &mut Option<(T, T)>,
+        work: &mut Option<Vec<(T, T)>>,
+        visited: &mut usize,
+    ) -> bool {
+        const MAX_PAIRS: usize = 4096;
         let a = self.deref(a);
         let b = self.deref(b);
         // Soundness guard: erased proof / empty sentinel `0` MUST NEVER equate with `0`.
@@ -1024,28 +1198,66 @@ impl<'a> Machine<'a> {
             return false;
         }
         if a == b {
+            if (a & KIND) == SYM_TAG {
+                // Unevaluated `SYM_TAG` drops universe arguments; only equate monomorphic constants.
+                let n = a & ID_MASK;
+                return self.p.by_name.get(n as usize).is_some_and(|&ix| {
+                    ix < self.limit && self.p.lists.get(self.p.decls[ix as usize].params).is_empty()
+                });
+            }
             return true;
         }
-        if let (Some(x), Some(y)) = (self.as_u64(a), self.as_u64(b)) {
-            return x == y;
+        if let (Some(nx), Some(ny)) = (self.as_u64(a), self.as_u64(b)) {
+            return nx == ny;
         }
-        if let (Some(x), Some(y)) = (self.as_nat_val(a), self.as_nat_val(b)) {
-            return x.beq(&y);
+        if let (Some(nx), Some(ny)) = (self.as_nat_val(a), self.as_nat_val(b)) {
+            return nx.beq(&ny);
         }
         if (a & KIND) == 0 && (b & KIND) == 0 {
-            if let (Cell::Data(na, fa), Cell::Data(nb, fb)) =
-                (self.s.cells[a as usize], self.s.cells[b as usize])
-            {
-                if na == nb && fa.len == fb.len {
-                    if let Some(c) = self.p.ctor(na) {
+            return match (self.s.cells[a as usize], self.s.cells[b as usize]) {
+                (Cell::TypeConst(na), Cell::TypeConst(nb)) => na == nb,
+                (Cell::Data(na, fa), Cell::Data(nb, fb)) if na == nb && fa.len == fb.len => {
+                    let is_quot_ctor = self.p.by_name.get(na as usize).is_some_and(|&ix| {
+                        ix < self.limit
+                            && matches!(
+                                self.p.decls[ix as usize].kind,
+                                DeclKind::Quot(QuotKind::Ctor)
+                            )
+                    });
+                    if is_quot_ctor {
+                        let sa = fa.slice(&self.s.packed);
+                        let sb = fb.slice(&self.s.packed);
+                        if let (Some(&lx), Some(&ly)) = (sa.first(), sb.first()) {
+                            *visited += 1;
+                            if *visited > MAX_PAIRS {
+                                return false;
+                            }
+                            *next = Some((lx, ly));
+                            return true;
+                        }
+                        false
+                    } else if let Some(c) = self.p.ctor(na) {
                         if c.params == 0 {
                             let sa = fa.slice(&self.s.packed);
                             let sb = fb.slice(&self.s.packed);
-                            return sa.iter().zip(sb).all(|(&x, &y)| self.same_endpoint(x, y));
+                            let stack = work.get_or_insert_with(Vec::new);
+                            for (&fx, &fy) in sa.iter().zip(sb.iter()) {
+                                *visited += 1;
+                                if *visited > MAX_PAIRS {
+                                    return false;
+                                }
+                                stack.push((fx, fy));
+                            }
+                            true
+                        } else {
+                            false
                         }
+                    } else {
+                        false
                     }
                 }
-            }
+                _ => false,
+            };
         }
         false
     }
@@ -1171,7 +1383,12 @@ impl<'a> Machine<'a> {
                         return None;
                     }
                     match self.s.cells[t as usize] {
-                        Cell::Wide(_) | Cell::Big(_) | Cell::Saved(_) | Cell::Data(..) => {
+                        Cell::Wide(_)
+                        | Cell::Big(_)
+                        | Cell::Saved(_)
+                        | Cell::Data(..)
+                        | Cell::Family(..)
+                        | Cell::TypeConst(_) => {
                             if self.s.args.len() != self.base {
                                 return None;
                             }
@@ -1316,8 +1533,7 @@ impl<'a> Machine<'a> {
                             ctrl = Control::Atom(v);
                         }
                         TAG_SORT | TAG_PI => {
-                            let z = self.num(0)?;
-                            ctrl = Control::Atom(z);
+                            ctrl = Control::Atom(0);
                         }
                         TAG_CONST => {
                             ctrl = self.dispatch_const(node.a())?;
@@ -1439,11 +1655,30 @@ impl<'a> Machine<'a> {
                 Some(Control::Atom(q))
             }
             DeclKind::Ind(_) => {
-                if self.s.args.len() != self.base {
-                    return None;
+                if self.s.args.len() == self.base + 1
+                    && self.has_canonical_nat()
+                    && self.p.lists.get(d.params).is_empty()
+                {
+                    let th = self.p.expr(d.ty);
+                    if th.tag() == TAG_PI {
+                        let dh = self.p.expr(th.a());
+                        let ch = self.p.expr(th.b());
+                        if dh.tag() == TAG_CONST
+                            && dh.a() == self.prim.nat
+                            && self.p.lists.get(dh.b()).is_empty()
+                            && ch.tag() == TAG_SORT
+                        {
+                            let arg = self.s.args.pop()?;
+                            let fam = self.alloc(Cell::Family(name, arg))?;
+                            return Some(Control::Atom(fam));
+                        }
+                    }
                 }
-                let z = self.num(0)?;
-                Some(Control::Atom(z))
+                if self.s.args.len() == self.base && self.p.lists.get(d.params).is_empty() {
+                    let tc = self.alloc(Cell::TypeConst(name))?;
+                    return Some(Control::Atom(tc));
+                }
+                None
             }
             DeclKind::Axiom
             | DeclKind::Thm(_)
@@ -1483,7 +1718,7 @@ impl<'a> Machine<'a> {
                 };
                 Some(val)
             }
-            TAG_SORT | TAG_PI => self.num(0),
+            TAG_SORT | TAG_PI => Some(0),
             TAG_CONST => {
                 let name = node.a();
                 if self.is_erased_const(name) {
@@ -1566,6 +1801,7 @@ impl<'a> Machine<'a> {
             f.update = gc.evacuate(f.update);
             match &mut f.need {
                 Need::Right(_, lhs) => *lhs = gc.evacuate(*lhs),
+                Need::FieldLeft(rhs) => *rhs = gc.evacuate(*rhs),
                 Need::KRight(lhs) => *lhs = gc.evacuate(*lhs),
                 Need::Update
                 | Need::Observe(_)
@@ -1617,8 +1853,13 @@ impl<'a> Machine<'a> {
                         gc.new_packed[slot_idx] = gc.evacuate(old_v);
                     }
                 }
+                Cell::Family(name, arg) => {
+                    let narg = gc.evacuate(arg);
+                    gc.new_cells[scan] = Cell::Family(name, narg);
+                }
                 // `Cell::Slot` entries are evacuated directly by `gc.copy_env`.
-                Cell::Slot(..)
+                Cell::TypeConst(_)
+                | Cell::Slot(..)
                 | Cell::Evacuated(..)
                 | Cell::Wide(_)
                 | Cell::Big(_)
@@ -1704,6 +1945,8 @@ impl<'a> Machine<'a> {
             | Cell::App(..)
             | Cell::Proj(..)
             | Cell::Data(..)
+            | Cell::Family(..)
+            | Cell::TypeConst(_)
             | Cell::Slot(..)
             | Cell::Evacuated(..)
             | Cell::Alias(_)
@@ -1905,5 +2148,782 @@ mod tests {
         let z = m.num(0).unwrap();
         let r = m.eval_nat_op(NatOp::Div, x, z).unwrap();
         assert_eq!(m.as_u64(r), Some(0));
+    }
+
+    struct KComputeFixture {
+        arena: GlobalArena,
+        nat: crate::types::NameId,
+        bool_ty: crate::types::NameId,
+        btrue: crate::types::NameId,
+        eq_rec: crate::types::NameId,
+        intro: crate::types::NameId,
+        quot_mk: crate::types::NameId,
+        fin: crate::types::NameId,
+        fin_mk: crate::types::NameId,
+        nat_add: crate::types::NameId,
+        phantom: crate::types::NameId,
+    }
+
+    /// Build a minimal arena with canonical `Nat`, `Bool`, `True`, `Eq`, `Quot`, `Fin`, and `Nat.add`
+    /// for direct `Check::compute` / `Machine` K-reduction and Cheney GC testing.
+    fn build_k_compute_arena() -> KComputeFixture {
+        use crate::types::{
+            BinderInfo, ConstructorInfo, Decl, DefinitionSafety, InductiveInfo, LevelId, LevelNode,
+            NameId, RecursorInfo, RecursorRule, ReducibilityHints,
+        };
+        let mut a = GlobalArena::new();
+        let l0 = LevelId::ZERO;
+        let l1 = a.intern_level(LevelNode::Succ(l0));
+        let prop = a.intern_sort(l0);
+        let type0 = a.intern_sort(l1);
+        let nu = a.intern_name_str(NameId::ANONYMOUS, "u");
+        let nv = a.intern_name_str(NameId::ANONYMOUS, "v");
+        let lu = a.intern_level(LevelNode::Param(nu));
+        let lv = a.intern_level(LevelNode::Param(nv));
+        let sort_u = a.intern_sort(lu);
+        let sort_v = a.intern_sort(lv);
+        let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let b0 = a.intern_bvar(0);
+        let b1 = a.intern_bvar(1);
+        let b2 = a.intern_bvar(2);
+        let b3 = a.intern_bvar(3);
+        let b4 = a.intern_bvar(4);
+
+        // 1. Canonical Nat
+        let nat_n = a.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let zero_n = a.intern_name_str(nat_n, "zero");
+        let succ_n = a.intern_name_str(nat_n, "succ");
+        let nat_rec_n = a.intern_name_str(nat_n, "rec");
+        let nat_c = a.intern_const(nat_n, &[]);
+        let zero_c = a.intern_const(zero_n, &[]);
+        let succ_c = a.intern_const(succ_n, &[]);
+        let succ_ty = a.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
+        let nat_mot_ty = a.intern_forall(nx, nat_c, sort_u, BinderInfo::Default);
+        let nat_min_z = a.intern_app(b0, zero_c);
+        let nat_min_s = {
+            let sb1 = a.intern_app(succ_c, b1);
+            let m_sb1 = a.intern_app(b3, sb1);
+            let m_b0 = a.intern_app(b2, b0);
+            let arr = a.intern_forall(nx, m_b0, m_sb1, BinderInfo::Default);
+            a.intern_forall(nx, nat_c, arr, BinderInfo::Default)
+        };
+        let nat_rec_ty = {
+            let ret = a.intern_app(b3, b0);
+            let t = a.intern_forall(nx, nat_c, ret, BinderInfo::Default);
+            let t = a.intern_forall(nx, nat_min_s, t, BinderInfo::Default);
+            let t = a.intern_forall(nx, nat_min_z, t, BinderInfo::Default);
+            a.intern_forall(nx, nat_mot_ty, t, BinderInfo::Default)
+        };
+        let nat_rhs_z = {
+            let t = a.intern_lam(nx, nat_min_s, b1, BinderInfo::Default);
+            let t = a.intern_lam(nx, nat_min_z, t, BinderInfo::Default);
+            a.intern_lam(nx, nat_mot_ty, t, BinderInfo::Default)
+        };
+        let nat_rhs_s = {
+            let rec_u = a.intern_const(nat_rec_n, &[lu]);
+            let r1 = a.intern_app(rec_u, b3);
+            let r2 = a.intern_app(r1, b2);
+            let r3 = a.intern_app(r2, b1);
+            let ih = a.intern_app(r3, b0);
+            let s1 = a.intern_app(b1, b0);
+            let body = a.intern_app(s1, ih);
+            let t = a.intern_lam(nx, nat_c, body, BinderInfo::Default);
+            let t = a.intern_lam(nx, nat_min_s, t, BinderInfo::Default);
+            let t = a.intern_lam(nx, nat_min_z, t, BinderInfo::Default);
+            a.intern_lam(nx, nat_mot_ty, t, BinderInfo::Default)
+        };
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: nat_n,
+                level_params: Box::new([]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([nat_n]),
+                ctors: Box::new([zero_n, succ_n]),
+                num_nested: 0,
+                is_rec: true,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![
+                ConstructorInfo {
+                    name: zero_n,
+                    level_params: Box::new([]),
+                    ty: nat_c,
+                    indep_ind: nat_n,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+                ConstructorInfo {
+                    name: succ_n,
+                    level_params: Box::new([]),
+                    ty: succ_ty,
+                    indep_ind: nat_n,
+                    cidx: 1,
+                    num_params: 0,
+                    num_fields: 1,
+                    is_unsafe: false,
+                },
+            ],
+            vec![RecursorInfo {
+                name: nat_rec_n,
+                level_params: Box::new([nu]),
+                ty: nat_rec_ty,
+                all: Box::new([nat_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
+                rules: Box::new([
+                    RecursorRule {
+                        ctor: zero_n,
+                        nfields: 0,
+                        rhs: nat_rhs_z,
+                    },
+                    RecursorRule {
+                        ctor: succ_n,
+                        nfields: 1,
+                        rhs: nat_rhs_s,
+                    },
+                ]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        // Nat.add (simple Peano def so compute's native NatOp::Add triggers)
+        let add_n = a.intern_name_str(nat_n, "add");
+        let add_ty = {
+            let t = a.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
+            a.intern_forall(nx, nat_c, t, BinderInfo::Default)
+        };
+        let add_val = {
+            let rec1 = a.intern_const(nat_rec_n, &[l1]);
+            let mot = a.intern_lam(nx, nat_c, nat_c, BinderInfo::Default);
+            let step = {
+                let s = a.intern_app(succ_c, b0);
+                let t = a.intern_lam(nx, nat_c, s, BinderInfo::Default);
+                a.intern_lam(nx, nat_c, t, BinderInfo::Default)
+            };
+            let r1 = a.intern_app(rec1, mot);
+            let r2 = a.intern_app(r1, b1);
+            let r3 = a.intern_app(r2, step);
+            let r4 = a.intern_app(r3, b0);
+            let t = a.intern_lam(nx, nat_c, r4, BinderInfo::Default);
+            a.intern_lam(nx, nat_c, t, BinderInfo::Default)
+        };
+        a.push_decl(Decl::Definition {
+            name: add_n,
+            level_params: Box::new([]),
+            ty: add_ty,
+            val: add_val,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([add_n]),
+        });
+
+        // 2. Bool
+        let bool_n = a.intern_name_str(NameId::ANONYMOUS, "Bool");
+        let bfalse_n = a.intern_name_str(bool_n, "false");
+        let btrue_n = a.intern_name_str(bool_n, "true");
+        let brec_n = a.intern_name_str(bool_n, "rec");
+        let bool_c = a.intern_const(bool_n, &[]);
+        let bfalse_c = a.intern_const(bfalse_n, &[]);
+        let btrue_c = a.intern_const(btrue_n, &[]);
+        let bmot = a.intern_forall(nx, bool_c, sort_u, BinderInfo::Default);
+        let bmin_f = a.intern_app(b0, bfalse_c);
+        let bmin_t = a.intern_app(b1, btrue_c);
+        let brec_ty = {
+            let ret = a.intern_app(b3, b0);
+            let t = a.intern_forall(nx, bool_c, ret, BinderInfo::Default);
+            let t = a.intern_forall(nx, bmin_t, t, BinderInfo::Default);
+            let t = a.intern_forall(nx, bmin_f, t, BinderInfo::Default);
+            a.intern_forall(nx, bmot, t, BinderInfo::Default)
+        };
+        let brhs_f = {
+            let t = a.intern_lam(nx, bmin_t, b1, BinderInfo::Default);
+            let t = a.intern_lam(nx, bmin_f, t, BinderInfo::Default);
+            a.intern_lam(nx, bmot, t, BinderInfo::Default)
+        };
+        let brhs_t = {
+            let t = a.intern_lam(nx, bmin_t, b0, BinderInfo::Default);
+            let t = a.intern_lam(nx, bmin_f, t, BinderInfo::Default);
+            a.intern_lam(nx, bmot, t, BinderInfo::Default)
+        };
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: bool_n,
+                level_params: Box::new([]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([bool_n]),
+                ctors: Box::new([bfalse_n, btrue_n]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![
+                ConstructorInfo {
+                    name: bfalse_n,
+                    level_params: Box::new([]),
+                    ty: bool_c,
+                    indep_ind: bool_n,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+                ConstructorInfo {
+                    name: btrue_n,
+                    level_params: Box::new([]),
+                    ty: bool_c,
+                    indep_ind: bool_n,
+                    cidx: 1,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+            ],
+            vec![RecursorInfo {
+                name: brec_n,
+                level_params: Box::new([nu]),
+                ty: brec_ty,
+                all: Box::new([bool_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
+                rules: Box::new([
+                    RecursorRule {
+                        ctor: bfalse_n,
+                        nfields: 0,
+                        rhs: brhs_f,
+                    },
+                    RecursorRule {
+                        ctor: btrue_n,
+                        nfields: 0,
+                        rhs: brhs_t,
+                    },
+                ]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        // 3. True
+        let true_n = a.intern_name_str(NameId::ANONYMOUS, "True");
+        let intro_n = a.intern_name_str(true_n, "intro");
+        let trec_n = a.intern_name_str(true_n, "rec");
+        let true_c = a.intern_const(true_n, &[]);
+        let intro_c = a.intern_const(intro_n, &[]);
+        let tmot = a.intern_forall(nx, true_c, sort_u, BinderInfo::Default);
+        let tmin = a.intern_app(b0, intro_c);
+        let trec_ty = {
+            let ret = a.intern_app(b2, b0);
+            let t = a.intern_forall(nx, true_c, ret, BinderInfo::Default);
+            let t = a.intern_forall(nx, tmin, t, BinderInfo::Default);
+            a.intern_forall(nx, tmot, t, BinderInfo::Default)
+        };
+        let trhs = {
+            let t = a.intern_lam(nx, tmin, b0, BinderInfo::Default);
+            a.intern_lam(nx, tmot, t, BinderInfo::Default)
+        };
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: true_n,
+                level_params: Box::new([]),
+                ty: prop,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([true_n]),
+                ctors: Box::new([intro_n]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: intro_n,
+                level_params: Box::new([]),
+                ty: true_c,
+                indep_ind: true_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: trec_n,
+                level_params: Box::new([nu]),
+                ty: trec_ty,
+                all: Box::new([true_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: intro_n,
+                    nfields: 0,
+                    rhs: trhs,
+                }]),
+                k: true,
+                is_unsafe: false,
+            }],
+        );
+
+        // 4. Eq
+        let eq_n = a.intern_name_str(NameId::ANONYMOUS, "Eq");
+        let eq_refl_n = a.intern_name_str(eq_n, "refl");
+        let eq_rec_n = a.intern_name_str(eq_n, "rec");
+        let eq_u = a.intern_const(eq_n, &[lu]);
+        let refl_u = a.intern_const(eq_refl_n, &[lu]);
+        let eq_ty = {
+            let t = a.intern_forall(nx, b1, prop, BinderInfo::Default);
+            let t = a.intern_forall(nx, b0, t, BinderInfo::Default);
+            a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+        };
+        let eq_refl_ty = {
+            let r1 = a.intern_app(eq_u, b1);
+            let r2 = a.intern_app(r1, b0);
+            let r3 = a.intern_app(r2, b0);
+            let t = a.intern_forall(nx, b0, r3, BinderInfo::Default);
+            a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+        };
+        let eq_mot_ty = {
+            let e1 = a.intern_app(eq_u, b2);
+            let e2 = a.intern_app(e1, b1);
+            let e3 = a.intern_app(e2, b0);
+            let t = a.intern_forall(nx, e3, sort_v, BinderInfo::Default);
+            a.intern_forall(nx, b1, t, BinderInfo::Default)
+        };
+        let eq_minor_ty = {
+            let r1 = a.intern_app(refl_u, b2);
+            let r2 = a.intern_app(r1, b1);
+            let m1 = a.intern_app(b0, b1);
+            a.intern_app(m1, r2)
+        };
+        let eq_rec_ty = {
+            let e1 = a.intern_app(eq_u, b4);
+            let e2 = a.intern_app(e1, b3);
+            let e3 = a.intern_app(e2, b0);
+            let ret1 = a.intern_app(b3, b1);
+            let ret = a.intern_app(ret1, b0);
+            let t = a.intern_forall(nx, e3, ret, BinderInfo::Default);
+            let t = a.intern_forall(nx, b3, t, BinderInfo::Default);
+            let t = a.intern_forall(nx, eq_minor_ty, t, BinderInfo::Default);
+            let t = a.intern_forall(nx, eq_mot_ty, t, BinderInfo::Default);
+            let t = a.intern_forall(nx, b0, t, BinderInfo::Default);
+            a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+        };
+        let eq_rhs = {
+            let t = a.intern_lam(nx, eq_minor_ty, b0, BinderInfo::Default);
+            let t = a.intern_lam(nx, eq_mot_ty, t, BinderInfo::Default);
+            let t = a.intern_lam(nx, b0, t, BinderInfo::Default);
+            a.intern_lam(nx, sort_u, t, BinderInfo::Default)
+        };
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: eq_n,
+                level_params: Box::new([nu]),
+                ty: eq_ty,
+                num_params: 2,
+                num_indices: 1,
+                all: Box::new([eq_n]),
+                ctors: Box::new([eq_refl_n]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: eq_refl_n,
+                level_params: Box::new([nu]),
+                ty: eq_refl_ty,
+                indep_ind: eq_n,
+                cidx: 0,
+                num_params: 2,
+                num_fields: 0,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: eq_rec_n,
+                level_params: Box::new([nv, nu]),
+                ty: eq_rec_ty,
+                all: Box::new([eq_n]),
+                num_params: 2,
+                num_indices: 1,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: eq_refl_n,
+                    nfields: 0,
+                    rhs: eq_rhs,
+                }]),
+                k: true,
+                is_unsafe: false,
+            }],
+        );
+
+        // 5. Quot / Quot.mk
+        let quot_n = a.intern_name_str(NameId::ANONYMOUS, "Quot");
+        let quot_mk_n = a.intern_name_str(quot_n, "mk");
+        let rel_ty = {
+            let t = a.intern_forall(nx, b1, prop, BinderInfo::Default);
+            a.intern_forall(nx, b0, t, BinderInfo::Default)
+        };
+        let quot_ty = {
+            let t = a.intern_forall(nx, rel_ty, sort_u, BinderInfo::Default);
+            a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+        };
+        let quot_u = a.intern_const(quot_n, &[lu]);
+        let quot_mk_ty = {
+            let q1 = a.intern_app(quot_u, b2);
+            let q2 = a.intern_app(q1, b1);
+            let t = a.intern_forall(nx, b1, q2, BinderInfo::Default);
+            let t = a.intern_forall(nx, rel_ty, t, BinderInfo::Default);
+            a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+        };
+        a.push_decl(Decl::Quot {
+            name: quot_n,
+            level_params: Box::new([nu]),
+            ty: quot_ty,
+            kind: QuotKind::Type,
+        });
+        a.push_decl(Decl::Quot {
+            name: quot_mk_n,
+            level_params: Box::new([nu]),
+            ty: quot_mk_ty,
+            kind: QuotKind::Ctor,
+        });
+
+        // 6. Fin (Nat -> Type 0) with Fin.mk (n : Nat) (val : Nat) (isLt : True) : Fin n
+        let fin_n = a.intern_name_str(NameId::ANONYMOUS, "Fin");
+        let fin_mk_n = a.intern_name_str(fin_n, "mk");
+        let fin_rec_n = a.intern_name_str(fin_n, "rec");
+        let fin_c = a.intern_const(fin_n, &[]);
+        let fin_mk_c = a.intern_const(fin_mk_n, &[]);
+        let fin_ty = a.intern_forall(nx, nat_c, type0, BinderInfo::Default);
+        let fin_mk_ty = {
+            let f_b2 = a.intern_app(fin_c, b2);
+            let t = a.intern_forall(nx, true_c, f_b2, BinderInfo::Default);
+            let t = a.intern_forall(nx, nat_c, t, BinderInfo::Default);
+            a.intern_forall(nx, nat_c, t, BinderInfo::Default)
+        };
+        let fin_mot = {
+            let f_b0 = a.intern_app(fin_c, b0);
+            a.intern_forall(nx, f_b0, sort_u, BinderInfo::Default)
+        };
+        let fin_min = {
+            let m1 = a.intern_app(fin_mk_c, b3);
+            let m2 = a.intern_app(m1, b1);
+            let m3 = a.intern_app(m2, b0);
+            let ret = a.intern_app(b2, m3);
+            let t = a.intern_forall(nx, true_c, ret, BinderInfo::Default);
+            a.intern_forall(nx, nat_c, t, BinderInfo::Default)
+        };
+        let fin_rec_ty = {
+            let f_b2 = a.intern_app(fin_c, b2);
+            let ret = a.intern_app(b2, b0);
+            let t = a.intern_forall(nx, f_b2, ret, BinderInfo::Default);
+            let t = a.intern_forall(nx, fin_min, t, BinderInfo::Default);
+            let t = a.intern_forall(nx, fin_mot, t, BinderInfo::Default);
+            a.intern_forall(nx, nat_c, t, BinderInfo::Default)
+        };
+        let fin_rhs = {
+            let c1 = a.intern_app(b2, b1);
+            let c2 = a.intern_app(c1, b0);
+            let t = a.intern_lam(nx, true_c, c2, BinderInfo::Default);
+            let t = a.intern_lam(nx, nat_c, t, BinderInfo::Default);
+            let t = a.intern_lam(nx, fin_min, t, BinderInfo::Default);
+            let t = a.intern_lam(nx, fin_mot, t, BinderInfo::Default);
+            a.intern_lam(nx, nat_c, t, BinderInfo::Default)
+        };
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: fin_n,
+                level_params: Box::new([]),
+                ty: fin_ty,
+                num_params: 1,
+                num_indices: 0,
+                all: Box::new([fin_n]),
+                ctors: Box::new([fin_mk_n]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: fin_mk_n,
+                level_params: Box::new([]),
+                ty: fin_mk_ty,
+                indep_ind: fin_n,
+                cidx: 0,
+                num_params: 1,
+                num_fields: 2,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: fin_rec_n,
+                level_params: Box::new([nu]),
+                ty: fin_rec_ty,
+                all: Box::new([fin_n]),
+                num_params: 1,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: fin_mk_n,
+                    nfields: 2,
+                    rhs: fin_rhs,
+                }]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        // 7. Universe-polymorphic 0-arg `Phantom.{u} : Type 0`
+        let ph_n = a.intern_name_str(NameId::ANONYMOUS, "Phantom");
+        let ph_mk_n = a.intern_name_str(ph_n, "mk");
+        let ph_rec_n = a.intern_name_str(ph_n, "rec");
+        let ph_u = a.intern_const(ph_n, &[lu]);
+        let ph_mk_u = a.intern_const(ph_mk_n, &[lu]);
+        let ph_mot = a.intern_forall(nx, ph_u, sort_v, BinderInfo::Default);
+        let ph_min = a.intern_app(b0, ph_mk_u);
+        let ph_rec_ty = {
+            let ret = a.intern_app(b2, b0);
+            let t = a.intern_forall(nx, ph_u, ret, BinderInfo::Default);
+            let t = a.intern_forall(nx, ph_min, t, BinderInfo::Default);
+            a.intern_forall(nx, ph_mot, t, BinderInfo::Default)
+        };
+        let ph_rhs = {
+            let t = a.intern_lam(nx, ph_min, b0, BinderInfo::Default);
+            a.intern_lam(nx, ph_mot, t, BinderInfo::Default)
+        };
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: ph_n,
+                level_params: Box::new([nu]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([ph_n]),
+                ctors: Box::new([ph_mk_n]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: ph_mk_n,
+                level_params: Box::new([nu]),
+                ty: ph_u,
+                indep_ind: ph_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: ph_rec_n,
+                level_params: Box::new([nv, nu]),
+                ty: ph_rec_ty,
+                all: Box::new([ph_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: ph_mk_n,
+                    nfields: 0,
+                    rhs: ph_rhs,
+                }]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        a.finalize_readonly();
+        let _ = (eq_n, true_n, quot_n);
+        KComputeFixture {
+            arena: a,
+            nat: nat_n,
+            bool_ty: bool_n,
+            btrue: btrue_n,
+            eq_rec: eq_rec_n,
+            intro: intro_n,
+            quot_mk: quot_mk_n,
+            fin: fin_n,
+            fin_mk: fin_mk_n,
+            nat_add: add_n,
+            phantom: ph_n,
+        }
+    }
+
+    #[test]
+    fn compute_k_reduction_fin_wrapper_family_quot_and_typeconst() {
+        let KComputeFixture {
+            arena: a,
+            nat: nat_n,
+            bool_ty: bool_n,
+            btrue: btrue_n,
+            eq_rec: eq_rec_n,
+            intro: intro_n,
+            quot_mk: quot_mk_n,
+            fin: fin_n,
+            fin_mk: fin_mk_n,
+            nat_add: add_n,
+            phantom: ph_n,
+        } = build_k_compute_arena();
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        assert!(prim.nat_canonical, "canonical Nat must be recognized");
+        let nats = SharedNaturals::default();
+        let limit = view.decls.len() as u32;
+
+        let run_eq_rec = |build_endpoints: &dyn Fn(&mut Machine<'_>) -> (T, T), force_gc: bool| {
+            let mut scratch = ComputeScratch::default();
+            let mut m = Machine::new(&view, &prim, &nats, limit, &mut scratch, false);
+            if force_gc {
+                m.threshold = 2;
+            }
+            let (lhs, rhs) = build_endpoints(&mut m);
+            let rec = SYM_TAG | eq_rec_n.0;
+            let minor = DATA0_TAG | btrue_n.0;
+            let mut app = m.alloc(Cell::App(rec, 0)).unwrap();
+            app = m.alloc(Cell::App(app, lhs)).unwrap();
+            app = m.alloc(Cell::App(app, 0)).unwrap();
+            app = m.alloc(Cell::App(app, minor)).unwrap();
+            app = m.alloc(Cell::App(app, rhs)).unwrap();
+            app = m.alloc(Cell::App(app, 0)).unwrap();
+            m.drive(Control::Atom(app))
+                .and_then(|res| m.extract_scalar(res))
+        };
+
+        // 1. Fin.mk (Nat-wrapper with Prop field): Fin.mk 10 (2 + 3) True.intro == Fin.mk 10 5 True.intro
+        let fin_res = run_eq_rec(
+            &|m| {
+                let n10 = m.num(10).unwrap();
+                let n2 = m.num(2).unwrap();
+                let n3 = m.num(3).unwrap();
+                let n5 = m.num(5).unwrap();
+                let add_2 = m.alloc(Cell::App(SYM_TAG | add_n.0, n2)).unwrap();
+                let add_2_3 = m.alloc(Cell::App(add_2, n3)).unwrap();
+                let mk = SYM_TAG | fin_mk_n.0;
+                let intro = DATA0_TAG | intro_n.0;
+                let l1 = m.alloc(Cell::App(mk, n10)).unwrap();
+                let l2 = m.alloc(Cell::App(l1, add_2_3)).unwrap();
+                let lhs = m.alloc(Cell::App(l2, intro)).unwrap();
+                let r1 = m.alloc(Cell::App(mk, n10)).unwrap();
+                let r2 = m.alloc(Cell::App(r1, n5)).unwrap();
+                let rhs = m.alloc(Cell::App(r2, intro)).unwrap();
+                (lhs, rhs)
+            },
+            false,
+        );
+        assert!(matches!(fin_res, Some(Scalar::Bool(true))));
+
+        // 2. Fin n (Nat -> Sort _ family) WITH forced Cheney GC while Cell::Family & Need::FieldLeft are live!
+        let fam_res = run_eq_rec(
+            &|m| {
+                let n2 = m.num(2).unwrap();
+                let n3 = m.num(3).unwrap();
+                let n5 = m.num(5).unwrap();
+                let add_2 = m.alloc(Cell::App(SYM_TAG | add_n.0, n2)).unwrap();
+                let add_2_3 = m.alloc(Cell::App(add_2, n3)).unwrap();
+                let lhs = m.alloc(Cell::App(SYM_TAG | fin_n.0, add_2_3)).unwrap();
+                let rhs = m.alloc(Cell::App(SYM_TAG | fin_n.0, n5)).unwrap();
+                (lhs, rhs)
+            },
+            true,
+        );
+        assert!(matches!(fam_res, Some(Scalar::Bool(true))));
+
+        // 3. Quot.mk on equal Nat values succeeds; Quot.mk on erased Sort/Pi (0) MUST abort (None).
+        let quot_ok = run_eq_rec(
+            &|m| {
+                let n5 = m.num(5).unwrap();
+                let qmk = SYM_TAG | quot_mk_n.0;
+                let l1 = m.alloc(Cell::App(qmk, 0)).unwrap();
+                let l2 = m.alloc(Cell::App(l1, 0)).unwrap();
+                let lhs = m.alloc(Cell::App(l2, n5)).unwrap();
+                let r1 = m.alloc(Cell::App(qmk, 0)).unwrap();
+                let r2 = m.alloc(Cell::App(r1, 0)).unwrap();
+                let rhs = m.alloc(Cell::App(r2, n5)).unwrap();
+                (lhs, rhs)
+            },
+            false,
+        );
+        assert!(matches!(quot_ok, Some(Scalar::Bool(true))));
+
+        let quot_erased = run_eq_rec(
+            &|m| {
+                let qmk = SYM_TAG | quot_mk_n.0;
+                let l1 = m.alloc(Cell::App(qmk, 0)).unwrap();
+                let l2 = m.alloc(Cell::App(l1, 0)).unwrap();
+                let lhs = m.alloc(Cell::App(l2, 0)).unwrap();
+                let r1 = m.alloc(Cell::App(qmk, 0)).unwrap();
+                let r2 = m.alloc(Cell::App(r1, 0)).unwrap();
+                let rhs = m.alloc(Cell::App(r2, 0)).unwrap();
+                (lhs, rhs)
+            },
+            false,
+        );
+        assert!(quot_erased.is_none(), "Quot.mk with erased payload 0 must never K-reduce");
+
+        // 4. Monomorphic 0-arg Ind: Nat == Nat succeeds; Nat == Bool & polymorphic Phantom MUST abort.
+        let nat_eq_nat = run_eq_rec(&|_| (SYM_TAG | nat_n.0, SYM_TAG | nat_n.0), false);
+        assert!(matches!(nat_eq_nat, Some(Scalar::Bool(true))));
+
+        let nat_eq_bool = run_eq_rec(&|_| (SYM_TAG | nat_n.0, SYM_TAG | bool_n.0), false);
+        assert!(nat_eq_bool.is_none(), "Nat and Bool must never equate in compute");
+
+        let poly_quot = run_eq_rec(
+            &|m| {
+                let qmk = SYM_TAG | quot_mk_n.0;
+                let l1 = m.alloc(Cell::App(qmk, 0)).unwrap();
+                let l2 = m.alloc(Cell::App(l1, 0)).unwrap();
+                let lhs = m.alloc(Cell::App(l2, SYM_TAG | ph_n.0)).unwrap();
+                let r1 = m.alloc(Cell::App(qmk, 0)).unwrap();
+                let r2 = m.alloc(Cell::App(r1, 0)).unwrap();
+                let rhs = m.alloc(Cell::App(r2, SYM_TAG | ph_n.0)).unwrap();
+                (lhs, rhs)
+            },
+            false,
+        );
+        assert!(
+            poly_quot.is_none(),
+            "Quot.mk with universe-polymorphic SYM_TAG must never K-reduce"
+        );
+    }
+
+    #[test]
+    fn same_endpoint_handles_deep_nested_quot_without_stack_overflow() {
+        let fx = build_k_compute_arena();
+        let a = fx.arena;
+        let quot_mk_n = fx.quot_mk;
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut scratch = ComputeScratch::default();
+        let mut m = Machine::new(&view, &prim, &nats, view.decls.len() as u32, &mut scratch, false);
+        let mut lhs = m.num(1).unwrap();
+        let mut rhs = m.num(1).unwrap();
+        for _ in 0..6000 {
+            let fl = Fields::append(&mut m.s.packed, &[lhs]);
+            lhs = m.alloc(Cell::Data(quot_mk_n.0, fl)).unwrap();
+            let fr = Fields::append(&mut m.s.packed, &[rhs]);
+            rhs = m.alloc(Cell::Data(quot_mk_n.0, fr)).unwrap();
+        }
+        assert!(
+            !m.same_endpoint(lhs, rhs),
+            "exceeding MAX_PAIRS must cleanly return false without overflowing OS stack"
+        );
     }
 }

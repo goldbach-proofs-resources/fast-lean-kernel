@@ -137,14 +137,6 @@ impl Check<'_> {
             self.h.memo[root as usize].ty = t | ABS;
             return Ok(t);
         }
-        if self.depth >= NATIVE_DEPTH_LIMIT {
-            let t = self.known_type_iter(v)?;
-            if root != v && self.h.memo[root as usize].ty == 0 {
-                self.h.memo[root as usize].ty = t | ABS;
-            }
-            return Ok(t);
-        }
-        self.start()?;
         let t = match self.node(v) {
             Val::Local(_, ty) => ty,
             Val::Sort(l) => {
@@ -152,6 +144,30 @@ impl Check<'_> {
                 self.v(Val::Sort(up))
             }
             Val::Const(n, us) => self.const_type(n, us)?,
+            Val::Small(_) | Val::Big(_) => self.v(Val::Const(self.prim.nat, 0)),
+            Val::Str(_) => self.v(Val::Const(self.prim.string, 0)),
+            Val::Let(..) => unreachable!("Let chain already peeled"),
+            Val::App(..) | Val::Pi(..) | Val::Lam(..) | Val::Proj(..) => {
+                if self.depth >= NATIVE_DEPTH_LIMIT {
+                    let t = self.known_type_iter(v)?;
+                    if root != v && self.h.memo[root as usize].ty == 0 {
+                        self.h.memo[root as usize].ty = t | ABS;
+                    }
+                    return Ok(t);
+                }
+                self.with_depth_guard(|this| this.known_type_inner(v))?
+            }
+        };
+        self.h.memo[v as usize].ty = t | ABS;
+        if root != v && self.h.memo[root as usize].ty == 0 {
+            self.h.memo[root as usize].ty = t | ABS;
+        }
+        Ok(t)
+    }
+
+    #[inline]
+    fn known_type_inner(&mut self, v: V) -> R<V> {
+        let t = match self.node(v) {
             Val::App(..) => self.infer_app::<false>(v)?,
             Val::Pi(d, s) => {
                 let mut us_stack: Vec<U> = Vec::new();
@@ -199,16 +215,15 @@ impl Check<'_> {
                 }
                 body_ty
             }
-            Val::Let(..) => unreachable!("Let chain already peeled"),
             Val::Proj(n, i, x) => self.project_type(n, i, x, true)?,
-            Val::Small(_) | Val::Big(_) => self.v(Val::Const(self.prim.nat, 0)),
-            Val::Str(_) => self.v(Val::Const(self.prim.string, 0)),
+            Val::Local(..)
+            | Val::Sort(_)
+            | Val::Const(..)
+            | Val::Let(..)
+            | Val::Small(_)
+            | Val::Big(_)
+            | Val::Str(_) => unreachable!("leaf cases handled in known_type"),
         };
-        self.depth -= 1;
-        self.h.memo[v as usize].ty = t | ABS;
-        if root != v && self.h.memo[root as usize].ty == 0 {
-            self.h.memo[root as usize].ty = t | ABS;
-        }
         Ok(t)
     }
 
@@ -239,10 +254,18 @@ impl Check<'_> {
     }
 
     /// Bidirectional checking `v : t` with iterative peeling for `Lam` and `Let` chains.
-    pub(crate) fn check(&mut self, mut v: V, mut t: V) -> R<()> {
+    pub(crate) fn check(&mut self, v: V, t: V) -> R<()> {
+        if t == self.h.memo[v as usize].ty {
+            return Ok(());
+        }
         if self.depth >= NATIVE_DEPTH_LIMIT {
             return self.check_iter(v, t);
         }
+        self.check_inner(v, t)
+    }
+
+    #[inline]
+    fn check_inner(&mut self, mut v: V, mut t: V) -> R<()> {
         let mut peeled_first: Option<(V, V)> = None;
         let mut peeled_rest: Vec<(V, V)> = Vec::new();
         loop {
@@ -288,7 +311,7 @@ impl Check<'_> {
                     }
                     Val::Let(d, x, b) => {
                         self.sort(d)?;
-                        self.check(x, d)?;
+                        self.with_depth_guard(|this| this.check(x, d))?;
                         if peeled_first.is_none() {
                             peeled_first = Some((v, t));
                         } else {
@@ -446,7 +469,16 @@ impl Check<'_> {
             return Ok(m);
         }
 
-        self.start()?;
+        let ty = self.with_native_frame(|this| this.infer_inner(v))?;
+        self.h.memo[v as usize].ty = ty;
+        for lv in peeled_lets {
+            self.h.memo[lv as usize].ty = ty;
+        }
+        Ok(ty)
+    }
+
+    #[inline]
+    fn infer_inner(&mut self, v: V) -> R<V> {
         let ty = match self.node(v) {
             Val::Local(_, ty) => ty,
             Val::Sort(l) => {
@@ -522,18 +554,10 @@ impl Check<'_> {
                 self.v(Val::Const(self.prim.nat, 0))
             }
             Val::Str(_) => {
-                if let Err(e) = self.validate_string() {
-                    self.depth -= 1;
-                    return Err(e);
-                }
+                self.validate_string()?;
                 self.v(Val::Const(self.prim.string, 0))
             }
         };
-        self.depth -= 1;
-        self.h.memo[v as usize].ty = ty;
-        for lv in peeled_lets {
-            self.h.memo[lv as usize].ty = ty;
-        }
         Ok(ty)
     }
 
@@ -632,6 +656,11 @@ impl Check<'_> {
     /// Heap-backed iterative `known_type` fallback for deep trees (`depth >= NATIVE_DEPTH_LIMIT`).
     #[cold]
     fn known_type_iter(&mut self, root: V) -> R<V> {
+        self.with_depth_guard(|this| this.known_type_iter_inner(root))
+    }
+
+    #[cold]
+    fn known_type_iter_inner(&mut self, root: V) -> R<V> {
         enum KFrame {
             AppHead { app_v: V, start: usize, end: usize },
             Proj { proj_v: V, name: Name, idx: u32, x: V },
@@ -647,7 +676,7 @@ impl Check<'_> {
 
         'dispatch: loop {
             if stack.len() as u32 + self.depth >= MAX_SEMANTIC_DEPTH {
-                return Err(V2Error::declined("checker recursion depth limit"));
+                return Err(self.semantic_depth_exceeded());
             }
             self.steps += 1;
             if self.steps >= self.budget {
@@ -842,12 +871,13 @@ impl Check<'_> {
 
     #[cold]
     fn infer_iter(&mut self, root: V) -> R<V> {
-        self.infer_check_driver(IterGoal::Infer(root))
+        self.with_depth_guard(|this| this.infer_check_driver(IterGoal::Infer(root)))
     }
 
     #[cold]
     fn check_iter(&mut self, v: V, expected: V) -> R<()> {
-        let _ = self.infer_check_driver(IterGoal::Check(v, expected))?;
+        let _ =
+            self.with_depth_guard(|this| this.infer_check_driver(IterGoal::Check(v, expected)))?;
         Ok(())
     }
 
@@ -938,7 +968,7 @@ impl Check<'_> {
 
         'dispatch: loop {
             if stack.len() as u32 + self.depth >= MAX_SEMANTIC_DEPTH {
-                return Err(V2Error::declined("checker recursion depth limit"));
+                return Err(self.semantic_depth_exceeded());
             }
             self.steps += 1;
             if self.steps >= self.budget {

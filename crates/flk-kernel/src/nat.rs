@@ -75,6 +75,7 @@ pub(crate) struct Primitives {
     pub(crate) yes: Name,
     pub(crate) no: Name,
     pub(crate) eq_refl: Name,
+    pub(crate) nat_canonical: bool,
     pub(crate) ops: Map<Name, NatOp>,
 }
 
@@ -137,10 +138,74 @@ impl Primitives {
         })()
         .unwrap_or(0);
 
+        // Verify canonical `Nat : Type 0` inductive shape (`Nat.zero : Nat`, `Nat.succ : Nat -> Nat`)
+        // before enabling `compute.rs` Nat-wrapper / `Nat -> Sort _` K-reduction shortcuts.
+        let nat = id(wk.nat);
+        let zero = id(wk.nat_zero);
+        let succ = id(wk.nat_succ);
+        let is_const_no_levels = |e: E, target: Name| {
+            let node = p.expr(e);
+            node.tag() == TAG_CONST && node.a() == target && node.b() == 0
+        };
+        let is_type0_sort = |e: E| {
+            let node = p.expr(e);
+            if node.tag() != TAG_SORT {
+                return false;
+            }
+            matches!(
+                p.levels.get(node.b() as usize),
+                Some(crate::types::LevelNode::Succ(inner)) if inner.0 == 0
+            )
+        };
+        let nat_canonical = (|| -> Option<()> {
+            if nat == 0 || zero == 0 || succ == 0 {
+                return None;
+            }
+            let d = p.get(nat)?;
+            let info = p.ind(nat)?;
+            if d.params != 0
+                || info.params != 0
+                || info.indices != 0
+                || info.nested != 0
+                || info.all.as_ref() != [nat]
+                || info.ctors.as_ref() != [zero, succ]
+                || !is_type0_sort(d.ty)
+            {
+                return None;
+            }
+            let d_zero = p.get(zero)?;
+            let c_zero = p.ctor(zero)?;
+            if d_zero.params != 0
+                || c_zero.induct != nat
+                || c_zero.params != 0
+                || c_zero.fields != 0
+                || c_zero.idx != 0
+                || !is_const_no_levels(d_zero.ty, nat)
+            {
+                return None;
+            }
+            let d_succ = p.get(succ)?;
+            let c_succ = p.ctor(succ)?;
+            let succ_ty = p.expr(d_succ.ty);
+            if d_succ.params != 0
+                || c_succ.induct != nat
+                || c_succ.params != 0
+                || c_succ.fields != 1
+                || c_succ.idx != 1
+                || succ_ty.tag() != TAG_PI
+                || !is_const_no_levels(succ_ty.a(), nat)
+                || !is_const_no_levels(succ_ty.b(), nat)
+            {
+                return None;
+            }
+            Some(())
+        })()
+        .is_some();
+
         Self {
-            nat: id(wk.nat),
-            zero: id(wk.nat_zero),
-            succ: id(wk.nat_succ),
+            nat,
+            zero,
+            succ,
             string: id(wk.string),
             char_ty: id(wk.char_),
             char_of_nat: id(wk.char_of_nat),
@@ -155,6 +220,7 @@ impl Primitives {
             yes: id(wk.bool_true),
             no: id(wk.bool_false),
             eq_refl,
+            nat_canonical,
             ops,
         }
     }
