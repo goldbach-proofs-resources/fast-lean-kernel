@@ -144,6 +144,7 @@ enum Cell {
     App(T, T),
     Proj(u32, T),
     Data(Name, Fields),
+    Family(Name, T),
     Slot(T, T),
     Evacuated(T, T, T),
     Wide(u64),
@@ -174,6 +175,7 @@ enum Need {
     Rec(u32),
     Quot,
     KLeft,
+    FieldLeft(T),
     KRight(T),
 }
 
@@ -418,6 +420,7 @@ impl GcState<'_> {
             | Cell::Lam(..)
             | Cell::App(..)
             | Cell::Proj(..)
+            | Cell::Family(..)
             | Cell::Slot(..)
             | Cell::Evacuated(..)
             | Cell::Wide(_)
@@ -456,6 +459,7 @@ impl GcState<'_> {
                 | Cell::App(..)
                 | Cell::Proj(..)
                 | Cell::Data(..)
+                | Cell::Family(..)
                 | Cell::Wide(_)
                 | Cell::Big(_)
                 | Cell::Saved(_)
@@ -653,6 +657,7 @@ impl<'a> Machine<'a> {
             | Cell::App(..)
             | Cell::Proj(..)
             | Cell::Data(..)
+            | Cell::Family(..)
             | Cell::Slot(..)
             | Cell::Evacuated(..)
             | Cell::Big(_)
@@ -686,6 +691,7 @@ impl<'a> Machine<'a> {
             | Cell::App(..)
             | Cell::Proj(..)
             | Cell::Data(..)
+            | Cell::Family(..)
             | Cell::Slot(..)
             | Cell::Evacuated(..)
             | Cell::Alias(_)
@@ -910,6 +916,7 @@ impl<'a> Machine<'a> {
                         | Cell::Lam(..)
                         | Cell::App(..)
                         | Cell::Proj(..)
+                        | Cell::Family(..)
                         | Cell::Slot(..)
                         | Cell::Evacuated(..)
                         | Cell::Alias(_)
@@ -1006,14 +1013,119 @@ impl<'a> Machine<'a> {
                 self.push_frame(Need::KRight(val));
                 Some(Control::Atom(rhs))
             }
+            Need::FieldLeft(rhs) => {
+                self.push_frame(Need::KRight(val));
+                Some(Control::Atom(rhs))
+            }
             Need::KRight(lhs) => {
                 if !self.same_endpoint(lhs, val) {
-                    return None;
+                    let (fa, fb) = self.nat_wrapper_fields(lhs, val)?;
+                    self.push_frame(Need::FieldLeft(fb));
+                    return Some(Control::Atom(fa));
                 }
                 let minor = self.s.args.pop()?;
                 Some(Control::Atom(minor))
             }
         }
+    }
+
+    /// Recognizes a fully applied constant whose registered type ends syntactically in `Sort 0` (`Prop`).
+    fn is_syntactic_prop_type(&self, mut ty: E) -> bool {
+        let mut args = 0usize;
+        loop {
+            let h = self.p.expr(ty);
+            if h.tag() == TAG_APP {
+                ty = h.a();
+                args += 1;
+            } else {
+                break;
+            }
+        }
+        let head = self.p.expr(ty);
+        if head.tag() != TAG_CONST {
+            return false;
+        }
+        let Some(&ix) = self.p.by_name.get(head.a() as usize) else {
+            return false;
+        };
+        if ix >= self.limit {
+            return false;
+        }
+        let mut cur = self.p.decls[ix as usize].ty;
+        for _ in 0..args {
+            let h = self.p.expr(cur);
+            if h.tag() != TAG_PI {
+                return false;
+            }
+            cur = h.b();
+        }
+        let end = self.p.expr(cur);
+        end.tag() == TAG_SORT && end.b() == 0
+    }
+
+    /// Extracts the single `Nat` data field pair from two equal-head `Nat`-wrapper constructors
+    /// (e.g. `Fin.mk val isLt`, where all other fields are syntactically in `Prop`) or two
+    /// equal-head monomorphic `Nat -> Sort _` inductive families (e.g. `Fin n`).
+    fn nat_wrapper_fields(&self, x: T, y: T) -> Option<(T, T)> {
+        let x = self.deref(x);
+        let y = self.deref(y);
+        if x == 0 || y == 0 || (x & KIND) != 0 || (y & KIND) != 0 {
+            return None;
+        }
+        if let (Cell::Family(n, a), Cell::Family(m, b)) =
+            (self.s.cells[x as usize], self.s.cells[y as usize])
+        {
+            return (n == m).then_some((a, b));
+        }
+        let nat_n = self.prim.nat;
+        if nat_n == 0 {
+            return None;
+        }
+        let (Cell::Data(n, fa), Cell::Data(m, fb)) =
+            (self.s.cells[x as usize], self.s.cells[y as usize])
+        else {
+            return None;
+        };
+        if n != m || fa.len != fb.len {
+            return None;
+        }
+        let ix = *self.p.by_name.get(n as usize)?;
+        if ix >= self.limit {
+            return None;
+        }
+        let ctor = self.p.ctor(n)?;
+        let mut t = self.p.decls[ix as usize].ty;
+        for _ in 0..ctor.params {
+            let h = self.p.expr(t);
+            if h.tag() != TAG_PI {
+                return None;
+            }
+            t = h.b();
+        }
+        let mut data_idx: Option<usize> = None;
+        for i in 0..ctor.fields {
+            let h = self.p.expr(t);
+            if h.tag() != TAG_PI {
+                return None;
+            }
+            let dom = h.a();
+            let dh = self.p.expr(dom);
+            if data_idx.is_none()
+                && dh.tag() == TAG_CONST
+                && dh.a() == nat_n
+                && self.p.lists.get(dh.b()).is_empty()
+            {
+                // Fields in `Cell::Data` are stored in reverse order (last field at offset 0).
+                data_idx = (ctor.fields as usize).checked_sub(1 + i as usize);
+            } else if !self.is_syntactic_prop_type(dom) {
+                return None;
+            }
+            t = h.b();
+        }
+        let idx = data_idx?;
+        let sa = fa.slice(&self.s.packed);
+        let sb = fb.slice(&self.s.packed);
+        Some((*sa.get(idx)?, *sb.get(idx)?))
     }
 
     fn same_endpoint(&self, a: T, b: T) -> bool {
@@ -1037,6 +1149,21 @@ impl<'a> Machine<'a> {
                 (self.s.cells[a as usize], self.s.cells[b as usize])
             {
                 if na == nb && fa.len == fb.len {
+                    if let Some(&ix) = self.p.by_name.get(na as usize) {
+                        if ix < self.limit
+                            && matches!(
+                                self.p.decls[ix as usize].kind,
+                                DeclKind::Quot(QuotKind::Ctor)
+                            )
+                        {
+                            let sa = fa.slice(&self.s.packed);
+                            let sb = fb.slice(&self.s.packed);
+                            return matches!(
+                                (sa.first(), sb.first()),
+                                (Some(&lx), Some(&ly)) if self.same_endpoint(lx, ly)
+                            );
+                        }
+                    }
                     if let Some(c) = self.p.ctor(na) {
                         if c.params == 0 {
                             let sa = fa.slice(&self.s.packed);
@@ -1171,7 +1298,11 @@ impl<'a> Machine<'a> {
                         return None;
                     }
                     match self.s.cells[t as usize] {
-                        Cell::Wide(_) | Cell::Big(_) | Cell::Saved(_) | Cell::Data(..) => {
+                        Cell::Wide(_)
+                        | Cell::Big(_)
+                        | Cell::Saved(_)
+                        | Cell::Data(..)
+                        | Cell::Family(..) => {
                             if self.s.args.len() != self.base {
                                 return None;
                             }
@@ -1439,6 +1570,25 @@ impl<'a> Machine<'a> {
                 Some(Control::Atom(q))
             }
             DeclKind::Ind(_) => {
+                if self.s.args.len() == self.base + 1
+                    && self.prim.nat != 0
+                    && self.p.lists.get(d.params).is_empty()
+                {
+                    let th = self.p.expr(d.ty);
+                    if th.tag() == TAG_PI {
+                        let dh = self.p.expr(th.a());
+                        let ch = self.p.expr(th.b());
+                        if dh.tag() == TAG_CONST
+                            && dh.a() == self.prim.nat
+                            && self.p.lists.get(dh.b()).is_empty()
+                            && ch.tag() == TAG_SORT
+                        {
+                            let arg = self.s.args.pop()?;
+                            let fam = self.alloc(Cell::Family(name, arg))?;
+                            return Some(Control::Atom(fam));
+                        }
+                    }
+                }
                 if self.s.args.len() != self.base {
                     return None;
                 }
@@ -1566,6 +1716,7 @@ impl<'a> Machine<'a> {
             f.update = gc.evacuate(f.update);
             match &mut f.need {
                 Need::Right(_, lhs) => *lhs = gc.evacuate(*lhs),
+                Need::FieldLeft(rhs) => *rhs = gc.evacuate(*rhs),
                 Need::KRight(lhs) => *lhs = gc.evacuate(*lhs),
                 Need::Update
                 | Need::Observe(_)
@@ -1616,6 +1767,10 @@ impl<'a> Machine<'a> {
                         let old_v = gc.new_packed[slot_idx];
                         gc.new_packed[slot_idx] = gc.evacuate(old_v);
                     }
+                }
+                Cell::Family(name, arg) => {
+                    let narg = gc.evacuate(arg);
+                    gc.new_cells[scan] = Cell::Family(name, narg);
                 }
                 // `Cell::Slot` entries are evacuated directly by `gc.copy_env`.
                 Cell::Slot(..)
@@ -1704,6 +1859,7 @@ impl<'a> Machine<'a> {
             | Cell::App(..)
             | Cell::Proj(..)
             | Cell::Data(..)
+            | Cell::Family(..)
             | Cell::Slot(..)
             | Cell::Evacuated(..)
             | Cell::Alias(_)
