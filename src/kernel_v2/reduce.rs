@@ -4,7 +4,9 @@
 //! array (`core`, `wh`, `delta`) with zero hash lookups.
 
 use super::source::{DeclEntry, DeclKind, List, Name, RecEntry, RecRuleEntry, E, TAG_LAM};
-use super::{Check, Env, SmallArgs, V2Error, Val, ABS, R, V};
+use super::{
+    Check, Env, SmallArgs, V2Error, Val, ABS, MAX_SEMANTIC_DEPTH, NATIVE_DEPTH_LIMIT, R, V,
+};
 use crate::types::QuotKind;
 
 enum CoreStep {
@@ -62,6 +64,9 @@ impl Check<'_> {
         let cached = self.h.memo[root as usize].core;
         if cached != 0 {
             return Ok(cached);
+        }
+        if self.depth >= NATIVE_DEPTH_LIMIT {
+            return self.reduce_iter(root, false);
         }
         self.start()?;
         let mut t = root;
@@ -397,6 +402,9 @@ impl Check<'_> {
         if cached != 0 {
             return Ok(cached);
         }
+        if self.depth >= NATIVE_DEPTH_LIMIT {
+            return self.reduce_iter(t, true);
+        }
         self.start()?;
         let mut v = self.core(t)?;
         let mut anchor = v;
@@ -427,5 +435,661 @@ impl Check<'_> {
         self.depth -= 1;
         self.h.memo[t as usize].wh = v;
         Ok(v)
+    }
+
+    /// Finish a recursor application once its `major` premise has been reduced.
+    fn finish_iota(
+        &mut self,
+        t: V,
+        d: DeclEntry,
+        r: &RecEntry,
+        us: List,
+        pos: usize,
+        major: V,
+    ) -> R<CoreStep> {
+        let Val::Const(k, _) = self.node(self.head(major)) else {
+            return Ok(CoreStep::Done(t));
+        };
+        let Some(&rule) = r.rules.iter().find(|rule| rule.ctor == k) else {
+            return Ok(CoreStep::Done(t));
+        };
+        let fields = self.args(major);
+        let Some(start) = fields.len().checked_sub(rule.fields as usize) else {
+            return Ok(CoreStep::Done(t));
+        };
+        let xs = self.args(t);
+        self.apply_rule(
+            rule,
+            us,
+            d,
+            &xs[..pos - r.indices as usize],
+            &fields[start..],
+            &xs[pos + 1..],
+        )
+    }
+
+    /// Heap-backed iterative `core`/`whnf` fallback triggered when `self.depth >= NATIVE_DEPTH_LIMIT`.
+    /// Eliminates OS-stack recursion across arbitrarily deep `Proj` / `Quot` / `App` / `iota` / `whnf` chains.
+    #[cold]
+    fn reduce_iter(&mut self, root: V, want_whnf: bool) -> R<V> {
+        self.with_native_frame(|this| this.reduce_iter_inner(root, want_whnf))
+    }
+
+    #[cold]
+    fn reduce_iter_inner(&mut self, root: V, want_whnf: bool) -> R<V> {
+        enum Goal {
+            Core { root: V, cur: V },
+            Whnf(V),
+        }
+
+        enum Frame {
+            WhnfStep {
+                orig: V,
+                anchor: V,
+                steps: u64,
+                initialized: bool,
+            },
+            CoreProj {
+                root: V,
+                cur: V,
+                idx: u32,
+            },
+            CoreQuot {
+                root: V,
+                cur: V,
+                pos: usize,
+            },
+            CoreAppHead {
+                root: V,
+                cur: V,
+                idx: usize,
+            },
+            CoreIotaMajor {
+                root: V,
+                cur: V,
+                d: DeclEntry,
+                rec_idx: u32,
+                us: List,
+                pos: usize,
+                item: V,
+            },
+            CoreIotaKMajor {
+                root: V,
+                cur: V,
+                d: DeclEntry,
+                rec_idx: u32,
+                us: List,
+                pos: usize,
+            },
+        }
+
+        let mut stack: Vec<Frame> = Vec::with_capacity(64);
+        let mut goal = if want_whnf {
+            Goal::Whnf(root)
+        } else {
+            Goal::Core { root, cur: root }
+        };
+        let mut result: V;
+
+        'dispatch: loop {
+            if stack.len() as u32 + self.depth >= MAX_SEMANTIC_DEPTH {
+                return Err(V2Error::declined("checker recursion depth limit"));
+            }
+            self.steps += 1;
+            if self.steps >= self.budget {
+                return Err(V2Error::BudgetExhausted);
+            }
+
+            match goal {
+                Goal::Whnf(t) => {
+                    let cached = self.h.memo[t as usize].wh;
+                    if cached != 0 {
+                        result = cached;
+                    } else {
+                        stack.push(Frame::WhnfStep {
+                            orig: t,
+                            anchor: 0,
+                            steps: 0,
+                            initialized: false,
+                        });
+                        goal = Goal::Core { root: t, cur: t };
+                        continue 'dispatch;
+                    }
+                }
+                Goal::Core {
+                    root: croot,
+                    mut cur,
+                } => {
+                    result = loop {
+                        let c = self.h.memo[cur as usize].core;
+                        if c != 0 {
+                            self.h.memo[croot as usize].core = c;
+                            break c;
+                        }
+                        match self.node(cur) {
+                            Val::Let(_, _, b) => {
+                                self.steps += 1;
+                                if self.steps >= self.budget {
+                                    return Err(V2Error::BudgetExhausted);
+                                }
+                                cur = b;
+                                continue;
+                            }
+                            Val::Proj(_, idx, x) => {
+                                stack.push(Frame::CoreProj {
+                                    root: croot,
+                                    cur,
+                                    idx,
+                                });
+                                goal = Goal::Whnf(x);
+                                continue 'dispatch;
+                            }
+                            Val::App(..) => {
+                                let head = self.head(cur);
+                                match self.node(head) {
+                                    Val::Const(n, us) => {
+                                        let d = self.decl(n)?;
+                                        match d.kind {
+                                            DeclKind::Rec(rec_idx) => {
+                                                let r = &self.p.recs[rec_idx as usize];
+                                                let pos = r.major();
+                                                let xs = self.args(cur);
+                                                if pos >= xs.len() {
+                                                    self.h.memo[croot as usize].core = cur;
+                                                    if cur != croot {
+                                                        self.h.memo[cur as usize].core = cur;
+                                                    }
+                                                    break cur;
+                                                }
+                                                let item = xs[pos];
+                                                // Fast structure-eta shortcut (identical to `iota`).
+                                                if let [rule] = r.rules.as_ref() {
+                                                    let already_ctor = matches!(
+                                                        self.node(self.head(item)),
+                                                        Val::Const(k, _) if k == rule.ctor
+                                                    );
+                                                    if !r.k && !already_ctor {
+                                                        if let Some(c) = self.p.ctor(rule.ctor) {
+                                                            if self.structure(c.induct).is_some() {
+                                                                if let Some(fam) =
+                                                                    self.p.get(c.induct)
+                                                                {
+                                                                    if self.p.returns_type(fam.ty)
+                                                                        && d.group == fam.group
+                                                                    {
+                                                                        let mut fields =
+                                                                            SmallArgs::new();
+                                                                        for i in 0..rule.fields {
+                                                                            fields.push(self.v(
+                                                                                Val::Proj(
+                                                                                    c.induct, i,
+                                                                                    item,
+                                                                                ),
+                                                                            ));
+                                                                        }
+                                                                        match self.apply_rule(
+                                                                            *rule,
+                                                                            us,
+                                                                            d,
+                                                                            &xs[..pos],
+                                                                            &fields,
+                                                                            &xs[pos + 1..],
+                                                                        )? {
+                                                                            CoreStep::Done(res) => {
+                                                                                self.h.memo[croot
+                                                                                    as usize]
+                                                                                    .core = res;
+                                                                                if cur != croot {
+                                                                                    self.h.memo
+                                                                                        [cur as usize]
+                                                                                        .core = res;
+                                                                                }
+                                                                                break res;
+                                                                            }
+                                                                            CoreStep::Continue(
+                                                                                next,
+                                                                            ) => {
+                                                                                self.steps += 1;
+                                                                                if self.steps
+                                                                                    >= self.budget
+                                                                                {
+                                                                                    return Err(V2Error::BudgetExhausted);
+                                                                                }
+                                                                                cur = next;
+                                                                                continue;
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if !r.k {
+                                                    stack.push(Frame::CoreIotaMajor {
+                                                        root: croot,
+                                                        cur,
+                                                        d,
+                                                        rec_idx,
+                                                        us,
+                                                        pos,
+                                                        item,
+                                                    });
+                                                    goal = Goal::Whnf(item);
+                                                    continue 'dispatch;
+                                                }
+                                                // K-reduction path: check major's type before forcing proof.
+                                                let mut major = item;
+                                                if r.rules.len() == 1 {
+                                                    let name = r.rules[0].ctor;
+                                                    let info = self.p.ctor(name).ok_or_else(|| {
+                                                        V2Error::invalid(
+                                                            "BAD_REC_CTOR",
+                                                            "recursor for non-constructor",
+                                                        )
+                                                    })?;
+                                                    let ind = info.induct;
+                                                    let ty = self.known_type(item)?;
+                                                    let ty = self.whnf(ty)?;
+                                                    if let Val::Const(owner, ls) =
+                                                        self.node(self.head(ty))
+                                                    {
+                                                        if owner == ind {
+                                                            let args = self.args(ty);
+                                                            let ctor =
+                                                                self.v(Val::Const(name, ls));
+                                                            let Some(params) =
+                                                                args.get(..info.params as usize)
+                                                            else {
+                                                                return Err(V2Error::invalid(
+                                                                    "UNSATURATED_MAJOR",
+                                                                    "unsaturated major premise type",
+                                                                ));
+                                                            };
+                                                            let c = self.apps(ctor, params);
+                                                            let ct = self.known_type(c)?;
+                                                            if self.eq(ct, ty)? {
+                                                                major = c;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if major == item {
+                                                    stack.push(Frame::CoreIotaKMajor {
+                                                        root: croot,
+                                                        cur,
+                                                        d,
+                                                        rec_idx,
+                                                        us,
+                                                        pos,
+                                                    });
+                                                    goal = Goal::Whnf(item);
+                                                    continue 'dispatch;
+                                                }
+                                                let r_ref = &self.p.recs[rec_idx as usize];
+                                                match self.finish_iota(
+                                                    cur, d, r_ref, us, pos, major,
+                                                )? {
+                                                    CoreStep::Done(res) => {
+                                                        self.h.memo[croot as usize].core = res;
+                                                        if cur != croot {
+                                                            self.h.memo[cur as usize].core = res;
+                                                        }
+                                                        break res;
+                                                    }
+                                                    CoreStep::Continue(next) => {
+                                                        self.steps += 1;
+                                                        if self.steps >= self.budget {
+                                                            return Err(V2Error::BudgetExhausted);
+                                                        }
+                                                        cur = next;
+                                                        continue;
+                                                    }
+                                                }
+                                            }
+                                            DeclKind::Quot(
+                                                qk @ (QuotKind::Lift | QuotKind::Ind),
+                                            ) => {
+                                                let xs = self.args(cur);
+                                                let pos = if qk == QuotKind::Lift { 5 } else { 4 };
+                                                if xs.len() <= pos {
+                                                    self.h.memo[croot as usize].core = cur;
+                                                    if cur != croot {
+                                                        self.h.memo[cur as usize].core = cur;
+                                                    }
+                                                    break cur;
+                                                }
+                                                stack.push(Frame::CoreQuot {
+                                                    root: croot,
+                                                    cur,
+                                                    pos,
+                                                });
+                                                goal = Goal::Whnf(xs[pos]);
+                                                continue 'dispatch;
+                                            }
+                                            DeclKind::Axiom
+                                            | DeclKind::Def { .. }
+                                            | DeclKind::Thm(_)
+                                            | DeclKind::Opaque(_)
+                                            | DeclKind::Quot(QuotKind::Type | QuotKind::Ctor)
+                                            | DeclKind::Ind(_)
+                                            | DeclKind::Ctor(_) => {
+                                                self.h.memo[croot as usize].core = cur;
+                                                if cur != croot {
+                                                    self.h.memo[cur as usize].core = cur;
+                                                }
+                                                break cur;
+                                            }
+                                        }
+                                    }
+                                    Val::Lam(..) | Val::Let(..) | Val::Proj(..) => {
+                                        stack.push(Frame::CoreAppHead {
+                                            root: croot,
+                                            cur,
+                                            idx: 0,
+                                        });
+                                        goal = Goal::Core {
+                                            root: head,
+                                            cur: head,
+                                        };
+                                        continue 'dispatch;
+                                    }
+                                    Val::Sort(_)
+                                    | Val::Local(..)
+                                    | Val::App(..)
+                                    | Val::Pi(..)
+                                    | Val::Small(_)
+                                    | Val::Big(_)
+                                    | Val::Str(_) => {
+                                        self.h.memo[croot as usize].core = cur;
+                                        if cur != croot {
+                                            self.h.memo[cur as usize].core = cur;
+                                        }
+                                        break cur;
+                                    }
+                                }
+                            }
+                            Val::Sort(_)
+                            | Val::Local(..)
+                            | Val::Const(..)
+                            | Val::Pi(..)
+                            | Val::Lam(..)
+                            | Val::Small(_)
+                            | Val::Big(_)
+                            | Val::Str(_) => {
+                                self.h.memo[croot as usize].core = cur;
+                                if cur != croot {
+                                    self.h.memo[cur as usize].core = cur;
+                                }
+                                break cur;
+                            }
+                        }
+                    };
+                }
+            }
+
+            // Deliver `result` up the continuation stack.
+            while let Some(frame) = stack.pop() {
+                match frame {
+                    Frame::WhnfStep {
+                        orig,
+                        mut anchor,
+                        mut steps,
+                        initialized,
+                    } => {
+                        let v = result;
+                        if !initialized {
+                            anchor = v;
+                        } else {
+                            if v == anchor {
+                                self.h.memo[orig as usize].wh = v;
+                                result = v;
+                                continue;
+                            }
+                            steps += 1;
+                            if steps.is_power_of_two() {
+                                anchor = v;
+                            }
+                        }
+                        let prev = self.h.memo[v as usize].wh;
+                        if prev != 0 {
+                            self.h.memo[orig as usize].wh = prev;
+                            result = prev;
+                            continue;
+                        }
+                        if let Some(n) = self.reduce_nat(v)? {
+                            self.h.memo[orig as usize].wh = n;
+                            result = n;
+                            continue;
+                        }
+                        let next = self.delta(v)?;
+                        if next == v {
+                            self.h.memo[orig as usize].wh = v;
+                            result = v;
+                            continue;
+                        }
+                        stack.push(Frame::WhnfStep {
+                            orig,
+                            anchor,
+                            steps,
+                            initialized: true,
+                        });
+                        goal = Goal::Core {
+                            root: next,
+                            cur: next,
+                        };
+                        continue 'dispatch;
+                    }
+                    Frame::CoreProj {
+                        root: croot,
+                        cur,
+                        idx,
+                    } => {
+                        let a = self.expand_literal(result)?;
+                        if let Val::Const(k, _) = self.node(self.head(a)) {
+                            if let Some(ctor) = self.p.ctor(k) {
+                                let args = self.args(a);
+                                let Some(&field) = args.get((ctor.params + idx) as usize) else {
+                                    return Err(V2Error::invalid(
+                                        "PROJ_MISSING_FIELD",
+                                        "constructor field missing",
+                                    ));
+                                };
+                                goal = Goal::Core {
+                                    root: croot,
+                                    cur: field,
+                                };
+                                continue 'dispatch;
+                            }
+                        }
+                        self.h.memo[croot as usize].core = cur;
+                        if cur != croot {
+                            self.h.memo[cur as usize].core = cur;
+                        }
+                        result = cur;
+                    }
+                    Frame::CoreQuot {
+                        root: croot,
+                        cur,
+                        pos,
+                    } => {
+                        if let Val::Const(name, _) = self.node(self.head(result)) {
+                            if matches!(self.decl(name)?.kind, DeclKind::Quot(QuotKind::Ctor)) {
+                                if let [_, _, a] = *self.slice(result) {
+                                    let xs = self.args(cur);
+                                    let f = self.app(xs[3], a);
+                                    let r = self.apps(f, &xs[pos + 1..]);
+                                    goal = Goal::Core {
+                                        root: croot,
+                                        cur: r,
+                                    };
+                                    continue 'dispatch;
+                                }
+                            }
+                        }
+                        self.h.memo[croot as usize].core = cur;
+                        if cur != croot {
+                            self.h.memo[cur as usize].core = cur;
+                        }
+                        result = cur;
+                    }
+                    Frame::CoreAppHead {
+                        root: croot,
+                        cur,
+                        idx,
+                    } => {
+                        let xs = self.args(cur);
+                        match self.node(result) {
+                            Val::Lam(_, s) if (s.0 & ABS) == 0 => {
+                                let env = self.extend(s.1, xs[idx], s.0);
+                                let y = self.apply_source(s.0, env, &xs[idx + 1..])?;
+                                goal = Goal::Core {
+                                    root: croot,
+                                    cur: y,
+                                };
+                                continue 'dispatch;
+                            }
+                            Val::Lam(_, s) => {
+                                let next_f = self.inst(s, xs[idx])?;
+                                if idx + 1 < xs.len() {
+                                    stack.push(Frame::CoreAppHead {
+                                        root: croot,
+                                        cur,
+                                        idx: idx + 1,
+                                    });
+                                    goal = Goal::Core {
+                                        root: next_f,
+                                        cur: next_f,
+                                    };
+                                } else {
+                                    goal = Goal::Core {
+                                        root: croot,
+                                        cur: next_f,
+                                    };
+                                }
+                                continue 'dispatch;
+                            }
+                            Val::Sort(_)
+                            | Val::Local(..)
+                            | Val::Const(..)
+                            | Val::App(..)
+                            | Val::Pi(..)
+                            | Val::Let(..)
+                            | Val::Proj(..)
+                            | Val::Small(_)
+                            | Val::Big(_)
+                            | Val::Str(_) => {
+                                let r = self.apps(result, &xs[idx..]);
+                                if r == cur {
+                                    self.h.memo[croot as usize].core = cur;
+                                    if cur != croot {
+                                        self.h.memo[cur as usize].core = cur;
+                                    }
+                                    result = cur;
+                                } else {
+                                    goal = Goal::Core {
+                                        root: croot,
+                                        cur: r,
+                                    };
+                                    continue 'dispatch;
+                                }
+                            }
+                        }
+                    }
+                    Frame::CoreIotaMajor {
+                        root: croot,
+                        cur,
+                        d,
+                        rec_idx,
+                        us,
+                        pos,
+                        item,
+                    } => {
+                        let mut major = self.expand_literal(result)?;
+                        let r = &self.p.recs[rec_idx as usize];
+                        if r.rules.len() == 1
+                            && !matches!(
+                                self.node(self.head(major)),
+                                Val::Const(n, _) if self.p.ctor(n).is_some()
+                            )
+                        {
+                            let name = r.rules[0].ctor;
+                            let info = self.p.ctor(name).ok_or_else(|| {
+                                V2Error::invalid("BAD_REC_CTOR", "recursor for non-constructor")
+                            })?;
+                            let ind = info.induct;
+                            if self.structure(ind).is_some() {
+                                let ty = self.known_type(item)?;
+                                let ty = self.whnf(ty)?;
+                                if let Val::Const(owner, ls) = self.node(self.head(ty)) {
+                                    if owner == ind {
+                                        let args = self.args(ty);
+                                        let ctor = self.v(Val::Const(name, ls));
+                                        let Some(params) = args.get(..info.params as usize) else {
+                                            return Err(V2Error::invalid(
+                                                "UNSATURATED_MAJOR",
+                                                "unsaturated major premise type",
+                                            ));
+                                        };
+                                        let mut c = self.apps(ctor, params);
+                                        if !self.prop(ty)? {
+                                            for i in 0..info.fields {
+                                                let p = self.v(Val::Proj(ind, i, major));
+                                                c = self.app(c, p);
+                                            }
+                                            major = c;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let r = &self.p.recs[rec_idx as usize];
+                        match self.finish_iota(cur, d, r, us, pos, major)? {
+                            CoreStep::Done(res) => {
+                                self.h.memo[croot as usize].core = res;
+                                if cur != croot {
+                                    self.h.memo[cur as usize].core = res;
+                                }
+                                result = res;
+                            }
+                            CoreStep::Continue(next) => {
+                                goal = Goal::Core {
+                                    root: croot,
+                                    cur: next,
+                                };
+                                continue 'dispatch;
+                            }
+                        }
+                    }
+                    Frame::CoreIotaKMajor {
+                        root: croot,
+                        cur,
+                        d,
+                        rec_idx,
+                        us,
+                        pos,
+                    } => {
+                        let r = &self.p.recs[rec_idx as usize];
+                        match self.finish_iota(cur, d, r, us, pos, result)? {
+                            CoreStep::Done(res) => {
+                                self.h.memo[croot as usize].core = res;
+                                if cur != croot {
+                                    self.h.memo[cur as usize].core = res;
+                                }
+                                result = res;
+                            }
+                            CoreStep::Continue(next) => {
+                                goal = Goal::Core {
+                                    root: croot,
+                                    cur: next,
+                                };
+                                continue 'dispatch;
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(result);
+        }
     }
 }

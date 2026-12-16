@@ -8,8 +8,8 @@ use fast_lean_kernel::kernel::CheckPolicy;
 use fast_lean_kernel::kernel_v2::{check_arena_v2, StreamingV2Session};
 use fast_lean_kernel::parse::ndjson::parse_ndjson;
 use fast_lean_kernel::types::{
-    BinderInfo, Decl, DefinitionSafety, ExprId, KernelOutcome, LevelId, LevelNode, NameId,
-    ReducibilityHints,
+    BinderInfo, ConstructorInfo, Decl, DefinitionSafety, ExprId, InductiveInfo, KernelOutcome,
+    LevelId, LevelNode, NameId, RecursorInfo, RecursorRule, ReducibilityHints,
 };
 
 fn build_deep_right_app_arena(depth: usize) -> GlobalArena {
@@ -739,4 +739,702 @@ fn mdata_canonical_stripping_matches_v1_in_v2() {
     let (v2_out, _) = check_arena_v2(&arena, cfg);
     assert!(matches!(v1_out, KernelOutcome::Accepted));
     assert!(matches!(v2_out, KernelOutcome::Accepted));
+}
+
+/// Regression test for Issue #316 (`con-leche` `ConLeche.Cached.reduceNatI._mutual.eq_def`):
+/// 1. At `depth >= NATIVE_DEPTH_LIMIT` (`eq_iter`), speculative congruence must compare
+///    arguments of a `Decl::Definition` (`slowMul (id x) 2^32 == slowMul x 2^32`) BEFORE
+///    delta-unfolding into a 4.29B-step Peano `Nat.rec` recursion.
+/// 2. When speculative congruence fails inside `eq_iter` (`slowMul (id x) 1 == x`),
+///    `SpecResume` must cleanly fall back to delta/iota reduction without poisoning caches.
+/// 3. Deep nested `Proj` reduction at `depth >= NATIVE_DEPTH_LIMIT` must run iteratively via
+///    `reduce_iter` without overflowing the OS stack.
+#[test]
+fn issue_316_eq_iter_speculative_congruence_and_reduce_iter() {
+    let mut arena = GlobalArena::new();
+    let prop = arena.intern_expr(ExprInput::Sort(LevelId::ZERO));
+    let lvl1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = arena.intern_expr(ExprInput::Sort(lvl1));
+    let lvl_u_name = arena.intern_name_str(NameId::ANONYMOUS, "u");
+    let lvl_u = arena.intern_level(LevelNode::Param(lvl_u_name));
+    let sort_u = arena.intern_expr(ExprInput::Sort(lvl_u));
+    let b_name = arena.intern_name_str(NameId::ANONYMOUS, "x");
+    let b0 = arena.intern_expr(ExprInput::BVar(0));
+    let b1 = arena.intern_expr(ExprInput::BVar(1));
+    let b2 = arena.intern_expr(ExprInput::BVar(2));
+    let b3 = arena.intern_expr(ExprInput::BVar(3));
+
+    // Minimal `Nat` inductive (zero, succ, rec).
+    let nat_n = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+    let zero_n = arena.intern_name_str(nat_n, "zero");
+    let succ_n = arena.intern_name_str(nat_n, "succ");
+    let nat_rec_n = arena.intern_name_str(nat_n, "rec");
+    let nat_c = arena.intern_expr(ExprInput::Const {
+        name: nat_n,
+        levels: &[],
+    });
+    let zero_c = arena.intern_expr(ExprInput::Const {
+        name: zero_n,
+        levels: &[],
+    });
+    let succ_c = arena.intern_expr(ExprInput::Const {
+        name: succ_n,
+        levels: &[],
+    });
+    let nat_to_nat = arena.intern_expr(ExprInput::ForallE {
+        binder_name: b_name,
+        domain_ty: nat_c,
+        body: nat_c,
+        binder_info: BinderInfo::Default,
+    });
+    let nat_motive_ty = arena.intern_expr(ExprInput::ForallE {
+        binder_name: b_name,
+        domain_ty: nat_c,
+        body: sort_u,
+        binder_info: BinderInfo::Default,
+    });
+    let motive_zero = arena.intern_expr(ExprInput::App {
+        fn_id: b0,
+        arg_id: zero_c,
+    });
+    let succ_b1 = arena.intern_expr(ExprInput::App {
+        fn_id: succ_c,
+        arg_id: b1,
+    });
+    let motive_succ_n = arena.intern_expr(ExprInput::App {
+        fn_id: b3,
+        arg_id: succ_b1,
+    });
+    let motive_n = arena.intern_expr(ExprInput::App {
+        fn_id: b2,
+        arg_id: b0,
+    });
+    let ih_arrow = arena.intern_expr(ExprInput::ForallE {
+        binder_name: b_name,
+        domain_ty: motive_n,
+        body: motive_succ_n,
+        binder_info: BinderInfo::Default,
+    });
+    let succ_minor_ty = arena.intern_expr(ExprInput::ForallE {
+        binder_name: b_name,
+        domain_ty: nat_c,
+        body: ih_arrow,
+        binder_info: BinderInfo::Default,
+    });
+    let motive_target = arena.intern_expr(ExprInput::App {
+        fn_id: b3,
+        arg_id: b0,
+    });
+    let rec_ret = arena.intern_expr(ExprInput::ForallE {
+        binder_name: b_name,
+        domain_ty: nat_c,
+        body: motive_target,
+        binder_info: BinderInfo::Default,
+    });
+    let rec_t3 = arena.intern_expr(ExprInput::ForallE {
+        binder_name: b_name,
+        domain_ty: succ_minor_ty,
+        body: rec_ret,
+        binder_info: BinderInfo::Default,
+    });
+    let rec_t2 = arena.intern_expr(ExprInput::ForallE {
+        binder_name: b_name,
+        domain_ty: motive_zero,
+        body: rec_t3,
+        binder_info: BinderInfo::Default,
+    });
+    let nat_rec_ty = arena.intern_expr(ExprInput::ForallE {
+        binder_name: b_name,
+        domain_ty: nat_motive_ty,
+        body: rec_t2,
+        binder_info: BinderInfo::Implicit,
+    });
+
+    // Nat.rec rules:
+    // zero: fun m z s => z
+    let rule_zero_rhs = {
+        let l3 = arena.intern_expr(ExprInput::Lam {
+            binder_name: b_name,
+            domain_ty: succ_minor_ty,
+            body: b1,
+            binder_info: BinderInfo::Default,
+        });
+        let l2 = arena.intern_expr(ExprInput::Lam {
+            binder_name: b_name,
+            domain_ty: motive_zero,
+            body: l3,
+            binder_info: BinderInfo::Default,
+        });
+        arena.intern_expr(ExprInput::Lam {
+            binder_name: b_name,
+            domain_ty: nat_motive_ty,
+            body: l2,
+            binder_info: BinderInfo::Implicit,
+        })
+    };
+    // succ: fun m z s n => s n (Nat.rec.{u} m z s n)
+    let nat_rec_u = arena.intern_expr(ExprInput::Const {
+        name: nat_rec_n,
+        levels: &[lvl_u],
+    });
+    let rule_succ_rhs = {
+        let r1 = arena.intern_expr(ExprInput::App {
+            fn_id: nat_rec_u,
+            arg_id: b3,
+        });
+        let r2 = arena.intern_expr(ExprInput::App {
+            fn_id: r1,
+            arg_id: b2,
+        });
+        let r3 = arena.intern_expr(ExprInput::App {
+            fn_id: r2,
+            arg_id: b1,
+        });
+        let ih = arena.intern_expr(ExprInput::App {
+            fn_id: r3,
+            arg_id: b0,
+        });
+        let s_n = arena.intern_expr(ExprInput::App {
+            fn_id: b1,
+            arg_id: b0,
+        });
+        let body = arena.intern_expr(ExprInput::App {
+            fn_id: s_n,
+            arg_id: ih,
+        });
+        let l4 = arena.intern_expr(ExprInput::Lam {
+            binder_name: b_name,
+            domain_ty: nat_c,
+            body,
+            binder_info: BinderInfo::Default,
+        });
+        let l3 = arena.intern_expr(ExprInput::Lam {
+            binder_name: b_name,
+            domain_ty: succ_minor_ty,
+            body: l4,
+            binder_info: BinderInfo::Default,
+        });
+        let l2 = arena.intern_expr(ExprInput::Lam {
+            binder_name: b_name,
+            domain_ty: motive_zero,
+            body: l3,
+            binder_info: BinderInfo::Default,
+        });
+        arena.intern_expr(ExprInput::Lam {
+            binder_name: b_name,
+            domain_ty: nat_motive_ty,
+            body: l2,
+            binder_info: BinderInfo::Implicit,
+        })
+    };
+
+    arena.push_inductive_block(
+        vec![InductiveInfo {
+            name: nat_n,
+            level_params: Box::new([]),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([nat_n]),
+            ctors: Box::new([zero_n, succ_n]),
+            num_nested: 0,
+            is_rec: true,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![
+            ConstructorInfo {
+                name: zero_n,
+                level_params: Box::new([]),
+                ty: nat_c,
+                indep_ind: nat_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            },
+            ConstructorInfo {
+                name: succ_n,
+                level_params: Box::new([]),
+                ty: nat_to_nat,
+                indep_ind: nat_n,
+                cidx: 1,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            },
+        ],
+        vec![RecursorInfo {
+            name: nat_rec_n,
+            level_params: Box::new([lvl_u_name]),
+            ty: nat_rec_ty,
+            all: Box::new([nat_n]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 2,
+            rules: Box::new([
+                RecursorRule {
+                    ctor: zero_n,
+                    nfields: 0,
+                    rhs: rule_zero_rhs,
+                },
+                RecursorRule {
+                    ctor: succ_n,
+                    nfields: 1,
+                    rhs: rule_succ_rhs,
+                },
+            ]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    // Simple structure `Box (val : Nat)` for deep `Proj` testing in `reduce_iter`.
+    let box_n = arena.intern_name_str(NameId::ANONYMOUS, "Box");
+    let box_mk_n = arena.intern_name_str(box_n, "mk");
+    let box_rec_n = arena.intern_name_str(box_n, "rec");
+    let box_c = arena.intern_expr(ExprInput::Const {
+        name: box_n,
+        levels: &[],
+    });
+    let box_mk_c = arena.intern_expr(ExprInput::Const {
+        name: box_mk_n,
+        levels: &[],
+    });
+    let box_mk_ty = arena.intern_expr(ExprInput::ForallE {
+        binder_name: b_name,
+        domain_ty: nat_c,
+        body: box_c,
+        binder_info: BinderInfo::Default,
+    });
+    let box_motive_ty = arena.intern_expr(ExprInput::ForallE {
+        binder_name: b_name,
+        domain_ty: box_c,
+        body: sort_u,
+        binder_info: BinderInfo::Default,
+    });
+    let mk_b0 = arena.intern_expr(ExprInput::App {
+        fn_id: box_mk_c,
+        arg_id: b0,
+    });
+    let m_mk_b0 = arena.intern_expr(ExprInput::App {
+        fn_id: b1,
+        arg_id: mk_b0,
+    });
+    let box_minor_ty = arena.intern_expr(ExprInput::ForallE {
+        binder_name: b_name,
+        domain_ty: nat_c,
+        body: m_mk_b0,
+        binder_info: BinderInfo::Default,
+    });
+    let box_m_t = arena.intern_expr(ExprInput::App {
+        fn_id: b2,
+        arg_id: b0,
+    });
+    let box_rec_ret = arena.intern_expr(ExprInput::ForallE {
+        binder_name: b_name,
+        domain_ty: box_c,
+        body: box_m_t,
+        binder_info: BinderInfo::Default,
+    });
+    let box_rec_t2 = arena.intern_expr(ExprInput::ForallE {
+        binder_name: b_name,
+        domain_ty: box_minor_ty,
+        body: box_rec_ret,
+        binder_info: BinderInfo::Default,
+    });
+    let box_rec_ty = arena.intern_expr(ExprInput::ForallE {
+        binder_name: b_name,
+        domain_ty: box_motive_ty,
+        body: box_rec_t2,
+        binder_info: BinderInfo::Implicit,
+    });
+    let box_rule_rhs = {
+        let app = arena.intern_expr(ExprInput::App {
+            fn_id: b1,
+            arg_id: b0,
+        });
+        let l3 = arena.intern_expr(ExprInput::Lam {
+            binder_name: b_name,
+            domain_ty: nat_c,
+            body: app,
+            binder_info: BinderInfo::Default,
+        });
+        let l2 = arena.intern_expr(ExprInput::Lam {
+            binder_name: b_name,
+            domain_ty: box_minor_ty,
+            body: l3,
+            binder_info: BinderInfo::Default,
+        });
+        arena.intern_expr(ExprInput::Lam {
+            binder_name: b_name,
+            domain_ty: box_motive_ty,
+            body: l2,
+            binder_info: BinderInfo::Implicit,
+        })
+    };
+    arena.push_inductive_block(
+        vec![InductiveInfo {
+            name: box_n,
+            level_params: Box::new([]),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([box_n]),
+            ctors: Box::new([box_mk_n]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: box_mk_n,
+            level_params: Box::new([]),
+            ty: box_mk_ty,
+            indep_ind: box_n,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 1,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: box_rec_n,
+            level_params: Box::new([lvl_u_name]),
+            ty: box_rec_ty,
+            all: Box::new([box_n]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: box_mk_n,
+                nfields: 1,
+                rhs: box_rule_rhs,
+            }]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    // Equality predicate `EqNat : Nat -> Nat -> Prop` and `EqNat.refl : (a : Nat) -> EqNat a a`.
+    let eq_n = arena.intern_name_str(NameId::ANONYMOUS, "EqNat");
+    let refl_n = arena.intern_name_str(eq_n, "refl");
+    let eq_c = arena.intern_expr(ExprInput::Const {
+        name: eq_n,
+        levels: &[],
+    });
+    let refl_c = arena.intern_expr(ExprInput::Const {
+        name: refl_n,
+        levels: &[],
+    });
+    let eq_ty = {
+        let inner = arena.intern_expr(ExprInput::ForallE {
+            binder_name: b_name,
+            domain_ty: nat_c,
+            body: prop,
+            binder_info: BinderInfo::Default,
+        });
+        arena.intern_expr(ExprInput::ForallE {
+            binder_name: b_name,
+            domain_ty: nat_c,
+            body: inner,
+            binder_info: BinderInfo::Default,
+        })
+    };
+    let refl_ty = {
+        let e1 = arena.intern_expr(ExprInput::App {
+            fn_id: eq_c,
+            arg_id: b0,
+        });
+        let e2 = arena.intern_expr(ExprInput::App {
+            fn_id: e1,
+            arg_id: b0,
+        });
+        arena.intern_expr(ExprInput::ForallE {
+            binder_name: b_name,
+            domain_ty: nat_c,
+            body: e2,
+            binder_info: BinderInfo::Default,
+        })
+    };
+    arena.push_decl(Decl::Axiom {
+        name: eq_n,
+        level_params: Box::new([]),
+        ty: eq_ty,
+        is_unsafe: false,
+    });
+    arena.push_decl(Decl::Axiom {
+        name: refl_n,
+        level_params: Box::new([]),
+        ty: refl_ty,
+        is_unsafe: false,
+    });
+
+    // Rigid wrapper `g : Nat -> Nat`, open constant `x : Nat`, and `idNat : Nat -> Nat := fun n => n`.
+    let g_n = arena.intern_name_str(NameId::ANONYMOUS, "g");
+    let x_n = arena.intern_name_str(NameId::ANONYMOUS, "x");
+    let id_n = arena.intern_name_str(NameId::ANONYMOUS, "idNat");
+    let g_c = arena.intern_expr(ExprInput::Const {
+        name: g_n,
+        levels: &[],
+    });
+    let x_c = arena.intern_expr(ExprInput::Const {
+        name: x_n,
+        levels: &[],
+    });
+    let id_c = arena.intern_expr(ExprInput::Const {
+        name: id_n,
+        levels: &[],
+    });
+    let id_val = arena.intern_expr(ExprInput::Lam {
+        binder_name: b_name,
+        domain_ty: nat_c,
+        body: b0,
+        binder_info: BinderInfo::Default,
+    });
+    arena.push_decl(Decl::Axiom {
+        name: g_n,
+        level_params: Box::new([]),
+        ty: nat_to_nat,
+        is_unsafe: false,
+    });
+    arena.push_decl(Decl::Axiom {
+        name: x_n,
+        level_params: Box::new([]),
+        ty: nat_c,
+        is_unsafe: false,
+    });
+    arena.push_decl(Decl::Definition {
+        name: id_n,
+        level_params: Box::new([]),
+        ty: nat_to_nat,
+        val: id_val,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([id_n]),
+    });
+
+    // `slowStep (a b : Nat) : Nat := Nat.rec (fun _ => Nat) zero (fun _ ih => ih) b`
+    // Structurally recursive on `b` via `Nat.rec` — unfolding on `b = 2^32` would do 4.29B Peano steps!
+    let slow_n = arena.intern_name_str(NameId::ANONYMOUS, "slowStep");
+    let slow_c = arena.intern_expr(ExprInput::Const {
+        name: slow_n,
+        levels: &[],
+    });
+    let slow_ty = arena.intern_expr(ExprInput::ForallE {
+        binder_name: b_name,
+        domain_ty: nat_c,
+        body: nat_to_nat,
+        binder_info: BinderInfo::Default,
+    });
+    let nat_rec_1 = arena.intern_expr(ExprInput::Const {
+        name: nat_rec_n,
+        levels: &[lvl1],
+    });
+    let slow_val = {
+        let motive = arena.intern_expr(ExprInput::Lam {
+            binder_name: b_name,
+            domain_ty: nat_c,
+            body: nat_c,
+            binder_info: BinderInfo::Default,
+        });
+        let step_inner = arena.intern_expr(ExprInput::Lam {
+            binder_name: b_name,
+            domain_ty: nat_c,
+            body: b0,
+            binder_info: BinderInfo::Default,
+        });
+        let step = arena.intern_expr(ExprInput::Lam {
+            binder_name: b_name,
+            domain_ty: nat_c,
+            body: step_inner,
+            binder_info: BinderInfo::Default,
+        });
+        let r1 = arena.intern_expr(ExprInput::App {
+            fn_id: nat_rec_1,
+            arg_id: motive,
+        });
+        // Base case returns `a` (BVar 1 under `fun a b => ...`) so `slowStep a 1 == a`!
+        let r2 = arena.intern_expr(ExprInput::App {
+            fn_id: r1,
+            arg_id: b1,
+        });
+        let r3 = arena.intern_expr(ExprInput::App {
+            fn_id: r2,
+            arg_id: step,
+        });
+        let r4 = arena.intern_expr(ExprInput::App {
+            fn_id: r3,
+            arg_id: b0,
+        });
+        let l2 = arena.intern_expr(ExprInput::Lam {
+            binder_name: b_name,
+            domain_ty: nat_c,
+            body: r4,
+            binder_info: BinderInfo::Default,
+        });
+        arena.intern_expr(ExprInput::Lam {
+            binder_name: b_name,
+            domain_ty: nat_c,
+            body: l2,
+            binder_info: BinderInfo::Default,
+        })
+    };
+    arena.push_decl(Decl::Definition {
+        name: slow_n,
+        level_params: Box::new([]),
+        ty: slow_ty,
+        val: slow_val,
+        hints: ReducibilityHints::Regular(2),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([slow_n]),
+    });
+
+    let wrap_g = |arena: &mut GlobalArena, mut e: ExprId, n: usize| -> ExprId {
+        for _ in 0..n {
+            e = arena.intern_expr(ExprInput::App {
+                fn_id: g_c,
+                arg_id: e,
+            });
+        }
+        e
+    };
+
+    // Case 1: Deep (`depth = 120 > NATIVE_DEPTH_LIMIT`) congruence on `slowStep (id x) 2^32 == slowStep x 2^32`.
+    let huge_lit = arena.intern_expr(ExprInput::LitNatU64(4_294_967_296));
+    let id_x = arena.intern_expr(ExprInput::App {
+        fn_id: id_c,
+        arg_id: x_c,
+    });
+    let lhs1_inner = {
+        let a = arena.intern_expr(ExprInput::App {
+            fn_id: slow_c,
+            arg_id: id_x,
+        });
+        arena.intern_expr(ExprInput::App {
+            fn_id: a,
+            arg_id: huge_lit,
+        })
+    };
+    let rhs1_inner = {
+        let a = arena.intern_expr(ExprInput::App {
+            fn_id: slow_c,
+            arg_id: x_c,
+        });
+        arena.intern_expr(ExprInput::App {
+            fn_id: a,
+            arg_id: huge_lit,
+        })
+    };
+    let lhs1 = wrap_g(&mut arena, lhs1_inner, 120);
+    let rhs1 = wrap_g(&mut arena, rhs1_inner, 120);
+    let thm1_ty = {
+        let e1 = arena.intern_expr(ExprInput::App {
+            fn_id: eq_c,
+            arg_id: lhs1,
+        });
+        arena.intern_expr(ExprInput::App {
+            fn_id: e1,
+            arg_id: rhs1,
+        })
+    };
+    let thm1_val = arena.intern_expr(ExprInput::App {
+        fn_id: refl_c,
+        arg_id: rhs1,
+    });
+    let thm1_n = arena.intern_name_str(NameId::ANONYMOUS, "deepSpecCongr");
+    arena.push_decl(Decl::Theorem {
+        name: thm1_n,
+        level_params: Box::new([]),
+        ty: thm1_ty,
+        val: thm1_val,
+        all: Box::new([thm1_n]),
+    });
+
+    // Case 2: Deep (`depth = 120`) speculative congruence failure -> falls back to delta/iota (`slowStep (id x) 1 == x`).
+    let one_lit = arena.intern_expr(ExprInput::LitNatU64(1));
+    let lhs2_inner = {
+        let a = arena.intern_expr(ExprInput::App {
+            fn_id: slow_c,
+            arg_id: id_x,
+        });
+        arena.intern_expr(ExprInput::App {
+            fn_id: a,
+            arg_id: one_lit,
+        })
+    };
+    let lhs2 = wrap_g(&mut arena, lhs2_inner, 120);
+    let rhs2 = wrap_g(&mut arena, x_c, 120);
+    let thm2_ty = {
+        let e1 = arena.intern_expr(ExprInput::App {
+            fn_id: eq_c,
+            arg_id: lhs2,
+        });
+        arena.intern_expr(ExprInput::App {
+            fn_id: e1,
+            arg_id: rhs2,
+        })
+    };
+    let thm2_val = arena.intern_expr(ExprInput::App {
+        fn_id: refl_c,
+        arg_id: rhs2,
+    });
+    let thm2_n = arena.intern_name_str(NameId::ANONYMOUS, "deepSpecFallback");
+    arena.push_decl(Decl::Theorem {
+        name: thm2_n,
+        level_params: Box::new([]),
+        ty: thm2_ty,
+        val: thm2_val,
+        all: Box::new([thm2_n]),
+    });
+
+    // Case 3: Deep `reduce_iter` chain (200 nested `Box.0 (Box.mk ...)` under 120 `g` frames).
+    let mut proj_chain = x_c;
+    for _ in 0..200 {
+        let mk = arena.intern_expr(ExprInput::App {
+            fn_id: box_mk_c,
+            arg_id: proj_chain,
+        });
+        proj_chain = arena.intern_expr(ExprInput::Proj {
+            struct_name: box_n,
+            field_idx: 0,
+            struct_expr: mk,
+        });
+    }
+    let lhs3 = wrap_g(&mut arena, proj_chain, 120);
+    let thm3_ty = {
+        let e1 = arena.intern_expr(ExprInput::App {
+            fn_id: eq_c,
+            arg_id: lhs3,
+        });
+        arena.intern_expr(ExprInput::App {
+            fn_id: e1,
+            arg_id: rhs2,
+        })
+    };
+    let thm3_val = arena.intern_expr(ExprInput::App {
+        fn_id: refl_c,
+        arg_id: rhs2,
+    });
+    let thm3_n = arena.intern_name_str(NameId::ANONYMOUS, "deepReduceIterProj");
+    arena.push_decl(Decl::Theorem {
+        name: thm3_n,
+        level_params: Box::new([]),
+        ty: thm3_ty,
+        val: thm3_val,
+        all: Box::new([thm3_n]),
+    });
+
+    arena.finalize_readonly();
+    let cfg = CheckConfig {
+        num_threads: 1,
+        policy: CheckPolicy::StrictArena,
+        cache_shard_limit: 0,
+    };
+    let (v2_out, _) = check_arena_v2(&arena, cfg);
+    assert!(
+        matches!(v2_out, KernelOutcome::Accepted),
+        "expected Issue #316 regression cases to accept in kernel_v2, got {v2_out:?}"
+    );
 }

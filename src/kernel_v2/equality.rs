@@ -273,43 +273,69 @@ impl Check<'_> {
         }
     }
 
-    fn speculate(&mut self, a: V, b: V, congr: bool) -> R<Option<bool>> {
-        if self.depth >= NATIVE_DEPTH_LIMIT {
-            return Ok(None);
+    fn can_speculate_app(&self, a: V, b: V) -> bool {
+        if self.slice(a).len() != self.slice(b).len() {
+            return false;
         }
-        if congr {
-            if let Val::Const(n, _) = self.node(self.head(a)) {
-                if let Some(DeclKind::Rec(i)) = self.p.get(n).map(|d| d.kind) {
-                    let rec = &self.p.recs[i as usize];
-                    let pos = rec.major();
-                    if self.slice(a).get(pos) != self.slice(b).get(pos)
-                        && !rec
-                            .rules
-                            .first()
-                            .and_then(|rule| self.p.ctor(rule.ctor))
-                            .and_then(|ctor| self.p.get(ctor.induct))
-                            .is_some_and(|family| self.p.returns_type(family.ty))
-                    {
-                        return Ok(None);
-                    }
+        if let Val::Const(n, _) = self.node(self.head(a)) {
+            if let Some(DeclKind::Rec(i)) = self.p.get(n).map(|d| d.kind) {
+                let rec = &self.p.recs[i as usize];
+                let pos = rec.major();
+                if self.slice(a).get(pos) != self.slice(b).get(pos)
+                    && !rec
+                        .rules
+                        .first()
+                        .and_then(|rule| self.p.ctor(rule.ctor))
+                        .and_then(|ctor| self.p.get(ctor.induct))
+                        .is_some_and(|family| self.p.returns_type(family.ty))
+                {
+                    return false;
                 }
             }
         }
-        if self.budget != u64::MAX {
-            if !congr
-                || (self.top(a) != 0
-                    && self.top(b) != 0
-                    && self
-                        .slice(a)
-                        .iter()
-                        .zip(self.slice(b))
-                        .any(|(&x, &y)| self.different_tags(x, y)))
+        !(self.budget != u64::MAX
+            && ((self.top(a) != 0
+                && self.top(b) != 0
+                && self
+                    .slice(a)
+                    .iter()
+                    .zip(self.slice(b))
+                    .any(|(&x, &y)| self.different_tags(x, y)))
                 || (self.slice(a).iter().zip(self.slice(b)).any(|(&x, &y)| {
                     x != y
                         && (matches!(self.node(x), Val::Lam(..))
                             || matches!(self.node(y), Val::Lam(..)))
-                }) && self.case_split(a, b))
-            {
+                }) && self.case_split(a, b))))
+    }
+
+    /// Collect differing argument pairs for `(a, b)` ordered from highest cost to lowest
+    /// cost so `Vec::pop()` visits the cheapest (fastest-refuting) pair first, matching `eq_args`.
+    fn collect_ordered_diff_args(&self, a: V, b: V) -> Vec<(V, V)> {
+        let sa = self.slice(a);
+        let sb = self.slice(b);
+        let numeric_head = self.numeric(a);
+        let mut scored: Vec<(u8, V, V)> = Vec::new();
+        for (&x, &y) in sa.iter().zip(sb.iter()) {
+            if x != y {
+                scored.push((self.arg_pair_cost(x, y, numeric_head), x, y));
+            }
+        }
+        if scored.len() > 1 {
+            // Sort descending by cost so `pop()` yields cheapest first.
+            scored.sort_by_key(|l| std::cmp::Reverse(l.0));
+        }
+        scored.into_iter().map(|(_, x, y)| (x, y)).collect()
+    }
+
+    fn speculate(&mut self, a: V, b: V, congr: bool) -> R<Option<bool>> {
+        if self.depth >= NATIVE_DEPTH_LIMIT {
+            return Ok(None);
+        }
+        if congr && !self.can_speculate_app(a, b) {
+            return Ok(None);
+        }
+        if self.budget != u64::MAX {
+            if !congr {
                 return Ok(None);
             }
             return self.eq_args(a, b).map(Some);
@@ -890,411 +916,681 @@ impl Check<'_> {
 
     /// Heap-backed iterative definitional equality fallback for deep terms
     /// (`depth >= NATIVE_DEPTH_LIMIT`), guaranteeing O(1) OS stack on deep
-    /// right-nested `App` chains (e.g. Church numerals) and deep binders.
+    /// right-nested `App` chains (e.g. Church numerals), deep binders, and deep
+    /// speculative congruence trials (e.g. `Nat.mul` / `BitVec` in `con-leche`).
     #[cold]
     fn eq_iter(&mut self, root_a: V, root_b: V) -> R<bool> {
+        let saved_budget = self.budget;
+        let saved_depth = self.depth;
+        let res = self.with_native_frame(|this| this.eq_iter_inner(root_a, root_b));
+        if res.is_err() {
+            self.budget = saved_budget;
+            self.depth = saved_depth;
+        }
+        res
+    }
+
+    #[cold]
+    fn eq_iter_inner(&mut self, root_a: V, root_b: V) -> R<bool> {
         let mut stack: Vec<EqFrame> = Vec::with_capacity(128);
-        let mut cur_a = root_a;
-        let mut cur_b = root_b;
-        let mut result: bool;
+        let mut drive = EqDrive::Pair(root_a, root_b);
 
-        'dispatch: loop {
-            if stack.len() as u32 + self.depth >= MAX_SEMANTIC_DEPTH {
-                return Err(V2Error::declined("checker recursion depth limit"));
-            }
-            self.steps += 1;
-            if self.steps >= self.budget {
-                return Err(V2Error::BudgetExhausted);
-            }
-
-            if cur_a == cur_b {
-                result = true;
-            } else {
-                let key = (cur_a.min(cur_b), cur_a.max(cur_b));
-                if let Some(&cached) = self.h.equal.get(&key) {
-                    result = cached;
-                } else {
-                    stack.push(EqFrame::Memo { key });
-                    let mut a = cur_a;
-                    let mut b = cur_b;
-                    let mut proof_tested = false;
-                    let mut observed = false;
-                    let mut path_buf = [(0u32, 0u32); 32];
-                    let mut path_len = 0usize;
-
-                    result = 'compare: loop {
-                        if a == b || path_buf[..path_len].iter().rev().any(|&(l, r)| l == b || r == a) {
-                            break 'compare true;
+        loop {
+            let step_res = match drive {
+                EqDrive::Pair(cur_a, cur_b) => self.eq_iter_pair(&mut stack, cur_a, cur_b),
+                EqDrive::Resume(spec) => self.eq_iter_compare(&mut stack, *spec),
+                EqDrive::Deliver(res) => self.eq_iter_deliver(&mut stack, res),
+                EqDrive::Done(res) => return Ok(res),
+            };
+            match step_res {
+                Ok(next) => drive = next,
+                Err(V2Error::BudgetExhausted) => {
+                    let mut resumed = None;
+                    while let Some(frame) = stack.pop() {
+                        if let EqFrame::SpecResume(spec) = frame {
+                            if spec.owns_budget {
+                                self.budget = u64::MAX;
+                                self.depth = spec.saved_depth;
+                                self.steps = spec.saved_steps.saturating_add(256);
+                                resumed = Some(spec);
+                                break;
+                            }
                         }
-                        match (self.node(a), self.node(b)) {
-                            (Val::Sort(l), Val::Sort(r)) => {
-                                break 'compare self.h.levels.eq(l, r)?;
-                            }
-                            (Val::Pi(d, s), Val::Pi(e, t)) | (Val::Lam(d, s), Val::Lam(e, t)) => {
-                                stack.push(EqFrame::BinderDom { d, s, t });
-                                cur_a = d;
-                                cur_b = e;
-                                continue 'dispatch;
-                            }
-                            (Val::Small(i), Val::Small(j)) => break 'compare i == j,
-                            (Val::Big(i), Val::Big(j)) => {
-                                break 'compare self.big(i) == self.big(j);
-                            }
-                            (Val::Str(i), Val::Str(j)) => {
-                                break 'compare self.p.strings[i as usize]
-                                    == self.p.strings[j as usize];
-                            }
-                            (Val::App(f, ..), Val::App(g, ..))
-                                if f == g
-                                    && matches!(self.node(f), Val::Const(k, 0) if k == self.prim.succ && k != 0)
-                                    && self.slice(a).len() == 1
-                                    && self.slice(b).len() == 1 =>
+                    }
+                    if let Some(spec) = resumed {
+                        drive = EqDrive::Resume(spec);
+                    } else {
+                        return Err(V2Error::BudgetExhausted);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    #[cold]
+    fn eq_iter_pair(&mut self, stack: &mut Vec<EqFrame>, cur_a: V, cur_b: V) -> R<EqDrive> {
+        if stack.len() as u32 + self.depth >= MAX_SEMANTIC_DEPTH {
+            return Err(V2Error::declined("checker recursion depth limit"));
+        }
+        self.steps += 1;
+        if self.steps >= self.budget {
+            return Err(V2Error::BudgetExhausted);
+        }
+        if cur_a == cur_b {
+            return Ok(EqDrive::Deliver(true));
+        }
+        let key = (cur_a.min(cur_b), cur_a.max(cur_b));
+        if let Some(&cached) = self.h.equal.get(&key) {
+            return Ok(EqDrive::Deliver(cached));
+        }
+        stack.push(EqFrame::Memo { key });
+        if self.steps >= 3072
+            && self.budget == u64::MAX
+            && self.top(cur_a) == 0
+            && self.top(cur_b) == 0
+            && matches!(
+                (self.node(cur_a), self.node(cur_b)),
+                (Val::Const(_, 0), Val::App(..))
+                    | (Val::App(..), Val::Const(_, 0))
+                    | (Val::Const(_, 0), Val::Const(_, 0))
+            )
+            && self.delta_height(cur_a).is_some()
+            && self.delta_height(cur_b).is_some()
+        {
+            let t = self.known_type(cur_a)?;
+            if let Val::Const(k, _) = self.node(self.head(t)) {
+                if self.structure(k).is_some()
+                    && self.known_type(cur_b)? == t
+                    && self.separated(cur_a, cur_b)
+                {
+                    return Ok(EqDrive::Deliver(false));
+                }
+            }
+        }
+        self.eq_iter_compare(
+            stack,
+            SpecResume {
+                a: cur_a,
+                b: cur_b,
+                proof_tested: false,
+                observed: false,
+                path_buf: [(0u32, 0u32); 32],
+                path_len: 0,
+                stage: SpecStage::Start,
+                owns_budget: false,
+                saved_steps: 0,
+                saved_depth: 0,
+            },
+        )
+    }
+
+    #[cold]
+    fn eq_iter_compare(&mut self, stack: &mut Vec<EqFrame>, state: SpecResume) -> R<EqDrive> {
+        let mut a = state.a;
+        let mut b = state.b;
+        let mut proof_tested = state.proof_tested;
+        let mut observed = state.observed;
+        let mut path_buf = state.path_buf;
+        let mut path_len = state.path_len;
+        let mut stage = state.stage;
+
+        loop {
+            if matches!(stage, SpecStage::Start) {
+                if a == b || path_buf[..path_len].iter().rev().any(|&(l, r)| l == b || r == a) {
+                    return Ok(EqDrive::Deliver(true));
+                }
+                match (self.node(a), self.node(b)) {
+                    (Val::Sort(l), Val::Sort(r)) => {
+                        return Ok(EqDrive::Deliver(self.h.levels.eq(l, r)?));
+                    }
+                    (Val::Pi(d, s), Val::Pi(e, t)) | (Val::Lam(d, s), Val::Lam(e, t)) => {
+                        stack.push(EqFrame::BinderDom { d, s, t });
+                        return Ok(EqDrive::Pair(d, e));
+                    }
+                    (Val::Small(i), Val::Small(j)) => return Ok(EqDrive::Deliver(i == j)),
+                    (Val::Big(i), Val::Big(j)) => {
+                        return Ok(EqDrive::Deliver(self.big(i) == self.big(j)));
+                    }
+                    (Val::Str(i), Val::Str(j)) => {
+                        return Ok(EqDrive::Deliver(
+                            self.p.strings[i as usize] == self.p.strings[j as usize],
+                        ));
+                    }
+                    (Val::App(f, ..), Val::App(g, ..))
+                        if f == g
+                            && matches!(self.node(f), Val::Const(k, 0) if k == self.prim.succ && k != 0)
+                            && self.slice(a).len() == 1
+                            && self.slice(b).len() == 1 =>
+                    {
+                        a = self.slice(a)[0];
+                        b = self.slice(b)[0];
+                        proof_tested = false;
+                        observed = false;
+                        path_len = 0;
+                        stage = SpecStage::Start;
+                        continue;
+                    }
+                    (Val::App(f, ..), Val::App(g, ..))
+                        if f == g
+                            && self.budget == u64::MAX
+                            && matches!(self.node(f), Val::Const(k, _) if self.p.ind(k).is_some()) =>
+                    {
+                        let n = self.slice(a).len();
+                        if n != self.slice(b).len() {
+                            return Ok(EqDrive::Deliver(false));
+                        }
+                        stack.push(EqFrame::Args {
+                            a,
+                            b,
+                            next_i: 0,
+                            n,
+                            fallthrough: None,
+                        });
+                        return Ok(EqDrive::Deliver(true));
+                    }
+                    (Val::App(..), Val::App(..))
+                        if self.head(a) == self.head(b)
+                            && !matches!(
+                                self.node(self.head(a)),
+                                Val::Lam(..) | Val::Let(..) | Val::Local(..)
+                            )
+                            && self.can_speculate_app(a, b) =>
+                    {
+                        let pairs = self.collect_ordered_diff_args(a, b);
+                        if pairs.is_empty() {
+                            return Ok(EqDrive::Deliver(true));
+                        }
+                        let owns_budget = self.budget == u64::MAX;
+                        let saved_steps = self.steps;
+                        let saved_depth = self.depth;
+                        if owns_budget {
+                            self.budget = self.steps.saturating_add(3072);
+                        }
+                        stack.push(EqFrame::SpecResume(Box::new(SpecResume {
+                            a,
+                            b,
+                            proof_tested,
+                            observed,
+                            path_buf,
+                            path_len,
+                            stage: SpecStage::AfterDirectApp,
+                            owns_budget,
+                            saved_steps,
+                            saved_depth,
+                        })));
+                        stack.push(EqFrame::SpecArgs { pairs });
+                        return Ok(EqDrive::Deliver(true));
+                    }
+                    _ => {}
+                }
+                stage = SpecStage::AfterDirectApp;
+            }
+
+            if matches!(stage, SpecStage::AfterDirectApp) {
+                if self.budget == u64::MAX {
+                    if let (Val::Proj(n, i, x), Val::Proj(m, j, y)) = (self.node(a), self.node(b)) {
+                        if n == m && i == j {
+                            let saved_steps = self.steps;
+                            let saved_depth = self.depth;
+                            self.budget = self.steps.saturating_add(3072);
+                            stack.push(EqFrame::SpecResume(Box::new(SpecResume {
+                                a,
+                                b,
+                                proof_tested,
+                                observed,
+                                path_buf,
+                                path_len,
+                                stage: SpecStage::AfterDirectProj,
+                                owns_budget: true,
+                                saved_steps,
+                                saved_depth,
+                            })));
+                            return Ok(EqDrive::Pair(x, y));
+                        }
+                    }
+                }
+                stage = SpecStage::AfterDirectProj;
+            }
+
+            if matches!(stage, SpecStage::AfterDirectProj) {
+                stage = SpecStage::PathScan {
+                    next_idx: path_len,
+                    try_right: false,
+                };
+            }
+
+            if let SpecStage::PathScan {
+                mut next_idx,
+                mut try_right,
+            } = stage
+            {
+                if self.budget == u64::MAX {
+                    while next_idx > 0 {
+                        let (l, r) = path_buf[next_idx - 1];
+                        if !try_right {
+                            if l != a
+                                && self.head(l) == self.head(b)
+                                && matches!(self.node(b), Val::App(..))
+                                && self.can_speculate_app(l, b)
                             {
-                                a = self.slice(a)[0];
-                                b = self.slice(b)[0];
-                                proof_tested = false;
-                                observed = false;
-                                path_len = 0;
-                                continue 'compare;
-                            }
-                            (Val::App(f, ..), Val::App(g, ..))
-                                if f == g
-                                    && self.budget == u64::MAX
-                                    && matches!(self.node(f), Val::Const(k, _) if self.p.ind(k).is_some()) =>
-                            {
-                                let n = self.slice(a).len();
-                                if n != self.slice(b).len() {
-                                    break 'compare false;
+                                let pairs = self.collect_ordered_diff_args(l, b);
+                                if pairs.is_empty() {
+                                    return Ok(EqDrive::Deliver(true));
                                 }
-                                stack.push(EqFrame::Args {
+                                let saved_steps = self.steps;
+                                let saved_depth = self.depth;
+                                self.budget = self.steps.saturating_add(3072);
+                                stack.push(EqFrame::SpecResume(Box::new(SpecResume {
                                     a,
                                     b,
-                                    next_i: 0,
-                                    n,
-                                    fallthrough: None,
-                                });
-                                break 'compare true;
+                                    proof_tested,
+                                    observed,
+                                    path_buf,
+                                    path_len,
+                                    stage: SpecStage::PathScan {
+                                        next_idx,
+                                        try_right: true,
+                                    },
+                                    owns_budget: true,
+                                    saved_steps,
+                                    saved_depth,
+                                })));
+                                stack.push(EqFrame::SpecArgs { pairs });
+                                return Ok(EqDrive::Deliver(true));
                             }
-                            _ => {}
-                        }
-                        if path_len < 32 {
-                            path_buf[path_len] = (a, b);
-                            path_len += 1;
-                        }
-                        if !observed && self.budget == u64::MAX {
-                            let candidate = |c: &Self, term: V, other: V| {
-                                matches!(c.node(term), Val::App(..) | Val::Let(..) | Val::Proj(..))
-                                    && (c.top(term) == 0
-                                        || (c.numeric(term)
-                                            && matches!(c.node(other), Val::Small(_))))
-                            };
-                            if self.is_scalar(a) && candidate(self, b, a) {
-                                observed = true;
-                                if let Some(v) = self.compute(b)? {
-                                    if v != b {
-                                        b = v;
-                                        continue 'compare;
-                                    }
-                                }
-                            } else if self.is_scalar(b) && candidate(self, a, b) {
-                                observed = true;
-                                if let Some(v) = self.compute(a)? {
-                                    if v != a {
-                                        a = v;
-                                        continue 'compare;
-                                    }
-                                }
-                            }
-                        }
-                        if !proof_tested
-                            && !matches!(
-                                self.node(a),
-                                Val::Sort(_)
-                                    | Val::Pi(..)
-                                    | Val::Small(_)
-                                    | Val::Big(_)
-                                    | Val::Str(_)
-                            )
-                            && !matches!(
-                                self.node(b),
-                                Val::Sort(_)
-                                    | Val::Pi(..)
-                                    | Val::Small(_)
-                                    | Val::Big(_)
-                                    | Val::Str(_)
-                            )
-                        {
-                            proof_tested = true;
-                            let t = self.known_type(a)?;
-                            if self.prop(t)? {
-                                let s = self.known_type(b)?;
-                                a = t;
-                                b = s;
-                                proof_tested = false;
-                                observed = false;
-                                path_len = 0;
-                                continue 'compare;
-                            }
-                        }
-                        if (self.delta_height(a).is_some() && self.literal_eta(b, a)?)
-                            || (self.delta_height(b).is_some() && self.literal_eta(a, b)?)
-                        {
-                            break 'compare true;
-                        }
-                        let left = self.core(a)?;
-                        let right = self.core(b)?;
-                        if left != a || right != b {
-                            a = left;
-                            b = right;
-                            continue 'compare;
-                        }
-                        match (self.node(a), self.node(b)) {
-                            (Val::Lam(domain, s), _) => {
-                                let ty = self.known_type(b)?;
-                                let ty = self.whnf(ty)?;
-                                let Val::Pi(d, _) = self.node(ty) else {
-                                    break 'compare false;
-                                };
-                                stack.push(EqFrame::EtaDom { domain, s, v: b });
-                                cur_a = domain;
-                                cur_b = d;
-                                continue 'dispatch;
-                            }
-                            (_, Val::Lam(domain, s)) => {
-                                let ty = self.known_type(a)?;
-                                let ty = self.whnf(ty)?;
-                                let Val::Pi(d, _) = self.node(ty) else {
-                                    break 'compare false;
-                                };
-                                stack.push(EqFrame::EtaDom { domain, s, v: a });
-                                cur_a = domain;
-                                cur_b = d;
-                                continue 'dispatch;
-                            }
-                            _ => {}
-                        }
-                        let (ha, hb) = (self.delta_height(a), self.delta_height(b));
-                        let na = self.numeric(a);
-                        let nb = self.numeric(b);
-                        if na && !nb && hb.is_some() {
-                            b = self.delta(b)?;
-                            continue 'compare;
-                        }
-                        if nb && !na && ha.is_some() {
-                            a = self.delta(a)?;
-                            continue 'compare;
-                        }
-                        let closed = (na || nb) && self.top(a) == 0 && self.top(b) == 0;
-                        if na && closed && self.allow_reduce_nat(a, b) {
-                            if let Some(v) = self.reduce_nat(a)? {
-                                if v != a {
-                                    a = v;
-                                    continue 'compare;
-                                }
-                            }
-                        }
-                        if nb && closed && self.allow_reduce_nat(b, a) {
-                            if let Some(v) = self.reduce_nat(b)? {
-                                if v != b {
-                                    b = v;
-                                    continue 'compare;
-                                }
-                            }
-                        }
-                        if ha.is_some() || hb.is_some() {
-                            if ha >= hb {
-                                a = self.delta(a)?;
-                            }
-                            if hb >= ha {
-                                b = self.delta(b)?;
-                            }
-                            continue 'compare;
-                        }
-                        // Both non-delta: try `eq_args(a, b)` with fallthrough to literal/struct_eta/unit.
-                        let f = self.head(a);
-                        let g = self.head(b);
-                        let n = self.slice(a).len();
-                        let heads_can_match = if n != self.slice(b).len() {
-                            None
-                        } else if f == g {
-                            Some(None)
+                            try_right = true;
                         } else {
-                            match (self.node(f), self.node(g)) {
-                                (Val::Const(k, u), Val::Const(l, v))
-                                    if k == l && self.h.levels.same_args(u, v)? =>
-                                {
-                                    Some(None)
+                            if r != b
+                                && self.head(r) == self.head(a)
+                                && matches!(self.node(a), Val::App(..))
+                                && self.can_speculate_app(a, r)
+                            {
+                                let pairs = self.collect_ordered_diff_args(a, r);
+                                if pairs.is_empty() {
+                                    return Ok(EqDrive::Deliver(true));
                                 }
-                                (Val::Proj(k, i, x), Val::Proj(l, j, y)) if k == l && i == j => {
-                                    Some(Some((x, y)))
-                                }
-                                _ => None,
+                                let saved_steps = self.steps;
+                                let saved_depth = self.depth;
+                                self.budget = self.steps.saturating_add(3072);
+                                stack.push(EqFrame::SpecResume(Box::new(SpecResume {
+                                    a,
+                                    b,
+                                    proof_tested,
+                                    observed,
+                                    path_buf,
+                                    path_len,
+                                    stage: SpecStage::PathScan {
+                                        next_idx: next_idx - 1,
+                                        try_right: false,
+                                    },
+                                    owns_budget: true,
+                                    saved_steps,
+                                    saved_depth,
+                                })));
+                                stack.push(EqFrame::SpecArgs { pairs });
+                                return Ok(EqDrive::Deliver(true));
                             }
-                        };
-                        if let Some(proj_head_pair) = heads_can_match {
-                            stack.push(EqFrame::Args {
-                                a,
-                                b,
-                                next_i: 0,
-                                n,
-                                fallthrough: Some((a, b)),
-                            });
-                            if let Some((px, py)) = proj_head_pair {
-                                cur_a = px;
-                                cur_b = py;
-                                continue 'dispatch;
-                            }
-                            break 'compare true;
+                            next_idx -= 1;
+                            try_right = false;
                         }
-                        // Fall straight through to literal expansion / struct_eta / unit check.
-                        if let Some((na, nb)) = self.iter_post_args_fallback(a, b, &mut stack)? {
-                            cur_a = na;
-                            cur_b = nb;
-                            continue 'dispatch;
-                        }
-                        break 'compare false;
-                    };
+                    }
                 }
             }
 
-            // Deliver `result` up the continuation stack.
-            while let Some(frame) = stack.pop() {
-                match frame {
-                    EqFrame::Memo { key } => {
-                        self.h.equal.insert(key, result);
-                    }
-                    EqFrame::Args {
-                        a,
-                        b,
-                        mut next_i,
-                        n,
-                        fallthrough,
-                    } => {
-                        if !result {
-                            if let Some((fa, fb)) = fallthrough {
-                                if let Some((na, nb)) =
-                                    self.iter_post_args_fallback(fa, fb, &mut stack)?
-                                {
-                                    cur_a = na;
-                                    cur_b = nb;
-                                    continue 'dispatch;
-                                }
-                            }
-                            result = false;
+            if path_len < 32 {
+                path_buf[path_len] = (a, b);
+                path_len += 1;
+            }
+            if !observed && self.budget == u64::MAX {
+                let candidate = |c: &Self, term: V, other: V| {
+                    matches!(c.node(term), Val::App(..) | Val::Let(..) | Val::Proj(..))
+                        && (c.top(term) == 0
+                            || (c.numeric(term) && matches!(c.node(other), Val::Small(_))))
+                };
+                if self.is_scalar(a) && candidate(self, b, a) {
+                    observed = true;
+                    if let Some(v) = self.compute(b)? {
+                        if v != b {
+                            b = v;
+                            stage = SpecStage::Start;
                             continue;
                         }
-                        let mut dispatched = false;
-                        while next_i < n {
-                            let x = self.slice(a)[next_i];
-                            let y = self.slice(b)[next_i];
-                            next_i += 1;
-                            if x == y || self.proof_argument(x)? {
-                                continue;
-                            }
-                            stack.push(EqFrame::Args {
-                                a,
-                                b,
-                                next_i,
-                                n,
-                                fallthrough,
-                            });
-                            cur_a = x;
-                            cur_b = y;
-                            dispatched = true;
-                            break;
-                        }
-                        if dispatched {
-                            continue 'dispatch;
-                        }
-                        result = true;
                     }
-                    EqFrame::BinderDom { d, s, t } => {
-                        if !result {
-                            result = false;
+                } else if self.is_scalar(b) && candidate(self, a, b) {
+                    observed = true;
+                    if let Some(v) = self.compute(a)? {
+                        if v != a {
+                            a = v;
+                            stage = SpecStage::Start;
                             continue;
                         }
-                        let x = self.eigen(d, merge(self.scope_top(s), self.scope_top(t)));
-                        cur_a = self.inst(s, x)?;
-                        cur_b = self.inst(t, x)?;
-                        continue 'dispatch;
-                    }
-                    EqFrame::EtaDom { domain, s, v } => {
-                        if !result {
-                            result = false;
-                            continue;
-                        }
-                        let x = self.eigen(domain, merge(self.scope_top(s), self.top(v)));
-                        cur_a = self.inst(s, x)?;
-                        cur_b = self.app(v, x);
-                        continue 'dispatch;
-                    }
-                    EqFrame::StructEtaFields {
-                        owner,
-                        params,
-                        nfields,
-                        next_i,
-                        v,
-                        x,
-                        fallback_swap,
-                    } => {
-                        if !result {
-                            if let Some((sa, sb)) = fallback_swap {
-                                stack.push(EqFrame::AfterStructEtaFirst { a: sa, b: sb });
-                            }
-                            result = false;
-                            continue;
-                        }
-                        if next_i < nfields {
-                            let arg_i = self.slice(v)[(params + next_i) as usize];
-                            let proj_i = self.v(Val::Proj(owner, next_i, x));
-                            stack.push(EqFrame::StructEtaFields {
-                                owner,
-                                params,
-                                nfields,
-                                next_i: next_i + 1,
-                                v,
-                                x,
-                                fallback_swap,
-                            });
-                            cur_a = arg_i;
-                            cur_b = proj_i;
-                            continue 'dispatch;
-                        }
-                        result = true;
-                    }
-                    EqFrame::AfterStructEtaFirst { a, b } => {
-                        if result {
-                            continue;
-                        }
-                        if let Some((na, nb)) =
-                            self.iter_try_struct_eta(b, a, None, &mut stack, true)?
-                        {
-                            cur_a = na;
-                            cur_b = nb;
-                            continue 'dispatch;
-                        }
-                        if let Some((w, t)) = self.iter_unit_struct_pair(a, b)? {
-                            cur_a = w;
-                            cur_b = t;
-                            continue 'dispatch;
-                        }
-                        result = false;
-                    }
-                    EqFrame::AfterStructEtaSecond { a, b } => {
-                        if result {
-                            continue;
-                        }
-                        if let Some((w, t)) = self.iter_unit_struct_pair(a, b)? {
-                            cur_a = w;
-                            cur_b = t;
-                            continue 'dispatch;
-                        }
-                        result = false;
                     }
                 }
             }
-            return Ok(result);
+            if !proof_tested
+                && !matches!(
+                    self.node(a),
+                    Val::Sort(_) | Val::Pi(..) | Val::Small(_) | Val::Big(_) | Val::Str(_)
+                )
+                && !matches!(
+                    self.node(b),
+                    Val::Sort(_) | Val::Pi(..) | Val::Small(_) | Val::Big(_) | Val::Str(_)
+                )
+            {
+                proof_tested = true;
+                let t = self.known_type(a)?;
+                if self.prop(t)? {
+                    let s = self.known_type(b)?;
+                    a = t;
+                    b = s;
+                    proof_tested = false;
+                    observed = false;
+                    path_len = 0;
+                    stage = SpecStage::Start;
+                    continue;
+                }
+            }
+            if (self.delta_height(a).is_some() && self.literal_eta(b, a)?)
+                || (self.delta_height(b).is_some() && self.literal_eta(a, b)?)
+            {
+                return Ok(EqDrive::Deliver(true));
+            }
+            if self.budget != u64::MAX {
+                if let Some(v) = self.matching_projection(a, b)? {
+                    b = v;
+                    stage = SpecStage::Start;
+                    continue;
+                }
+                if let Some(v) = self.matching_projection(b, a)? {
+                    a = v;
+                    stage = SpecStage::Start;
+                    continue;
+                }
+            }
+            let left = self.core(a)?;
+            let right = self.core(b)?;
+            if left != a || right != b {
+                a = left;
+                b = right;
+                stage = SpecStage::Start;
+                continue;
+            }
+            match (self.node(a), self.node(b)) {
+                (Val::Lam(domain, s), _) => {
+                    let ty = self.known_type(b)?;
+                    let ty = self.whnf(ty)?;
+                    let Val::Pi(d, _) = self.node(ty) else {
+                        return Ok(EqDrive::Deliver(false));
+                    };
+                    stack.push(EqFrame::EtaDom { domain, s, v: b });
+                    return Ok(EqDrive::Pair(domain, d));
+                }
+                (_, Val::Lam(domain, s)) => {
+                    let ty = self.known_type(a)?;
+                    let ty = self.whnf(ty)?;
+                    let Val::Pi(d, _) = self.node(ty) else {
+                        return Ok(EqDrive::Deliver(false));
+                    };
+                    stack.push(EqFrame::EtaDom { domain, s, v: a });
+                    return Ok(EqDrive::Pair(domain, d));
+                }
+                _ => {}
+            }
+            let (ha, hb) = (self.delta_height(a), self.delta_height(b));
+            let na = self.numeric(a);
+            let nb = self.numeric(b);
+            if (na || nb)
+                && !observed
+                && self.steps >= 3072
+                && self.budget == u64::MAX
+                && self.top(a) == 0
+                && self.top(b) == 0
+            {
+                observed = true;
+                if let Some(x) = self.compute(a)? {
+                    if self.is_scalar(x) {
+                        if let Some(y) = self.compute(b)? {
+                            if self.is_scalar(y) {
+                                a = x;
+                                b = y;
+                                stage = SpecStage::Start;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            if na && !nb && hb.is_some() {
+                b = self.delta(b)?;
+                stage = SpecStage::Start;
+                continue;
+            }
+            if nb && !na && ha.is_some() {
+                a = self.delta(a)?;
+                stage = SpecStage::Start;
+                continue;
+            }
+            let closed = (na || nb) && self.top(a) == 0 && self.top(b) == 0;
+            if na && closed && self.allow_reduce_nat(a, b) {
+                if let Some(v) = self.reduce_nat(a)? {
+                    if v != a {
+                        a = v;
+                        stage = SpecStage::Start;
+                        continue;
+                    }
+                }
+            }
+            if nb && closed && self.allow_reduce_nat(b, a) {
+                if let Some(v) = self.reduce_nat(b)? {
+                    if v != b {
+                        b = v;
+                        stage = SpecStage::Start;
+                        continue;
+                    }
+                }
+            }
+            if ha.is_some() || hb.is_some() {
+                if ha >= hb {
+                    a = self.delta(a)?;
+                }
+                if hb >= ha {
+                    b = self.delta(b)?;
+                }
+                stage = SpecStage::Start;
+                continue;
+            }
+            // Both non-delta: try `eq_args(a, b)` with fallthrough to literal/struct_eta/unit.
+            let f = self.head(a);
+            let g = self.head(b);
+            let n = self.slice(a).len();
+            let heads_can_match = if n != self.slice(b).len() {
+                None
+            } else if f == g {
+                Some(None)
+            } else {
+                match (self.node(f), self.node(g)) {
+                    (Val::Const(k, u), Val::Const(l, v))
+                        if k == l && self.h.levels.same_args(u, v)? =>
+                    {
+                        Some(None)
+                    }
+                    (Val::Proj(k, i, x), Val::Proj(l, j, y)) if k == l && i == j => {
+                        Some(Some((x, y)))
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(proj_head_pair) = heads_can_match {
+                stack.push(EqFrame::Args {
+                    a,
+                    b,
+                    next_i: 0,
+                    n,
+                    fallthrough: Some((a, b)),
+                });
+                if let Some((px, py)) = proj_head_pair {
+                    return Ok(EqDrive::Pair(px, py));
+                }
+                return Ok(EqDrive::Deliver(true));
+            }
+            // Fall straight through to literal expansion / struct_eta / unit check.
+            if let Some((na, nb)) = self.iter_post_args_fallback(a, b, stack)? {
+                return Ok(EqDrive::Pair(na, nb));
+            }
+            return Ok(EqDrive::Deliver(false));
         }
+    }
+
+    #[cold]
+    fn eq_iter_deliver(&mut self, stack: &mut Vec<EqFrame>, mut result: bool) -> R<EqDrive> {
+        while let Some(frame) = stack.pop() {
+            match frame {
+                EqFrame::Memo { key } => {
+                    self.h.equal.insert(key, result);
+                }
+                EqFrame::SpecResume(spec) => {
+                    if spec.owns_budget {
+                        let expired = self.steps >= self.budget;
+                        self.budget = u64::MAX;
+                        self.depth = spec.saved_depth;
+                        if result && !expired {
+                            result = true;
+                            continue;
+                        }
+                        if expired {
+                            self.steps = spec.saved_steps.saturating_add(256);
+                        }
+                        return Ok(EqDrive::Resume(spec));
+                    }
+                    if result {
+                        continue;
+                    }
+                    return Ok(EqDrive::Resume(spec));
+                }
+                EqFrame::SpecArgs { mut pairs } => {
+                    if !result {
+                        continue;
+                    }
+                    while let Some((x, y)) = pairs.pop() {
+                        if x == y || self.proof_argument(x)? {
+                            continue;
+                        }
+                        stack.push(EqFrame::SpecArgs { pairs });
+                        return Ok(EqDrive::Pair(x, y));
+                    }
+                    result = true;
+                }
+                EqFrame::Args {
+                    a,
+                    b,
+                    mut next_i,
+                    n,
+                    fallthrough,
+                } => {
+                    if !result {
+                        if let Some((fa, fb)) = fallthrough {
+                            if let Some((na, nb)) = self.iter_post_args_fallback(fa, fb, stack)? {
+                                return Ok(EqDrive::Pair(na, nb));
+                            }
+                        }
+                        result = false;
+                        continue;
+                    }
+                    while next_i < n {
+                        let x = self.slice(a)[next_i];
+                        let y = self.slice(b)[next_i];
+                        next_i += 1;
+                        if x == y || self.proof_argument(x)? {
+                            continue;
+                        }
+                        stack.push(EqFrame::Args {
+                            a,
+                            b,
+                            next_i,
+                            n,
+                            fallthrough,
+                        });
+                        return Ok(EqDrive::Pair(x, y));
+                    }
+                    result = true;
+                }
+                EqFrame::BinderDom { d, s, t } => {
+                    if !result {
+                        result = false;
+                        continue;
+                    }
+                    let x = self.eigen(d, merge(self.scope_top(s), self.scope_top(t)));
+                    let na = self.inst(s, x)?;
+                    let nb = self.inst(t, x)?;
+                    return Ok(EqDrive::Pair(na, nb));
+                }
+                EqFrame::EtaDom { domain, s, v } => {
+                    if !result {
+                        result = false;
+                        continue;
+                    }
+                    let x = self.eigen(domain, merge(self.scope_top(s), self.top(v)));
+                    let na = self.inst(s, x)?;
+                    let nb = self.app(v, x);
+                    return Ok(EqDrive::Pair(na, nb));
+                }
+                EqFrame::StructEtaFields {
+                    owner,
+                    params,
+                    nfields,
+                    next_i,
+                    v,
+                    x,
+                    fallback_swap,
+                } => {
+                    if !result {
+                        if let Some((sa, sb)) = fallback_swap {
+                            stack.push(EqFrame::AfterStructEtaFirst { a: sa, b: sb });
+                        }
+                        result = false;
+                        continue;
+                    }
+                    if next_i < nfields {
+                        let arg_i = self.slice(v)[(params + next_i) as usize];
+                        let proj_i = self.v(Val::Proj(owner, next_i, x));
+                        stack.push(EqFrame::StructEtaFields {
+                            owner,
+                            params,
+                            nfields,
+                            next_i: next_i + 1,
+                            v,
+                            x,
+                            fallback_swap,
+                        });
+                        return Ok(EqDrive::Pair(arg_i, proj_i));
+                    }
+                    result = true;
+                }
+                EqFrame::AfterStructEtaFirst { a, b } => {
+                    if result {
+                        continue;
+                    }
+                    if let Some((na, nb)) = self.iter_try_struct_eta(b, a, None, stack, true)? {
+                        return Ok(EqDrive::Pair(na, nb));
+                    }
+                    if let Some((w, t)) = self.iter_unit_struct_pair(a, b)? {
+                        return Ok(EqDrive::Pair(w, t));
+                    }
+                    result = false;
+                }
+                EqFrame::AfterStructEtaSecond { a, b } => {
+                    if result {
+                        continue;
+                    }
+                    if let Some((w, t)) = self.iter_unit_struct_pair(a, b)? {
+                        return Ok(EqDrive::Pair(w, t));
+                    }
+                    result = false;
+                }
+            }
+        }
+        Ok(EqDrive::Done(result))
     }
 
     fn iter_post_args_fallback(
@@ -1429,9 +1725,41 @@ impl Check<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SpecStage {
+    Start,
+    AfterDirectApp,
+    AfterDirectProj,
+    PathScan { next_idx: usize, try_right: bool },
+}
+
+struct SpecResume {
+    a: V,
+    b: V,
+    proof_tested: bool,
+    observed: bool,
+    path_buf: [(V, V); 32],
+    path_len: usize,
+    stage: SpecStage,
+    owns_budget: bool,
+    saved_steps: u64,
+    saved_depth: u32,
+}
+
+enum EqDrive {
+    Pair(V, V),
+    Resume(Box<SpecResume>),
+    Deliver(bool),
+    Done(bool),
+}
+
 enum EqFrame {
     Memo {
         key: (V, V),
+    },
+    SpecResume(Box<SpecResume>),
+    SpecArgs {
+        pairs: Vec<(V, V)>,
     },
     Args {
         a: V,

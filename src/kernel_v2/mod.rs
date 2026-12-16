@@ -81,6 +81,13 @@ pub(crate) const NATIVE_DEPTH_LIMIT: u32 = 48;
 #[cfg(not(debug_assertions))]
 pub(crate) const NATIVE_DEPTH_LIMIT: u32 = 96;
 
+/// Hard cap on native OS-stack recursion (`self.depth`) to prevent `SIGABRT` stack
+/// overflow across mutually recursive subsystems even under default 1–8 MiB stacks.
+#[cfg(debug_assertions)]
+pub(crate) const MAX_NATIVE_OS_DEPTH: u32 = 256;
+#[cfg(not(debug_assertions))]
+pub(crate) const MAX_NATIVE_OS_DEPTH: u32 = 1024;
+
 /// Hard semantic depth cap (even on heap-backed iteration) to guard pathological inputs.
 pub(crate) const MAX_SEMANTIC_DEPTH: u32 = 65_536;
 
@@ -714,11 +721,21 @@ impl<'a> Check<'a> {
         if self.steps >= self.budget {
             return Err(V2Error::BudgetExhausted);
         }
-        if self.depth >= MAX_SEMANTIC_DEPTH {
+        if self.depth >= MAX_NATIVE_OS_DEPTH {
             return Err(V2Error::declined("checker recursion depth limit"));
         }
         self.depth += 1;
         Ok(())
+    }
+
+    /// Account for one native OS-stack frame when entering a heap-backed iterative fallback,
+    /// guaranteeing cross-subsystem mutual recursion stays strictly bounded by `MAX_NATIVE_OS_DEPTH`.
+    #[inline]
+    pub(crate) fn with_native_frame<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        self.start()?;
+        let res = f(self);
+        self.depth -= 1;
+        res
     }
 
     #[inline(always)]
@@ -991,6 +1008,11 @@ impl<'a> Check<'a> {
     /// Heap-backed iterative `eval` fallback triggered only when `self.depth >= NATIVE_DEPTH_LIMIT`.
     #[cold]
     fn eval_iter(&mut self, root_e: E, root_env: Env) -> R<V> {
+        self.with_native_frame(|this| this.eval_iter_inner(root_e, root_env))
+    }
+
+    #[cold]
+    fn eval_iter_inner(&mut self, root_e: E, root_env: Env) -> R<V> {
         enum Frame {
             App {
                 e: E,
@@ -1348,6 +1370,11 @@ impl<'a> Check<'a> {
 
     #[cold]
     fn replace_iter(&mut self, root: V, local: V, arg: V) -> R<V> {
+        self.with_native_frame(|this| this.replace_iter_inner(root, local, arg))
+    }
+
+    #[cold]
+    fn replace_iter_inner(&mut self, root: V, local: V, arg: V) -> R<V> {
         enum Frame {
             App {
                 orig: V,

@@ -626,6 +626,11 @@ impl Check<'_> {
     /// Heap-backed iterative `known_type` fallback for deep trees (`depth >= NATIVE_DEPTH_LIMIT`).
     #[cold]
     fn known_type_iter(&mut self, root: V) -> R<V> {
+        self.with_native_frame(|this| this.known_type_iter_inner(root))
+    }
+
+    #[cold]
+    fn known_type_iter_inner(&mut self, root: V) -> R<V> {
         enum KFrame {
             AppHead { app_v: V, start: usize, end: usize },
             Proj { proj_v: V, name: Name, idx: u32, x: V },
@@ -836,12 +841,12 @@ impl Check<'_> {
 
     #[cold]
     fn infer_iter(&mut self, root: V) -> R<V> {
-        self.infer_check_driver(IterGoal::Infer(root))
+        self.with_native_frame(|this| this.infer_check_driver(IterGoal::Infer(root)))
     }
 
     #[cold]
     fn check_iter(&mut self, v: V, expected: V) -> R<()> {
-        let _ = self.infer_check_driver(IterGoal::Check(v, expected))?;
+        let _ = self.with_native_frame(|this| this.infer_check_driver(IterGoal::Check(v, expected)))?;
         Ok(())
     }
 
