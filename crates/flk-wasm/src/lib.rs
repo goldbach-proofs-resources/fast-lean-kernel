@@ -1,6 +1,8 @@
-//! Pure zero-I/O WebAssembly-ready verification entrypoints for `fast-lean-kernel`.
+//! Experimental pure zero-I/O Rust `rlib` verification entrypoints for `fast-lean-kernel`.
 //!
 //! Compiles cleanly on `wasm32-unknown-unknown` with `#![forbid(unsafe_code)]` and zero OS I/O.
+//! Note: this crate is currently a pure-Rust `rlib` (no `cdylib`, `wasm-bindgen`, or `extern "C"`
+//! exports); hosts calling from Rust/WASM link it directly as a library crate.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::wildcard_enum_match_arm))]
@@ -96,15 +98,19 @@ pub fn verify_kproof_bytes(bytes: &[u8], check_builtins: bool) -> VerifyResult {
     VerifyResult::from_outcome(outcome, stats.total_decls, stats.safe_checked)
 }
 
-/// Verify the Merkle root, 16 MiB SHA-256 stripes, and structural bounds of an in-memory
+/// Verify the keyless SHA-256 Merkle root, 16 MiB stripes, and structural bounds of an in-memory
 /// `FLKSNAP\x01` snapshot payload.
+///
+/// Note: this checks snapshot integrity and arena bounds only and does **not** re-typecheck
+/// declarations; accordingly `safe_checked` is always `0` while `total_decls` reports the number
+/// of loaded declarations.
 pub fn verify_snapshot_bytes(bytes: &[u8]) -> VerifyResult {
     match decode_snapshot_bytes(bytes, 1) {
         Ok(loaded) => VerifyResult {
             status: VerifyStatus::Accepted,
             message: String::new(),
             total_decls: loaded.arena.decls.len(),
-            safe_checked: loaded.arena.decls.len(),
+            safe_checked: 0,
         },
         Err(err) => VerifyResult::from_outcome(KernelOutcome::Rejected(err), 0, 0),
     }

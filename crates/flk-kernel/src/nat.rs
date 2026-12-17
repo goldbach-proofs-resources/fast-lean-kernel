@@ -88,6 +88,7 @@ pub(crate) struct Primitives {
     pub(crate) no: Name,
     pub(crate) eq_refl: Name,
     pub(crate) nat_canonical: bool,
+    pub(crate) bool_canonical: bool,
     pub(crate) min_op: Name,
     pub(crate) max_op: Name,
     pub(crate) ops: Map<Name, NatOp>,
@@ -240,6 +241,43 @@ impl Primitives {
         })()
         .is_some();
 
+        let bool_ty = id(wk.bool_);
+        let yes = id(wk.bool_true);
+        let no = id(wk.bool_false);
+        let bool_canonical = (|| -> Option<()> {
+            if bool_ty == 0 || yes == 0 || no == 0 || yes == no {
+                return None;
+            }
+            let d = p.get(bool_ty)?;
+            let info = p.ind(bool_ty)?;
+            if d.params != 0
+                || info.params != 0
+                || info.indices != 0
+                || info.nested != 0
+                || info.all.as_ref() != [bool_ty]
+                || info.ctors.len() != 2
+                || !info.ctors.contains(&yes)
+                || !info.ctors.contains(&no)
+                || !is_type0_sort(d.ty)
+            {
+                return None;
+            }
+            for ctor_n in [yes, no] {
+                let dc = p.get(ctor_n)?;
+                let c = p.ctor(ctor_n)?;
+                if dc.params != 0
+                    || c.induct != bool_ty
+                    || c.params != 0
+                    || c.fields != 0
+                    || !is_const_no_levels(dc.ty, bool_ty)
+                {
+                    return None;
+                }
+            }
+            Some(())
+        })()
+        .is_some();
+
         Self {
             nat,
             zero,
@@ -255,11 +293,12 @@ impl Primitives {
             string_of_byte_array: p.lookup_path(&["String", "ofByteArray"]).unwrap_or(0),
             byte_array: p.lookup_path(&["ByteArray"]).unwrap_or(0),
             is_valid_utf8: p.lookup_path(&["ByteArray", "IsValidUTF8"]).unwrap_or(0),
-            bool_ty: id(wk.bool_),
-            yes: id(wk.bool_true),
-            no: id(wk.bool_false),
+            bool_ty,
+            yes,
+            no,
             eq_refl,
             nat_canonical,
+            bool_canonical,
             min_op,
             max_op,
             ops,
@@ -549,10 +588,12 @@ impl Check<'_> {
                         | DeclKind::Ctor(_)
                         | DeclKind::Rec(_) => false,
                     });
+                    let mut char_of_nat_in_scope = false;
                     let char_of_nat_ok = if self.prim.char_of_nat != 0 {
                         match self.decl(self.prim.char_of_nat) {
                             Ok(con_d) => {
-                                if self.prim.nat == 0 {
+                                char_of_nat_in_scope = true;
+                                if self.prim.nat == 0 || con_d.params != 0 {
                                     false
                                 } else {
                                     let ct = self.p.expr(con_d.ty);
@@ -567,18 +608,18 @@ impl Check<'_> {
                         true
                     };
                     if list_head_ok && list_decl_ok && char_decl_ok && char_of_nat_ok {
-                        let mut max_ix = self.p.by_name[self.prim.string as usize]
-                            .max(self.p.by_name[ctor_name as usize])
-                            .max(self.p.by_name[list_n as usize])
-                            .max(self.p.by_name[char_n as usize]);
-                        if self.prim.char_of_nat != 0 {
-                            if let Some(&ix) = self.p.by_name.get(self.prim.char_of_nat as usize) {
-                                if ix < self.limit {
-                                    max_ix = max_ix.max(ix);
-                                }
+                        // Do not cache `string_valid_after` before `Char.ofNat` is in scope,
+                        // otherwise a later ill-typed `Char.ofNat` bypasses `validate_string`.
+                        if self.prim.char_of_nat == 0 || char_of_nat_in_scope {
+                            let mut max_ix = self.p.by_name[self.prim.string as usize]
+                                .max(self.p.by_name[ctor_name as usize])
+                                .max(self.p.by_name[list_n as usize])
+                                .max(self.p.by_name[char_n as usize]);
+                            if char_of_nat_in_scope {
+                                max_ix = max_ix.max(self.p.by_name[self.prim.char_of_nat as usize]);
                             }
+                            self.string_valid_after = max_ix;
                         }
-                        self.string_valid_after = max_ix;
                         return Ok(());
                     }
                 }
@@ -589,6 +630,195 @@ impl Check<'_> {
             "INVALID_STRING",
             "String constructor does not match canonical Lean 4 String.ofByteArray or String.mk signature",
         ))
+    }
+
+    /// Verify that all primitives spliced when lowering `Val::Str` to
+    /// `String.ofList (List.cons Char (Char.ofNat c) ... (List.nil Char))` are in scope
+    /// and have canonical Lean 4 type signatures.
+    pub(crate) fn validate_string_expansion(&mut self) -> R<()> {
+        if self.limit > self.string_expand_valid_after {
+            return Ok(());
+        }
+        self.validate_string()?;
+        self.validate_nat()?;
+
+        let str_n = self.prim.string;
+        let list_n = self.prim.list;
+        let nil_n = self.prim.list_nil;
+        let cons_n = self.prim.list_cons;
+        let char_n = self.prim.char_ty;
+        let char_of_nat_n = self.prim.char_of_nat;
+        let of_list_n = self.prim.string_of_list;
+        if list_n == 0
+            || nil_n == 0
+            || cons_n == 0
+            || char_n == 0
+            || char_of_nat_n == 0
+            || of_list_n == 0
+        {
+            return Err(V2Error::invalid(
+                "MISSING_PRIMITIVE",
+                "string literal expansion requires List, Char, Char.ofNat, and String.ofList",
+            ));
+        }
+
+        let list_d = self.decl(list_n)?;
+        let nil_d = self.decl(nil_n)?;
+        let cons_d = self.decl(cons_n)?;
+        let list_ok = match list_d.kind {
+            DeclKind::Ind(idx) => {
+                let li = &self.p.inds[idx as usize];
+                let nil_ok = self.p.lists.get(nil_d.params).len() == 1
+                    && self
+                        .p
+                        .ctor(nil_n)
+                        .is_some_and(|c| c.induct == list_n && c.params == 1 && c.fields == 0);
+                let cons_ok = self.p.lists.get(cons_d.params).len() == 1
+                    && self
+                        .p
+                        .ctor(cons_n)
+                        .is_some_and(|c| c.induct == list_n && c.params == 1 && c.fields == 2);
+                self.p.lists.get(list_d.params).len() == 1
+                    && li.params == 1
+                    && li.indices == 0
+                    && li.nested == 0
+                    && li.all.as_ref() == [list_n]
+                    && li.ctors.len() == 2
+                    && li.ctors.contains(&nil_n)
+                    && li.ctors.contains(&cons_n)
+                    && nil_ok
+                    && cons_ok
+            }
+            DeclKind::Axiom => {
+                let list_app_bvar = |e: E, bvar_idx: u32| {
+                    let app = self.p.expr(e);
+                    if app.tag() != TAG_APP
+                        || self.p.expr(app.b()) != SrcExpr::new(TAG_BVAR, 0, bvar_idx)
+                    {
+                        return false;
+                    }
+                    let head = self.p.expr(app.a());
+                    head.tag() == TAG_CONST
+                        && head.a() == list_n
+                        && self.p.lists.get(head.b()).len() == 1
+                };
+                let nil_ty = self.p.expr(nil_d.ty);
+                let nil_ok = matches!(nil_d.kind, DeclKind::Axiom)
+                    && self.p.lists.get(nil_d.params).len() == 1
+                    && nil_ty.tag() == TAG_PI
+                    && self.p.expr(nil_ty.a()).tag() == TAG_SORT
+                    && list_app_bvar(nil_ty.b(), 0);
+                let cons_ty = self.p.expr(cons_d.ty);
+                let cons_ok = matches!(cons_d.kind, DeclKind::Axiom)
+                    && self.p.lists.get(cons_d.params).len() == 1
+                    && cons_ty.tag() == TAG_PI
+                    && self.p.expr(cons_ty.a()).tag() == TAG_SORT
+                    && {
+                        let p1 = self.p.expr(cons_ty.b());
+                        p1.tag() == TAG_PI
+                            && self.p.expr(p1.a()) == SrcExpr::new(TAG_BVAR, 0, 0)
+                            && {
+                                let p2 = self.p.expr(p1.b());
+                                p2.tag() == TAG_PI
+                                    && list_app_bvar(p2.a(), 1)
+                                    && list_app_bvar(p2.b(), 2)
+                            }
+                    };
+                self.p.lists.get(list_d.params).len() == 1 && nil_ok && cons_ok
+            }
+            DeclKind::Def { .. }
+            | DeclKind::Thm(_)
+            | DeclKind::Opaque(_)
+            | DeclKind::Quot(_)
+            | DeclKind::Ctor(_)
+            | DeclKind::Rec(_) => false,
+        };
+        if !list_ok {
+            return Err(V2Error::invalid(
+                "INVALID_STRING",
+                "string literal expansion requires canonical List inductive",
+            ));
+        }
+
+        let char_d = self.decl(char_n)?;
+        let char_ok = match char_d.kind {
+            DeclKind::Ind(idx) => {
+                let ci = &self.p.inds[idx as usize];
+                char_d.params == 0
+                    && ci.params == 0
+                    && ci.indices == 0
+                    && ci.nested == 0
+                    && ci.all.as_ref() == [char_n]
+                    && ci.ctors.len() == 1
+                    && self.src_is_sort_level(char_d.ty, 1)
+            }
+            DeclKind::Axiom => char_d.params == 0 && self.src_is_sort_level(char_d.ty, 1),
+            DeclKind::Def { .. }
+            | DeclKind::Thm(_)
+            | DeclKind::Opaque(_)
+            | DeclKind::Quot(_)
+            | DeclKind::Ctor(_)
+            | DeclKind::Rec(_) => false,
+        };
+        if !char_ok {
+            return Err(V2Error::invalid(
+                "INVALID_STRING",
+                "string literal expansion requires canonical Char : Type 0",
+            ));
+        }
+
+        let con_d = self.decl(char_of_nat_n)?;
+        let con_ty = self.p.expr(con_d.ty);
+        let char_of_nat_ok = con_d.params == 0
+            && con_ty.tag() == TAG_PI
+            && self.src_is_const_no_levels(con_ty.a(), self.prim.nat)
+            && self.src_is_const_no_levels(con_ty.b(), char_n);
+        if !char_of_nat_ok {
+            return Err(V2Error::invalid(
+                "INVALID_STRING",
+                "Char.ofNat must have signature `Nat -> Char`",
+            ));
+        }
+
+        let of_list_d = self.decl(of_list_n)?;
+        let of_list_ty = self.p.expr(of_list_d.ty);
+        let of_list_ok = of_list_d.params == 0
+            && of_list_ty.tag() == TAG_PI
+            && self.src_is_const_no_levels(of_list_ty.b(), str_n)
+            && {
+                let of_list_dom = self.p.expr(of_list_ty.a());
+                of_list_dom.tag() == TAG_APP
+                    && self.src_is_const_no_levels(of_list_dom.b(), char_n)
+                    && {
+                        let of_list_list = self.p.expr(of_list_dom.a());
+                        of_list_list.tag() == TAG_CONST
+                            && of_list_list.a() == list_n
+                            && self.p.lists.get(of_list_list.b()).len() == 1
+                            && self
+                                .h
+                                .levels
+                                .instantiate(self.p, self.p.lists.get(of_list_list.b())[0], 0)
+                                .ok()
+                                .is_some_and(|lv| self.h.levels.eq(lv, 0).unwrap_or(false))
+                    }
+            };
+        if !of_list_ok {
+            return Err(V2Error::invalid(
+                "INVALID_STRING",
+                "String.ofList must have signature `List.{0} Char -> String`",
+            ));
+        }
+
+        let max_ix = self.p.by_name[str_n as usize]
+            .max(self.p.by_name[self.prim.nat as usize])
+            .max(self.p.by_name[list_n as usize])
+            .max(self.p.by_name[nil_n as usize])
+            .max(self.p.by_name[cons_n as usize])
+            .max(self.p.by_name[char_n as usize])
+            .max(self.p.by_name[char_of_nat_n as usize])
+            .max(self.p.by_name[of_list_n as usize]);
+        self.string_expand_valid_after = max_ix;
+        Ok(())
     }
 
     pub(crate) fn intern_big(&mut self, n: BigUint) -> R<V> {
@@ -654,7 +884,9 @@ impl Check<'_> {
         };
         Ok(match self.node(n) {
             Val::Small(_) | Val::Big(_) => Some(n),
-            Val::Const(k, _) if k == self.prim.zero && k != 0 => Some(self.v(Val::Small(0))),
+            Val::Const(k, 0) if self.prim.nat_canonical && k == self.prim.zero && k != 0 => {
+                Some(self.v(Val::Small(0)))
+            }
             Val::Sort(_)
             | Val::Local(..)
             | Val::Const(..)
@@ -788,6 +1020,9 @@ impl Check<'_> {
 
     #[inline(always)]
     pub(crate) fn numeric(&self, v: V) -> bool {
+        if !self.prim.nat_canonical {
+            return false;
+        }
         let Val::App(f, _, n) = self.node(v) else {
             return false;
         };
@@ -795,7 +1030,10 @@ impl Check<'_> {
             self.node(f),
             Val::Const(k, 0)
                 if (n == 1 && k == self.prim.succ && k != 0)
-                    || (n == 2 && self.prim.nat_op(k).is_some())
+                    || (n == 2
+                        && self.prim.nat_op(k).is_some_and(|op| {
+                            self.prim.bool_canonical || !matches!(op, NatOp::Beq | NatOp::Ble)
+                        }))
         )
     }
 
@@ -804,7 +1042,10 @@ impl Check<'_> {
         match self.node(v) {
             Val::Small(_) | Val::Big(_) => true,
             Val::Const(k, 0)
-                if k != 0 && (k == self.prim.yes || k == self.prim.no || k == self.prim.zero) =>
+                if k != 0
+                    && ((self.prim.nat_canonical && k == self.prim.zero)
+                        || (self.prim.bool_canonical
+                            && (k == self.prim.yes || k == self.prim.no))) =>
             {
                 true
             }
@@ -880,7 +1121,7 @@ impl Check<'_> {
     }
 
     pub(crate) fn reduce_nat(&mut self, v: V) -> R<NatStep> {
-        if self.transparency != crate::TransparencyMode::All {
+        if self.transparency != crate::TransparencyMode::All || !self.prim.nat_canonical {
             return Ok(NatStep::Fallback);
         }
         if self.depth >= NATIVE_DEPTH_LIMIT {
@@ -932,6 +1173,9 @@ impl Check<'_> {
                 let Some(op) = self.prim.nat_op(n) else {
                     return Ok(NatStep::Fallback);
                 };
+                if matches!(op, NatOp::Beq | NatOp::Ble) && !self.prim.bool_canonical {
+                    return Ok(NatStep::Fallback);
+                }
                 if matches!(op, NatOp::Add | NatOp::Sub | NatOp::Mul | NatOp::Pow)
                     && matches!(self.node(self.head(b)), Val::Local(..))
                 {
@@ -1007,7 +1251,9 @@ impl Check<'_> {
     fn as_nat_from_whnf(&mut self, n: V) -> Option<V> {
         match self.node(n) {
             Val::Small(_) | Val::Big(_) => Some(n),
-            Val::Const(k, _) if k == self.prim.zero && k != 0 => Some(self.v(Val::Small(0))),
+            Val::Const(k, 0) if self.prim.nat_canonical && k == self.prim.zero && k != 0 => {
+                Some(self.v(Val::Small(0)))
+            }
             Val::Sort(_)
             | Val::Local(..)
             | Val::Const(..)
@@ -1201,7 +1447,9 @@ impl Check<'_> {
                         (Val::Const(n, 0), 2) => {
                             let a = self.slice(nat_v)[0];
                             let b = self.slice(nat_v)[1];
-                            let Some(op) = self.prim.nat_op(n) else {
+                            let Some(op) = self.prim.nat_op(n).filter(|op| {
+                                self.prim.bool_canonical || !matches!(op, NatOp::Beq | NatOp::Ble)
+                            }) else {
                                 if orig == 0 {
                                     return Ok(NatStep::Fallback);
                                 }
@@ -1495,7 +1743,7 @@ impl Check<'_> {
         }
         match self.node(v) {
             Val::Small(_) | Val::Big(_) => true,
-            Val::Const(n, 0) => n == self.prim.zero && n != 0,
+            Val::Const(n, 0) => self.prim.nat_canonical && n == self.prim.zero && n != 0,
             Val::Sort(_)
             | Val::Local(..)
             | Val::Const(..)
@@ -1751,6 +1999,7 @@ impl Check<'_> {
                 self.intern_nat_val(sub)?
             }
             Val::Str(i) => {
+                self.validate_string_expansion()?;
                 let ch = self.require_builtin(self.prim.char_ty, "Char", 0)?;
                 let of_nat = self.require_builtin(self.prim.char_of_nat, "Char.ofNat", 0)?;
                 let level = self.h.levels.lists.intern(&[0]);

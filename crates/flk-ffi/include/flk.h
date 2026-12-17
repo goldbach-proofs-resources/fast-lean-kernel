@@ -9,6 +9,21 @@
 extern "C" {
 #endif
 
+/*
+ * Experimental C ABI bindings for embedding fast-lean-kernel.
+ *
+ * Common preconditions across all verification entrypoints:
+ * - data / len: when len > 0, data must be non-NULL, readable for len bytes,
+ *   not concurrently mutated during the call, and len <= PTRDIFF_MAX (isize::MAX).
+ * - err_buf / err_buf_len: optional caller output buffer (may be uninitialized,
+ *   NULL, or len 0). When non-NULL and err_buf_len > 0, err_buf must be writable
+ *   for err_buf_len bytes, err_buf_len <= PTRDIFF_MAX, and must NOT overlap data.
+ *   On return, receives a NUL-terminated valid UTF-8 string (truncated on a UTF-8
+ *   scalar boundary if needed; empty string on FLK_STATUS_ACCEPTED).
+ * - Panic policy: release builds use `panic = "abort"` (no catch_unwind across FFI),
+ *   so an internal Rust panic aborts the host process.
+ */
+
 /* Return codes shared by all verification entrypoints. */
 #define FLK_STATUS_ACCEPTED     0
 #define FLK_STATUS_REJECTED     1
@@ -20,11 +35,8 @@ const char *flk_version(void);
 
 /*
  * Verify a lean4export v3.1.0 NDJSON buffer in memory.
- * - data / len: UTF-8 NDJSON payload (non-NULL when len > 0).
  * - strict_arena: true for strict Arena semantics, false for OleanLibrary policy.
  * - threads: worker thread count (0 = auto-detect cores, 1 = single-threaded).
- * - err_buf / err_buf_len: optional caller buffer receiving a NUL-terminated UTF-8
- *   diagnostic on non-zero return (may be NULL or 0).
  */
 int32_t flk_verify_ndjson(
     const uint8_t *data,
@@ -38,6 +50,7 @@ int32_t flk_verify_ndjson(
 /*
  * Verify a standalone KPRF\x01 binary proof bundle in memory.
  * - verify_builtins: when true, runs canonical Lean 4 primitive pinning before checking.
+ * - threads: worker thread count (0 = auto-detect cores, 1 = single-threaded).
  */
 int32_t flk_verify_kproof(
     const uint8_t *data,
@@ -49,8 +62,9 @@ int32_t flk_verify_kproof(
 );
 
 /*
- * Authenticate and structurally validate a FLKSNAP\x01 snapshot buffer in memory
- * (Merkle root + parallel 16 MiB SHA-256 stripes + arena bounds).
+ * Verify keyless SHA-256 Merkle/stripe integrity and structural arena bounds of an
+ * in-memory FLKSNAP\x01 snapshot buffer (does NOT re-typecheck declarations).
+ * - threads: worker thread count (0 = auto-detect cores, 1 = single-threaded).
  */
 int32_t flk_verify_snapshot(
     const uint8_t *data,

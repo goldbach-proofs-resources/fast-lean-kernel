@@ -412,7 +412,62 @@ pub(crate) fn eq_key(a: V, b: V) -> u64 {
     (u64::from(lo) << 32) | u64::from(hi)
 }
 
+enum EvalFrame {
+    App {
+        e: E,
+        key: Env,
+        env: Env,
+        start: usize,
+        next: usize,
+    },
+    Lam {
+        e: E,
+        key: Env,
+        env: Env,
+        body: E,
+    },
+    Pi {
+        e: E,
+        key: Env,
+        env: Env,
+        body: E,
+    },
+    LetTy {
+        e: E,
+        key: Env,
+        env: Env,
+        val_e: E,
+        body_e: E,
+    },
+    LetVal {
+        e: E,
+        key: Env,
+        env: Env,
+        ty_v: V,
+        body_e: E,
+    },
+    LetBody {
+        e: E,
+        key: Env,
+        ty_v: V,
+        val_v: V,
+    },
+    Proj {
+        e: E,
+        key: Env,
+        name: Name,
+        idx: u32,
+    },
+}
+
+#[derive(Default)]
+struct EvalScratch {
+    stack: Vec<EvalFrame>,
+    calls: Vec<u32>,
+}
+
 pub(crate) struct Heap {
+    deep_eval: EvalScratch,
     pub(crate) val: Vec<Val>,
     pub(crate) args: Vec<V>,
     pub(crate) memo: Vec<Memo>,
@@ -444,6 +499,7 @@ impl Default for Heap {
 impl Heap {
     pub(crate) fn new() -> Self {
         let mut s = Self {
+            deep_eval: EvalScratch::default(),
             val: Vec::with_capacity(4096),
             args: Vec::with_capacity(8192),
             memo: Vec::with_capacity(4096),
@@ -567,6 +623,7 @@ pub(crate) struct Check<'a> {
     pub(crate) prim: Primitives,
     pub(crate) nat_valid_after: u32,
     pub(crate) string_valid_after: u32,
+    pub(crate) string_expand_valid_after: u32,
     pub(crate) naturals: &'a SharedNaturals,
     pub(crate) depth: u32,
     pub(crate) steps: u64,
@@ -603,6 +660,7 @@ impl<'a> Check<'a> {
             prim,
             nat_valid_after: u32::MAX,
             string_valid_after: u32::MAX,
+            string_expand_valid_after: u32::MAX,
             naturals,
             depth: 0,
             steps: 0,
@@ -1174,11 +1232,21 @@ impl<'a> Check<'a> {
     #[inline(always)]
     fn eval_cache_key(&self, e: E, env: Env) -> Env {
         let usage = self.p.uses[e as usize];
-        if (usage & BVAR_MASK) != 0 {
-            if (usage & 1) != 0 {
-                env
+        if (usage & 1) != 0 {
+            if usage == 1 {
+                self.h.env[env as usize].slot
             } else {
-                self.outer(env, usage.trailing_zeros())
+                env
+            }
+        } else if (usage & BVAR_MASK) != 0 {
+            let first = self.outer(env, usage.trailing_zeros());
+            // For this fixed expression a single low bit and no open
+            // universes make that slot the entire substitution. HIGH_USE
+            // summarizes multiple possible slots and must keep its chain.
+            if usage < source::HIGH_USE && usage.is_power_of_two() {
+                self.h.env[first as usize].slot
+            } else {
+                first
             }
         } else if usage == 0 {
             0
@@ -1406,57 +1474,14 @@ impl<'a> Check<'a> {
 
     #[cold]
     fn eval_iter_inner(&mut self, root_e: E, root_env: Env) -> R<V> {
-        enum Frame {
-            App {
-                e: E,
-                key: Env,
-                env: Env,
-                expr_start: usize,
-                val_start: usize,
-            },
-            Lam {
-                e: E,
-                key: Env,
-                env: Env,
-                body: E,
-            },
-            Pi {
-                e: E,
-                key: Env,
-                env: Env,
-                body: E,
-            },
-            LetTy {
-                e: E,
-                key: Env,
-                env: Env,
-                val_e: E,
-                body_e: E,
-            },
-            LetVal {
-                e: E,
-                key: Env,
-                env: Env,
-                ty_v: V,
-                body_e: E,
-            },
-            LetBody {
-                e: E,
-                key: Env,
-                ty_v: V,
-                val_v: V,
-            },
-            Proj {
-                e: E,
-                key: Env,
-                name: Name,
-                idx: u32,
-            },
-        }
-
-        let mut stack: Vec<Frame> = Vec::with_capacity(64);
-        let mut expr_pool: Vec<E> = Vec::with_capacity(64);
-        let mut val_pool: Vec<V> = Vec::with_capacity(64);
+        use EvalFrame as Frame;
+        // Nested applications append disjoint suffixes. Each expression ID
+        // is overwritten by its result, in head-to-tail evaluation order.
+        // Taking scratch leaves an empty workspace behind on every error.
+        let EvalScratch {
+            mut stack,
+            mut calls,
+        } = std::mem::take(&mut self.h.deep_eval);
         let mut cur_e = root_e;
         let mut cur_env = root_env;
         let mut result: V;
@@ -1480,26 +1505,26 @@ impl<'a> Check<'a> {
                 } else {
                     match node.tag() {
                         TAG_APP => {
-                            let expr_start = expr_pool.len();
-                            let val_start = val_pool.len();
+                            let start = calls.len();
                             let mut cursor = node;
-                            let head_e = loop {
-                                expr_pool.push(cursor.b());
+                            loop {
+                                calls.push(cursor.b());
                                 let next_f = cursor.a();
-                                let fnode = self.p.expr(next_f);
-                                if fnode.tag() != TAG_APP {
-                                    break next_f;
+                                cursor = self.p.expr(next_f);
+                                if cursor.tag() != TAG_APP {
+                                    calls.push(next_f);
+                                    break;
                                 }
-                                cursor = fnode;
-                            };
+                            }
+                            calls[start..].reverse();
                             stack.push(Frame::App {
                                 e: cur_e,
                                 key,
                                 env: cur_env,
-                                expr_start,
-                                val_start,
+                                start,
+                                next: start,
                             });
-                            cur_e = head_e;
+                            cur_e = calls[start];
                             continue 'dispatch;
                         }
                         TAG_LAM => {
@@ -1623,25 +1648,25 @@ impl<'a> Check<'a> {
                         e,
                         key,
                         env,
-                        expr_start,
-                        val_start,
+                        start,
+                        next,
                     } => {
-                        val_pool.push(result);
-                        if expr_pool.len() > expr_start {
-                            let next_e = expr_pool.pop().unwrap();
+                        calls[next] = result;
+                        let next = next + 1;
+                        if next < calls.len() {
                             stack.push(Frame::App {
                                 e,
                                 key,
                                 env,
-                                expr_start,
-                                val_start,
+                                start,
+                                next,
                             });
-                            cur_e = next_e;
+                            cur_e = calls[next];
                             cur_env = env;
                             continue 'dispatch;
                         }
-                        let v = self.apps(val_pool[val_start], &val_pool[val_start + 1..]);
-                        val_pool.truncate(val_start);
+                        let v = self.apps(calls[start], &calls[start + 1..]);
+                        calls.truncate(start);
                         self.h.eval.put(e, key, v);
                         result = v;
                     }
@@ -1711,6 +1736,10 @@ impl<'a> Check<'a> {
                         result = v;
                     }
                 }
+            }
+            debug_assert!(calls.is_empty());
+            if stack.capacity() <= 1024 && calls.capacity() <= 8192 {
+                self.h.deep_eval = EvalScratch { stack, calls };
             }
             return Ok(result);
         }
@@ -7141,5 +7170,135 @@ mod tests {
             tx.try_commit().unwrap();
             assert_eq!(session.verified_decl_len(), 2);
         }
+    }
+}
+
+#[cfg(test)]
+mod eval_workspace_tests {
+    use super::*;
+    use crate::arena::intern::ExprInput;
+
+    #[test]
+    fn compact_capture_trims_all_low_masks_and_preserves_shared_suffixes() {
+        let mut arena = GlobalArena::new();
+        let mut bodies = vec![arena.intern_expr(ExprInput::BVar(0))];
+        for i in 1..source::HIGH_USE.trailing_zeros() {
+            let arg_id = arena.intern_expr(ExprInput::BVar(i));
+            for j in 0..bodies.len() {
+                let fn_id = bodies[j];
+                bodies.push(arena.intern_expr(ExprInput::App { fn_id, arg_id }));
+            }
+        }
+        let owned = OwnedProgram::from_arena(&arena, CheckPolicy::StrictArena, 1).unwrap();
+        let p = owned.view(&arena);
+        let ns = SharedNaturals::default();
+        let mut c = Check::new(&p, Primitives::new(&p), &ns);
+        let mut rows = vec![0];
+        for i in 0..15 {
+            let x = if i % 4 == 0 { 1 } else { c.v(Val::Small(i)) };
+            rows.push(c.push(*rows.last().unwrap(), x));
+        }
+        for (mask, body) in bodies.into_iter().enumerate() {
+            let len = (usize::BITS - mask.leading_zeros()) as usize;
+            for env in [rows[len], rows[15]] {
+                let mut expected = 0;
+                for n in (0..len).rev() {
+                    let v = c.slot(env, n as u32).unwrap();
+                    expected = c.push(expected, if mask & (1 << n) == 0 { 1 } else { v });
+                }
+                assert_eq!(c.capture(body.0, env).unwrap(), Scope(body.0, expected));
+            }
+            if len > 1 {
+                assert!(c.capture(body.0, rows[len - 1]).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn ancestor_and_single_slot_keys_respect_free_variables() {
+        let mut arena = GlobalArena::new();
+        let b = arena.intern_expr(ExprInput::BVar(3));
+        let single = arena.intern_expr(ExprInput::App {
+            fn_id: b,
+            arg_id: b,
+        });
+        let hi = arena.intern_expr(ExprInput::BVar(17));
+        let high = arena.intern_expr(ExprInput::App {
+            fn_id: hi,
+            arg_id: hi,
+        });
+        let owned = OwnedProgram::from_arena(&arena, CheckPolicy::StrictArena, 1).unwrap();
+        let p = owned.view(&arena);
+        let ns = SharedNaturals::default();
+        let mut c = Check::new(&p, Primitives::new(&p), &ns);
+        let mut rows = vec![0];
+        for i in 0..64 {
+            let x = c.v(Val::Small(i));
+            rows.push(c.push(*rows.last().unwrap(), x));
+        }
+        for (i, &env) in rows.iter().enumerate() {
+            for n in 0..=i + 3 {
+                assert_eq!(c.outer(env, n as u32), rows[i.saturating_sub(n)]);
+            }
+        }
+        let mut a = rows[32];
+        let mut b = rows[64];
+        for _ in 0..16 {
+            a = c.push(a, 1);
+            b = c.push(b, 1);
+        }
+        let v = c.eval(single.0, a).unwrap();
+        let key = c.eval_cache_key(single.0, b);
+        assert_eq!(c.h.eval.get(single.0, key), v);
+        assert_eq!(c.eval(single.0, b).unwrap(), v);
+        assert!(c.eval(single.0, 0).is_err());
+        assert_ne!(c.eval(high.0, a).unwrap(), c.eval(high.0, b).unwrap());
+    }
+
+    #[test]
+    fn deep_calls_restore_outer_arguments_and_discard_partial_results() {
+        let mut arena = GlobalArena::new();
+        let f = arena.intern_expr(ExprInput::BVar(2));
+        let x = arena.intern_expr(ExprInput::BVar(1));
+        let y = arena.intern_expr(ExprInput::BVar(0));
+        let mut body = x;
+        for _ in 0..180 {
+            let a = arena.intern_expr(ExprInput::App {
+                fn_id: f,
+                arg_id: y,
+            });
+            let b = arena.intern_expr(ExprInput::App {
+                fn_id: a,
+                arg_id: body,
+            });
+            body = arena.intern_expr(ExprInput::App {
+                fn_id: b,
+                arg_id: x,
+            });
+        }
+        let owned = OwnedProgram::from_arena(&arena, CheckPolicy::StrictArena, 1).unwrap();
+        let p = owned.view(&arena);
+        let ns = SharedNaturals::default();
+        let mut c = Check::new(&p, Primitives::new(&p), &ns);
+        let f = c.v(Val::Small(1));
+        let x = c.v(Val::Small(2));
+        let y = c.v(Val::Small(3));
+        let e = c.push(0, f);
+        let e = c.push(e, x);
+        let e = c.push(e, y);
+        c.budget = 100;
+        assert!(matches!(
+            c.eval_iter(body.0, e),
+            Err(V2Error::BudgetExhausted)
+        ));
+        c.budget = u64::MAX;
+        let mut v = c.eval_iter(body.0, e).unwrap();
+        for _ in 0..180 {
+            assert_eq!(c.head(v), f);
+            let args = c.slice(v);
+            assert_eq!((args.len(), args[0], args[2]), (3, y, x));
+            v = args[1];
+        }
+        assert_eq!(v, x);
     }
 }

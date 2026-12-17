@@ -2885,7 +2885,10 @@ pub fn parse_ndjson_file(path: &std::path::Path) -> Result<GlobalArena, KernelEr
     res
 }
 
-/// Parse raw `lean4export` v3.1.0 NDJSON bytes into a globally hash-consed `GlobalArena`.
+/// Parse raw `lean4export` v3.1.0 NDJSON bytes into a `GlobalArena`.
+///
+/// Names and universe levels are globally interned, while expression nodes are appended
+/// uninterned (`NdjsonParser::with_input_len` skips expr hash-consing caches for throughput).
 pub fn parse_ndjson(bytes: &[u8]) -> Result<GlobalArena, KernelError> {
     let mut parser = NdjsonParser::with_input_len(bytes.len());
     let mut line_no = 0usize;
@@ -2971,7 +2974,7 @@ mod tests {
             "{\"mdata\":{\"data\":{\"nested\":[1,true,null,-3.5e2]},\"expr\":12},\"ie\":13}\n",
             "{\"axiom\":{\"type\":0,\"isUnsafe\":false,\"name\":1000000,\"levelParams\":[10]}}\n",
             "{\"def\":{\"value\":5,\"type\":7,\"safety\":\"safe\",\"name\":5,\"levelParams\":[10],\"hints\":{\"regular\":7},\"all\":[5]}}\n",
-            "{\"thm\":{\"all\":[10],\"value\":5,\"type\":7,\"name\":10,\"levelParams\":[]}}\n",
+            "{\"thm\":{\"all\":[10],\"value\":6,\"type\":7,\"name\":10,\"levelParams\":[]}}\n",
             "{\"opaque\":{\"all\":[3],\"value\":5,\"type\":7,\"name\":3,\"levelParams\":[],\"isUnsafe\":false}}\n",
             "{\"quot\":{\"type\":0,\"name\":6,\"levelParams\":[10],\"kind\":\"type\"}}\n",
             "{\"inductive\":{\"recs\":[{\"type\":7,\"rules\":[{\"rhs\":5,\"nfields\":1,\"ctor\":3}],\"numParams\":0,\"numMotives\":1,\"numMinors\":1,\"numIndices\":0,\"name\":4,\"levelParams\":[10],\"k\":false,\"isUnsafe\":false,\"all\":[2]}],\"types\":[{\"type\":1,\"numParams\":0,\"numNested\":0,\"numIndices\":0,\"name\":2,\"levelParams\":[10],\"isUnsafe\":false,\"isReflexive\":false,\"isRec\":false,\"ctors\":[3],\"all\":[2]}],\"ctors\":[{\"type\":7,\"numParams\":0,\"numFields\":1,\"name\":3,\"levelParams\":[10],\"isUnsafe\":false,\"induct\":2,\"cidx\":0}]}}\n"
@@ -2987,7 +2990,8 @@ mod tests {
         assert_eq!((block.ctors_start, block.ctors_end), (6, 7));
         assert_eq!((block.recs_start, block.recs_end), (7, 8));
 
-        // Verify alpha-equivalence deduplicated ie:5 and ie:6 into a single ExprHot Lam node!
+        // Verify both ie:5 (implicit Lam) and ie:6 (default Lam) are parsed and preserved as
+        // distinct uninterned Lam nodes sharing the same domain/body structure.
         let def_decl = arena.get_decl(DeclId(1));
         let thm_decl = arena.get_decl(DeclId(2));
         match (def_decl, thm_decl) {
@@ -3000,7 +3004,12 @@ mod tests {
                 },
                 Decl::Theorem { val: thm_val, .. },
             ) => {
-                assert_eq!(def_val, thm_val);
+                assert_ne!(def_val, thm_val);
+                let def_hot = arena.get_expr(*def_val);
+                let thm_hot = arena.get_expr(*thm_val);
+                assert_eq!(def_hot.tag, ExprTag::Lam);
+                assert_eq!(thm_hot.tag, ExprTag::Lam);
+                assert_eq!((def_hot.a, def_hot.b), (thm_hot.a, thm_hot.b));
                 assert_eq!(*hints, ReducibilityHints::Regular(7));
                 assert_eq!(*safety, DefinitionSafety::Safe);
             }
