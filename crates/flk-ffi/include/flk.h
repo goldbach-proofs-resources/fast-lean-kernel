@@ -13,15 +13,18 @@ extern "C" {
  * Experimental C ABI bindings for embedding fast-lean-kernel.
  *
  * Common preconditions across all verification entrypoints:
- * - data / len: when len > 0, data must be non-NULL, readable for len bytes,
- *   not concurrently mutated during the call, and len <= PTRDIFF_MAX (isize::MAX).
+ * - data / len: when len > 0, data must be non-NULL, point to len initialized readable
+ *   bytes within a single allocated object, not be concurrently mutated during the call,
+ *   and len <= PTRDIFF_MAX (isize::MAX). When len == 0, data may be NULL.
  * - err_buf / err_buf_len: optional caller output buffer (may be uninitialized,
- *   NULL, or len 0). When non-NULL and err_buf_len > 0, err_buf must be writable
- *   for err_buf_len bytes, err_buf_len <= PTRDIFF_MAX, and must NOT overlap data.
- *   On return, receives a NUL-terminated valid UTF-8 string (truncated on a UTF-8
- *   scalar boundary if needed; empty string on FLK_STATUS_ACCEPTED).
- * - Panic policy: release builds use `panic = "abort"` (no catch_unwind across FFI),
- *   so an internal Rust panic aborts the host process.
+ *   NULL, or len 0). When non-NULL and err_buf_len > PTRDIFF_MAX, the call returns
+ *   FLK_STATUS_INVALID_ARG and leaves err_buf untouched. Otherwise, when non-NULL and
+ *   err_buf_len > 0, err_buf must point to err_buf_len writable bytes within a single
+ *   allocated object, must not be concurrently read or written during the call, and must
+ *   NOT overlap data. On return, receives a NUL-terminated valid UTF-8 string (truncated
+ *   on a UTF-8 scalar boundary if needed; empty string on FLK_STATUS_ACCEPTED).
+ * - Panic policy: any panic unwinding across an extern "C" entrypoint aborts the host
+ *   process (Rust 1.81+ C ABI semantics, in addition to release `panic = "abort"`).
  */
 
 /* Return codes shared by all verification entrypoints. */

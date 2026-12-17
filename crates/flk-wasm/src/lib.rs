@@ -147,4 +147,44 @@ mod tests {
         let bad_snap = verify_snapshot_bytes(b"NOT_A_SNAPSHOT");
         assert_eq!(bad_snap.status, VerifyStatus::Rejected);
     }
+
+    #[test]
+    fn wasm_verify_snapshot_accepts_valid_snapshot_with_zero_safe_checked() {
+        use flk_frontend::snapshot::{encode_snapshot_bytes, SnapshotSaveOptions};
+        use flk_ir::types::{Decl, LevelId, NameId};
+
+        let mut arena = GlobalArena::new_uninterned();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let n_p = arena.intern_name_str(NameId::ANONYMOUS, "P");
+        let n_q = arena.intern_name_str(NameId::ANONYMOUS, "Q");
+        arena.push_decl(Decl::Axiom {
+            name: n_p,
+            level_params: Box::default(),
+            ty: prop,
+            is_unsafe: false,
+        });
+        arena.push_decl(Decl::Axiom {
+            name: n_q,
+            level_params: Box::default(),
+            ty: prop,
+            is_unsafe: false,
+        });
+
+        let opts = SnapshotSaveOptions {
+            policy: CheckPolicy::StrictArena,
+            flags: 0,
+            modules: &["Wasm.Test".to_string()],
+            provenance: &[],
+            threads: 1,
+        };
+        let (snap_bytes, _meta) = encode_snapshot_bytes(&arena, &opts).expect("encode snapshot");
+        let res = verify_snapshot_bytes(&snap_bytes);
+        assert_eq!(res.status, VerifyStatus::Accepted, "msg={}", res.message);
+        assert!(res.message.is_empty());
+        assert_eq!(res.total_decls, 2);
+        assert_eq!(
+            res.safe_checked, 0,
+            "verify_snapshot_bytes checks integrity/bounds only and must report safe_checked == 0"
+        );
+    }
 }
