@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Pure zero-I/O WebAssembly-ready verification bindings for fast-lean-kernel"
+description = "Experimental pure zero-I/O Rust rlib verification entrypoints compiling on wasm32-unknown-unknown (no cdylib/wasm-bindgen exports)"
 
 [dependencies]
 flk-ir = { workspace = true }
