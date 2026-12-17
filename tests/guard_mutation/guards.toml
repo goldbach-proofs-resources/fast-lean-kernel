@@ -1178,3 +1178,66 @@ replacement = '''    if resolved != entry.public_path
 target = "unit_olean_lazy"
 positive_test = "phase2_lazy_one_wave_prefetch_and_uninterned_rollback_parity"
 negative_test = "ind202_lazy_same_size_atomic_replace_between_waves_rejected_by_file_identity"
+
+[[guards]]
+id = "v2_nat_list_cons_signature_gate"
+category = "nat"
+file = "crates/flk-kernel/src/nat.rs"
+description = "validate_string_expansion must validate canonical List.cons.{u} : (α : Type u) -> α -> List.{u} α -> List.{u} α signature"
+anchor = '''        let list_sigs_ok = self.src_is_canonical_list_ty(list_d)
+            && self.src_is_canonical_list_nil_ty(list_n, nil_d)
+            && self.src_is_canonical_list_cons_ty(list_n, cons_d);'''
+replacement = '''        let list_sigs_ok = self.src_is_canonical_list_ty(list_d)
+            && self.src_is_canonical_list_nil_ty(list_n, nil_d);
+        let _ = cons_d;'''
+target = "redteam_canonical_primitives"
+positive_test = "canonical_string_and_nat_positive_accepts"
+negative_test = "issue366_forged_list_cons_fields_cannot_prove_false_with_zero_axioms"
+
+[[guards]]
+id = "v2_compute_disjoint_bool_canonical_gate"
+category = "compute"
+file = "crates/flk-kernel/src/compute.rs"
+description = "Machine::disjoint must gate its Bool constructor shortcut on has_canonical_bool()"
+anchor = '''            // 2. Concrete `Bool` comparison (only when `Bool : Type 0` is canonical).
+            if self.has_canonical_bool() {'''
+replacement = '''            // 2. Concrete `Bool` comparison (only when `Bool : Type 0` is canonical).
+            if true {'''
+target = "redteam_canonical_primitives"
+positive_test = "canonical_string_and_nat_positive_accepts"
+negative_test = "issue366_prop_bool_inside_type_wrapper_not_falsely_separated"
+
+[[guards]]
+id = "v2_bool_canonical_primitives_gate"
+category = "nat"
+file = "crates/flk-kernel/src/nat.rs"
+description = "Primitives::new must enforce canonical Bool : Type 0 shape before enabling Nat.beq/Nat.ble/Bool shortcuts"
+anchor = '''            eq_refl,
+            nat_canonical,
+            bool_canonical,'''
+replacement = '''            eq_refl,
+            nat_canonical,
+            bool_canonical: { let _ = bool_canonical; true },'''
+target = "redteam_canonical_primitives"
+positive_test = "canonical_string_and_nat_positive_accepts"
+negative_test = "issue366_non_canonical_bool_blocks_nat_beq_shortcut"
+
+[[guards]]
+id = "v2_eq_iter_nat_succ_canonical_gate"
+category = "equality"
+file = "crates/flk-kernel/src/equality.rs"
+description = "equality::eq_iter_compare must require nat_canonical before stripping Nat.succ wrappers"
+anchor = '''                    (Val::App(f, ..), Val::App(g, ..))
+                        if f == g
+                            && self.prim.nat_canonical
+                            && matches!(self.node(f), Val::Const(k, 0) if k == self.prim.succ && k != 0)
+                            && self.slice(a).len() == 1
+                            && self.slice(b).len() == 1 =>'''
+replacement = '''                    (Val::App(f, ..), Val::App(g, ..))
+                        if f == g
+                            && matches!(self.node(f), Val::Const(k, 0) if k == self.prim.succ && k != 0)
+                            && self.slice(a).len() == 1
+                            && self.slice(b).len() == 1 =>'''
+target = "redteam_canonical_primitives"
+positive_test = "canonical_string_and_nat_positive_accepts"
+negative_test = "issue366_iter_non_canonical_nat_succ_stripping_requires_nat_canonical"
