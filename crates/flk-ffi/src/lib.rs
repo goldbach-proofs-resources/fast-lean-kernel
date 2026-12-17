@@ -4,8 +4,8 @@
 //! `flk-builtins-audit`, and `flk-frontend`; `unsafe` in this crate is strictly confined
 //! to validating C pointer/length pairs at the FFI boundary.
 //!
-//! **Panic policy**: workspace release builds configure `panic = "abort"` (no `catch_unwind`
-//! across the C ABI boundary), so an unexpected internal panic aborts the host process.
+//! **Panic policy**: `extern "C"` entrypoints abort the host process on unwind (and workspace
+//! release builds additionally configure `panic = "abort"` with no `catch_unwind` across FFI).
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![cfg_attr(not(test), deny(clippy::wildcard_enum_match_arm))]
@@ -81,14 +81,18 @@ pub extern "C" fn flk_version() -> *const c_char {
 
 /// Verify a `lean4export` v3.1.0 NDJSON buffer in memory.
 ///
-/// Release builds use `panic = "abort"` (no `catch_unwind` across FFI).
+/// Any panic across the `extern "C"` ABI boundary aborts the host process (Rust 1.81+ C-unwind
+/// boundary semantics, in addition to release `panic = "abort"`).
 ///
 /// # Safety
-/// - When `len > 0`, `data` must point to `len` readable bytes valid and not concurrently mutated
-///   for the duration of the call, and `len <= isize::MAX as usize`.
-/// - When `err_buf` is non-null and `err_buf_len > 0`, `err_buf` must point to `err_buf_len`
-///   writable (possibly uninitialized) bytes valid for the duration of the call,
-///   `err_buf_len <= isize::MAX as usize`, and `err_buf` must not overlap `data`.
+/// - When `len > 0`, `data` must point to `len` initialized, readable bytes within a single
+///   allocated object, valid and not concurrently mutated for the duration of the call, and
+///   `len <= isize::MAX as usize`.
+/// - When `err_buf` is non-null and `err_buf_len > 0`: if `err_buf_len > isize::MAX as usize`,
+///   the function returns `FLK_STATUS_INVALID_ARG` without touching `err_buf`; otherwise
+///   `err_buf` must point to `err_buf_len` writable (possibly uninitialized) bytes within a
+///   single allocated object, valid and not concurrently read or written by other threads for
+///   the duration of the call, and must not overlap `data`.
 #[no_mangle]
 pub unsafe extern "C" fn flk_verify_ndjson(
     data: *const u8,
@@ -139,14 +143,18 @@ pub unsafe extern "C" fn flk_verify_ndjson(
 
 /// Verify a standalone `KPRF\x01` binary proof bundle in memory.
 ///
-/// Release builds use `panic = "abort"` (no `catch_unwind` across FFI).
+/// Any panic across the `extern "C"` ABI boundary aborts the host process (Rust 1.81+ C-unwind
+/// boundary semantics, in addition to release `panic = "abort"`).
 ///
 /// # Safety
-/// - When `len > 0`, `data` must point to `len` readable bytes valid and not concurrently mutated
-///   for the duration of the call, and `len <= isize::MAX as usize`.
-/// - When `err_buf` is non-null and `err_buf_len > 0`, `err_buf` must point to `err_buf_len`
-///   writable (possibly uninitialized) bytes valid for the duration of the call,
-///   `err_buf_len <= isize::MAX as usize`, and `err_buf` must not overlap `data`.
+/// - When `len > 0`, `data` must point to `len` initialized, readable bytes within a single
+///   allocated object, valid and not concurrently mutated for the duration of the call, and
+///   `len <= isize::MAX as usize`.
+/// - When `err_buf` is non-null and `err_buf_len > 0`: if `err_buf_len > isize::MAX as usize`,
+///   the function returns `FLK_STATUS_INVALID_ARG` without touching `err_buf`; otherwise
+///   `err_buf` must point to `err_buf_len` writable (possibly uninitialized) bytes within a
+///   single allocated object, valid and not concurrently read or written by other threads for
+///   the duration of the call, and must not overlap `data`.
 #[no_mangle]
 pub unsafe extern "C" fn flk_verify_kproof(
     data: *const u8,
@@ -203,17 +211,21 @@ pub unsafe extern "C" fn flk_verify_kproof(
     map_outcome(outcome, err_slice)
 }
 
-/// Verify keyless SHA-256 Merkle/stripe integrity and structural arena bounds of an in-memory
+/// Verify keyless SHA-256 integrity and structural arena bounds of an in-memory
 /// `FLKSNAP\x01` snapshot payload (does NOT re-typecheck declarations).
 ///
-/// Release builds use `panic = "abort"` (no `catch_unwind` across FFI).
+/// Any panic across the `extern "C"` ABI boundary aborts the host process (Rust 1.81+ C-unwind
+/// boundary semantics, in addition to release `panic = "abort"`).
 ///
 /// # Safety
-/// - When `len > 0`, `data` must point to `len` readable bytes valid and not concurrently mutated
-///   for the duration of the call, and `len <= isize::MAX as usize`.
-/// - When `err_buf` is non-null and `err_buf_len > 0`, `err_buf` must point to `err_buf_len`
-///   writable (possibly uninitialized) bytes valid for the duration of the call,
-///   `err_buf_len <= isize::MAX as usize`, and `err_buf` must not overlap `data`.
+/// - When `len > 0`, `data` must point to `len` initialized, readable bytes within a single
+///   allocated object, valid and not concurrently mutated for the duration of the call, and
+///   `len <= isize::MAX as usize`.
+/// - When `err_buf` is non-null and `err_buf_len > 0`: if `err_buf_len > isize::MAX as usize`,
+///   the function returns `FLK_STATUS_INVALID_ARG` without touching `err_buf`; otherwise
+///   `err_buf` must point to `err_buf_len` writable (possibly uninitialized) bytes within a
+///   single allocated object, valid and not concurrently read or written by other threads for
+///   the duration of the call, and must not overlap `data`.
 #[no_mangle]
 pub unsafe extern "C" fn flk_verify_snapshot(
     data: *const u8,
@@ -270,11 +282,12 @@ mod tests {
             .expect("valid UTF-8 version");
         assert!(!ver.is_empty());
 
-        // Pass genuinely uninitialized stack memory as `err_buf` to confirm zero UB.
-        let mut uninit_buf = [MaybeUninit::<u8>::uninit(); 256];
+        // Pass genuinely uninitialized stack memory as `err_buf` without reborrowing
+        // `uninit_buf` after creating `err_ptr` (avoids Stacked/Tree Borrows aliasing UB).
+        const ERR_CAP: usize = 256;
+        let mut uninit_buf = [MaybeUninit::<u8>::uninit(); ERR_CAP];
         let err_ptr = uninit_buf.as_mut_ptr().cast::<u8>();
-        let null_rc =
-            unsafe { flk_verify_ndjson(std::ptr::null(), 10, true, 1, err_ptr, uninit_buf.len()) };
+        let null_rc = unsafe { flk_verify_ndjson(std::ptr::null(), 10, true, 1, err_ptr, ERR_CAP) };
         assert_eq!(null_rc, FLK_STATUS_INVALID_ARG);
         let err_cstr = unsafe { CStr::from_ptr(err_ptr.cast::<c_char>()) }
             .to_str()
@@ -285,47 +298,188 @@ mod tests {
                       {\"in\":1,\"str\":{\"pre\":0,\"str\":\"P\"}}\n\
                       {\"ie\":0,\"sort\":0}\n\
                       {\"axiom\":{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}\n";
-        let ok_rc = unsafe {
-            flk_verify_ndjson(
-                valid.as_ptr(),
-                valid.len(),
-                true,
-                1,
-                err_ptr,
-                uninit_buf.len(),
-            )
-        };
+        let ok_rc =
+            unsafe { flk_verify_ndjson(valid.as_ptr(), valid.len(), true, 1, err_ptr, ERR_CAP) };
         assert_eq!(ok_rc, FLK_STATUS_ACCEPTED);
         assert!(unsafe { CStr::from_ptr(err_ptr.cast::<c_char>()) }
             .to_bytes()
             .is_empty());
 
         let bad_kp = b"GARBAGE";
-        let kp_rc = unsafe {
-            flk_verify_kproof(
-                bad_kp.as_ptr(),
-                bad_kp.len(),
-                true,
-                1,
-                err_ptr,
-                uninit_buf.len(),
-            )
-        };
+        let kp_rc =
+            unsafe { flk_verify_kproof(bad_kp.as_ptr(), bad_kp.len(), true, 1, err_ptr, ERR_CAP) };
         assert_eq!(kp_rc, FLK_STATUS_REJECTED);
         assert!(!unsafe { CStr::from_ptr(err_ptr.cast::<c_char>()) }
             .to_bytes()
             .is_empty());
 
-        let snap_rc = unsafe {
-            flk_verify_snapshot(bad_kp.as_ptr(), bad_kp.len(), 0, err_ptr, uninit_buf.len())
-        };
+        let snap_rc =
+            unsafe { flk_verify_snapshot(bad_kp.as_ptr(), bad_kp.len(), 0, err_ptr, ERR_CAP) };
         assert_eq!(snap_rc, FLK_STATUS_REJECTED);
     }
 
     #[test]
+    fn ffi_null_empty_zero_err_buf_and_isize_overflow_boundaries() {
+        let bad_bytes = b"GARBAGE";
+        let over_isize = (isize::MAX as usize) + 1;
+
+        // 1. Non-null `err_buf` with `err_buf_len == 0` must remain completely untouched.
+        let mut sentinel = [0xA5u8; 8];
+        let s_ptr = sentinel.as_mut_ptr();
+        assert_eq!(
+            unsafe { flk_verify_ndjson(bad_bytes.as_ptr(), bad_bytes.len(), true, 1, s_ptr, 0) },
+            FLK_STATUS_REJECTED
+        );
+        assert_eq!(
+            unsafe { flk_verify_kproof(bad_bytes.as_ptr(), bad_bytes.len(), true, 1, s_ptr, 0) },
+            FLK_STATUS_REJECTED
+        );
+        assert_eq!(
+            unsafe { flk_verify_snapshot(bad_bytes.as_ptr(), bad_bytes.len(), 1, s_ptr, 0) },
+            FLK_STATUS_REJECTED
+        );
+        assert_eq!(sentinel, [0xA5u8; 8], "err_buf_len == 0 must not write");
+
+        // 2. Null `err_buf` with `err_buf_len == 0` and `err_buf_len > 0` must not dereference.
+        for err_len in [0usize, 64] {
+            assert_eq!(
+                unsafe {
+                    flk_verify_ndjson(
+                        bad_bytes.as_ptr(),
+                        bad_bytes.len(),
+                        true,
+                        1,
+                        std::ptr::null_mut(),
+                        err_len,
+                    )
+                },
+                FLK_STATUS_REJECTED
+            );
+            assert_eq!(
+                unsafe {
+                    flk_verify_kproof(
+                        bad_bytes.as_ptr(),
+                        bad_bytes.len(),
+                        true,
+                        1,
+                        std::ptr::null_mut(),
+                        err_len,
+                    )
+                },
+                FLK_STATUS_REJECTED
+            );
+            assert_eq!(
+                unsafe {
+                    flk_verify_snapshot(
+                        bad_bytes.as_ptr(),
+                        bad_bytes.len(),
+                        1,
+                        std::ptr::null_mut(),
+                        err_len,
+                    )
+                },
+                FLK_STATUS_REJECTED
+            );
+        }
+
+        // 3. `data == null` with `len == 0` is treated as empty slice `&[]` and rejected cleanly.
+        const ERR_CAP: usize = 128;
+        let mut err = [MaybeUninit::<u8>::uninit(); ERR_CAP];
+        let err_ptr = err.as_mut_ptr().cast::<u8>();
+        assert_eq!(
+            unsafe { flk_verify_ndjson(std::ptr::null(), 0, true, 1, err_ptr, ERR_CAP) },
+            FLK_STATUS_REJECTED
+        );
+        assert_eq!(
+            unsafe { flk_verify_kproof(std::ptr::null(), 0, true, 1, err_ptr, ERR_CAP) },
+            FLK_STATUS_REJECTED
+        );
+        assert_eq!(
+            unsafe { flk_verify_snapshot(std::ptr::null(), 0, 1, err_ptr, ERR_CAP) },
+            FLK_STATUS_REJECTED
+        );
+
+        // 4. `len > isize::MAX` returns `FLK_STATUS_INVALID_ARG` across all 3 entrypoints.
+        assert_eq!(
+            unsafe { flk_verify_ndjson(bad_bytes.as_ptr(), over_isize, true, 1, err_ptr, ERR_CAP) },
+            FLK_STATUS_INVALID_ARG
+        );
+        assert!(unsafe { CStr::from_ptr(err_ptr.cast::<c_char>()) }
+            .to_str()
+            .unwrap()
+            .contains("isize::MAX"));
+        assert_eq!(
+            unsafe { flk_verify_kproof(bad_bytes.as_ptr(), over_isize, true, 1, err_ptr, ERR_CAP) },
+            FLK_STATUS_INVALID_ARG
+        );
+        assert_eq!(
+            unsafe { flk_verify_snapshot(bad_bytes.as_ptr(), over_isize, 1, err_ptr, ERR_CAP) },
+            FLK_STATUS_INVALID_ARG
+        );
+
+        // 5. `err_buf_len > isize::MAX` returns `FLK_STATUS_INVALID_ARG` and leaves `err_buf` untouched.
+        let mut untouched = [0x5Au8; 8];
+        let u_ptr = untouched.as_mut_ptr();
+        assert_eq!(
+            unsafe {
+                flk_verify_ndjson(
+                    bad_bytes.as_ptr(),
+                    bad_bytes.len(),
+                    true,
+                    1,
+                    u_ptr,
+                    over_isize,
+                )
+            },
+            FLK_STATUS_INVALID_ARG
+        );
+        assert_eq!(
+            unsafe {
+                flk_verify_kproof(
+                    bad_bytes.as_ptr(),
+                    bad_bytes.len(),
+                    true,
+                    1,
+                    u_ptr,
+                    over_isize,
+                )
+            },
+            FLK_STATUS_INVALID_ARG
+        );
+        assert_eq!(
+            unsafe {
+                flk_verify_snapshot(bad_bytes.as_ptr(), bad_bytes.len(), 1, u_ptr, over_isize)
+            },
+            FLK_STATUS_INVALID_ARG
+        );
+        assert_eq!(
+            untouched, [0x5Au8; 8],
+            "err_buf_len > isize::MAX must leave err_buf untouched"
+        );
+    }
+
+    #[test]
     fn write_err_truncates_on_utf8_scalar_boundaries() {
-        let msg = "α→ℕ!"; // 2 + 3 + 3 + 1 = 9 UTF-8 bytes
-        for cap in 1..=12usize {
+        // 2-byte ('α'), 3-byte ('→'), 3-byte ('ℕ'), 4-byte ('😀'), 1-byte ('!') = 13 UTF-8 bytes
+        let msg = "α→ℕ😀!";
+        let expected_by_cap: &[(usize, &str)] = &[
+            (1, ""),
+            (2, ""),
+            (3, "α"),
+            (4, "α"),
+            (5, "α"),
+            (6, "α→"),
+            (7, "α→"),
+            (8, "α→"),
+            (9, "α→ℕ"),
+            (10, "α→ℕ"),
+            (11, "α→ℕ"),
+            (12, "α→ℕ"),
+            (13, "α→ℕ😀"),
+            (14, "α→ℕ😀!"),
+            (16, "α→ℕ😀!"),
+        ];
+        for &(cap, expected) in expected_by_cap {
             let mut raw = vec![MaybeUninit::<u8>::uninit(); cap];
             write_err(Some(&mut raw), msg);
             // SAFETY: `write_err` always writes a valid UTF-8 prefix followed by NUL.
@@ -333,7 +487,7 @@ mod tests {
             let text = cstr
                 .to_str()
                 .expect("truncated diagnostic must be valid UTF-8");
-            assert!(msg.starts_with(text));
+            assert_eq!(text, expected, "cap={cap}");
             assert!(text.len() < cap);
         }
     }
