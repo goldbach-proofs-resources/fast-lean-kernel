@@ -7,3 +7,5 @@ callgrind.out.*
 .bench_tmp/
 *.pem
 .env
+__pycache__/
+*.py[cod]
