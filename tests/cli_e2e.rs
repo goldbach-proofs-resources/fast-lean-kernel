@@ -2024,3 +2024,52 @@ fn e2e_issue320_snapshot_taint_propagation_flag_chaining_and_lazy_daemon_guard()
         String::from_utf8_lossy(&lazy_kproof.stderr)
     );
 }
+
+#[test]
+fn e2e_ind104_verify_builtins_rejects_forged_eq_rec_and_accepts_canonical() {
+    const FORGED_EQ_REC_NDJSON: &[u8] = br#"{"meta":{"format":{"version":"3.1.0"}}}
+{"in":1,"str":{"pre":0,"str":"Eq"}}
+{"in":2,"str":{"pre":1,"str":"rec"}}
+{"ie":0,"sort":0}
+{"axiom":{"name":2,"levelParams":[],"type":0,"isUnsafe":false}}
+"#;
+
+    let dir = TempDir::new("e2e-ind104-eq-rec");
+    let forged_path = dir.write_file("forged_eq_rec.ndjson", FORGED_EQ_REC_NDJSON);
+
+    // Without --verify-builtins, an arbitrary `axiom Eq.rec : Prop` typechecks.
+    let without_pin = run_bin(
+        &["--strict-arena", forged_path.to_str().unwrap()],
+        &[],
+        None,
+    );
+    assert_eq!(
+        without_pin.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&without_pin.stderr)
+    );
+
+    // With --verify-builtins, forged `Eq.rec` MUST be rejected with BUILTIN_PIN_VIOLATION.
+    let with_pin = run_bin(
+        &[
+            "--strict-arena",
+            "--verify-builtins",
+            forged_path.to_str().unwrap(),
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(
+        with_pin.status.code(),
+        Some(1),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&with_pin.stdout),
+        String::from_utf8_lossy(&with_pin.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&with_pin.stderr).contains("BUILTIN_PIN_VIOLATION"),
+        "stderr={}",
+        String::from_utf8_lossy(&with_pin.stderr)
+    );
+}
