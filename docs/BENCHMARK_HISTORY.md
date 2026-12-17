@@ -1,8 +1,8 @@
 # `Sieve` (formerly `fast-lean-kernel`) Benchmark History (SSOT Ledger)
 
 > **Canonical data source**: `bench_data/history.jsonl` and `bench_data/baselines/*.json`.  
-> **Evidence-gap notice (`2026-12-17`)**: `bench_data/` currently ends at **v1 `174fbb2` (`2026-12-09`)**. The v2 `.olean` table below (`583bdca`–`c0d8b88`) is recorded in Markdown only and has **not** yet been landed as structured JSON baselines (tracked by `IND-101`–`IND-103` in [`docs/INDUSTRIALIZATION_DISPATCH.md`](./INDUSTRIALIZATION_DISPATCH.md)).  
-> **Terminology & comparability**: Never compare cross-machine rows directly, never compare **`.olean` `-j 16` wall time** against **Arena NDJSON `-j 4` virtual CPU time (`instructions:u / 6e9`)**, and distinguish **`leanchecker`** (official C++ checker) from **`leck-kernel`** ([`Goldbach-Proofs/leck`](https://github.com/Goldbach-Proofs/leck), independent Rust checker). Historical tables below preserve their original labels.
+> **Evidence status (`2026-12-17`)**: `bench_data/` now includes the canonical **Phase 1 v2 post-Phase-0 baseline (`80751db`, Rust/Cargo identical to `3edc106` & `34c9629`)** measured uncontended on `48c-goldbach-ci-xupt-linux-x86_64` (Arena-238/266 + all 10 large NDJSON corpora + 2 `eta-struct` cases vs `leck-kernel v0.5.5`, fulfilling `IND-101`–`IND-103` in [`docs/INDUSTRIALIZATION_DISPATCH.md`](./INDUSTRIALIZATION_DISPATCH.md)). The historical v2 `.olean` table below (`583bdca`–`c0d8b88`, plus the `3edc106` post-Phase-0 smoke) remains recorded in Markdown only; the `.olean` same-thread comparison against official C++ `leanchecker --fresh` was not re-run in this batch.  
+> **Terminology & comparability**: Never compare cross-machine rows directly, never compare **`.olean` `-j 16` wall time** against **Arena NDJSON `-j 4` virtual CPU time (`instructions:u / 6e9`)**, never compare **generic x86-64 builds** against **`-Ctarget-cpu=native` + PGO builds**, and distinguish **`leanchecker`** (official C++ checker) from **`leck-kernel`** ([`Goldbach-Proofs/leck`](https://github.com/Goldbach-Proofs/leck), independent Rust checker). Historical tables below preserve their original labels.
 
 ---
 
@@ -38,6 +38,116 @@ Upstream `leanprover/lean-kernel-arena` registers this repository as **`sieve`**
 
 ---
 
+## Phase 1 Canonical Same-Machine 48C A/B (`48c-goldbach-ci-xupt-linux-x86_64`, `2026-12-17`, `IND-101`–`IND-103`)
+
+- **Host & isolation**: `48c-goldbach-ci-xupt-linux-x86_64` (`Intel Xeon Gold 6330 @ 2.00GHz`, KVM 48T = `12 sockets × 4 cores × 1T`, 1 NUMA node, unthrottled cgroup `cpu.max = max 100000`, `251 GiB` RAM, Linux `7.0.0-44-generic` x86_64, inputs stored in `/tmp` `96 GiB` `tmpfs` RAM disk to eliminate disk I/O jitter). Strictly sequential execution with zero competing user workloads (`loadavg` `0.28` at start). `kernel.perf_event_paranoid` was temporarily set to `2` for `instructions:u` capture and restored to `4` immediately afterward.
+- **Measurement coverage**: `100.00%` unscaled `instructions:u` coverage across all 7 `profile238` runs (`238/238` measured each) and all 65 `large_ndjson_ab` rows (`0` measurement errors, `0` timeouts). Peak RSS via GNU `/usr/bin/time %M`.
+- **Compiler flags (apples-to-apples)**: All 4 binaries compiled once with `rustc 1.99.1 (58cf8f9c3 2026-10-13)`, `cargo build --release --locked` (generic x86-64, `lto = "fat"`, `codegen-units = 1`, **no** `-Ctarget-cpu=native`, **no** PGO), executed as identical ELFs on glibc `2.39`.
+  - *Why upstream `leck-kernel` reports `307.3G` on `mathlib` while generic `leck_v055` here reports `398.1B` (`~23%` diff)*: verified in upstream `leanprover/lean-kernel-arena` `checkers/leck-kernel.yaml`, which builds with `-Ctarget-cpu=native` plus `Init` PGO (`--train-init`). `Sieve`'s [`docs/arena/sieve.yaml`](./arena/sieve.yaml) and `scripts/arena_build.sh` already enable the equivalent flags; upstream `sieve` is simply still pinned at v1 `41d90a1`.
+
+| Label | Role | Commit (40-char) | Binary SHA-256 | CLI Flags |
+| :--- | :--- | :--- | :--- | :--- |
+| `sieve_863df71` | Pre-Phase-0 baseline (pre `IND-001`) | `863df711065fb4b3e37f991b4f0e0cf70d93d84f` | `d7927d7ec19bf69b2ffcd02d033c9d07721cf1c5eaf3f447395971266e71a396` | `--strict-arena --threads N` |
+| **`sieve_80751db`** | **Post-Phase-0 `main` baseline** (0 Rust/Cargo diff vs `3edc106` & `34c9629`) | `80751db322c4dc4d7fffddf12b8cf2ae02258c1c` | `21446aba78cb4c0269de48037e308f78c82a0e28fe4c6c72455bc7bbd668354f` | `--strict-arena --threads N` |
+| `sieve_pr318` | Candidate PR `#318` (**unmerged at capture**; test-merged onto `34c9629` as `c0ac7662a350`) | `32b7c0b1637c8aca6e52a4e0bf780f7c97fc4995` | `99002f37cfb07fa3bd53377d4b568ad6a0f9a2bfce3db57f0a79db2c5c524058` | `--strict-arena --threads N` |
+| `leck_v055` | Reference `Goldbach-Proofs/leck` v0.5.5 (`--features malachite`) | `f2cb370e180c7c7a3e121455ed2735604bfdaa18` | `8ac2a6de8ab1ee7c6dedda10a221564341fe7c0c56d7bbd3d55f9d233177782c` | `--jobs N` |
+
+- **Canonical JSON artifacts**:
+  - `bench_data/baselines/p1_v2_80751db_xupt_arena238.json` (4T, `jobs=8`)
+  - `bench_data/baselines/p1_v2_80751db_xupt_arena266_4t.json` / `p1_v2_80751db_xupt_arena266_1t.json` (with `release.sha256` manifest)
+  - `bench_data/baselines/p1_v2_80751db_xupt_profile238_4t.json` / `p1_v2_80751db_xupt_profile238_1t.json` (sequential `jobs=1`, `perf`)
+  - `bench_data/baselines/p1_v2_xupt_4way_ab.json` (full 4-way Arena-238/266 + 65-row 10-corpus NDJSON + `eta-struct` + SHA-256 provenance)
+
+### Arena-266 & Arena-238 Same-Machine Summary (`IND-101`, `0` Unsound)
+
+- **Arena-266 strict parity** (`98/98 bad`, `140/140 good`, `28/28 extra`, `0 declined`, `0 unsound`, `0 timeout`, `0 crash`, `release.sha256` verified):
+  - `sieve_80751db`: 1T **`12.460s`**, 4T **`12.609s`** | `sieve_pr318`: 1T **`4.027s`**, 4T **`4.094s`**
+- **Arena-238 concurrent (`jobs=8, threads=4`, `238/238 PASS`)**:
+  - `sieve_863df71`: `12.507s` | **`sieve_80751db`: `12.449s`** | `sieve_pr318`: **`4.082s`** (**`3.05×` faster** than `80751db`)
+- **Arena-238 sequential (`jobs=1`, `perf stat` + GNU time)**:
+  - *Wrapper note*: `leck_v055` used a minimal `/bin/sh` wrapper in `scripts/profile_slowest.py` to translate `--threads N` to `--jobs N` (`~0.15–0.5M` instr/file). For per-case win rate, use the `Heavy >= 100M instr` subset (`n = 20`).
+
+| Checker / Mode | Pass / Measured | Total `instructions:u` (`virt s`) | Total Wall | `p50` / `p90` / `p99` / `max` | Max Peak RSS | Heavy (`n=20`) vs `leck` |
+| :--- | :---: | ---: | ---: | :---: | ---: | :--- |
+| `sieve_863df71` 4T | `238/238` | `98.009B` (`16.33s`) | `19.71s` | `11.38 / 18.36 / 810 / 11,330 ms` | `3,209.2 MiB` | — |
+| **`sieve_80751db` 4T** | `238/238` | **`109.232B` (`18.21s`)** | `21.96s` | `11.29 / 18.19 / 920 / 11,402 ms` | `3,284.1 MiB` | instr `14/20` (`1.240×` gm), wall `13/20` (`1.174×`) |
+| `sieve_pr318` 4T | `238/238` | `121.810B` (`20.30s`) | **`13.87s`** | `11.38 / 18.06 / 910 / 3,510 ms` | **`865.3 MiB`** | instr `13/20` (`1.178×` gm), wall `14/20` (`1.275×`) |
+| `leck_v055` 4T | `238/238` | `114.344B` (`19.06s`) | `16.83s` | `11.04 / 19.47 / 1,890 / 4,110 ms` | `978.4 MiB` | baseline |
+| **`sieve_80751db` 1T** | `238/238` | **`104.015B` (`17.34s`)** | `23.59s` | `9.04 / 16.58 / 2,530 / 11,420 ms` | `3,276.2 MiB` | — |
+| `sieve_pr318` 1T | `238/238` | `117.065B` (`19.51s`) | **`15.61s`** | `9.05 / 17.01 / 2,540 / 3,550 ms` | **`815.0 MiB`** | — |
+| `leck_v055` 1T | `238/238` | `111.961B` (`18.66s`) | `19.11s` | `9.80 / 20.99 / 2,320 / 4,030 ms` | `1,019.0 MiB` | — |
+
+Key Arena-238 4T case breakdown (`instructions:u / wall / peak RSS`):
+
+| Case | `sieve_863df71` | `sieve_80751db` | `sieve_pr318` | `leck_v055` |
+| :--- | :---: | :---: | :---: | :---: |
+| `good/perf/magma-list-deep-n36` | `29.01B / 11.33s / 3,209M` | `29.25B / 11.40s / 3,284M` | `39.80B / 3.51s / 156M` | `42.57B / 4.11s / 108M` |
+| `good/perf/magma-list-deep-n21` | `1.82B / 0.66s / 322M` | `1.82B / 0.60s / 306M` | `4.54B / 0.44s / 144M` | `3.69B / 0.37s / 97M` |
+| `good/perf/magma-list-pair-n21` | `9.78B / 0.94s / 148M` | `9.61B / 0.92s / 156M` | `9.61B / 0.91s / 132M` | `11.22B / 1.26s / 97M` |
+| `good/perf/grind-field-kernel-cancel` | `23.99B / 0.68s / 558M` | `24.68B / 0.67s / 392M` | `24.68B / 0.68s / 368M` | `20.03B / 0.82s / 297M` |
+| `bad/perf/short-circuit-and-bad` | `7.80B / 0.73s / 192M` | `18.48B / 3.11s / 866M` | `17.89B / 3.06s / 865M` | `5.05B / 1.85s / 978M` |
+| `bad/perf/ite-taken-branch-bad` | `0.87B / 0.12s / 176M` | `3.19B / 0.32s / 176M` | `3.18B / 0.32s / 168M` | `4.94B / 1.89s / 944M` |
+| `bad/perf/proj-applied-struct-arg-bad` | `6.71B / 0.34s / 346M` | `6.55B / 0.25s / 341M` | `6.55B / 0.24s / 322M` | `3.09B / 0.19s / 299M` |
+| `bad/perf/unfold-before-literal-bad` | `4.44B / 0.45s / 150M` | `2.17B / 0.24s / 148M` | `2.17B / 0.24s / 152M` | `1.03B / 0.17s / 137M` |
+| `good/perf/unfold-before-literal-fallback` | `0.02B / 0.01s / 50M` | `0.02B / 0.01s / 48M` | `0.02B / 0.02s / 50M` | `6.24B / 0.34s / 360M` |
+| `good/perf/gf3-matrix-product` | `4.91B / 0.81s / 168M` | `4.91B / 0.82s / 176M` | `4.91B / 0.84s / 202M` | `9.45B / 2.31s / 577M` |
+
+### Full 10/10 Large NDJSON + 2 `eta-struct` 4-Way A/B (`IND-102`, Direct Binary, No Wrapper)
+
+All 10/10 large corpora return **`rc = 0` (`ACCEPTED`)** across all 4 checkers — **all 5 upstream v1 `41d90a1` failures (`navier-stokes-euler` `✋`, `cedar` `💥`, `mathlib` `💥`, `con-leche` `⌛`, `cslib` `⌛`) are resolved**. `8/10` inputs match `bench_data/manifests/issue238-3efc637b/sources.json` byte-for-byte; `con-leche` (`1,556,173,625 B` vs `701,947,717 B`, full `ConLecheTests` superset at `cd2eceab2e9b` because upstream `export-decls` referenced renamed `ConLeche.no_proof_of_False`) and `cslib` (`2,500,956,516 B` vs `2,500,956,112 B`, `+404 B` at `e60b7760d630`) are the exact same files for all 4 checkers.
+
+#### `-j 4` (3× median `[min..max]`, except `magma-string-pair-n9` & `eta-struct-*` 1×)
+
+| Corpus (Size, `sources.json` SHA-256) | v1 `41d90a1` | `sieve_80751db` (`wall / instr / RSS`) | `sieve_pr318` (`wall / instr / RSS`) | `leck_v055` (`wall / instr / RSS`) | `pr318` vs `leck` (`wall / instr / RSS`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `init` (`332 MiB`, exact) | `31.5s` | `2.10s [2.05..2.10]` / `22.98B` / `526M` | `2.01s [1.96..2.06]` / `22.49B` / `494M` | `1.99s [1.98..2.01]` / `22.42B` / `489M` | `+1.0%` / `+0.3%` / `1.01×` |
+| `std` (`557 MiB`, exact) | `82.1s` | `3.51s [3.50..3.53]` / `38.04B` / `561M` | `3.42s [3.35..3.70]` / `37.06B` / `549M` | `3.38s [3.37..3.39]` / `37.51B` / `506M` | `+1.2%` / **`-1.2%`** / `1.09×` |
+| `cedar` (`863 MiB`, exact) | `💥` | `5.29s [5.29..5.43]` / `59.08B` / `672M` | **`5.15s [5.10..5.25]` / `57.67B`** / `663M` | `5.29s [5.15..5.44]` / `60.20B` / `606M` | **`-2.6%` / `-4.2%`** / `1.09×` |
+| `con-leche`* (`1.45 GiB`, full module) | `⌛` | `9.54s [9.32..9.62]` / `112.34B` / `894M` | **`8.96s [8.93..9.25]` / `110.05B`** / `898M` | `9.64s [9.48..9.65]` / `120.27B` / `779M` | **`-7.1%` / `-8.5%`** / `1.15×` |
+| `cslib`* (`2.33 GiB`, `+404 B`) | `⌛` | `14.58s [14.41..14.87]` / `143.99B` / `1,356M` | **`14.16s [14.05..14.27]` / `139.82B`** / `1,356M` | `14.28s [14.18..14.44]` / `144.97B` / `920M` | **`-0.8%` / `-3.6%`** / `1.47×` |
+| `mathlib` (`5.89 GiB`, exact) | `💥` | `38.38s [38.22..38.67]` / `399.51B` / `3,279M` | **`36.83s [36.25..36.86]` / `388.70B`** / `3,248M` | `38.18s [38.17..38.56]` / `398.06B` / `1,659M` | **`-3.5%` / `-2.4%`** / `1.96×` 🔴 |
+| `navier-stokes-euler` (`1.45 GiB`, exact) | `✋` | `8.41s [8.40..8.44]` / `89.41B` / `1,210M` | `8.07s [7.99..8.18]` / `87.89B` / `1,198M` | `7.95s [7.90..8.41]` / `84.80B` / `801M` | `+1.5%` / `+3.7%` / `1.49×` |
+| `reachability` (`18 MiB`, exact) | `11.4s` | **`0.60s [0.60..0.60]`** / `14.79B` / `517M` | **`0.60s [0.59..0.60]`** / `14.78B` / `494M` | `1.21s [1.19..1.21]` / `13.91B` / `335M` | **`-50.4%`** / `+6.3%` / `1.47×` |
+| `magma-string-n4` (`17 MiB`, exact) | `1.64s` | `3.40s` / `36.35B` / `284M` | `3.36s` / `36.33B` / `264M` | **`0.13s` / `1.32B`** / `263M` | `25.8×` / `27.4×` 🔴 |
+| `magma-string-pair-n9` (`17 MiB`, exact) | `2.78s` | `47.60s` / `522.00B` / `594M` | `48.31s` / `521.75B` / `605M` | **`0.30s` / `2.62B`** / `263M` | `161×` / `199.5×` 🔴 |
+| `eta-struct-major-no-whnf` (`🤷`) | `⌛` | `rc=0`, `<0.01s` / `0.002B` | `rc=0`, `<0.01s` / `0.002B` | `rc=0`, `<0.01s` / `0.003B` | exact parity |
+| `eta-struct-major-and-no-whnf` (`🤷`) | `⌛` | `rc=1`, `<0.01s` / `0.002B` | `rc=1`, `<0.01s` / `0.002B` | `rc=1`, `<0.01s` / `0.002B` | exact parity (`either`) |
+
+- **Pre-Phase-0 (`863df71`) vs Post-Phase-0 (`80751db`) at `-j 4`** (measured `IND-001`–`IND-007` cost): `mathlib` `38.34s / 398.63B` → `38.38s / 399.51B` (**`+0.10%` wall / `+0.22%` instr**); `cslib` `14.64s / 143.79B` → `14.58s / 143.99B` (`-0.41%` / `+0.14%`); `navier-stokes-euler` `8.61s / 89.29B` → `8.41s / 89.41B` (`-2.32%` / `+0.13%`); `reachability` `0.60s / 15.11B` → `0.60s / 14.79B` (`-2.07%` instr); `init` `2.02s / 22.94B` → `2.10s / 22.98B` (`+0.17%` instr); `magma-string-n4` `1.05s / 10.91B` → `3.40s / 36.35B` (**`3.33×` instr**, from removing `ite`/`dite`/`List.*`); `magma-string-pair-n9` `49.40s / 536.12B` → `47.60s / 522.00B` (`-2.63%` instr — regression predates `IND-001`).
+
+#### `-j 1` Single-Thread Summary (3× median, `magma-string-pair-n9` 1×)
+
+| Corpus | `sieve_80751db` (`wall / instr / RSS`) | `leck_v055` (`wall / instr / RSS`) | RSS Ratio (`sieve / leck`) |
+| :--- | :---: | :---: | :---: |
+| `init` | `5.67s` / `22.72B` / `308.2M` | `5.48s` / `21.75B` / `211.1M` | `1.46×` |
+| `std` | `9.82s` / `37.58B` / `446.6M` | `9.99s` / `36.97B` / `272.3M` | `1.64×` |
+| `cedar` | `14.61s` / `58.71B` / `553.5M` | `15.41s` / `60.15B` / `341.5M` | `1.62×` |
+| `con-leche`* | `27.29s` / `111.82B` / `877.5M` | `28.96s` / `119.57B` / `465.4M` | `1.89×` |
+| `cslib`* | `41.11s` / `143.36B` / `1,331.9M` | `41.92s` / `144.16B` / `659.7M` | `2.02×` |
+| `mathlib` | `114.05s` / `397.24B` / `3,181.7M` | `116.80s` / `396.77B` / `1,483.2M` | **`2.15×`** |
+| `navier-stokes-euler` | `23.97s` / `87.19B` / `1,038.5M` | `22.83s` / `83.56B` / `460.8M` | **`2.25×`** |
+| `reachability` | `1.55s` / `14.71B` / `196.6M` | `1.69s` / `13.81B` / `157.0M` | `1.25×` |
+| `magma-string-n4` | `3.55s` / `36.23B` / `174.2M` | `0.29s` / `1.12B` / `137.0M` | `1.27×` |
+| `magma-string-pair-n9` | `48.10s` / `521.84B` / `593.9M` | `0.44s` / `2.42B` / `157.0M` | `3.78×` |
+
+### `IND-103` Written Decision (`compute.rs`, Peak RSS Attribution, and `PR #318`)
+
+1. **`compute.rs` shortcuts — KEEP unpinned shortcuts removed**:
+   - **Measured**: Removing unpinned `dite`/`ite`/`List.*` (`IND-001`) plus all other Phase 0 fixes changed full `mathlib` by only `+0.10%` wall / `+0.22%` instructions, while regressing `magma-string-n4` (`3.33×` instr), `short-circuit-and-bad` (`2.37×` instr, `4.26×` wall, `4.51×` RSS), and `ite-taken-branch-bad` (`3.67×` instr).
+   - **Inferred (static diff vs `leck`)**: `magma-string-pair-n9`'s `199.6×` gap (`522.0B` vs `2.62B`) is **not** caused by `IND-001` or missing `String` shortcuts (`leck` has zero `String` shortcuts). `Sieve` only caches 0-free-var closed terms (`self.s.closed`), whereas `leck` keeps a single-free-var call-by-need cache (`captured: Map<(E, T), T>`, `~35 LOC`, zero prelude TCB), preventing `let vals := extractDigits s` from re-evaluating `32,805+` times and exhausting the 2B compute fuel.
+   - **Decision**: (a) **Never** restore name-only / symbolic-probe `ite`/`dite`/`List.*` shortcuts. (b) In Phase 2, add the zero-prelude-TCB `captured: Map<(E, T), T>` single-free-var thunk cache. (c) Only restore `ite`/`dite`/`List.*` if gated by `leck`-style **transitive SHA-256 pinning** of the defining declarations (or separately tune `separated()`'s 30M fuel gate for `short-circuit-and-bad`). (d) Retain `nat_fast.rs` pending a dedicated ablation.
+2. **Peak RSS `1.6×–2.25×` gap at `-j 1` — root cause (inferred from source inspection, corroborated by `-j 1` scaling)**:
+   - Linear fit on `init`–`cslib` (`-j 1`): `Sieve ≈ 155.0 + 0.481 × file_MiB` vs `leck ≈ 151.5 + 0.209 × file_MiB` (predicting a `+1,641 MiB` gap on `6,033 MiB` `mathlib`; measured `+1,698.5 MiB`). Both use `mimalloc 0.1.52` / `libmimalloc-sys 0.1.49` (v3) and retain theorem proofs on NDJSON.
+   - **#1 Dual-representation overlap (`~+16 B/expr`)**: `check_arena_v2_consuming` calls `OwnedProgram::from_arena()` (`crates/flk-kernel/src/lib.rs:2421`), allocating `owned.exprs` (`8 B/expr`) while `GlobalArena::expr_hot` (`16 B/expr`) + `expr_uses` (`2 B/expr`) remain 100% live (`26 B/expr` vs `leck`'s single `10 B/expr`); `release_expr_hot_and_tables()` only runs at line `2441`.
+   - **#2 `mimalloc` v3 `1000 ms` delayed arena purge + `/ 59` pre-sizing**: `expr_hot` (`≤ 2 GiB`) lives in mimalloc v3 arenas whose freed slices wait `1000 ms` before `MADV_DONTNEED`, and `est_exprs = byte_len / 59` (vs `leck`'s `/ 52`) can trigger `2×` `realloc` doubling on smaller corpora with shorter IDs (`init`/`std`/`cedar`).
+   - **#3 Throwaway `GlobalArena` tables + uninterned `NameNode::Str`**: `cold_binders` (`8 B/binder`), un-deduplicated `cold_levels`, `Decl` (`88 B/decl` vs `28 B`), unused `decl_meta` (`16 B/decl`), over-sized `decl_by_name` (`18 MiB`), and uninterned `Box<str>` per `NameNode` (`~40 B/name`) + retained `name_table` (`~32 MiB` on `mathlib`).
+   - **Decision**: Prioritize **direct NDJSON → `OwnedProgram` streaming decode** (already tracked by `#326`), plus testing `/ 52` pre-sizing, `MIMALLOC_PURGE_DELAY=0` (or `mimalloc` v2 `10 ms` purge delay), and `Name` segment interning + `name_table` pruning.
+3. **PR `#318` trade-off (measured)**:
+   - On large real corpora (`-j 4`), PR `#318` wins across the board vs `80751db` (`mathlib` `-4.0%` wall / `-2.7%` instr / `-4.9%` user; beats `leck_v055` on `cedar`, `con-leche`, `cslib`, and `mathlib` on both wall and instructions) and cuts Arena-238 concurrent wall `3.05×` (`12.45s → 4.08s`) and `magma-list-deep-n36` RSS `21×` (`3,284 → 156 MiB`).
+   - **Known negative trade-off**: keeping `magma-list-deep-n36` / `n21` in the GC'd compute machine increases retired `instructions:u` (`n36` `29.25B → 39.80B`, `n21` `1.82B → 4.54B`), raising total sequential Arena-238 instructions from `109.23B` to `121.81B` (`+11.5%`, above `leck`'s `114.34B`), even though wall drops `21.96s → 13.87s` and `n36` stays below `leck`'s `42.57B`.
+
+---
+
 ## v2 Unified-Val `.olean` Ledger (`48c-goldbach-ci-xupt`, Lean 4.36.0, 2026-12-16)
 
 > **Caveat**: Binary `.olean` format at `-j 16` (default `OleanLibrary` policy; skips `unsafe` declarations and includes no NDJSON parsing). **Not** directly comparable to the Arena NDJSON virtual-time table above. No JSON artifact is archived in `bench_data/` yet (`IND-101`–`IND-103`). Note also that `2026-12-17` static audit identified `IND-001`–`IND-004` P0 bugs in this revision range; re-measure after Phase 0.
@@ -55,6 +165,8 @@ Same-machine progression on `goldbach-ci-xupt` (48C / 251 GiB Linux x86_64, `rus
 | `Goldbach Main --lazy-proofs -j 16` | `107.4s` (B2) | — | `59.83s / 3,502 MiB` | **`61.43s / 3,514 MiB`** (`3.0×` lower RSS) |
 | `Mathlib .flksnap` (922 MB) SAVE / LOAD / VERIFY | ~6–9 GiB OOM | — | **`45.1s / 3,167 MiB`** / **`4.91s / 1,693 MiB`** / **`7.61s / 1,707 MiB`** | — |
 
+- **Post-Phase-0 `.olean` smoke (`3edc106`, same host, `--release -j 16 --allow-unsafe`, single-run, all `exit=0`)**: `Init` `0.86s / 1,414.7 MiB` (`user 9.40s`); `Batteries` `1.36s / 1,519.0 MiB` (`user 14.18s`); `Mathlib` eager `11.87s / 5,133.7 MiB` (`user 143.98s`), `--lazy-proofs` `41.74s / 3,095.9 MiB` (`user 231.30s`); `Goldbach Main` eager `20.73s / 7,043.1 MiB` (`user 228.13s`).
+
 ---
 
 ## Arena 238 & `.olean.private` Milestone Ledger
@@ -71,6 +183,7 @@ Same-machine progression on `goldbach-ci-xupt` (48C / 251 GiB Linux x86_64, `rus
 | `2026-12-09T05:59:29Z` | `M5-WaveA-118-48c-same-machine` | `90810e7` | `48c-xeon-5118-linux-x86_64` | `98 / 0 / 140` ✅ | `21.44s` (`-j 4`, 8 jobs) | `3.64ms / 15.2ms` | — | — |
 | `2026-12-09T14:23:00Z` | `M5-PR289-32c-same-machine` | `2292476` | `32c-sa5-8xlarge64-linux-x86_64` | `98 / 0 / 140` ✅ | `7.87s` (`-j 4`, 8 jobs) | `2.37ms / 9.93ms` | — | — |
 | `2026-12-09T18:02:00Z` | `M5-PR252-Issue171-32c-same-machine` | `174fbb2` | `32c-sa5-8xlarge64-linux-x86_64` | `98 / 0 / 140` ✅ | **`3.31s`** (`-j 4`, 8 jobs) | `2.36ms / 10.54ms` | — | — |
+| `2026-12-17T09:01:43Z` | `P1-v2-80751db-xupt-48c-baseline` | `80751db` | `48c-goldbach-ci-xupt-linux-x86_64` | `98 / 0 / 140` ✅ | `12.45s` (`-j 4`, 8 jobs) | `11.29ms / 18.19ms` (perf-wrapped) | — | — |
 
 ---
 
