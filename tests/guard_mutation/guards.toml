@@ -1083,3 +1083,66 @@ replacement = "                    if !SYMBOLIC {"
 target = "redteam_compute_levels"
 positive_test = "ind002_positive_same_level_and_monomorphic_k_reduction_accepted"
 negative_test = "ind002_make_thunk_closed_cache_rejects_distinct_open_levels"
+
+[[guards]]
+id = "v2_nat_validate_string_no_premature_cache"
+category = "nat"
+file = "crates/flk-kernel/src/nat.rs"
+description = "validate_string must not cache string_valid_after before Char.ofNat is declared in scope"
+anchor = "                        if self.prim.char_of_nat == 0 || char_of_nat_in_scope {"
+replacement = "                        if true || self.prim.char_of_nat == 0 || char_of_nat_in_scope {"
+target = "redteam_canonical_primitives"
+positive_test = "canonical_string_and_nat_positive_accepts"
+negative_test = "delayed_ill_typed_char_of_nat_cannot_bypass_cached_validate_string"
+
+[[guards]]
+id = "v2_nat_expand_string_of_list_type_gate"
+category = "nat"
+file = "crates/flk-kernel/src/nat.rs"
+description = "validate_string_expansion must verify String.ofList has signature List.{0} Char -> String before splicing"
+anchor = '''        if !of_list_ok {
+            return Err(V2Error::invalid(
+                "INVALID_STRING",
+                "String.ofList must have signature `List.{0} Char -> String`",
+            ));
+        }'''
+replacement = '''        if false && !of_list_ok {
+            return Err(V2Error::invalid(
+                "INVALID_STRING",
+                "String.ofList must have signature `List.{0} Char -> String`",
+            ));
+        }'''
+target = "redteam_canonical_primitives"
+positive_test = "canonical_string_and_nat_positive_accepts"
+negative_test = "forged_ill_typed_string_of_list_under_of_byte_array_rejected"
+
+[[guards]]
+id = "v2_eq_nat_succ_canonical_gate"
+category = "equality"
+file = "crates/flk-kernel/src/equality.rs"
+description = "equality::compare must require nat_canonical before stripping Nat.succ wrappers"
+anchor = '''                (Val::App(f, ..), Val::App(g, ..))
+                    if f == g
+                        && self.prim.nat_canonical
+                        && matches!(self.node(f), Val::Const(k, 0) if k == self.prim.succ && k != 0)'''
+replacement = '''                (Val::App(f, ..), Val::App(g, ..))
+                    if f == g
+                        && matches!(self.node(f), Val::Const(k, 0) if k == self.prim.succ && k != 0)'''
+target = "redteam_canonical_primitives"
+positive_test = "canonical_string_and_nat_positive_accepts"
+negative_test = "non_canonical_nat_succ_stripping_must_require_nat_canonical"
+
+[[guards]]
+id = "v2_nat_canonical_primitives_gate"
+category = "nat"
+file = "crates/flk-kernel/src/nat.rs"
+description = "Primitives::new must enforce canonical Nat inductive shape before enabling Nat.zero/Nat.succ/NatOp shortcuts"
+anchor = '''            eq_refl,
+            nat_canonical,
+            bool_canonical,'''
+replacement = '''            eq_refl,
+            nat_canonical: { let _ = nat_canonical; true },
+            bool_canonical,'''
+target = "redteam_canonical_primitives"
+positive_test = "canonical_string_and_nat_positive_accepts"
+negative_test = "non_canonical_nat_add_zero_cannot_prove_false_with_zero_axioms"
