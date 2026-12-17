@@ -1135,108 +1135,160 @@ impl<'a> Machine<'a> {
     }
 
     fn translate_val(&mut self, c: &Check<'_>, root: V, subst: Option<&[(V, T)]>) -> Option<T> {
-        self.translate_val_depth(c, root, subst, 256)
+        self.translate_bounded(c, root, subst, 256)
     }
 
-    fn translate_val_depth(
+    fn translate_bounded(
         &mut self,
         c: &Check<'_>,
         root: V,
         subst: Option<&[(V, T)]>,
-        rem_depth: u32,
+        depth_limit: usize,
     ) -> Option<T> {
-        if rem_depth == 0 {
-            return None;
+        const MAX_VALUES: usize = 250_000;
+        // A constructor chain can be much deeper than the native stack.
+        // Keep the same postorder as the recursive translation. Publish a
+        // value only after every child has translated successfully.
+        enum Pending {
+            Let(V),
+            Proj(V, u32),
+            App(V, usize, T),
+            Lam(V, E, usize, T),
         }
-        if let Some(&t) = self.s.val_memo.get(&root) {
-            return Some(t);
-        }
-        if self.s.val_memo.len() > 250_000 {
-            return None;
-        }
-        let t = match c.node(root) {
-            Val::Small(k) => self.num(k)?,
-            Val::Big(i) => self.bigint(c.big(i).clone())?,
-            // Erased types (`Sort`/`Pi`) MUST map to sentinel `0` (never `self.num(0)`),
-            // so `same_endpoint` can never equate distinct types or confuse them with `0 : Nat`.
-            Val::Sort(_) | Val::Pi(..) => 0,
-            Val::Local(..) => {
-                if let Some(map) = subst {
-                    map.iter().find(|&&(v, _)| v == root).map(|&(_, tv)| tv)?
-                } else if self.short_probe {
-                    0
-                } else {
+        let mut stack = Vec::new();
+        let mut slots = Vec::new();
+        let mut root = root;
+        'visit: loop {
+            if stack.len() >= depth_limit {
+                return None;
+            }
+            let mut result = if let Some(&t) = self.s.val_memo.get(&root) {
+                t
+            } else {
+                // Include unfinished parents in the existing translation budget.
+                if self.s.val_memo.len() + stack.len() > MAX_VALUES {
                     return None;
                 }
-            }
-            Val::Str(i) => self.build_string_literal(i)?,
-            Val::Const(n, _) => {
-                let ix = *self.p.by_name.get(n as usize)?;
-                if ix >= self.limit || n > ID_MASK {
-                    return None;
-                }
-                if self.is_erased_const(n) {
-                    0
-                } else {
-                    SYM_TAG | n
-                }
-            }
-            Val::Let(_, _, body) => self.translate_val_depth(c, body, subst, rem_depth - 1)?,
-            Val::Proj(_, idx, x) => {
-                let inner = self.translate_val_depth(c, x, subst, rem_depth - 1)?;
-                self.alloc(Cell::Proj(idx, inner))?
-            }
-            Val::Lam(_, scope) => {
-                if (scope.0 & ABS) != 0 {
-                    return None;
-                }
-                let env_t = self.translate_env(c, scope.1, subst, rem_depth - 1)?;
-                self.alloc(Cell::Lam(scope.0, env_t))?
-            }
-            Val::App(head, _, _) => {
-                if let Val::Const(n, _) = c.node(head) {
-                    if self.is_erased_const(n) {
-                        self.s.val_memo.insert(root, 0);
-                        return Some(0);
+                let t = match c.node(root) {
+                    Val::Small(k) => self.num(k)?,
+                    Val::Big(i) => self.bigint(c.big(i).clone())?,
+                    // Erased types (`Sort`/`Pi`) MUST map to sentinel `0` (never `self.num(0)`),
+                    // so `same_endpoint` can never equate distinct types or confuse them with `0 : Nat`.
+                    Val::Sort(_) | Val::Pi(..) => 0,
+                    Val::Local(..) => {
+                        if let Some(map) = subst {
+                            map.iter().find(|&&(v, _)| v == root).map(|&(_, tv)| tv)?
+                        } else if self.short_probe {
+                            0
+                        } else {
+                            return None;
+                        }
+                    }
+                    Val::Str(i) => self.build_string_literal(i)?,
+                    Val::Const(n, _) => {
+                        let ix = *self.p.by_name.get(n as usize)?;
+                        if ix >= self.limit || n > ID_MASK {
+                            return None;
+                        }
+                        if self.is_erased_const(n) {
+                            0
+                        } else {
+                            SYM_TAG | n
+                        }
+                    }
+                    Val::Let(_, _, body) => {
+                        stack.push(Pending::Let(root));
+                        root = body;
+                        continue;
+                    }
+                    Val::Proj(_, idx, x) => {
+                        stack.push(Pending::Proj(root, idx));
+                        root = x;
+                        continue;
+                    }
+                    Val::Lam(_, scope) => {
+                        if scope.0 & ABS != 0 {
+                            return None;
+                        }
+                        let start = slots.len();
+                        let mut cur = scope.1;
+                        while c.h.env[cur as usize].slot != 0 {
+                            let row = c.h.env[cur as usize];
+                            if slots.len() >= MAX_VALUES {
+                                return None;
+                            }
+                            slots.push(row.slot);
+                            cur = row.parent();
+                        }
+                        let mut env = 0;
+                        while slots.len() > start {
+                            let slot = *slots.last()?;
+                            if slot != 1 {
+                                stack.push(Pending::Lam(root, scope.0, start, env));
+                                root = slot;
+                                continue 'visit;
+                            }
+                            slots.pop();
+                            env = self.alloc(Cell::Slot(0, env))?;
+                        }
+                        self.alloc(Cell::Lam(scope.0, env))?
+                    }
+                    Val::App(head, _, _) => {
+                        if matches!(c.node(head), Val::Const(n, _) if self.is_erased_const(n)) {
+                            0
+                        } else {
+                            stack.push(Pending::App(root, 0, 0));
+                            root = head;
+                            continue;
+                        }
+                    }
+                };
+                self.s.val_memo.insert(root, t);
+                t
+            };
+            while let Some(frame) = stack.pop() {
+                match frame {
+                    Pending::Let(parent) => root = parent,
+                    Pending::Proj(parent, idx) => {
+                        root = parent;
+                        result = self.alloc(Cell::Proj(idx, result))?;
+                    }
+                    Pending::App(parent, next, acc) => {
+                        let f = if next == 0 {
+                            result
+                        } else {
+                            self.alloc(Cell::App(acc, result))?
+                        };
+                        if let Some(&arg) = c.slice(parent).get(next) {
+                            stack.push(Pending::App(parent, next + 1, f));
+                            root = arg;
+                            continue 'visit;
+                        }
+                        root = parent;
+                        result = f;
+                    }
+                    Pending::Lam(parent, body, start, mut env) => {
+                        if slots.len() > start {
+                            slots.pop();
+                            env = self.alloc(Cell::Slot(result, env))?;
+                        }
+                        while slots.len() > start {
+                            root = *slots.last()?;
+                            if root != 1 {
+                                stack.push(Pending::Lam(parent, body, start, env));
+                                continue 'visit;
+                            }
+                            slots.pop();
+                            env = self.alloc(Cell::Slot(0, env))?;
+                        }
+                        root = parent;
+                        result = self.alloc(Cell::Lam(body, env))?;
                     }
                 }
-                let args = c.slice(root);
-                let mut acc = self.translate_val_depth(c, head, subst, rem_depth - 1)?;
-                for &a in args {
-                    let at = self.translate_val_depth(c, a, subst, rem_depth - 1)?;
-                    acc = self.alloc(Cell::App(acc, at))?;
-                }
-                acc
+                self.s.val_memo.insert(root, result);
             }
-        };
-        self.s.val_memo.insert(root, t);
-        Some(t)
-    }
-
-    fn translate_env(
-        &mut self,
-        c: &Check<'_>,
-        env: super::Env,
-        subst: Option<&[(V, T)]>,
-        rem_depth: u32,
-    ) -> Option<T> {
-        let mut slots = Vec::new();
-        let mut cur = env;
-        while c.h.env[cur as usize].slot != 0 {
-            let row = c.h.env[cur as usize];
-            slots.push(row.slot);
-            cur = row.parent();
+            return Some(result);
         }
-        let mut t_env = 0u32;
-        for &slot in slots.iter().rev() {
-            let v = if slot == 1 {
-                0
-            } else {
-                self.translate_val_depth(c, slot, subst, rem_depth)?
-            };
-            t_env = self.alloc(Cell::Slot(v, t_env))?;
-        }
-        Some(t_env)
     }
 
     #[inline(always)]
@@ -3183,8 +3235,15 @@ impl Check<'_> {
                 short_probe,
             );
             machine.string_canonical = string_canonical;
+            // Only full, closed scalar evaluation needs long constructor chains.
+            // Short probes and disjointness keep their original depth bound.
+            let depth_limit = if short_probe {
+                256
+            } else {
+                super::MAX_SEMANTIC_DEPTH as usize
+            };
             machine
-                .translate_val(self, root, None)
+                .translate_bounded(self, root, None, depth_limit)
                 .and_then(|entry| machine.drive::<false>(Control::Atom(entry)))
                 .and_then(|final_t| machine.extract_scalar(final_t))
         };
@@ -4743,6 +4802,75 @@ mod tests {
             poly_quot.is_none(),
             "Quot.mk with universe-polymorphic SYM_TAG must never K-reduce"
         );
+    }
+
+    #[test]
+    fn deep_translation_preserves_app_order_sharing_and_probe_limit() {
+        let arena = GlobalArena::new();
+        let owned = OwnedProgram::from_arena(&arena, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&arena);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut scratch = ComputeScratch::default();
+        let mut c = Check::new(&view, prim.clone(), &nats);
+        let f = c.v(Val::Small(17));
+        let x = c.v(Val::Small(3));
+        let mut root = x;
+        for _ in 0..4096 {
+            root = c.apps(f, &[x, root]);
+        }
+        let mut m = Machine::new(&view, &prim, &nats, 0, &mut scratch, false);
+        assert!(m.translate_val(&c, root, None).is_none());
+        assert!(!m.s.val_memo.contains_key(&root));
+        let mut t = m.translate_bounded(&c, root, None, 8192).unwrap();
+        let cells = m.s.cells.len();
+        assert_eq!(m.translate_bounded(&c, root, None, 8192), Some(t));
+        assert_eq!(cells, m.s.cells.len());
+        for _ in 0..4096 {
+            let Cell::App(left, tail) = m.s.cells[t as usize] else {
+                panic!()
+            };
+            let Cell::App(head, arg) = m.s.cells[left as usize] else {
+                panic!()
+            };
+            assert_eq!((head, arg), (NUM_TAG | 17, NUM_TAG | 3));
+            t = tail;
+        }
+        assert_eq!(t, NUM_TAG | 3);
+    }
+
+    #[test]
+    fn translate_nested_closures_keeps_padding_and_environment_order() {
+        let arena = GlobalArena::new();
+        let owned = OwnedProgram::from_arena(&arena, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&arena);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut scratch = ComputeScratch::default();
+        let mut c = Check::new(&view, prim.clone(), &nats);
+        let x = c.v(Val::Small(9));
+        let env = c.push(0, x);
+        let inner = c.v(Val::Lam(1, crate::Scope(0, env)));
+        let padded = c.push(env, 1);
+        let outer = c.push(padded, inner);
+        let root = c.v(Val::Lam(1, crate::Scope(0, outer)));
+        let mut m = Machine::new(&view, &prim, &nats, 0, &mut scratch, false);
+        let t = m.translate_val(&c, root, None).unwrap();
+        let Cell::Lam(_, a) = m.s.cells[t as usize] else {
+            panic!()
+        };
+        let Cell::Slot(child, b) = m.s.cells[a as usize] else {
+            panic!()
+        };
+        let Cell::Slot(0, d) = m.s.cells[b as usize] else {
+            panic!()
+        };
+        let Cell::Lam(_, e) = m.s.cells[child as usize] else {
+            panic!()
+        };
+        for i in [d, e] {
+            assert!(matches!(m.s.cells[i as usize], Cell::Slot(v, 0) if v == NUM_TAG | 9));
+        }
     }
 
     #[test]
