@@ -611,6 +611,7 @@ impl Check<'_> {
                 }
                 (Val::App(f, ..), Val::App(g, ..))
                     if f == g
+                        && self.prim.nat_canonical
                         && matches!(self.node(f), Val::Const(k, 0) if k == self.prim.succ && k != 0)
                         && self.slice(a).len() == 1
                         && self.slice(b).len() == 1 =>
@@ -1181,6 +1182,7 @@ impl Check<'_> {
                     }
                     (Val::App(f, ..), Val::App(g, ..))
                         if f == g
+                            && self.prim.nat_canonical
                             && matches!(self.node(f), Val::Const(k, 0) if k == self.prim.succ && k != 0)
                             && self.slice(a).len() == 1
                             && self.slice(b).len() == 1 =>

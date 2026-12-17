@@ -942,7 +942,7 @@ impl<'a> Machine<'a> {
         }
         if kind == DATA0_TAG {
             let name = t & ID_MASK;
-            return (name == self.prim.zero && name != 0).then_some(0);
+            return (self.has_canonical_nat() && name == self.prim.zero && name != 0).then_some(0);
         }
         if kind != 0 || t == 0 {
             return None;
@@ -1520,6 +1520,22 @@ impl<'a> Machine<'a> {
                 .is_some_and(|&ix| ix < self.limit)
         };
         in_scope(self.prim.nat) && in_scope(self.prim.zero) && in_scope(self.prim.succ)
+    }
+
+    /// True iff `self.prim.bool_ty` has canonical `Bool : Type 0` inductive shape
+    /// (`Bool.false`, `Bool.true`) and all three declarations are already in scope (`< self.limit`).
+    #[inline]
+    fn has_canonical_bool(&self) -> bool {
+        if !self.prim.bool_canonical {
+            return false;
+        }
+        let in_scope = |n: Name| {
+            self.p
+                .by_name
+                .get(n as usize)
+                .is_some_and(|&ix| ix < self.limit)
+        };
+        in_scope(self.prim.bool_ty) && in_scope(self.prim.yes) && in_scope(self.prim.no)
     }
 
     /// Recognizes a fully applied constant whose registered type ends syntactically in `Sort 0` (`Prop`).
@@ -2576,8 +2592,11 @@ impl<'a> Machine<'a> {
 
         match d.kind {
             DeclKind::Def { rhs, .. } => {
-                if arity >= 2 {
+                if arity >= 2 && self.has_canonical_nat() {
                     if let Some(op) = self.prim.nat_op(name) {
+                        if matches!(op, NatOp::Beq | NatOp::Ble) && !self.has_canonical_bool() {
+                            return Some(Control::Code(rhs, 0));
+                        }
                         if SYMBOLIC {
                             if arity == 2
                                 && self.s.args == [2, 1]
@@ -2622,7 +2641,7 @@ impl<'a> Machine<'a> {
                 Some(Control::Code(rhs, 0))
             }
             DeclKind::Ctor(ci) => {
-                if name == self.prim.succ && name != 0 && arity >= 1 {
+                if self.has_canonical_nat() && name == self.prim.succ && name != 0 && arity >= 1 {
                     if SYMBOLIC {
                         return None;
                     }
@@ -2989,13 +3008,13 @@ impl<'a> Machine<'a> {
             if n == 0 {
                 return None;
             }
-            if n == self.prim.zero {
+            if self.has_canonical_nat() && n == self.prim.zero {
                 return Some(Scalar::Small(0));
             }
-            if n == self.prim.yes {
+            if self.has_canonical_bool() && n == self.prim.yes {
                 return Some(Scalar::Bool(true));
             }
-            if n == self.prim.no {
+            if self.has_canonical_bool() && n == self.prim.no {
                 return Some(Scalar::Bool(false));
             }
             return None;
@@ -3148,7 +3167,7 @@ fn is_registered(p: &ProgramView<'_>, limit: u32, name: Name) -> Option<u32> {
 impl Check<'_> {
     #[inline]
     fn has_canonical_string_for_compute(&mut self) -> bool {
-        if self.limit > self.string_valid_after {
+        if self.limit > self.string_expand_valid_after {
             return true;
         }
         let s = self.prim.string;
@@ -3161,7 +3180,7 @@ impl Check<'_> {
         if ix >= self.limit {
             return false;
         }
-        self.validate_string().is_ok()
+        self.validate_string_expansion().is_ok()
     }
 
     /// Attempt to evaluate a closed (or short-probed numeric) `Val` to a concrete
@@ -3210,14 +3229,14 @@ impl Check<'_> {
     /// has closed registered type `Nat` or `Bool` (zero dependent hypotheses, <= 8 locals,
     /// <= 4096 DAG nodes). Otherwise returns `None`.
     fn collect_closed_scalar_locals(&self, a: V, b: V) -> Option<Vec<(V, bool)>> {
-        let nat_ok = is_registered(self.p, self.limit, self.prim.nat).is_some()
+        let nat_ok = self.prim.nat_canonical
+            && is_registered(self.p, self.limit, self.prim.nat).is_some()
             && is_registered(self.p, self.limit, self.prim.zero).is_some()
-            && is_registered(self.p, self.limit, self.prim.succ).is_some()
-            && self.p.ind(self.prim.nat).is_some();
-        let bool_ok = is_registered(self.p, self.limit, self.prim.bool_ty).is_some()
+            && is_registered(self.p, self.limit, self.prim.succ).is_some();
+        let bool_ok = self.prim.bool_canonical
+            && is_registered(self.p, self.limit, self.prim.bool_ty).is_some()
             && is_registered(self.p, self.limit, self.prim.yes).is_some()
-            && is_registered(self.p, self.limit, self.prim.no).is_some()
-            && self.p.ind(self.prim.bool_ty).is_some();
+            && is_registered(self.p, self.limit, self.prim.no).is_some();
 
         let mut seen: Set<V> = Set::default();
         let mut todo: Vec<V> = vec![a, b];
