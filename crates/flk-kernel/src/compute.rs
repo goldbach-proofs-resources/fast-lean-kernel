@@ -54,6 +54,10 @@ const MAX_GC_GROWTH_STEP: usize = 4 << 20;
 const MAX_LIVE_CELLS: usize = 8_000_000;
 const MAX_CLOSED_CACHE: usize = 16_384;
 const MAX_CAPTURED_CACHE: usize = 4_096;
+const CAP_PROBE_WINDOW: u32 = 4_096;
+const CAP_REPROBE_WINDOW: u32 = 512;
+const CAP_INITIAL_BACKOFF: u32 = 65_536;
+const CAP_MAX_BACKOFF: u32 = 1_048_576;
 
 /// Cross-worker immutable cache for large closed `Nat` constants (optional).
 ///
@@ -305,6 +309,8 @@ pub(crate) struct ComputeScratch {
     /// Single-free-variable call-by-need cache `(expr, heap_cell_key) -> thunk`,
     /// weakly retained across non-`big_gc` cycles (entries whose key dies are evicted).
     captured: Map<(E, T), T>,
+    /// Reusable swap buffer for `gc()` weak relocation of `captured` (zero GC reallocs).
+    alt_captured: Map<(E, T), T>,
     val_memo: Map<V, T>,
     mask_cache: Map<E, u32>,
     prims: VerifiedPrims,
@@ -330,6 +336,7 @@ impl Default for ComputeScratch {
             extra_roots: Vec::new(),
             closed: Map::default(),
             captured: Map::default(),
+            alt_captured: Map::default(),
             val_memo: Map::default(),
             mask_cache: Map::default(),
             prims: VerifiedPrims::default(),
@@ -358,6 +365,7 @@ impl ComputeScratch {
         self.extra_roots.clear();
         self.closed.clear();
         self.captured.clear();
+        self.alt_captured.clear();
         self.val_memo.clear();
         if self.mask_cache.len() > 4_096 {
             self.mask_cache.clear();
@@ -422,6 +430,11 @@ impl ComputeScratch {
             self.captured = Map::default();
         } else {
             self.captured.clear();
+        }
+        if self.alt_captured.capacity() > 8_192 {
+            self.alt_captured = Map::default();
+        } else {
+            self.alt_captured.clear();
         }
         if self.val_memo.capacity() > 16_384 {
             self.val_memo = Map::default();
@@ -745,6 +758,12 @@ struct Machine<'a> {
     max_decl_seen: u32,
     found_binop: Option<NatOp>,
     sparse_factors: nat_fast::SparseFactors,
+    /// Adaptive hit-rate gate state for `s.captured`.
+    cap_probes: u32,
+    cap_hits: u32,
+    cap_cooldown: u32,
+    cap_backoff: u32,
+    cap_window: u32,
 }
 
 impl<'a> Machine<'a> {
@@ -774,6 +793,11 @@ impl<'a> Machine<'a> {
             max_decl_seen: 0,
             found_binop: None,
             sparse_factors: nat_fast::SparseFactors::default(),
+            cap_probes: 0,
+            cap_hits: 0,
+            cap_cooldown: 0,
+            cap_backoff: CAP_INITIAL_BACKOFF,
+            cap_window: CAP_PROBE_WINDOW,
         }
     }
 
@@ -803,6 +827,11 @@ impl<'a> Machine<'a> {
             max_decl_seen: 0,
             found_binop: None,
             sparse_factors: nat_fast::SparseFactors::default(),
+            cap_probes: 0,
+            cap_hits: 0,
+            cap_cooldown: 0,
+            cap_backoff: CAP_INITIAL_BACKOFF,
+            cap_window: CAP_PROBE_WINDOW,
         }
     }
 
@@ -2969,53 +2998,87 @@ impl<'a> Machine<'a> {
                     }
                     return self.alloc(Cell::Thunk(e, 0));
                 }
-                if !SYMBOLIC
-                    && (self.p.uses[e as usize] & (HIGH_USE | OPEN_LEVELS)) == 0
-                    && uses.is_power_of_two()
-                {
-                    let mut idx = uses.trailing_zeros();
-                    let mut cur = env;
-                    while idx > 0 {
-                        if cur == 0 || (cur & KIND) != 0 {
-                            cur = 0;
-                            break;
+                if !SYMBOLIC {
+                    if self.cap_cooldown == 0 {
+                        if (self.p.uses[e as usize] & (HIGH_USE | OPEN_LEVELS)) == 0
+                            && uses.is_power_of_two()
+                        {
+                            return self.make_captured_thunk(e, env, uses);
                         }
-                        let Cell::Slot(_, prev) = self.s.cells[cur as usize] else {
-                            cur = 0;
-                            break;
-                        };
-                        cur = prev;
-                        idx -= 1;
-                    }
-                    if cur != 0 && (cur & KIND) == 0 {
-                        if let Cell::Slot(val, _) = self.s.cells[cur as usize] {
-                            let key = self.deref(val);
-                            if key != 0
-                                && (key & KIND) == 0
-                                && matches!(
-                                    self.s.cells[key as usize],
-                                    Cell::Data(..)
-                                        | Cell::Lam(..)
-                                        | Cell::Big(..)
-                                        | Cell::Saved(..)
-                                        | Cell::Wide(..)
-                                )
-                            {
-                                if let Some(&cached) = self.s.captured.get(&(e, key)) {
-                                    return Some(cached);
-                                }
-                                let t = self.alloc(Cell::Thunk(e, env))?;
-                                if self.s.captured.len() < MAX_CAPTURED_CACHE {
-                                    self.s.captured.insert((e, key), t);
-                                }
-                                return Some(t);
-                            }
-                        }
+                    } else {
+                        self.cap_cooldown -= 1;
                     }
                 }
                 self.alloc(Cell::Thunk(e, env))
             }
         }
+    }
+
+    /// Out-of-line single-free-variable call-by-need thunk lookup/insertion with adaptive
+    /// hit-rate gating so `drive()` stays L1 I-Cache tight and low-hit streaming workloads
+    /// (e.g. BFS queues) automatically gate off caching after a brief probe window.
+    #[inline(never)]
+    fn make_captured_thunk(&mut self, e: E, env: T, uses: u16) -> Option<T> {
+        let mut idx = uses.trailing_zeros();
+        let mut cur = env;
+        while idx > 0 {
+            if cur == 0 || (cur & KIND) != 0 {
+                return self.alloc(Cell::Thunk(e, env));
+            }
+            let Cell::Slot(_, prev) = self.s.cells[cur as usize] else {
+                return self.alloc(Cell::Thunk(e, env));
+            };
+            cur = prev;
+            idx -= 1;
+        }
+        if cur == 0 || (cur & KIND) != 0 {
+            return self.alloc(Cell::Thunk(e, env));
+        }
+        let Cell::Slot(val, _) = self.s.cells[cur as usize] else {
+            return self.alloc(Cell::Thunk(e, env));
+        };
+        let key = self.deref(val);
+        if key == 0
+            || (key & KIND) != 0
+            || !matches!(
+                self.s.cells[key as usize],
+                Cell::Data(..) | Cell::Lam(..) | Cell::Big(..) | Cell::Saved(..) | Cell::Wide(..)
+            )
+        {
+            return self.alloc(Cell::Thunk(e, env));
+        }
+
+        self.cap_probes += 1;
+        if let Some(&cached) = self.s.captured.get(&(e, key)) {
+            self.cap_hits += 1;
+            if self.cap_probes >= self.cap_window {
+                self.cap_probes = 0;
+                self.cap_hits = 0;
+                self.cap_backoff = CAP_INITIAL_BACKOFF;
+                self.cap_window = CAP_PROBE_WINDOW;
+            }
+            return Some(cached);
+        }
+
+        let t = self.alloc(Cell::Thunk(e, env))?;
+        if self.s.captured.len() < MAX_CAPTURED_CACHE {
+            self.s.captured.insert((e, key), t);
+        }
+        if self.cap_probes >= self.cap_window {
+            // Require >= 3.125% hit rate (`hits * 32 >= probes`) to remain active.
+            if self.cap_hits.saturating_mul(32) < self.cap_probes {
+                self.s.captured.clear();
+                self.cap_cooldown = self.cap_backoff;
+                self.cap_backoff = self.cap_backoff.saturating_mul(2).min(CAP_MAX_BACKOFF);
+                self.cap_window = CAP_REPROBE_WINDOW;
+            } else {
+                self.cap_backoff = CAP_INITIAL_BACKOFF;
+                self.cap_window = CAP_PROBE_WINDOW;
+            }
+            self.cap_probes = 0;
+            self.cap_hits = 0;
+        }
+        Some(t)
     }
 
     /// Copying garbage collector with uses-mask lexical environment trimming:
@@ -3097,11 +3160,9 @@ impl<'a> Machine<'a> {
         gc.scan_from(&mut scan, self.p, &mut self.s.mask_cache)?;
 
         if !big_gc && !self.s.captured.is_empty() {
-            let old_cap = std::mem::take(&mut self.s.captured);
-            self.s
-                .captured
-                .reserve(old_cap.len().min(MAX_CAPTURED_CACHE));
-            for ((ce, ck), ct) in old_cap {
+            let mut next_cap = std::mem::take(&mut self.s.alt_captured);
+            next_cap.clear();
+            for ((ce, ck), ct) in self.s.captured.drain() {
                 let mut rk = ck;
                 while (rk & KIND) == 0 && rk != 0 {
                     if let Cell::Alias(next) = gc.old_cells[rk as usize] {
@@ -3117,8 +3178,10 @@ impl<'a> Machine<'a> {
                     continue;
                 };
                 let nv = gc.evacuate(ct)?;
-                self.s.captured.insert((ce, nk), nv);
+                next_cap.insert((ce, nk), nv);
             }
+            std::mem::swap(&mut self.s.captured, &mut next_cap);
+            self.s.alt_captured = next_cap;
             gc.scan_from(&mut scan, self.p, &mut self.s.mask_cache)?;
         }
 
@@ -5090,5 +5153,59 @@ mod tests {
             Some(t3),
             "live captured key must remain cached and relocated after GC"
         );
+    }
+
+    #[test]
+    fn captured_cache_adaptive_gate_disables_on_low_hit_and_reprobes() {
+        let mut a = GlobalArena::new();
+        let l1 = a.intern_level(crate::types::LevelNode::Succ(crate::types::LevelId::ZERO));
+        let type0 = a.intern_sort(l1);
+        let b0 = a.intern_bvar(0);
+        let e = a.intern_app(b0, b0);
+        let lam_id = a.intern_lam(
+            crate::types::NameId::ANONYMOUS,
+            type0,
+            b0,
+            crate::types::BinderInfo::Default,
+        );
+        a.finalize_readonly();
+
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut scratch = ComputeScratch::default();
+        let mut m = Machine::new(&view, &prim, &nats, 0, &mut scratch, false);
+
+        // Feed `CAP_PROBE_WINDOW` distinct keys (0% hit rate) -> cache must auto-clear and enter cooldown.
+        for _ in 0..CAP_PROBE_WINDOW {
+            let k = m.alloc(Cell::Lam(lam_id.0, 0)).unwrap();
+            let env = m.alloc(Cell::Slot(k, 0)).unwrap();
+            let _ = m.make_thunk::<false>(e.0, env).unwrap();
+        }
+        assert!(
+            m.s.captured.is_empty(),
+            "adaptive gate must clear captured table after 0%-hit window"
+        );
+        assert_eq!(m.cap_cooldown, CAP_INITIAL_BACKOFF);
+
+        // While in cooldown, repeated keys must bypass captured table completely.
+        let hot_key = m.alloc(Cell::Lam(lam_id.0, 0)).unwrap();
+        let hot_env = m.alloc(Cell::Slot(hot_key, 0)).unwrap();
+        let _ = m.make_thunk::<false>(e.0, hot_env).unwrap();
+        assert!(m.s.captured.is_empty());
+        assert_eq!(m.cap_cooldown, CAP_INITIAL_BACKOFF - 1);
+
+        // Expire cooldown and verify re-probing resumes caching and resets backoff on high hits.
+        m.cap_cooldown = 0;
+        let t1 = m.make_thunk::<false>(e.0, hot_env).unwrap();
+        let t2 = m.make_thunk::<false>(e.0, hot_env).unwrap();
+        assert_eq!(t1, t2, "re-probe after cooldown must resume thunk sharing");
+        for _ in 2..CAP_REPROBE_WINDOW {
+            let t = m.make_thunk::<false>(e.0, hot_env).unwrap();
+            assert_eq!(t, t1);
+        }
+        assert_eq!(m.cap_cooldown, 0);
+        assert_eq!(m.cap_backoff, CAP_INITIAL_BACKOFF);
     }
 }

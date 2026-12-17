@@ -1282,12 +1282,10 @@ id = "v2_compute_captured_cache_open_levels"
 category = "compute"
 file = "crates/flk-kernel/src/compute.rs"
 description = "make_thunk single-free-var captured cache must exclude OPEN_LEVELS expressions so distinct universe instantiations never share a thunk"
-anchor = '''                if !SYMBOLIC
-                    && (self.p.uses[e as usize] & (HIGH_USE | OPEN_LEVELS)) == 0
-                    && uses.is_power_of_two()'''
-replacement = '''                if !SYMBOLIC
-                    && (self.p.uses[e as usize] & HIGH_USE) == 0
-                    && uses.is_power_of_two()'''
+anchor = '''                        if (self.p.uses[e as usize] & (HIGH_USE | OPEN_LEVELS)) == 0
+                            && uses.is_power_of_two()'''
+replacement = '''                        if (self.p.uses[e as usize] & HIGH_USE) == 0
+                            && uses.is_power_of_two()'''
 target = "redteam_compute_levels"
 positive_test = "ind002_positive_same_level_and_monomorphic_k_reduction_accepted"
 negative_test = "captured_cache_rejects_distinct_open_levels"
