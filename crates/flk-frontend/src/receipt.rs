@@ -253,10 +253,12 @@ pub fn hash_reader_streaming<R: Read>(mut reader: R) -> io::Result<(u64, String)
     let mut total = 0u64;
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         total = total.saturating_add(n as u64);
         hasher.update(&buf[..n]);
     }
@@ -1350,7 +1352,7 @@ impl ReceiptV1 {
     #[cfg(feature = "native-io")]
     pub fn from_file(path: &Path) -> Result<Self, String> {
         let (file, meta) =
-            crate::parse::olean_loader::open_regular_file_follow_symlinks(path, "receipt_io")
+            crate::parse::olean_loader::open_regular_file_nofollow(path, "receipt_io")
                 .map_err(|e| format!("cannot open receipt {}: {}", path.display(), e.detail))?;
         if meta.len() > MAX_RECEIPT_FILE_BYTES {
             return Err(format!(
@@ -2722,5 +2724,62 @@ mod tests {
             "expected added_flag: --verify-builtins in TierC, got {:?}",
             diff_added.tier_c
         );
+    }
+
+    #[test]
+    fn hash_reader_streaming_retries_eintr() {
+        struct FlakyReader<'a> {
+            chunks: &'a [&'a [u8]],
+            idx: usize,
+            interrupt_next: bool,
+        }
+        impl Read for FlakyReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.interrupt_next {
+                    self.interrupt_next = false;
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "simulated EINTR"));
+                }
+                if self.idx >= self.chunks.len() {
+                    return Ok(0);
+                }
+                let chunk = self.chunks[self.idx];
+                self.idx += 1;
+                self.interrupt_next = true;
+                let n = chunk.len().min(buf.len());
+                buf[..n].copy_from_slice(&chunk[..n]);
+                Ok(n)
+            }
+        }
+        let reader = FlakyReader {
+            chunks: &[b"hello ", b"sieve", b" receipt"],
+            idx: 0,
+            interrupt_next: true,
+        };
+        let (len, hex) = hash_reader_streaming(reader).expect("EINTR must be retried");
+        assert_eq!(len, 19);
+        assert_eq!(hex, sha256_hex(b"hello sieve receipt"));
+    }
+
+    #[cfg(all(feature = "native-io", unix))]
+    #[test]
+    fn from_file_rejects_symlink() {
+        let dir = std::env::temp_dir().join(format!(
+            "flk-receipt-symlink-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("real.json");
+        let link = dir.join("link.json");
+        let r = sample_clean_receipt();
+        fs::write(&target, r.to_canonical_json()).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let err = ReceiptV1::from_file(&link).expect_err("symlink receipt must be rejected");
+        assert!(
+            err.contains("cannot open receipt"),
+            "unexpected error message: {err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
