@@ -112,7 +112,10 @@ pub unsafe extern "C" fn flk_verify_ndjson(
     let bytes = if len == 0 {
         &[][..]
     } else if data.is_null() {
-        write_err(err_slice, "INVALID_ARG: null data pointer with non-zero length");
+        write_err(
+            err_slice,
+            "INVALID_ARG: null data pointer with non-zero length",
+        );
         return FLK_STATUS_INVALID_ARG;
     } else if len > isize::MAX as usize {
         write_err(err_slice, "INVALID_ARG: data length exceeds isize::MAX");
@@ -167,7 +170,10 @@ pub unsafe extern "C" fn flk_verify_kproof(
     let bytes = if len == 0 {
         &[][..]
     } else if data.is_null() {
-        write_err(err_slice, "INVALID_ARG: null data pointer with non-zero length");
+        write_err(
+            err_slice,
+            "INVALID_ARG: null data pointer with non-zero length",
+        );
         return FLK_STATUS_INVALID_ARG;
     } else if len > isize::MAX as usize {
         write_err(err_slice, "INVALID_ARG: data length exceeds isize::MAX");
@@ -230,7 +236,10 @@ pub unsafe extern "C" fn flk_verify_snapshot(
     let bytes = if len == 0 {
         &[][..]
     } else if data.is_null() {
-        write_err(err_slice, "INVALID_ARG: null data pointer with non-zero length");
+        write_err(
+            err_slice,
+            "INVALID_ARG: null data pointer with non-zero length",
+        );
         return FLK_STATUS_INVALID_ARG;
     } else if len > isize::MAX as usize {
         write_err(err_slice, "INVALID_ARG: data length exceeds isize::MAX");
@@ -264,16 +273,8 @@ mod tests {
         // Pass genuinely uninitialized stack memory as `err_buf` to confirm zero UB.
         let mut uninit_buf = [MaybeUninit::<u8>::uninit(); 256];
         let err_ptr = uninit_buf.as_mut_ptr().cast::<u8>();
-        let null_rc = unsafe {
-            flk_verify_ndjson(
-                std::ptr::null(),
-                10,
-                true,
-                1,
-                err_ptr,
-                uninit_buf.len(),
-            )
-        };
+        let null_rc =
+            unsafe { flk_verify_ndjson(std::ptr::null(), 10, true, 1, err_ptr, uninit_buf.len()) };
         assert_eq!(null_rc, FLK_STATUS_INVALID_ARG);
         let err_cstr = unsafe { CStr::from_ptr(err_ptr.cast::<c_char>()) }
             .to_str()
@@ -295,7 +296,9 @@ mod tests {
             )
         };
         assert_eq!(ok_rc, FLK_STATUS_ACCEPTED);
-        assert!(unsafe { CStr::from_ptr(err_ptr.cast::<c_char>()) }.to_bytes().is_empty());
+        assert!(unsafe { CStr::from_ptr(err_ptr.cast::<c_char>()) }
+            .to_bytes()
+            .is_empty());
 
         let bad_kp = b"GARBAGE";
         let kp_rc = unsafe {
@@ -309,16 +312,12 @@ mod tests {
             )
         };
         assert_eq!(kp_rc, FLK_STATUS_REJECTED);
-        assert!(!unsafe { CStr::from_ptr(err_ptr.cast::<c_char>()) }.to_bytes().is_empty());
+        assert!(!unsafe { CStr::from_ptr(err_ptr.cast::<c_char>()) }
+            .to_bytes()
+            .is_empty());
 
         let snap_rc = unsafe {
-            flk_verify_snapshot(
-                bad_kp.as_ptr(),
-                bad_kp.len(),
-                0,
-                err_ptr,
-                uninit_buf.len(),
-            )
+            flk_verify_snapshot(bad_kp.as_ptr(), bad_kp.len(), 0, err_ptr, uninit_buf.len())
         };
         assert_eq!(snap_rc, FLK_STATUS_REJECTED);
     }
@@ -331,7 +330,9 @@ mod tests {
             write_err(Some(&mut raw), msg);
             // SAFETY: `write_err` always writes a valid UTF-8 prefix followed by NUL.
             let cstr = unsafe { CStr::from_ptr(raw.as_ptr().cast::<c_char>()) };
-            let text = cstr.to_str().expect("truncated diagnostic must be valid UTF-8");
+            let text = cstr
+                .to_str()
+                .expect("truncated diagnostic must be valid UTF-8");
             assert!(msg.starts_with(text));
             assert!(text.len() < cap);
         }
