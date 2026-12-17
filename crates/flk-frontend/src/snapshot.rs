@@ -35,8 +35,8 @@ use std::fmt::Write as _;
 use crate::parse::kproof::DEFAULT_MAX_KPROOF_FILE_BYTES;
 #[cfg(feature = "native-io")]
 use crate::parse::olean_loader::{
-    open_regular_file_nofollow, LoadedInputDigest, OleanSearchPath, ResolveCache,
-    DEFAULT_MAX_OLEAN_FILE_BYTES,
+    open_regular_file_nofollow, open_regular_file_within_roots, LoadedInputDigest, OleanSearchPath,
+    ResolveCache, DEFAULT_MAX_OLEAN_FILE_BYTES,
 };
 #[cfg(feature = "native-io")]
 use crate::parse::olean_private::open_sibling;
@@ -45,7 +45,7 @@ use std::fs::{self, File};
 #[cfg(feature = "native-io")]
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 #[cfg(feature = "native-io")]
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 #[cfg(feature = "native-io")]
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 #[cfg(feature = "native-io")]
@@ -57,7 +57,9 @@ pub const MIN_SNAPSHOT_STRIPE_SIZE: usize = 64 * 1024; // 64 KiB floor prevents 
 pub const SNAPSHOT_STRIPE_SIZE: usize = 16 * 1024 * 1024; // 16 MiB
 pub const MAX_SNAPSHOT_STRIPE_SIZE: usize = 64 * 1024 * 1024;
 pub const MAX_SNAPSHOT_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB
-pub const MAX_SNAPSHOT_STRIPES: usize = (MAX_SNAPSHOT_BYTES as usize) / MIN_SNAPSHOT_STRIPE_SIZE;
+pub const MAX_SNAPSHOT_STRIPES: usize =
+    (MAX_SNAPSHOT_BYTES / (MIN_SNAPSHOT_STRIPE_SIZE as u64)) as usize;
+const _: () = assert!(MAX_SNAPSHOT_STRIPES > 0);
 const HEADER_LEN: usize = 80;
 const TOC_ENTRY_LEN: usize = 20;
 const MERKLE_DOMAIN_TAG: &[u8] = b"FLKSNAP_V1_ROOT";
@@ -78,7 +80,7 @@ const SEC_IND_BLOCKS: u32 = 7;
 const SEC_EXTRA_THEOREMS: u32 = 8;
 const NUM_SECTIONS: usize = 8;
 
-/// Cryptographic provenance of one `.olean` or sidecar file verified to build a snapshot.
+/// SHA-256 integrity provenance of one `.olean`, sidecar, or `.kproof` file verified to build a snapshot.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SnapshotInputProvenance {
     pub module: String,
@@ -1184,7 +1186,7 @@ fn u8_to_binder_info(raw: u8) -> Result<BinderInfo, KernelError> {
 // =============================================================================
 
 /// Encode a verified `GlobalArena` and metadata into a `FLKSNAP\x01` byte buffer
-/// protected by 16 MiB parallel-striped SHA-256 + TOC Merkle root.
+/// protected by 16 MiB parallel-striped SHA-256 + header/TOC/stripe SHA-256 integrity root.
 pub fn encode_snapshot_bytes(
     arena: &GlobalArena,
     opts: &SnapshotSaveOptions<'_>,
@@ -1896,7 +1898,7 @@ fn assemble_loaded_snapshot(
 /// bounds-check and reconstruct a `GlobalArena` from a `FLKSNAP\x01` buffer.
 ///
 /// Note: `.flksnap` provides unkeyed integrity against corruption/truncation, not cryptographic
-/// authentication against a maliciously re-signed snapshot.
+/// authentication against a maliciously re-hashed snapshot.
 pub fn decode_snapshot_bytes(bytes: &[u8], threads: usize) -> Result<LoadedSnapshot, KernelError> {
     if bytes.len() < HEADER_LEN {
         return Err(corrupt("snapshot truncated before header"));
@@ -2412,14 +2414,14 @@ fn stream_verify_file_hash(
     if file_len > max_file_bytes {
         return Err(KernelError::new(
             "SNAPSHOT_INPUT_DRIFT",
-            format!("snapshot input {module} ({ext}) exceeds size limit ({file_len} bytes)"),
+            format!("snapshot input {module} ({ext}) exceeds size limit"),
         ));
     }
     if file_len != expected_bytes {
         return Err(KernelError::new(
             "SNAPSHOT_INPUT_DRIFT",
             format!(
-                "snapshot input {module} ({ext}) size mismatch: expected {expected_bytes} bytes, got {file_len}"
+                "snapshot input {module} ({ext}) size mismatch (expected {expected_bytes} bytes)"
             ),
         ));
     }
@@ -2453,7 +2455,7 @@ fn stream_verify_file_hash(
         return Err(KernelError::new(
             "SNAPSHOT_INPUT_DRIFT",
             format!(
-                "snapshot input {module} ({ext}) size mismatch: expected {expected_bytes} bytes, got {total}"
+                "snapshot input {module} ({ext}) size mismatch (expected {expected_bytes} bytes)"
             ),
         ));
     }
@@ -2461,22 +2463,135 @@ fn stream_verify_file_hash(
     if actual_sha != expected_sha256 {
         return Err(KernelError::new(
             "SNAPSHOT_INPUT_DRIFT",
-            format!(
-                "snapshot input {module} ({ext}) SHA-256 mismatch: expected {expected_sha256}, got {actual_sha}"
-            ),
+            format!("snapshot input {module} ({ext}) SHA-256 digest mismatch"),
         ));
     }
     Ok(())
 }
 
-/// Re-hash every `.olean` / `.olean.private` / `.olean.server` / `.kproof` file recorded in
-/// snapshot provenance against the active `OleanSearchPath` (or recorded `.kproof` path) using
-/// a shared `ResolveCache` and bounded 64 KiB streaming SHA-256 buffers, failing closed on empty
-/// provenance, missing files, or digest/size drift.
+#[cfg(all(feature = "native-io", windows))]
+fn windows_prefixes_equal(a: std::path::Prefix<'_>, b: std::path::Prefix<'_>) -> bool {
+    use std::path::Prefix;
+    match (a, b) {
+        (
+            Prefix::Disk(d1) | Prefix::VerbatimDisk(d1),
+            Prefix::Disk(d2) | Prefix::VerbatimDisk(d2),
+        ) => d1.eq_ignore_ascii_case(&d2),
+        (
+            Prefix::UNC(s1, sh1) | Prefix::VerbatimUNC(s1, sh1),
+            Prefix::UNC(s2, sh2) | Prefix::VerbatimUNC(s2, sh2),
+        ) => {
+            s1.to_string_lossy()
+                .eq_ignore_ascii_case(&s2.to_string_lossy())
+                && sh1
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&sh2.to_string_lossy())
+        }
+        _ => a == b,
+    }
+}
+
+#[cfg(feature = "native-io")]
+fn canonical_path_within_root(canon_path: &Path, canon_root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let mut p_it = canon_path.components();
+        let mut r_it = canon_root.components();
+        for r_comp in r_it.by_ref() {
+            let Some(p_comp) = p_it.next() else {
+                return false;
+            };
+            let matched = match (p_comp, r_comp) {
+                (Component::Prefix(p1), Component::Prefix(p2)) => {
+                    windows_prefixes_equal(p1.kind(), p2.kind())
+                }
+                _ => p_comp == r_comp,
+            };
+            if !matched {
+                return false;
+            }
+        }
+        p_it.next().is_some()
+    }
+    #[cfg(not(windows))]
+    {
+        canon_path.starts_with(canon_root) && canon_path != canon_root
+    }
+}
+
+#[cfg(feature = "native-io")]
+fn open_confined_kproof_provenance(
+    raw: &str,
+    canonical_roots: &[PathBuf],
+) -> Result<File, KernelError> {
+    let unconfined = || {
+        KernelError::new(
+            "SNAPSHOT_INPUT_UNCONFINED",
+            "snapshot .kproof provenance input is missing or outside allowed --kproof-root",
+        )
+    };
+    if canonical_roots.is_empty() || raw.is_empty() || raw.as_bytes().contains(&0) {
+        return Err(unconfined());
+    }
+    let req_path = Path::new(raw);
+    let mut has_prefix_or_root = false;
+    for comp in req_path.components() {
+        match comp {
+            Component::ParentDir => return Err(unconfined()),
+            Component::Prefix(_) | Component::RootDir => has_prefix_or_root = true,
+            Component::CurDir | Component::Normal(_) => {}
+        }
+    }
+    let in_any_root = |resolved: &Path| {
+        canonical_roots
+            .iter()
+            .any(|root| canonical_path_within_root(resolved, root))
+    };
+    if req_path.is_absolute() {
+        let (_resolved, file, _meta) =
+            open_regular_file_within_roots(req_path, in_any_root, "SNAPSHOT_INPUT_UNCONFINED")
+                .map_err(|_| unconfined())?;
+        return Ok(file);
+    }
+    if has_prefix_or_root {
+        return Err(unconfined());
+    }
+    for root in canonical_roots {
+        let candidate = root.join(req_path);
+        if let Ok((_resolved, file, _meta)) = open_regular_file_within_roots(
+            &candidate,
+            |resolved| canonical_path_within_root(resolved, root),
+            "SNAPSHOT_INPUT_UNCONFINED",
+        ) {
+            return Ok(file);
+        }
+    }
+    Err(unconfined())
+}
+
+/// Re-hash every `.olean` / `.olean.private` / `.olean.server` file recorded in snapshot
+/// provenance against the active `OleanSearchPath`. Any `.kproof` provenance record fails
+/// closed because no trusted `--kproof-root` confinement directory was supplied (use
+/// `verify_snapshot_inputs_with_roots` to verify snapshots containing `.kproof` provenance).
 #[cfg(feature = "native-io")]
 pub fn verify_snapshot_inputs(
     provenance: &[SnapshotInputProvenance],
     search: &OleanSearchPath,
+    threads: usize,
+) -> Result<usize, KernelError> {
+    verify_snapshot_inputs_with_roots(provenance, search, &[], threads)
+}
+
+/// Re-hash every `.olean` / `.olean.private` / `.olean.server` / `.kproof` file recorded in
+/// snapshot provenance against the active `OleanSearchPath` and explicit trusted `kproof_roots`
+/// using a shared `ResolveCache` and bounded 64 KiB streaming SHA-256 buffers, failing closed on
+/// empty provenance, unconfined `.kproof` paths, mismatched `(kind, ext)` tags, missing files,
+/// or digest/size drift.
+#[cfg(feature = "native-io")]
+pub fn verify_snapshot_inputs_with_roots(
+    provenance: &[SnapshotInputProvenance],
+    search: &OleanSearchPath,
+    kproof_roots: &[PathBuf],
     threads: usize,
 ) -> Result<usize, KernelError> {
     if provenance.is_empty() {
@@ -2486,36 +2601,70 @@ pub fn verify_snapshot_inputs(
         ));
     }
 
+    let mut canonical_kproof_roots = Vec::with_capacity(kproof_roots.len());
+    for root in kproof_roots {
+        let canon = fs::canonicalize(root).map_err(|e| {
+            KernelError::new(
+                "SNAPSHOT_INPUT_UNCONFINED",
+                format!("invalid --kproof-root {}: {e}", root.display()),
+            )
+        })?;
+        if !canon.is_dir() {
+            return Err(KernelError::new(
+                "SNAPSHOT_INPUT_UNCONFINED",
+                format!("--kproof-root is not a directory: {}", root.display()),
+            ));
+        }
+        canonical_kproof_roots.push(canon);
+    }
+
     let resolve_cache = ResolveCache::new(search);
     let check_one = |p: &SnapshotInputProvenance, buf: &mut [u8]| -> Result<(), KernelError> {
-        if p.ext == "kproof" {
-            let (file, _) =
-                open_regular_file_nofollow(Path::new(&p.module), "SNAPSHOT_INPUT_MISSING")?;
-            return stream_verify_file_hash(
-                file,
-                p.bytes,
-                &p.sha256,
-                &p.module,
-                &p.ext,
-                DEFAULT_MAX_KPROOF_FILE_BYTES,
-                buf,
-            );
-        }
-
-        let (_root, public_path, pub_file, _pub_len) =
-            resolve_cache.resolve_and_open(&p.module).map_err(|e| {
-                KernelError::new(
-                    "SNAPSHOT_INPUT_MISSING",
-                    format!(
-                        "snapshot input module {} ({}) not found on search path: {e}",
-                        p.module, p.ext
-                    ),
+        match (p.kind.as_str(), p.ext.as_str()) {
+            ("kproof", "kproof") => {
+                let file = open_confined_kproof_provenance(&p.module, &canonical_kproof_roots)?;
+                stream_verify_file_hash(
+                    file,
+                    p.bytes,
+                    &p.sha256,
+                    "<kproof>",
+                    "kproof",
+                    DEFAULT_MAX_KPROOF_FILE_BYTES,
+                    buf,
                 )
-            })?;
-
-        let file = match p.ext.as_str() {
-            "olean" => pub_file,
-            "olean.private" | "olean.server" => {
+            }
+            ("olean", "olean") => {
+                let (_root, _public_path, pub_file, _pub_len) =
+                    resolve_cache.resolve_and_open(&p.module).map_err(|e| {
+                        KernelError::new(
+                            "SNAPSHOT_INPUT_MISSING",
+                            format!(
+                                "snapshot input module {} ({}) not found on search path: {e}",
+                                p.module, p.ext
+                            ),
+                        )
+                    })?;
+                stream_verify_file_hash(
+                    pub_file,
+                    p.bytes,
+                    &p.sha256,
+                    &p.module,
+                    &p.ext,
+                    DEFAULT_MAX_OLEAN_FILE_BYTES,
+                    buf,
+                )
+            }
+            ("olean_private", "olean.private") | ("olean_server", "olean.server") => {
+                let (_root, public_path, pub_file, _pub_len) =
+                    resolve_cache.resolve_and_open(&p.module).map_err(|e| {
+                        KernelError::new(
+                            "SNAPSHOT_INPUT_MISSING",
+                            format!(
+                                "snapshot input module {} ({}) not found on search path: {e}",
+                                p.module, p.ext
+                            ),
+                        )
+                    })?;
                 drop(pub_file);
                 let Some((file, _)) = open_sibling(&public_path, &p.ext).map_err(|e| {
                     KernelError::new(
@@ -2532,28 +2681,21 @@ pub fn verify_snapshot_inputs(
                         ),
                     ));
                 };
-                file
+                stream_verify_file_hash(
+                    file,
+                    p.bytes,
+                    &p.sha256,
+                    &p.module,
+                    &p.ext,
+                    DEFAULT_MAX_OLEAN_FILE_BYTES,
+                    buf,
+                )
             }
-            other => {
-                return Err(KernelError::new(
-                    "SNAPSHOT_INPUT_DRIFT",
-                    format!(
-                        "unsupported snapshot provenance ext {other:?} for {}",
-                        p.module
-                    ),
-                ));
-            }
-        };
-
-        stream_verify_file_hash(
-            file,
-            p.bytes,
-            &p.sha256,
-            &p.module,
-            &p.ext,
-            DEFAULT_MAX_OLEAN_FILE_BYTES,
-            buf,
-        )
+            (kind, ext) => Err(KernelError::new(
+                "SNAPSHOT_INPUT_DRIFT",
+                format!("unsupported snapshot provenance ({kind:?}, {ext:?})"),
+            )),
+        }
     };
 
     let eff = threads.clamp(1, 64).min(provenance.len());
@@ -2932,7 +3074,7 @@ mod tests {
             threads: 1,
         };
 
-        // 1. Tampered `expr_uses` (clear free-bvar bit on BVar(0)) re-signed with valid Merkle root.
+        // 1. Tampered `expr_uses` (clear free-bvar bit on BVar(0)) re-hashed with valid integrity root.
         {
             let mut arena = sample_rich_arena(true);
             let b0_idx = arena
@@ -2947,7 +3089,7 @@ mod tests {
             assert!(err.detail.contains("expr_uses"), "{err}");
         }
 
-        // 2. Tampered `loose_bvar_range` (forge open term as closed) re-signed with valid Merkle root.
+        // 2. Tampered `loose_bvar_range` (forge open term as closed) re-hashed with valid integrity root.
         {
             let mut arena = sample_rich_arena(true);
             let b0_idx = arena
@@ -2962,7 +3104,7 @@ mod tests {
             assert!(err.detail.contains("loose_bvar_range"), "{err}");
         }
 
-        // 3. Tampered `ExprHot::flags` (strip HAS_LEVEL_PARAM or HAS_FVAR) re-signed with valid Merkle root.
+        // 3. Tampered `ExprHot::flags` (strip HAS_LEVEL_PARAM or HAS_FVAR) re-hashed with valid integrity root.
         {
             let mut arena = sample_rich_arena(true);
             let sort_param_idx = arena
@@ -3118,6 +3260,7 @@ mod tests {
     #[cfg(feature = "native-io")]
     #[test]
     fn ind201_verify_snapshot_inputs_rejects_empty_provenance_and_verifies_kproof() {
+        assert_eq!(MAX_SNAPSHOT_STRIPES, 131_072);
         let tmp = std::env::temp_dir().join(format!(
             "flk_ind201_prov_{}_{}",
             std::process::id(),
@@ -3126,15 +3269,18 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        fs::create_dir_all(&tmp).unwrap();
+        let trusted_root = tmp.join("trusted_kp");
+        let outside_dir = tmp.join("outside_secret");
+        fs::create_dir_all(&trusted_root).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
         let search = OleanSearchPath::new([&tmp]);
 
         // 1. Empty provenance MUST fail closed instead of returning Ok(0).
         let empty_err = verify_snapshot_inputs(&[], &search, 2).unwrap_err();
         assert_eq!(empty_err.code, "SNAPSHOT_PROVENANCE_EMPTY");
 
-        // 2. `.kproof` provenance entries are verified and drift is caught.
-        let kp_path = tmp.join("delta.kproof");
+        // 2. `.kproof` provenance fails closed without explicit trusted roots.
+        let kp_path = trusted_root.join("delta.kproof");
         let kp_bytes = b"KPRF\x01dummy-kproof-payload";
         fs::write(&kp_path, kp_bytes).unwrap();
         let prov = vec![SnapshotInputProvenance {
@@ -3144,13 +3290,92 @@ mod tests {
             bytes: kp_bytes.len() as u64,
             sha256: sha256_hex(kp_bytes),
         }];
-        assert_eq!(verify_snapshot_inputs(&prov, &search, 2).unwrap(), 1);
+        let unconfined_err = verify_snapshot_inputs(&prov, &search, 2).unwrap_err();
+        assert_eq!(unconfined_err.code, "SNAPSHOT_INPUT_UNCONFINED");
+
+        // 3. Untrusted / escaping `.kproof` paths & `..` & mismatched `kind` fail closed without oracle leak.
+        let secret_path = outside_dir.join("host_secret.txt");
+        let secret_bytes = b"top-secret-host-bytes-12345";
+        fs::write(&secret_path, secret_bytes).unwrap();
+        let secret_sha = sha256_hex(secret_bytes);
+        let outside_prov = vec![SnapshotInputProvenance {
+            module: secret_path.to_string_lossy().into_owned(),
+            kind: "kproof".to_string(),
+            ext: "kproof".to_string(),
+            bytes: 1,
+            sha256: "0".repeat(64),
+        }];
+        let outside_err = verify_snapshot_inputs_with_roots(
+            &outside_prov,
+            &search,
+            std::slice::from_ref(&trusted_root),
+            2,
+        )
+        .unwrap_err();
+        assert_eq!(outside_err.code, "SNAPSHOT_INPUT_UNCONFINED");
+        assert!(!outside_err.detail.contains(&secret_sha));
+        assert!(!outside_err.detail.contains(&secret_bytes.len().to_string()));
+
+        let dotdot_prov = vec![SnapshotInputProvenance {
+            module: "../outside_secret/host_secret.txt".to_string(),
+            kind: "kproof".to_string(),
+            ext: "kproof".to_string(),
+            bytes: secret_bytes.len() as u64,
+            sha256: secret_sha.clone(),
+        }];
+        let dotdot_err = verify_snapshot_inputs_with_roots(
+            &dotdot_prov,
+            &search,
+            std::slice::from_ref(&trusted_root),
+            2,
+        )
+        .unwrap_err();
+        assert_eq!(dotdot_err.code, "SNAPSHOT_INPUT_UNCONFINED");
+
+        let bad_kind_prov = vec![SnapshotInputProvenance {
+            module: kp_path.to_string_lossy().into_owned(),
+            kind: "olean".to_string(),
+            ext: "kproof".to_string(),
+            bytes: kp_bytes.len() as u64,
+            sha256: sha256_hex(kp_bytes),
+        }];
+        let bad_kind_err = verify_snapshot_inputs_with_roots(
+            &bad_kind_prov,
+            &search,
+            std::slice::from_ref(&trusted_root),
+            2,
+        )
+        .unwrap_err();
+        assert_eq!(bad_kind_err.code, "SNAPSHOT_INPUT_DRIFT");
+
+        // 4. Confined `.kproof` provenance verifies cleanly and catches drift without echoing actual SHA-256.
+        assert_eq!(
+            verify_snapshot_inputs_with_roots(
+                &prov,
+                &search,
+                std::slice::from_ref(&trusted_root),
+                2
+            )
+            .unwrap(),
+            1
+        );
 
         let mut drifted = kp_bytes.to_vec();
         drifted[0] ^= 0xFF;
+        let drifted_sha = sha256_hex(&drifted);
         fs::write(&kp_path, &drifted).unwrap();
-        let drift_err = verify_snapshot_inputs(&prov, &search, 2).unwrap_err();
+        let drift_err = verify_snapshot_inputs_with_roots(
+            &prov,
+            &search,
+            std::slice::from_ref(&trusted_root),
+            2,
+        )
+        .unwrap_err();
         assert_eq!(drift_err.code, "SNAPSHOT_INPUT_DRIFT");
+        assert!(
+            !drift_err.detail.contains(&drifted_sha),
+            "drift error must not act as a SHA-256 oracle: {drift_err}"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

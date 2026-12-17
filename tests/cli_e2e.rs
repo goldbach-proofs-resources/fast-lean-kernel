@@ -2278,14 +2278,75 @@ fn e2e_ind201_snapshot_security_and_five_cli_defects() {
     );
     assert_eq!(load_lazy_rcpt.status.code(), Some(0));
     let lazy_rcpt = ReceiptV1::from_file(&lazy_rcpt_path).unwrap();
+    assert_eq!(lazy_rcpt.verdict, Verdict::TaintedVerified);
     assert!(
-        lazy_rcpt.axioms.is_empty(),
-        "demoted theorem in lazy snapshot must NOT be misreported in receipt.axioms: {:?}",
-        lazy_rcpt.axioms
+        lazy_rcpt.targets.is_empty(),
+        "lazy snapshot receipt must withhold unaudited targets: {:?}",
+        lazy_rcpt.targets
     );
     assert!(lazy_rcpt
         .taint_reasons
         .contains(&VerificationTaint::LazyProofsPartial));
+    assert!(lazy_rcpt
+        .taint_reasons
+        .contains(&VerificationTaint::SnapshotLoadedBase));
+
+    // Lazy snapshot with genuine `sorryAx` + custom axiom MUST retain both axioms & taints
+    // (never silently dropping real axioms/sorry when reloading a lazy snapshot).
+    write_olean(&root, "SorryMod", &[], "sorryAx");
+    write_olean(&root, "CustomAxMod", &["SorryMod"], "CustomAx");
+    let lazy_sorry_snap = dir.path().join("lazy_sorry.flksnap");
+    let save_lazy_sorry = run_bin(
+        &[
+            "--olean",
+            "CustomAxMod",
+            "--lean-path",
+            root.to_str().unwrap(),
+            "--strict-arena",
+            "--lazy-proofs",
+            "--snapshot-out",
+            lazy_sorry_snap.to_str().unwrap(),
+            "-j",
+            "1",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(save_lazy_sorry.status.code(), Some(0));
+    let lazy_sorry_rcpt_path = dir.path().join("lazy_sorry_rcpt.json");
+    let load_lazy_sorry = run_bin(
+        &[
+            "--snapshot-in",
+            lazy_sorry_snap.to_str().unwrap(),
+            "--strict-arena",
+            "--receipt-out",
+            lazy_sorry_rcpt_path.to_str().unwrap(),
+            "-j",
+            "1",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(load_lazy_sorry.status.code(), Some(0));
+    let lazy_sorry_rcpt = ReceiptV1::from_file(&lazy_sorry_rcpt_path).unwrap();
+    assert_eq!(lazy_sorry_rcpt.verdict, Verdict::TaintedVerified);
+    assert!(lazy_sorry_rcpt.targets.is_empty());
+    assert!(
+        lazy_sorry_rcpt.axioms.contains(&"sorryAx".to_string()),
+        "lazy snapshot receipt must retain genuine sorryAx: {:?}",
+        lazy_sorry_rcpt.axioms
+    );
+    assert!(
+        lazy_sorry_rcpt.axioms.contains(&"CustomAx".to_string()),
+        "lazy snapshot receipt must retain genuine custom axiom: {:?}",
+        lazy_sorry_rcpt.axioms
+    );
+    assert!(lazy_sorry_rcpt
+        .taint_reasons
+        .contains(&VerificationTaint::SorryAxiomsPresent));
+    assert!(lazy_sorry_rcpt
+        .taint_reasons
+        .contains(&VerificationTaint::PermittedExtraAxioms));
 
     // --- Defect 2 & Defect 5: `--snapshot-in` populates `receipt.inputs` & `--snapshot-in X --snapshot-out X` preserves X ---
     let base_snap = dir.path().join("base.flksnap");
@@ -2351,7 +2412,7 @@ fn e2e_ind201_snapshot_security_and_five_cli_defects() {
     );
     assert_eq!(same_path_out.status.code(), Some(2));
     assert!(
-        String::from_utf8_lossy(&same_path_out.stderr).contains("--snapshot-out"),
+        String::from_utf8_lossy(&same_path_out.stderr).contains("cannot refer to the same file"),
         "stderr={}",
         String::from_utf8_lossy(&same_path_out.stderr)
     );
@@ -2360,11 +2421,61 @@ fn e2e_ind201_snapshot_security_and_five_cli_defects() {
         base_snap_bytes
     );
 
-    // --- Defect 3: `--snapshot-in` + `--kproof` + `--snapshot-out` preserves provenance & extra_theorems ---
-    let delta_kp = dir.write_file(
-        "reexport_diff_proof.kproof",
-        &build_kproof_theorem("DeltaMod", "BaseThm", true),
+    // --- Defect 3: `--snapshot-in`/`--lazy-proofs` + `--kproof` + `--snapshot-out` preserves provenance & extra_theorems ---
+    let kp_root = dir.path().join("kproofs");
+    let other_root = dir.path().join("other_root");
+    fs::create_dir_all(&kp_root).unwrap();
+    fs::create_dir_all(&other_root).unwrap();
+    let delta_kp = kp_root.join("reexport_diff_proof.kproof");
+    fs::write(&delta_kp, build_kproof_theorem("DeltaMod", "BaseThm", true)).unwrap();
+
+    // Also verify `--olean --lazy-proofs --kproof --snapshot-out` preserves provenance & extra_theorems.
+    let lazy_merged_snap = dir.path().join("lazy_merged.flksnap");
+    let lazy_merge_out = run_bin(
+        &[
+            "--olean",
+            "ThmMod",
+            "--lean-path",
+            root.to_str().unwrap(),
+            "--lazy-proofs",
+            "--kproof",
+            delta_kp.to_str().unwrap(),
+            "--strict-arena",
+            "--snapshot-out",
+            lazy_merged_snap.to_str().unwrap(),
+            "-j",
+            "1",
+        ],
+        &[],
+        None,
     );
+    assert_eq!(
+        lazy_merge_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&lazy_merge_out.stderr)
+    );
+    let lazy_merged_loaded = load_snapshot_file(&lazy_merged_snap, 1).unwrap();
+    assert_eq!(
+        lazy_merged_loaded.arena.extra_theorems.len(),
+        1,
+        "extra_theorems from --lazy-proofs + --kproof must be preserved in --snapshot-out"
+    );
+    assert!(
+        lazy_merged_loaded
+            .meta
+            .provenance
+            .iter()
+            .any(|p| p.ext == "olean")
+            && lazy_merged_loaded
+                .meta
+                .provenance
+                .iter()
+                .any(|p| p.ext == "kproof"),
+        "lazy merged snapshot provenance must retain both .olean and .kproof entries: {:?}",
+        lazy_merged_loaded.meta.provenance
+    );
+
     let merged_snap = dir.path().join("merged.flksnap");
     let merge_out = run_bin(
         &[
@@ -2407,7 +2518,47 @@ fn e2e_ind201_snapshot_security_and_five_cli_defects() {
         "merged snapshot provenance must retain both .olean and .kproof entries: {:?}",
         merged_loaded.meta.provenance
     );
-    // `--verify-snapshot-inputs` passes on intact `.olean` + `.kproof`, then catches `.kproof` drift!
+    // `--verify-snapshot-inputs` MUST fail closed on `.kproof` provenance without `--kproof-root`
+    // or when `--kproof-root` does not contain the recorded `.kproof` path.
+    let verify_no_root = run_bin(
+        &[
+            "--snapshot-in",
+            merged_snap.to_str().unwrap(),
+            "--verify-snapshot-inputs",
+            "--lean-path",
+            root.to_str().unwrap(),
+            "--strict-arena",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(verify_no_root.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&verify_no_root.stderr).contains("SNAPSHOT_INPUT_UNCONFINED"),
+        "stderr={}",
+        String::from_utf8_lossy(&verify_no_root.stderr)
+    );
+    let verify_wrong_root = run_bin(
+        &[
+            "--snapshot-in",
+            merged_snap.to_str().unwrap(),
+            "--verify-snapshot-inputs",
+            "--lean-path",
+            root.to_str().unwrap(),
+            "--kproof-root",
+            other_root.to_str().unwrap(),
+            "--strict-arena",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(verify_wrong_root.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&verify_wrong_root.stderr).contains("SNAPSHOT_INPUT_UNCONFINED"),
+        "stderr={}",
+        String::from_utf8_lossy(&verify_wrong_root.stderr)
+    );
+    // With confined `--kproof-root`, intact `.olean` + `.kproof` verifies cleanly, then drift is caught without echoing SHA-256!
     let verify_ok = run_bin(
         &[
             "--snapshot-in",
@@ -2415,6 +2566,8 @@ fn e2e_ind201_snapshot_security_and_five_cli_defects() {
             "--verify-snapshot-inputs",
             "--lean-path",
             root.to_str().unwrap(),
+            "--kproof-root",
+            kp_root.to_str().unwrap(),
             "--strict-arena",
         ],
         &[],
@@ -2426,7 +2579,8 @@ fn e2e_ind201_snapshot_security_and_five_cli_defects() {
         "stderr={}",
         String::from_utf8_lossy(&verify_ok.stderr)
     );
-    fs::write(&delta_kp, b"drifted-kproof").unwrap();
+    let drifted_bytes = b"drifted-kproof";
+    fs::write(&delta_kp, drifted_bytes).unwrap();
     let verify_drift = run_bin(
         &[
             "--snapshot-in",
@@ -2434,19 +2588,25 @@ fn e2e_ind201_snapshot_security_and_five_cli_defects() {
             "--verify-snapshot-inputs",
             "--lean-path",
             root.to_str().unwrap(),
+            "--kproof-root",
+            kp_root.to_str().unwrap(),
             "--strict-arena",
         ],
         &[],
         None,
     );
     assert_eq!(verify_drift.status.code(), Some(1));
+    let drift_stderr = String::from_utf8_lossy(&verify_drift.stderr);
     assert!(
-        String::from_utf8_lossy(&verify_drift.stderr).contains("SNAPSHOT_INPUT_DRIFT"),
-        "stderr={}",
-        String::from_utf8_lossy(&verify_drift.stderr)
+        drift_stderr.contains("SNAPSHOT_INPUT_DRIFT"),
+        "stderr={drift_stderr}"
+    );
+    assert!(
+        !drift_stderr.contains(&sha256_hex(drifted_bytes)),
+        "drift error must not echo actual file SHA-256: {drift_stderr}"
     );
 
-    // --- Defect 4: `--serve-kproof --snapshot-in` honors SNAPSHOT_FLAG_PUBLIC_ONLY & emits taint ---
+    // --- Defect 4: `--serve-kproof --snapshot-in` honors SNAPSHOT_FLAG_PUBLIC_ONLY & OleanLibrary policy taint ---
     let pub_snap = dir.path().join("pub.flksnap");
     let save_pub = run_bin(
         &[
@@ -2454,7 +2614,7 @@ fn e2e_ind201_snapshot_security_and_five_cli_defects() {
             "ThmMod",
             "--lean-path",
             root.to_str().unwrap(),
-            "--strict-arena",
+            "--allow-unsafe",
             "--public-only",
             "--snapshot-out",
             pub_snap.to_str().unwrap(),
@@ -2478,7 +2638,7 @@ fn e2e_ind201_snapshot_security_and_five_cli_defects() {
             "--serve-kproof",
             "--snapshot-in",
             pub_snap.to_str().unwrap(),
-            "--strict-arena",
+            "--allow-unsafe",
             "-j",
             "1",
         ],
@@ -2514,6 +2674,10 @@ fn e2e_ind201_snapshot_security_and_five_cli_defects() {
         taints.contains(&"snapshot_loaded_base"),
         "daemon must surface snapshot_loaded_base taint: {taints:?}"
     );
+    assert!(
+        taints.contains(&"olean_library_unsafe_skipped"),
+        "daemon under OleanLibrary policy must surface olean_library_unsafe_skipped taint even when unsafe_skipped == 0: {taints:?}"
+    );
 
     // --- Empty provenance fail-closed under `--verify-snapshot-inputs` ---
     let empty_prov_snap = dir.path().join("empty_prov.flksnap");
@@ -2546,5 +2710,4 @@ fn e2e_ind201_snapshot_security_and_five_cli_defects() {
         "stderr={}",
         String::from_utf8_lossy(&empty_prov_out.stderr)
     );
-    let _ = Verdict::TaintedVerified;
 }
