@@ -1,6 +1,7 @@
 # Lean 4 归纳类型、Recursor、Projection 与 Quotient 内核校验规格书 (`INDUCTIVE_DESIGN_SPEC.md`)
 
-> **作者**：3 号哈基米（归纳类型 & 声明总检工程师 `inductive-spec`）
+> **项目与版本说明**：本项目现名 **`Sieve`**（原 `fast-lean-kernel`）；本文档基于 v1 考古整理，仅供参考，如有差异以 v2 源码与 `docs/ARCHITECTURE_AND_METHODS.md` 为准。
+> **作者**：Track A / Role-3（归纳类型 & 声明总检工程师 `inductive-spec`）
 > **状态**：Task-3.1 冻结规范（对接官方 `lean4/src/kernel/{inductive,type_checker,quot}.cpp` 与 `lean4lean`）
 > **安全红线**：**宁严勿松，健全性第一（`98/98 bad` 0 误放行 + `140/140 good` 0 误拒收）**
 
@@ -382,7 +383,7 @@ check_positivity(arg_ty, I_set, under_forall = false):
 3. **Arena 便捷构造/插入 API（Tier-1/Tier-2）**：
    - 合成期望 `RecursorInfo`（含嵌套展开与还原）及 `.proj` 类型望远镜实例化时，需要在 Tier-2 scratch arena 中构造临时 `ExprId`（`App`/`ForallE`/`Lam`/`Const`/`Proj`/`BVar`/`Sort`）与 `LevelId`。
 
-### 11.2 对 2 号哈基米（`level.rs` / `whnf.rs` / `defeq.rs` / `infer.rs`）的回调接口需求
+### 11.2 对 Track A / Role-2（`level.rs` / `whnf.rs` / `defeq.rs` / `infer.rs`）的回调接口需求
 3 号已在 `src/kernel/inductive.rs` 中将所需回调收敛为两个 trait（`InductiveOracle` 与 `ProjOracle`），需要 2 号提供以下能力实现：
 1. `level::is_leq(arena, lhs, rhs) -> bool`（含 `imax` 零/非零参数情况分裂）与 `level::is_equiv(arena, lhs, rhs) -> bool`；
 2. `whnf(ctx, e) -> Expr`（包含 $\beta/\zeta/\delta/\iota$/K-like 归约，用于归纳结果 `Sort` 提取、字段正性展开、`.proj` 类型检查与 `is_prop_type`）；
