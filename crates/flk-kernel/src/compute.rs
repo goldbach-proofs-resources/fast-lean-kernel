@@ -53,6 +53,7 @@ const RAMP_CELL_THRESHOLD: usize = 1 << 20;
 const MAX_GC_GROWTH_STEP: usize = 4 << 20;
 const MAX_LIVE_CELLS: usize = 8_000_000;
 const MAX_CLOSED_CACHE: usize = 16_384;
+const MAX_CAPTURED_CACHE: usize = 4_096;
 
 /// Cross-worker immutable cache for large closed `Nat` constants (optional).
 ///
@@ -301,6 +302,9 @@ pub(crate) struct ComputeScratch {
     frames: Vec<Frame>,
     extra_roots: Vec<T>,
     closed: Map<E, T>,
+    /// Single-free-variable call-by-need cache `(expr, heap_cell_key) -> thunk`,
+    /// weakly retained across non-`big_gc` cycles (entries whose key dies are evicted).
+    captured: Map<(E, T), T>,
     val_memo: Map<V, T>,
     mask_cache: Map<E, u32>,
     prims: VerifiedPrims,
@@ -325,6 +329,7 @@ impl Default for ComputeScratch {
             frames: Vec::new(),
             extra_roots: Vec::new(),
             closed: Map::default(),
+            captured: Map::default(),
             val_memo: Map::default(),
             mask_cache: Map::default(),
             prims: VerifiedPrims::default(),
@@ -352,6 +357,7 @@ impl ComputeScratch {
         self.frames.clear();
         self.extra_roots.clear();
         self.closed.clear();
+        self.captured.clear();
         self.val_memo.clear();
         if self.mask_cache.len() > 4_096 {
             self.mask_cache.clear();
@@ -411,6 +417,11 @@ impl ComputeScratch {
             self.closed = Map::default();
         } else {
             self.closed.clear();
+        }
+        if self.captured.capacity() > 8_192 {
+            self.captured = Map::default();
+        } else {
+            self.captured.clear();
         }
         if self.val_memo.capacity() > 16_384 {
             self.val_memo = Map::default();
@@ -648,6 +659,72 @@ impl GcState<'_> {
             env = p;
         }
         Some(head)
+    }
+
+    fn scan_from(
+        &mut self,
+        scan: &mut usize,
+        p: &ProgramView<'_>,
+        mask_cache: &mut Map<E, u32>,
+    ) -> Option<()> {
+        while *scan < self.new_cells.len() {
+            match self.new_cells[*scan] {
+                Cell::Thunk(e, env) => {
+                    let mask = refined_mask(p, mask_cache, e, 16);
+                    let nenv = self.copy_env(env, mask)?;
+                    self.new_cells[*scan] = Cell::Thunk(e, nenv);
+                }
+                Cell::Lam(e, env) => {
+                    let m = refined_mask(p, mask_cache, e, 16);
+                    let lm = if m == u32::MAX { u32::MAX } else { m >> 1 };
+                    let nenv = self.copy_env(env, lm)?;
+                    self.new_cells[*scan] = Cell::Lam(e, nenv);
+                }
+                Cell::App(f, x) => {
+                    let nf = self.evacuate(f)?;
+                    let nx = self.evacuate(x)?;
+                    self.new_cells[*scan] = Cell::App(nf, nx);
+                }
+                Cell::Proj(idx, x) => {
+                    let nx = self.evacuate(x)?;
+                    self.new_cells[*scan] = Cell::Proj(idx, nx);
+                }
+                Cell::Shifted(k, off) => {
+                    let nk = self.evacuate(k)?;
+                    self.new_cells[*scan] = Cell::Shifted(nk, off);
+                }
+                Cell::Inverted(base, w) => {
+                    let nb = self.evacuate(base)?;
+                    self.new_cells[*scan] = Cell::Inverted(nb, w);
+                }
+                Cell::Data(_, fields) => {
+                    let start = fields.start as usize;
+                    let end = start + fields.len as usize;
+                    for slot_idx in start..end {
+                        let old_v = self.new_packed[slot_idx];
+                        self.new_packed[slot_idx] = self.evacuate(old_v)?;
+                    }
+                }
+                Cell::Family(name, arg) => {
+                    let narg = self.evacuate(arg)?;
+                    self.new_cells[*scan] = Cell::Family(name, narg);
+                }
+                Cell::TypeConst(_)
+                | Cell::Slot(..)
+                | Cell::Evacuated(..)
+                | Cell::Wide(_)
+                | Cell::Big(_)
+                | Cell::Saved(_)
+                | Cell::Power(_)
+                | Cell::Ones(_)
+                | Cell::Alias(_)
+                | Cell::Moved(_)
+                | Cell::Busy
+                | Cell::Empty => {}
+            }
+            *scan += 1;
+        }
+        Some(())
     }
 }
 
@@ -889,6 +966,20 @@ impl<'a> Machine<'a> {
             list = self.alloc(Cell::Data(list_cons, fields))?;
         }
         self.alloc(Cell::App(SYM_TAG | of_list, list))
+    }
+
+    /// Cache closed string-literal expansions in `self.s.closed` so repeated references
+    /// to the same `TAG_STR` expression share one memoized `String` cell across calls and GCs.
+    #[inline]
+    fn build_string_literal_cached(&mut self, e: E, str_idx: u32) -> Option<T> {
+        if let Some(&cached) = self.s.closed.get(&e) {
+            return Some(cached);
+        }
+        let t = self.build_string_literal(str_idx)?;
+        if self.s.closed.len() < MAX_CLOSED_CACHE {
+            self.s.closed.insert(e, t);
+        }
+        Some(t)
     }
 
     #[inline(always)]
@@ -2604,7 +2695,7 @@ impl<'a> Machine<'a> {
                             ctrl = Control::Atom(v);
                         }
                         TAG_STR if !SYMBOLIC => {
-                            let v = self.build_string_literal(node.b())?;
+                            let v = self.build_string_literal_cached(e, node.b())?;
                             ctrl = Control::Atom(v);
                         }
                         TAG_SORT | TAG_PI => {
@@ -2827,7 +2918,7 @@ impl<'a> Machine<'a> {
                 NAT_COLD_BIG if !SYMBOLIC => self.bigint(self.p.big[node.b() as usize].clone()),
                 _ => None,
             },
-            TAG_STR if !SYMBOLIC => self.build_string_literal(node.b()),
+            TAG_STR if !SYMBOLIC => self.build_string_literal_cached(e, node.b()),
             TAG_BVAR => {
                 let mut idx = node.b();
                 let mut cur = env;
@@ -2877,6 +2968,50 @@ impl<'a> Machine<'a> {
                         return Some(t);
                     }
                     return self.alloc(Cell::Thunk(e, 0));
+                }
+                if !SYMBOLIC
+                    && (self.p.uses[e as usize] & (HIGH_USE | OPEN_LEVELS)) == 0
+                    && uses.is_power_of_two()
+                {
+                    let mut idx = uses.trailing_zeros();
+                    let mut cur = env;
+                    while idx > 0 {
+                        if cur == 0 || (cur & KIND) != 0 {
+                            cur = 0;
+                            break;
+                        }
+                        let Cell::Slot(_, prev) = self.s.cells[cur as usize] else {
+                            cur = 0;
+                            break;
+                        };
+                        cur = prev;
+                        idx -= 1;
+                    }
+                    if cur != 0 && (cur & KIND) == 0 {
+                        if let Cell::Slot(val, _) = self.s.cells[cur as usize] {
+                            let key = self.deref(val);
+                            if key != 0
+                                && (key & KIND) == 0
+                                && matches!(
+                                    self.s.cells[key as usize],
+                                    Cell::Data(..)
+                                        | Cell::Lam(..)
+                                        | Cell::Big(..)
+                                        | Cell::Saved(..)
+                                        | Cell::Wide(..)
+                                )
+                            {
+                                if let Some(&cached) = self.s.captured.get(&(e, key)) {
+                                    return Some(cached);
+                                }
+                                let t = self.alloc(Cell::Thunk(e, env))?;
+                                if self.s.captured.len() < MAX_CAPTURED_CACHE {
+                                    self.s.captured.insert((e, key), t);
+                                }
+                                return Some(t);
+                            }
+                        }
+                    }
                 }
                 self.alloc(Cell::Thunk(e, env))
             }
@@ -2951,6 +3086,7 @@ impl<'a> Machine<'a> {
         }
         if big_gc {
             self.s.closed.clear();
+            self.s.captured.clear();
         } else {
             for t in self.s.closed.values_mut() {
                 *t = gc.evacuate(*t)?;
@@ -2958,62 +3094,32 @@ impl<'a> Machine<'a> {
         }
 
         let mut scan = 1usize;
-        while scan < gc.new_cells.len() {
-            match gc.new_cells[scan] {
-                Cell::Thunk(e, env) => {
-                    let mask = refined_mask(self.p, &mut self.s.mask_cache, e, 16);
-                    let nenv = gc.copy_env(env, mask)?;
-                    gc.new_cells[scan] = Cell::Thunk(e, nenv);
-                }
-                Cell::Lam(e, env) => {
-                    let m = refined_mask(self.p, &mut self.s.mask_cache, e, 16);
-                    let lm = if m == u32::MAX { u32::MAX } else { m >> 1 };
-                    let nenv = gc.copy_env(env, lm)?;
-                    gc.new_cells[scan] = Cell::Lam(e, nenv);
-                }
-                Cell::App(f, x) => {
-                    let nf = gc.evacuate(f)?;
-                    let nx = gc.evacuate(x)?;
-                    gc.new_cells[scan] = Cell::App(nf, nx);
-                }
-                Cell::Proj(idx, x) => {
-                    let nx = gc.evacuate(x)?;
-                    gc.new_cells[scan] = Cell::Proj(idx, nx);
-                }
-                Cell::Shifted(k, off) => {
-                    let nk = gc.evacuate(k)?;
-                    gc.new_cells[scan] = Cell::Shifted(nk, off);
-                }
-                Cell::Inverted(base, w) => {
-                    let nb = gc.evacuate(base)?;
-                    gc.new_cells[scan] = Cell::Inverted(nb, w);
-                }
-                Cell::Data(_, fields) => {
-                    let start = fields.start as usize;
-                    let end = start + fields.len as usize;
-                    for slot_idx in start..end {
-                        let old_v = gc.new_packed[slot_idx];
-                        gc.new_packed[slot_idx] = gc.evacuate(old_v)?;
+        gc.scan_from(&mut scan, self.p, &mut self.s.mask_cache)?;
+
+        if !big_gc && !self.s.captured.is_empty() {
+            let old_cap = std::mem::take(&mut self.s.captured);
+            self.s
+                .captured
+                .reserve(old_cap.len().min(MAX_CAPTURED_CACHE));
+            for ((ce, ck), ct) in old_cap {
+                let mut rk = ck;
+                while (rk & KIND) == 0 && rk != 0 {
+                    if let Cell::Alias(next) = gc.old_cells[rk as usize] {
+                        rk = next;
+                    } else {
+                        break;
                     }
                 }
-                Cell::Family(name, arg) => {
-                    let narg = gc.evacuate(arg)?;
-                    gc.new_cells[scan] = Cell::Family(name, narg);
+                if rk == 0 || (rk & KIND) != 0 {
+                    continue;
                 }
-                Cell::TypeConst(_)
-                | Cell::Slot(..)
-                | Cell::Evacuated(..)
-                | Cell::Wide(_)
-                | Cell::Big(_)
-                | Cell::Saved(_)
-                | Cell::Power(_)
-                | Cell::Ones(_)
-                | Cell::Alias(_)
-                | Cell::Moved(_)
-                | Cell::Busy
-                | Cell::Empty => {}
+                let Cell::Moved(nk) = gc.old_cells[rk as usize] else {
+                    continue;
+                };
+                let nv = gc.evacuate(ct)?;
+                self.s.captured.insert((ce, nk), nv);
             }
-            scan += 1;
+            gc.scan_from(&mut scan, self.p, &mut self.s.mask_cache)?;
         }
 
         let live_cells = gc.new_cells.len();
@@ -4925,6 +5031,64 @@ mod tests {
         assert!(
             !m.same_endpoint(lhs, rhs),
             "exceeding MAX_PAIRS must cleanly return false without overflowing OS stack"
+        );
+    }
+
+    #[test]
+    fn captured_single_var_cache_shares_thunk_and_weakly_retains_across_gc() {
+        let mut a = GlobalArena::new();
+        let l1 = a.intern_level(crate::types::LevelNode::Succ(crate::types::LevelId::ZERO));
+        let type0 = a.intern_sort(l1);
+        let b0 = a.intern_bvar(0);
+        // Single-free-var expression `e = App(b0, b0)` (`uses == 1`, no `OPEN_LEVELS`).
+        let e = a.intern_app(b0, b0);
+        let lam_id = a.intern_lam(
+            crate::types::NameId::ANONYMOUS,
+            type0,
+            b0,
+            crate::types::BinderInfo::Default,
+        );
+        a.finalize_readonly();
+
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut scratch = ComputeScratch::default();
+        let mut m = Machine::new(&view, &prim, &nats, 0, &mut scratch, false);
+
+        let live_key = m.alloc(Cell::Lam(lam_id.0, 0)).unwrap();
+        let dead_key = m.alloc(Cell::Lam(lam_id.0, 0)).unwrap();
+        let env_live_1 = m.alloc(Cell::Slot(live_key, 0)).unwrap();
+        let env_live_2 = m.alloc(Cell::Slot(live_key, 0)).unwrap();
+        let env_dead = m.alloc(Cell::Slot(dead_key, 0)).unwrap();
+
+        let t1 = m.make_thunk::<false>(e.0, env_live_1).unwrap();
+        let t2 = m.make_thunk::<false>(e.0, env_live_2).unwrap();
+        assert_eq!(
+            t1, t2,
+            "single-free-var make_thunk must reuse cached thunk for identical WHNF heap key"
+        );
+        let t_dead = m.make_thunk::<false>(e.0, env_dead).unwrap();
+        assert_ne!(t_dead, t1);
+        assert_eq!(m.s.captured.len(), 2);
+
+        // Run copying GC keeping only `live_key` rooted: `live_key` entry survives and is
+        // relocated, while `dead_key` entry is weakly evicted.
+        let Control::Atom(new_live_key) = m.gc(Control::Atom(live_key)).unwrap() else {
+            panic!("expected Atom after GC");
+        };
+        assert_eq!(
+            m.s.captured.len(),
+            1,
+            "dead captured key must be weakly evicted on GC"
+        );
+        let env_after_gc = m.alloc(Cell::Slot(new_live_key, 0)).unwrap();
+        let t3 = m.make_thunk::<false>(e.0, env_after_gc).unwrap();
+        assert_eq!(
+            m.s.captured.get(&(e.0, new_live_key)).copied(),
+            Some(t3),
+            "live captured key must remain cached and relocated after GC"
         );
     }
 }

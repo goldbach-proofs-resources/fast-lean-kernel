@@ -1011,3 +1011,131 @@ fn ind002_zero_axiom_short_probe_rejects_distinct_open_levels() {
         );
     }
 }
+
+#[test]
+fn captured_cache_rejects_distinct_open_levels() {
+    // Regression guard: `compute.rs`'s single-free-var `captured` cache MUST exclude
+    // expressions with `OPEN_LEVELS` even when both calls capture the exact same forced
+    // WHNF heap cell (`Cell::Data`), so `kcap.{1, 0} shared_box` and `kcap.{0, 1} shared_box`
+    // cannot share a thunk and falsely satisfy `same_endpoint` in `Eq.rec` K-reduction.
+    let env = build_env();
+    // 1-field inductive `Box : Type 0 | mk : Bool -> Box` so `Box.mk Bool.true` is a `Cell::Data`.
+    let box_n = env.b.name(&["Box"]);
+    let box_mk_n = env.b.name(&["Box", "mk"]);
+    let box_rec_n = env.b.name(&["Box", "rec"]);
+    let box_c = env.b.cnst(box_n, &[]);
+    let box_mk_c = env.b.cnst(box_mk_n, &[]);
+    let lw = env.b.l_param(env.u);
+    let sw = env.b.sort(lw);
+    let box_mot = env.b.pi(&[box_c], sw);
+    let box_minor = env.b.pi(
+        &[env.bool_c],
+        env.b
+            .app(env.b.bvar(1), &[env.b.app(box_mk_c, &[env.b.bvar(0)])]),
+    );
+    let box_rec_ty = env.b.pi(
+        &[box_mot, box_minor, box_c],
+        env.b.app(env.b.bvar(2), &[env.b.bvar(0)]),
+    );
+    let box_rhs = env.b.lam(
+        &[box_mot, box_minor, env.bool_c],
+        env.b.app(env.b.bvar(1), &[env.b.bvar(0)]),
+    );
+    env.b.push_inductive_block(
+        vec![InductiveInfo {
+            name: box_n,
+            level_params: Box::new([]),
+            ty: env.b.type0(),
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([box_n]),
+            ctors: Box::new([box_mk_n]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: box_mk_n,
+            level_params: Box::new([]),
+            ty: env.b.pi(&[env.bool_c], box_c),
+            indep_ind: box_n,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 1,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: box_rec_n,
+            level_params: Box::new([env.u]),
+            ty: box_rec_ty,
+            all: Box::new([box_n]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: box_mk_n,
+                nfields: 1,
+                rhs: box_rhs,
+            }]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    // `shared_box = myId.{1} Box (Box.mk Bool.true)` is a shared `Val::App` whose single
+    // `Cell::App` updates in-place to `Cell::Alias(Cell::Data(Box.mk, [true]))` when forced
+    // as the major premise of `Box.rec`.
+    let box_true = env.b.app(box_mk_c, &[env.btrue_c]);
+    let shared_box = env
+        .b
+        .app(env.b.cnst(env.id_n, &[env.l1]), &[box_c, box_true]);
+
+    // `kcap.{u, v} (bx : Box) : Bool -> Type 0 :=
+    //    Box.rec.{2} (fun _ => Box -> Bool -> Type 0)
+    //      (fun _ g => myId.{2} _ (fun _ => (fun (_ : Box) => Phantom2.{u, v}) g))
+    //      bx bx`
+    let kcap_n = env.b.name(&["kcap"]);
+    let const_ph = env.b.lam(&[box_c], env.b.cnst(env.ph_n, &[env.lu, env.lv]));
+    // Inside `lam [_, g, _]`: `g = bvar(1)`.
+    let single_var_open = env
+        .b
+        .lam(&[env.bool_c], env.b.app(const_ph, &[env.b.bvar(1)]));
+    let branch_fn = env.b.lam(
+        &[env.bool_c, box_c],
+        env.b.app(
+            env.b.cnst(env.id_n, &[env.l2]),
+            &[env.fn_ty, single_var_open],
+        ),
+    );
+    let ret_ty = env.b.pi(&[box_c], env.fn_ty);
+    let mot = env.b.lam(&[box_c], ret_ty);
+    let kcap_body = env.b.lam(
+        &[box_c],
+        env.b.app(
+            env.b.cnst(box_rec_n, &[env.l2]),
+            &[mot, branch_fn, env.b.bvar(0), env.b.bvar(0)],
+        ),
+    );
+    env.b.push_def(
+        kcap_n,
+        &[env.u, env.v],
+        env.b.pi(&[box_c], env.fn_ty),
+        kcap_body,
+    );
+
+    let lhs = env
+        .b
+        .app(env.b.cnst(kcap_n, &[env.l1, env.l0]), &[shared_box]);
+    let rhs = env
+        .b
+        .app(env.b.cnst(kcap_n, &[env.l0, env.l1]), &[shared_box]);
+    push_k_rec_bool_theorem(&env, "kcap_10_01", env.fn_ty, env.l2, lhs, rhs);
+
+    assert_strict_rejected(
+        &env.b.finish(),
+        "TYPE_MISMATCH",
+        "single-free-var captured cache must exclude OPEN_LEVELS expressions",
+    );
+}
