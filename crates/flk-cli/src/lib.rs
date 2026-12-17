@@ -28,13 +28,15 @@ use flk_frontend::parse::olean_private::{
     load_module_closure_with_private, load_module_closure_with_private_with_digests,
 };
 use flk_frontend::receipt::{
-    diff_receipts, is_compiler_trust_axiom, is_standard_lean_axiom, pre_clean_output_path,
-    sha256_hex, write_atomic, CanonicalExprHasher, FailureKind, ReceiptInput, ReceiptTarget,
-    ReceiptV1, TaintSet, TimingSidecarV1, Verdict, VerificationTaint, VerifierInfo,
+    diff_receipts, is_compiler_trust_axiom, is_standard_lean_axiom, is_valid_sha256_hex,
+    pre_clean_output_path, sha256_hex, write_atomic, CanonicalExprHasher, FailureKind,
+    ReceiptInput, ReceiptTarget, ReceiptV1, TaintSet, TimingSidecarV1, Verdict, VerificationTaint,
+    VerifierInfo,
 };
 use flk_frontend::snapshot::{
-    load_snapshot_file, save_snapshot_file, verify_snapshot_inputs, SnapshotInputProvenance,
-    SnapshotSaveOptions, SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS, SNAPSHOT_FLAG_PUBLIC_ONLY,
+    load_snapshot_file, load_snapshot_file_with_digest, save_snapshot_file, verify_snapshot_inputs,
+    SnapshotInputProvenance, SnapshotSaveOptions, SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS,
+    SNAPSHOT_FLAG_PUBLIC_ONLY,
 };
 use flk_ir::arena::intern::{ArenaCheckpoint, GlobalArena, WellKnownNames};
 use flk_ir::types::{Decl, ExprId, ExprTag, KernelError, KernelOutcome, NameId, NameNode};
@@ -2166,6 +2168,57 @@ fn record_kproof_bytes_input(path: &str, bytes: &[u8], out: &mut Vec<ReceiptInpu
     });
 }
 
+fn record_snapshot_inputs_to_receipt(
+    snap_path: &str,
+    snap_bytes: u64,
+    snap_sha256: String,
+    provenance: &[SnapshotInputProvenance],
+    out: &mut Vec<ReceiptInput>,
+) {
+    out.push(ReceiptInput {
+        kind: "flksnap".to_string(),
+        path: canonical_input_file_path(snap_path),
+        bytes: snap_bytes,
+        sha256: snap_sha256,
+    });
+    for p in provenance {
+        if !p.kind.is_empty() && !p.module.is_empty() && is_valid_sha256_hex(&p.sha256) {
+            let path = if p.ext == "kproof" {
+                canonical_input_file_path(&p.module)
+            } else {
+                canonical_olean_input_path(&p.module, &p.ext)
+            };
+            out.push(ReceiptInput {
+                kind: p.kind.clone(),
+                path,
+                bytes: p.bytes,
+                sha256: p.sha256.clone(),
+            });
+        }
+    }
+}
+
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        if ca == cb {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
+            if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn loader_error_outcome(err: KernelError) -> KernelOutcome {
     if matches!(err.code, "kproof_io" | "olean_io") {
         KernelOutcome::Declined(err.to_string())
@@ -2488,24 +2541,35 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
     let mut olean_digests: Vec<LoadedInputDigest> = Vec::new();
     let mut effective_modules: Vec<String> = cli.olean_modules.clone();
     let mut snapshot_provenance: Vec<SnapshotInputProvenance> = Vec::new();
+    let mut kproof_provenance: Vec<SnapshotInputProvenance> = Vec::new();
     let mut loaded_snapshot_policy: Option<CheckPolicy> = None;
     let mut loaded_snapshot_flags: u32 = 0;
 
     let (mut outcome, stats, audit, receipt_data, total_wall) = (|| {
         if let Some(snap_path) = cli.snapshot_in.as_deref() {
-            let loaded_snap = match load_snapshot_file(Path::new(snap_path), eff_threads) {
-                Ok(s) => s,
-                Err(err) => {
-                    let total_wall = wall_start.elapsed();
-                    return (
-                        KernelOutcome::Rejected(err),
-                        CheckStats::default(),
-                        empty_audit_report(cli.allowed_axioms.as_deref(), &cli.check_axioms_of),
-                        ReceiptData::default(),
-                        total_wall,
-                    );
-                }
-            };
+            let (loaded_snap, snap_bytes, snap_sha256) =
+                match load_snapshot_file_with_digest(Path::new(snap_path), eff_threads) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        let total_wall = wall_start.elapsed();
+                        return (
+                            KernelOutcome::Rejected(err),
+                            CheckStats::default(),
+                            empty_audit_report(cli.allowed_axioms.as_deref(), &cli.check_axioms_of),
+                            ReceiptData::default(),
+                            total_wall,
+                        );
+                    }
+                };
+            if full_receipt {
+                record_snapshot_inputs_to_receipt(
+                    snap_path,
+                    snap_bytes,
+                    snap_sha256,
+                    &loaded_snap.meta.provenance,
+                    &mut receipt_inputs,
+                );
+            }
             if cli.policy == Some(CheckPolicy::StrictArena)
                 && loaded_snap.meta.policy == CheckPolicy::OleanLibrary
             {
@@ -2521,14 +2585,27 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                     total_wall,
                 );
             }
-            if (loaded_snap.meta.flags & SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS) != 0
-                && !cli.kproof_files.is_empty()
-            {
+            let is_lazy_snapshot = (loaded_snap.meta.flags & SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS) != 0;
+            if is_lazy_snapshot && !cli.kproof_files.is_empty() {
                 let total_wall = wall_start.elapsed();
                 return (
                     KernelOutcome::Rejected(KernelError::new(
                         "SNAPSHOT_LAZY_UNSUPPORTED_WITH_KPROOF",
                         "cannot overlay --kproof onto a --lazy-proofs .flksnap (elided proof dependency graph is not preserved in snapshots)",
+                    )),
+                    CheckStats::default(),
+                    empty_audit_report(cli.allowed_axioms.as_deref(), &cli.check_axioms_of),
+                    ReceiptData::default(),
+                    total_wall,
+                );
+            }
+            if is_lazy_snapshot && (cli.allowed_axioms.is_some() || !cli.check_axioms_of.is_empty())
+            {
+                let total_wall = wall_start.elapsed();
+                return (
+                    KernelOutcome::Rejected(KernelError::new(
+                        "SNAPSHOT_LAZY_UNSUPPORTED_WITH_AXIOM_AUDIT",
+                        "cannot run --allowed-axioms or --check-axioms-of on a --lazy-proofs .flksnap (elided proof dependency graph is not preserved in snapshots)",
                     )),
                     CheckStats::default(),
                     empty_audit_report(cli.allowed_axioms.as_deref(), &cli.check_axioms_of),
@@ -2570,28 +2647,59 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                     Err(out) => out,
                 };
                 enforce_builtins_pin(&arena, cli.verify_builtins, &mut outcome);
-                let audit = audit_axioms(
-                    &arena,
-                    mode,
-                    &[],
-                    cli.allowed_axioms.as_deref(),
-                    &cli.check_axioms_of,
-                    &mut outcome,
-                );
-                let total_wall = wall_start.elapsed();
-                let receipt_data = if receipt_summary_needed {
-                    collect_receipt_data(
+                let audit = if is_lazy_snapshot {
+                    None
+                } else {
+                    audit_axioms(
                         &arena,
                         mode,
                         &[],
-                        None,
-                        &[],
+                        cli.allowed_axioms.as_deref(),
                         &cli.check_axioms_of,
-                        None,
-                        &[],
-                        audit.as_ref(),
-                        receipt_opts,
+                        &mut outcome,
                     )
+                };
+                let total_wall = wall_start.elapsed();
+                let receipt_data = if receipt_summary_needed {
+                    if is_lazy_snapshot {
+                        // Demoted theorem slots in a `--lazy-proofs` snapshot appear as
+                        // `Decl::Axiom` without `LazyAxiomTracker` edges; never misreport them as
+                        // axioms. Preserve target type hashes while `LazyProofsPartial` +
+                        // `SnapshotLoadedBase` record the taint.
+                        let targets = if receipt_opts.include_targets {
+                            let mut hasher = CanonicalExprHasher::new();
+                            let mut out = Vec::with_capacity(arena.decls.len());
+                            for decl in &arena.decls {
+                                out.push(ReceiptTarget {
+                                    name: format_receipt_target_name(&arena, decl.name()),
+                                    type_sha256: hasher.decl_type_sha256(&arena, decl),
+                                });
+                            }
+                            out.sort();
+                            out.dedup();
+                            out
+                        } else {
+                            Vec::new()
+                        };
+                        ReceiptData {
+                            targets,
+                            axioms: Vec::new(),
+                            sorry_declarations: Vec::new(),
+                        }
+                    } else {
+                        collect_receipt_data(
+                            &arena,
+                            mode,
+                            &[],
+                            None,
+                            &[],
+                            &cli.check_axioms_of,
+                            None,
+                            &[],
+                            audit.as_ref(),
+                            receipt_opts,
+                        )
+                    }
                 } else {
                     ReceiptData::default()
                 };
@@ -2988,6 +3096,15 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                             if full_receipt {
                                 record_kproof_bytes_input(path, &kproof_bytes, &mut receipt_inputs);
                             }
+                            if cli.snapshot_out.is_some() {
+                                kproof_provenance.push(SnapshotInputProvenance {
+                                    module: path.clone(),
+                                    kind: "kproof".to_string(),
+                                    ext: "kproof".to_string(),
+                                    bytes: kproof_bytes.len() as u64,
+                                    sha256: sha256_hex(&kproof_bytes),
+                                });
+                            }
                             load_kproof_overlay_daemon_bytes(
                                 &kproof_bytes,
                                 &mut arena,
@@ -3097,6 +3214,12 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             } else {
                 ReceiptData::default()
             };
+            if matches!(outcome, KernelOutcome::Accepted)
+                && cli.snapshot_out.is_some()
+                && !all_extra_theorems.is_empty()
+            {
+                arena.extra_theorems.extend(all_extra_theorems);
+            }
             return (outcome, stats, audit, receipt_data, total_wall);
         }
 
@@ -3105,6 +3228,15 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 .and_then(|kproof_bytes| {
                     if full_receipt {
                         record_kproof_bytes_input(path, &kproof_bytes, &mut receipt_inputs);
+                    }
+                    if cli.snapshot_out.is_some() {
+                        kproof_provenance.push(SnapshotInputProvenance {
+                            module: path.clone(),
+                            kind: "kproof".to_string(),
+                            ext: "kproof".to_string(),
+                            bytes: kproof_bytes.len() as u64,
+                            sha256: sha256_hex(&kproof_bytes),
+                        });
                     }
                     load_kproof_overlay_bytes(&kproof_bytes, &mut arena, &mut kproof_root_names)
                 });
@@ -3256,13 +3388,19 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
 
     if let Some(out_path) = cli.snapshot_out.as_deref() {
         if matches!(outcome, KernelOutcome::Accepted) {
-            let prov: Vec<SnapshotInputProvenance> = if !snapshot_provenance.is_empty() {
+            let mut prov: Vec<SnapshotInputProvenance> = if !snapshot_provenance.is_empty() {
                 snapshot_provenance
             } else {
                 olean_digests
                     .iter()
                     .map(SnapshotInputProvenance::from)
                     .collect()
+            };
+            prov.extend(kproof_provenance);
+            let snap_modules: Vec<String> = if effective_modules.is_empty() {
+                kproof_modules.clone()
+            } else {
+                effective_modules.clone()
             };
             let mut snap_flags = loaded_snapshot_flags
                 & (SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS | SNAPSHOT_FLAG_PUBLIC_ONLY);
@@ -3275,7 +3413,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             let save_opts = SnapshotSaveOptions {
                 policy,
                 flags: snap_flags,
-                modules: &effective_modules,
+                modules: &snap_modules,
                 provenance: &prov,
                 threads: eff_threads,
             };
@@ -3666,6 +3804,7 @@ struct KProofDaemonBackend {
     default_allowed_axioms: Option<Vec<String>>,
     default_check_axioms_of: Vec<String>,
     builtins_watchlist: Option<BuiltinsPinWatchlist>,
+    base_taint_reasons: Vec<String>,
     kproof_roots: Vec<PathBuf>,
     base_name_to_decls: FxHashMap<NameId, Vec<usize>>,
     base_special_formatted_names: FxHashMap<String, Vec<usize>>,
@@ -3677,6 +3816,7 @@ struct KProofDaemonBackend {
 }
 
 impl KProofDaemonBackend {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         arena: GlobalArena,
         session: V2Session,
@@ -3684,6 +3824,7 @@ impl KProofDaemonBackend {
         default_allowed_axioms: Option<Vec<String>>,
         default_check_axioms_of: Vec<String>,
         verify_builtins: bool,
+        base_taint_reasons: Vec<String>,
         kproof_roots: Vec<PathBuf>,
     ) -> Self {
         let base_ckpt = arena.checkpoint();
@@ -3719,6 +3860,7 @@ impl KProofDaemonBackend {
             default_allowed_axioms,
             default_check_axioms_of,
             builtins_watchlist,
+            base_taint_reasons,
             kproof_roots,
             base_name_to_decls,
             base_special_formatted_names,
@@ -4053,6 +4195,7 @@ impl DaemonBackend for KProofDaemonBackend {
                         parse_ms: 0,
                         used_axioms: Vec::new(),
                         disallowed_axioms: Vec::new(),
+                        taint_reasons: self.base_taint_reasons.clone(),
                         error: Some(sanitized.to_string()),
                     };
                 }
@@ -4094,6 +4237,7 @@ impl DaemonBackend for KProofDaemonBackend {
                     parse_ms: 0,
                     used_axioms: Vec::new(),
                     disallowed_axioms: Vec::new(),
+                    taint_reasons: self.base_taint_reasons.clone(),
                     error: Some(error_msg),
                 };
             }
@@ -4122,6 +4266,7 @@ impl DaemonBackend for KProofDaemonBackend {
                 parse_ms,
                 used_axioms: Vec::new(),
                 disallowed_axioms: Vec::new(),
+                taint_reasons: self.base_taint_reasons.clone(),
                 error: Some(err.to_string()),
             };
         }
@@ -4158,6 +4303,25 @@ impl DaemonBackend for KProofDaemonBackend {
             KernelOutcome::Rejected(err) => (CheckOutcome::Rejected, Some(err.to_string())),
             KernelOutcome::Declined(reason) => (CheckOutcome::Declined, Some(reason)),
         };
+        let mut taint_reasons = self.base_taint_reasons.clone();
+        let mut push_taint = |label: &'static str| {
+            if !taint_reasons.iter().any(|r| r == label) {
+                taint_reasons.push(label.to_string());
+            }
+        };
+        if used_axioms.iter().any(|a| is_compiler_trust_axiom(a)) {
+            push_taint(VerificationTaint::TrustCompilerAxiomsPresent.as_str());
+        }
+        if used_axioms.iter().any(|a| a == "sorryAx") {
+            push_taint(VerificationTaint::SorryAxiomsPresent.as_str());
+        }
+        if outcome == CheckOutcome::Accepted
+            && used_axioms.iter().any(|a| {
+                !is_standard_lean_axiom(a) && !is_compiler_trust_axiom(a) && a != "sorryAx"
+            })
+        {
+            push_taint(VerificationTaint::PermittedExtraAxioms.as_str());
+        }
         let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
 
         CheckResponse {
@@ -4167,6 +4331,7 @@ impl DaemonBackend for KProofDaemonBackend {
             parse_ms,
             used_axioms,
             disallowed_axioms,
+            taint_reasons,
             error,
         }
     }
@@ -4230,6 +4395,7 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
     let mut arena = GlobalArena::new();
     let mut load_summary: Option<ModuleClosureSummary> = None;
     let mut base_modules_label: Vec<String> = cli.olean_modules.clone();
+    let mut loaded_snapshot_flags: u32 = 0;
     let (session, base_stats) = if let Some(snap_path) = cli.snapshot_in.as_deref() {
         let loaded_snap = match load_snapshot_file(Path::new(snap_path), eff_threads) {
             Ok(s) => s,
@@ -4258,6 +4424,7 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
             }
         }
         policy = cli.policy.unwrap_or(loaded_snap.meta.policy);
+        loaded_snapshot_flags = loaded_snap.meta.flags;
         base_modules_label = loaded_snap.meta.modules;
         arena = loaded_snap.arena;
         let config = CheckConfig {
@@ -4324,6 +4491,27 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
         }
     }
 
+    let effective_public_only =
+        cli.public_only || (loaded_snapshot_flags & SNAPSHOT_FLAG_PUBLIC_ONLY) != 0;
+    let mut base_taint_reasons: Vec<String> = Vec::new();
+    if base_stats.unsafe_skipped > 0 {
+        base_taint_reasons.push(
+            VerificationTaint::OleanLibraryUnsafeSkipped
+                .as_str()
+                .to_string(),
+        );
+    }
+    if effective_public_only {
+        base_taint_reasons.push(
+            VerificationTaint::PublicOnlySkippedPrivate
+                .as_str()
+                .to_string(),
+        );
+    }
+    if cli.snapshot_in.is_some() {
+        base_taint_reasons.push(VerificationTaint::SnapshotLoadedBase.as_str().to_string());
+    }
+
     let ready_rss_mib = if cli.stats { peak_rss_mib() } else { 0.0 };
 
     let mut backend = KProofDaemonBackend::new(
@@ -4333,6 +4521,7 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
         cli.allowed_axioms.clone(),
         cli.check_axioms_of.clone(),
         cli.verify_builtins,
+        base_taint_reasons.clone(),
         kproof_roots,
     );
 
@@ -4345,10 +4534,12 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
 
     if cli.stats {
         eprintln!(
-            "[fast-lean-kernel] daemon ready | base_modules=[{}] base_decls={} policy={:?} threads={} preload={:.3}s rss={:.1}MiB",
+            "[fast-lean-kernel] daemon ready | base_modules=[{}] base_decls={} policy={:?} public_only={} taint=[{}] threads={} preload={:.3}s rss={:.1}MiB",
             base_modules_label.join(","),
             base_stats.total_decls,
             policy,
+            effective_public_only,
+            base_taint_reasons.join(","),
             eff_threads,
             preload_start.elapsed().as_secs_f64(),
             ready_rss_mib,
@@ -4615,6 +4806,36 @@ pub fn run_cli() {
 
     if let Some((base, head)) = cli.diff_receipt.as_ref() {
         run_diff_receipt_mode(base, head, &cli);
+    }
+
+    // Reject output paths that collide with input paths BEFORE pre-cleaning, so
+    // `--snapshot-in X --snapshot-out X` (or any output matching an input) never deletes inputs.
+    for (out_flag, out_opt) in [
+        ("--receipt-out", cli.receipt_out.as_deref()),
+        ("--timing-sidecar-out", cli.timing_sidecar_out.as_deref()),
+        ("--snapshot-out", cli.snapshot_out.as_deref()),
+    ] {
+        if let Some(out_str) = out_opt {
+            let out_p = std::path::Path::new(out_str);
+            if let Some(snap_in) = cli.snapshot_in.as_deref() {
+                if paths_refer_to_same_file(out_p, std::path::Path::new(snap_in)) {
+                    eprintln!("error: {out_flag} `{out_str}` cannot refer to the same file as --snapshot-in `{snap_in}`");
+                    process::exit(2);
+                }
+            }
+            for kp in &cli.kproof_files {
+                if paths_refer_to_same_file(out_p, std::path::Path::new(kp)) {
+                    eprintln!("error: {out_flag} `{out_str}` cannot refer to the same file as --kproof `{kp}`");
+                    process::exit(2);
+                }
+            }
+            if let Some(nd) = cli.input_file.as_deref() {
+                if paths_refer_to_same_file(out_p, std::path::Path::new(nd)) {
+                    eprintln!("error: {out_flag} `{out_str}` cannot refer to the same file as input `{nd}`");
+                    process::exit(2);
+                }
+            }
+        }
     }
 
     if let Some(path) = cli.receipt_out.as_deref() {
@@ -5784,8 +6005,16 @@ mod tests {
             },
         );
         let session = session_res.expect("base session");
-        let mut backend =
-            KProofDaemonBackend::new(arena, session, 1, None, Vec::new(), false, Vec::new());
+        let mut backend = KProofDaemonBackend::new(
+            arena,
+            session,
+            1,
+            None,
+            Vec::new(),
+            false,
+            Vec::new(),
+            Vec::new(),
+        );
 
         // Append a 1-decl delta referencing `Lean.trustCompiler`.
         let n_delta = backend
@@ -5861,8 +6090,16 @@ mod tests {
         let session = session_res.expect("base session");
         assert!(verify_builtins(&arena).is_ok());
 
-        let mut backend =
-            KProofDaemonBackend::new(arena, session, 1, None, Vec::new(), true, Vec::new());
+        let mut backend = KProofDaemonBackend::new(
+            arena,
+            session,
+            1,
+            None,
+            Vec::new(),
+            true,
+            Vec::new(),
+            Vec::new(),
+        );
         let wl = backend
             .builtins_watchlist
             .as_ref()

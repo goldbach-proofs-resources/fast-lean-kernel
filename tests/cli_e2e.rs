@@ -2073,3 +2073,478 @@ fn e2e_ind104_verify_builtins_rejects_forged_eq_rec_and_accepts_canonical() {
         String::from_utf8_lossy(&with_pin.stderr)
     );
 }
+
+#[test]
+fn e2e_ind201_snapshot_security_and_five_cli_defects() {
+    use fast_lean_kernel::arena::intern::GlobalArena;
+    use fast_lean_kernel::kernel::CheckPolicy;
+    use fast_lean_kernel::receipt::{sha256_hex, ReceiptV1, Verdict, VerificationTaint};
+    use fast_lean_kernel::snapshot::{load_snapshot_file, save_snapshot_file, SnapshotSaveOptions};
+
+    fn encode_var_u64(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    // Build an `.olean` containing `theorem <thm_name> : ∀ (p : Prop), p → p := λ p h => h`.
+    fn build_theorem_olean(thm_name: &str) -> Vec<u8> {
+        let mut b = OleanBuilder::new();
+        let imports = b.array(&[]);
+        let name = b.name(thm_name.split('.'));
+        let n_p = b.name(["p"]);
+        let n_h = b.name(["h"]);
+        let prop = b.ctor(3, &[1], &[0; 8]); // Sort(Level.zero=1)
+        let bvar0 = b.ctor(0, &[1], &[0; 8]); // BVar(0) -> nat 0 = scalar 1
+        let bvar1 = b.ctor(0, &[3], &[0; 8]); // BVar(1) -> nat 1 = scalar 3
+                                              // Expr.forallE (tag 7): [binderName, binderType, body], scalar binderInfo=0
+        let imp = b.ctor(7, &[n_h, bvar0, bvar1], &[0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let ty = b.ctor(7, &[n_p, prop, imp], &[0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        // Expr.lam (tag 6): [binderName, binderType, body], scalar binderInfo=0
+        let lam_inner = b.ctor(6, &[n_h, bvar0, bvar0], &[0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let val_expr = b.ctor(6, &[n_p, prop, lam_inner], &[0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let common = b.ctor(0, &[name, 1, ty], &[]);
+        let all_list = b.ctor(1, &[name, 1], &[]);
+        let thm_val = b.ctor(0, &[common, val_expr, all_list], &[]);
+        let wrapper = b.ctor(2, &[thm_val], &[]);
+        let names = b.array(&[name]);
+        let constants = b.array(&[wrapper]);
+        let empty = b.array(&[]);
+        let root = b.ctor(0, &[imports, names, constants, empty, empty], &[1]);
+        b.0[88..96].copy_from_slice(&root.to_le_bytes());
+        b.0
+    }
+
+    // Build a KPRF\x01 file containing `theorem <thm_name> : ∀ (p : Prop), p → p` with either
+    // direct `λ p h => h` or `λ p h => let x : p := h; x` (different proof body -> extra_theorems).
+    fn build_kproof_theorem(mod_name: &str, thm_name: &str, use_let_proof: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"KPRF\x01");
+        // Names: 0=Anon, 1=mod_name, 2=thm_name, 3="p", 4="h", 5="x"
+        encode_var_u64(&mut out, 6);
+        for s in [mod_name, thm_name, "p", "h", "x"] {
+            out.push(1);
+            encode_var_u64(&mut out, 0);
+            encode_var_u64(&mut out, s.len() as u64);
+            out.extend_from_slice(s.as_bytes());
+        }
+        // Levels: 0=Zero
+        encode_var_u64(&mut out, 1);
+        // Exprs:
+        // 0: Sort(0)
+        // 1: BVar(0)
+        // 2: BVar(1)
+        // 3: ForallE("h", #0, #1)
+        // 4: ForallE("p", Sort 0, e3)
+        // If !use_let_proof:
+        //   5: Lam("h", #0, #0)
+        //   6: Lam("p", Sort 0, e5)
+        // If use_let_proof:
+        //   5: LetE("x", #0, #0, #0, non_dep=false)
+        //   6: Lam("h", #0, e5)
+        //   7: Lam("p", Sort 0, e6)
+        encode_var_u64(&mut out, if use_let_proof { 8 } else { 7 });
+        out.push(1);
+        encode_var_u64(&mut out, 0); // e0: Sort(0)
+        out.push(0);
+        encode_var_u64(&mut out, 0); // e1: BVar(0)
+        out.push(0);
+        encode_var_u64(&mut out, 1); // e2: BVar(1)
+        out.push(5); // e3: ForallE
+        encode_var_u64(&mut out, 4);
+        encode_var_u64(&mut out, 1);
+        encode_var_u64(&mut out, 2);
+        out.push(0);
+        out.push(5); // e4: ForallE
+        encode_var_u64(&mut out, 3);
+        encode_var_u64(&mut out, 0);
+        encode_var_u64(&mut out, 3);
+        out.push(0);
+        let val_idx = if use_let_proof {
+            out.push(6); // e5: LetE("x", #1 (p), #0 (h), #0 (x), false)
+            encode_var_u64(&mut out, 5);
+            encode_var_u64(&mut out, 2);
+            encode_var_u64(&mut out, 1);
+            encode_var_u64(&mut out, 1);
+            out.push(0);
+            out.push(4); // e6: Lam("h", #0, e5)
+            encode_var_u64(&mut out, 4);
+            encode_var_u64(&mut out, 1);
+            encode_var_u64(&mut out, 5);
+            out.push(0);
+            out.push(4); // e7: Lam("p", Sort 0, e6)
+            encode_var_u64(&mut out, 3);
+            encode_var_u64(&mut out, 0);
+            encode_var_u64(&mut out, 6);
+            out.push(0);
+            7u64
+        } else {
+            out.push(4); // e5: Lam("h", #0, #0)
+            encode_var_u64(&mut out, 4);
+            encode_var_u64(&mut out, 1);
+            encode_var_u64(&mut out, 1);
+            out.push(0);
+            out.push(4); // e6: Lam("p", Sort 0, e5)
+            encode_var_u64(&mut out, 3);
+            encode_var_u64(&mut out, 0);
+            encode_var_u64(&mut out, 5);
+            out.push(0);
+            6u64
+        };
+        // Header: module=1, extras=[]
+        encode_var_u64(&mut out, 1);
+        encode_var_u64(&mut out, 0);
+        // Constants: 1 Theorem
+        encode_var_u64(&mut out, 1);
+        out.push(0); // Theorem
+        encode_var_u64(&mut out, 2); // name = thm_name
+        encode_var_u64(&mut out, 0); // level_params = []
+        encode_var_u64(&mut out, 4); // ty = e4
+        encode_var_u64(&mut out, val_idx); // val
+        encode_var_u64(&mut out, 1); // all = [thm_name]
+        encode_var_u64(&mut out, 2);
+        out
+    }
+
+    let dir = TempDir::new("e2e-ind201-cli");
+    let root = dir.path().join("lib");
+    fs::create_dir_all(&root).unwrap();
+    let thm_olean_path = root.join("ThmMod.olean");
+    fs::write(&thm_olean_path, build_theorem_olean("BaseThm")).unwrap();
+
+    // --- Defect 1: `--lazy-proofs` snapshot rejects axiom audit & does NOT misreport demoted theorems ---
+    let lazy_snap = dir.path().join("lazy_thm.flksnap");
+    let save_lazy = run_bin(
+        &[
+            "--olean",
+            "ThmMod",
+            "--lean-path",
+            root.to_str().unwrap(),
+            "--strict-arena",
+            "--lazy-proofs",
+            "--snapshot-out",
+            lazy_snap.to_str().unwrap(),
+            "-j",
+            "1",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(
+        save_lazy.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&save_lazy.stderr)
+    );
+    let lazy_audit = run_bin(
+        &[
+            "--snapshot-in",
+            lazy_snap.to_str().unwrap(),
+            "--strict-arena",
+            "--allowed-axioms",
+            "",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(lazy_audit.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&lazy_audit.stderr)
+            .contains("SNAPSHOT_LAZY_UNSUPPORTED_WITH_AXIOM_AUDIT"),
+        "stderr={}",
+        String::from_utf8_lossy(&lazy_audit.stderr)
+    );
+    let lazy_rcpt_path = dir.path().join("lazy_thm_rcpt.json");
+    let load_lazy_rcpt = run_bin(
+        &[
+            "--snapshot-in",
+            lazy_snap.to_str().unwrap(),
+            "--strict-arena",
+            "--receipt-out",
+            lazy_rcpt_path.to_str().unwrap(),
+            "-j",
+            "1",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(load_lazy_rcpt.status.code(), Some(0));
+    let lazy_rcpt = ReceiptV1::from_file(&lazy_rcpt_path).unwrap();
+    assert!(
+        lazy_rcpt.axioms.is_empty(),
+        "demoted theorem in lazy snapshot must NOT be misreported in receipt.axioms: {:?}",
+        lazy_rcpt.axioms
+    );
+    assert!(lazy_rcpt
+        .taint_reasons
+        .contains(&VerificationTaint::LazyProofsPartial));
+
+    // --- Defect 2 & Defect 5: `--snapshot-in` populates `receipt.inputs` & `--snapshot-in X --snapshot-out X` preserves X ---
+    let base_snap = dir.path().join("base.flksnap");
+    let save_base = run_bin(
+        &[
+            "--olean",
+            "ThmMod",
+            "--lean-path",
+            root.to_str().unwrap(),
+            "--strict-arena",
+            "--snapshot-out",
+            base_snap.to_str().unwrap(),
+            "-j",
+            "1",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(save_base.status.code(), Some(0));
+    let base_snap_bytes = fs::read(&base_snap).unwrap();
+
+    let base_rcpt_path = dir.path().join("base_rcpt.json");
+    let load_base = run_bin(
+        &[
+            "--snapshot-in",
+            base_snap.to_str().unwrap(),
+            "--strict-arena",
+            "--receipt-out",
+            base_rcpt_path.to_str().unwrap(),
+            "-j",
+            "1",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(load_base.status.code(), Some(0));
+    let base_rcpt = ReceiptV1::from_file(&base_rcpt_path).unwrap();
+    assert!(
+        base_rcpt.inputs.iter().any(|inp| {
+            inp.kind == "flksnap"
+                && inp.bytes == base_snap_bytes.len() as u64
+                && inp.sha256 == sha256_hex(&base_snap_bytes)
+        }),
+        "receipt.inputs must record the loaded .flksnap file: {:?}",
+        base_rcpt.inputs
+    );
+    assert!(
+        base_rcpt.inputs.iter().any(|inp| inp.kind == "olean"),
+        "receipt.inputs must also include snapshot provenance entries: {:?}",
+        base_rcpt.inputs
+    );
+
+    // Defect 5: `--snapshot-in X --snapshot-out X` must fail with exit 2 WITHOUT deleting X!
+    let same_path_out = run_bin(
+        &[
+            "--snapshot-in",
+            base_snap.to_str().unwrap(),
+            "--snapshot-out",
+            base_snap.to_str().unwrap(),
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(same_path_out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&same_path_out.stderr).contains("--snapshot-out"),
+        "stderr={}",
+        String::from_utf8_lossy(&same_path_out.stderr)
+    );
+    assert_eq!(
+        fs::read(&base_snap).expect("input snapshot must NOT be deleted"),
+        base_snap_bytes
+    );
+
+    // --- Defect 3: `--snapshot-in` + `--kproof` + `--snapshot-out` preserves provenance & extra_theorems ---
+    let delta_kp = dir.write_file(
+        "reexport_diff_proof.kproof",
+        &build_kproof_theorem("DeltaMod", "BaseThm", true),
+    );
+    let merged_snap = dir.path().join("merged.flksnap");
+    let merge_out = run_bin(
+        &[
+            "--snapshot-in",
+            base_snap.to_str().unwrap(),
+            "--kproof",
+            delta_kp.to_str().unwrap(),
+            "--strict-arena",
+            "--snapshot-out",
+            merged_snap.to_str().unwrap(),
+            "-j",
+            "1",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(
+        merge_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&merge_out.stderr)
+    );
+    let merged_loaded = load_snapshot_file(&merged_snap, 1).unwrap();
+    assert_eq!(
+        merged_loaded.arena.extra_theorems.len(),
+        1,
+        "extra_theorems from overlaid .kproof must be preserved in --snapshot-out"
+    );
+    assert!(
+        merged_loaded
+            .meta
+            .provenance
+            .iter()
+            .any(|p| p.ext == "olean")
+            && merged_loaded
+                .meta
+                .provenance
+                .iter()
+                .any(|p| p.ext == "kproof"),
+        "merged snapshot provenance must retain both .olean and .kproof entries: {:?}",
+        merged_loaded.meta.provenance
+    );
+    // `--verify-snapshot-inputs` passes on intact `.olean` + `.kproof`, then catches `.kproof` drift!
+    let verify_ok = run_bin(
+        &[
+            "--snapshot-in",
+            merged_snap.to_str().unwrap(),
+            "--verify-snapshot-inputs",
+            "--lean-path",
+            root.to_str().unwrap(),
+            "--strict-arena",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(
+        verify_ok.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&verify_ok.stderr)
+    );
+    fs::write(&delta_kp, b"drifted-kproof").unwrap();
+    let verify_drift = run_bin(
+        &[
+            "--snapshot-in",
+            merged_snap.to_str().unwrap(),
+            "--verify-snapshot-inputs",
+            "--lean-path",
+            root.to_str().unwrap(),
+            "--strict-arena",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(verify_drift.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&verify_drift.stderr).contains("SNAPSHOT_INPUT_DRIFT"),
+        "stderr={}",
+        String::from_utf8_lossy(&verify_drift.stderr)
+    );
+
+    // --- Defect 4: `--serve-kproof --snapshot-in` honors SNAPSHOT_FLAG_PUBLIC_ONLY & emits taint ---
+    let pub_snap = dir.path().join("pub.flksnap");
+    let save_pub = run_bin(
+        &[
+            "--olean",
+            "ThmMod",
+            "--lean-path",
+            root.to_str().unwrap(),
+            "--strict-arena",
+            "--public-only",
+            "--snapshot-out",
+            pub_snap.to_str().unwrap(),
+            "-j",
+            "1",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(save_pub.status.code(), Some(0));
+    let leaf_kp = dir.write_file(
+        "leaf.kproof",
+        &build_kproof_theorem("LeafMod", "LeafThm", false),
+    );
+    let req = format!(
+        "{{\"cmd\":\"check\",\"id\":\"t1\",\"kproof\":\"{}\"}}\n{{\"cmd\":\"shutdown\"}}\n",
+        leaf_kp.to_str().unwrap().replace('\\', "\\\\")
+    );
+    let daemon_out = run_bin(
+        &[
+            "--serve-kproof",
+            "--snapshot-in",
+            pub_snap.to_str().unwrap(),
+            "--strict-arena",
+            "-j",
+            "1",
+        ],
+        &[],
+        Some(req.as_bytes()),
+    );
+    assert_eq!(
+        daemon_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&daemon_out.stderr)
+    );
+    let first_line = std::str::from_utf8(&daemon_out.stdout)
+        .unwrap()
+        .lines()
+        .next()
+        .expect("daemon check response");
+    let resp = JsonParser::parse(first_line).unwrap();
+    assert_eq!(resp.get("ok").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(resp.get("tainted").and_then(JsonVal::as_bool), Some(true));
+    let taints: Vec<&str> = resp
+        .get("taint_reasons")
+        .and_then(JsonVal::as_array)
+        .expect("taint_reasons array")
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    assert!(
+        taints.contains(&"public_only_skipped_private"),
+        "daemon must honor SNAPSHOT_FLAG_PUBLIC_ONLY: {taints:?}"
+    );
+    assert!(
+        taints.contains(&"snapshot_loaded_base"),
+        "daemon must surface snapshot_loaded_base taint: {taints:?}"
+    );
+
+    // --- Empty provenance fail-closed under `--verify-snapshot-inputs` ---
+    let empty_prov_snap = dir.path().join("empty_prov.flksnap");
+    let empty_arena = GlobalArena::new_uninterned();
+    save_snapshot_file(
+        &empty_prov_snap,
+        &empty_arena,
+        &SnapshotSaveOptions {
+            policy: CheckPolicy::StrictArena,
+            flags: 0,
+            modules: &[],
+            provenance: &[],
+            threads: 1,
+        },
+    )
+    .unwrap();
+    let empty_prov_out = run_bin(
+        &[
+            "--snapshot-in",
+            empty_prov_snap.to_str().unwrap(),
+            "--verify-snapshot-inputs",
+            "--strict-arena",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(empty_prov_out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&empty_prov_out.stderr).contains("SNAPSHOT_PROVENANCE_EMPTY"),
+        "stderr={}",
+        String::from_utf8_lossy(&empty_prov_out.stderr)
+    );
+    let _ = Verdict::TaintedVerified;
+}
