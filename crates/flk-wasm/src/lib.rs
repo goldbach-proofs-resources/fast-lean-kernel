@@ -98,7 +98,7 @@ pub fn verify_kproof_bytes(bytes: &[u8], check_builtins: bool) -> VerifyResult {
     VerifyResult::from_outcome(outcome, stats.total_decls, stats.safe_checked)
 }
 
-/// Verify the keyless SHA-256 Merkle root, 16 MiB stripes, and structural bounds of an in-memory
+/// Verify the keyless striped SHA-256 integrity root and structural bounds of an in-memory
 /// `FLKSNAP\x01` snapshot payload.
 ///
 /// Note: this checks snapshot integrity and arena bounds only and does **not** re-typecheck
