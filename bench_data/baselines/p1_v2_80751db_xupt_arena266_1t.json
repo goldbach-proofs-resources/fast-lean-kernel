@@ -1,0 +1,2185 @@
+{
+  "summary": {
+    "total": 266,
+    "bad_pass": 98,
+    "bad_total": 98,
+    "good_pass": 140,
+    "good_total": 140,
+    "unsound_false_accept": 0,
+    "declined": 0,
+    "timeouts": 0,
+    "crashes": 0,
+    "wall_s": 12.46,
+    "ok": true
+  },
+  "by_category": {
+    "bad": {
+      "total": 98,
+      "pass_": 98,
+      "declined": 0,
+      "unsound": 0,
+      "timeout": 0,
+      "crash": 0,
+      "fail": 0
+    },
+    "good": {
+      "total": 140,
+      "pass_": 140,
+      "declined": 0,
+      "unsound": 0,
+      "timeout": 0,
+      "crash": 0,
+      "fail": 0
+    },
+    "declined": {
+      "total": 0,
+      "pass_": 0,
+      "declined": 0,
+      "unsound": 0,
+      "timeout": 0,
+      "crash": 0,
+      "fail": 0
+    },
+    "extra": {
+      "total": 28,
+      "pass_": 28,
+      "declined": 0,
+      "unsound": 0,
+      "timeout": 0,
+      "crash": 0,
+      "fail": 0
+    }
+  },
+  "unsound": [],
+  "failures": [],
+  "results": [
+    {
+      "category": "bad",
+      "path": "bad/bugs/closure-level-subst.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.006,
+      "detail": "REJECTED: [TYPE_MISMATCH] [decl=lower] type mismatch: good has type Family but expected Family"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/const-level-arity.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [LEVEL_ARITY] [decl=tooManyLevels] incorrect universe arity for mono"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/constlevels.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [LEVEL_ARITY] [decl=_test] incorrect universe arity for Eq.casesOn"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/ctor-num-fields.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [CTOR_FIELD_COUNT] [decl=_private.Test.0.S] constructor field count mismatch"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/eta-ctor-alias.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [TYPE_MISMATCH] [decl=etaCtorAlias] type mismatch: (Eq.refl BoxFn _x0) has type (Eq BoxFn _x0 _x0) but expected (Eq BoxFn _x0 Box.mk)"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/inductive-forged-all.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [IND_FORGED_ALL] [decl=Fake] inductive `all` list mismatch for Fake"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/inductive-split-all.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [IND_FORGED_ALL] [decl=A] inductive `all` list mismatch for A"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/k-rec-conv.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.008,
+      "detail": "REJECTED: [TYPE_MISMATCH] [decl=bad] type mismatch: (Eq.refl T t1) has type (Eq T t1 t1) but expected (Eq T t1 t2)"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/large-elim-param.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.006,
+      "detail": "REJECTED: [REC_LEVEL_PARAMS] [decl=MyBool] wrong recursor universe parameters"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/large-elim-prop-bool.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [REC_LEVEL_PARAMS] [decl=NewBool] wrong recursor universe parameters"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/level-imax-leq.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.006,
+      "detail": "REJECTED: [BAD_REC_META] [decl=False] inconsistent recursor metadata for False.rec"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/level-imax-normalization.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [TYPE_MISMATCH] [decl=down] type mismatch: _x11 has type Sort(5) but expected Sort(4)"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/loose-bvar-value.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004,
+      "detail": "REJECTED: [LOOSE_BVAR] expression in f contains loose BVar (range=1)"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/nat-log2-not-native-bad.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.006,
+      "detail": "REJECTED: [TYPE_MISMATCH] [decl=T.final] type mismatch: (Eq.refl Nat 3) has type (Eq Nat 3 3) but expected (Eq Nat (Nat.log2 (OfNat.ofNat Nat 8 (instOfNatNat 8))) (OfNat.ofNat Nat 3 (instOfNatNat 3)))"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/nat-rec-k-lie.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [BAD_REC_META] [decl=Nat] inconsistent recursor metadata for Nat.rec"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/nat-rec-rules.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [BAD_REC_META] [decl=False] inconsistent recursor metadata for False.rec"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/nested-name-capture.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.006,
+      "detail": "REJECTED: [UNKNOWN_CONST] [decl=Shadow] unknown constant _nested.Cov_1.mk"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/nested-rec-hijack.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.006,
+      "detail": "REJECTED: [MISSING_RECURSOR] [decl=Tree] missing or extra recursor"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/nested-rec-rule-nfields.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [INVALID_REC_RULE_META] [decl=T] invalid rule metadata"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/nested-unused-param.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.008,
+      "detail": "REJECTED: [PROJ_NAME_MISMATCH] [decl=E] projection type name mismatch"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/open-term-cache-context.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004,
+      "detail": "REJECTED: [TYPE_MISMATCH] [decl=openDagContextLeakFalse] type mismatch: _x11 has type (Prop → ...) but expected (Prop → ...)"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/orphan-rec.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004,
+      "detail": "REJECTED: [REC_COUNT] [decl=False] missing or extra recursor"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/pi-closure-context.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [TYPE_MISMATCH] [decl=bad] type mismatch: FalseTy has type Prop but expected FalseTy"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/proj-non-structure.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [PROJ_NOT_STRUCT] [decl=bad] projection requires exactly one constructor"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/proj-of-imax-prop.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004,
+      "detail": "REJECTED: [PROJ_DATA_FROM_PROP] [decl=imaxProjBool] data projection from Prop"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/proj-of-param-prop.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.006,
+      "detail": "REJECTED: [PROJ_DATA_FROM_PROP] [decl=obs] data projection from Prop"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/proj-of-stuck-prop.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.009,
+      "detail": "REJECTED: [IND_NOT_SORT] [decl=Native64ResultSortOwner] expected an inductive sort"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/proj-of-subst-prop.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.011,
+      "detail": "REJECTED: [NOT_A_SORT] [decl=PR14806Subst.observe] expected a sort"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/quot-bad-type.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [BAD_QUOT_TYPE] [decl=Quot] wrong type of Quot"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/rec-k-lie.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [BAD_REC_META] [decl=MyBool] inconsistent recursor metadata for MyBool.rec"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/rec-missing-ih.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.007,
+      "detail": "REJECTED: [REC_NON_IND] [decl=Native64TwoHashOwner] recursion through non-inductive type"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/rec-of-subst-prop.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.009,
+      "detail": "REJECTED: [TYPE_MISMATCH] [decl=Issue.forallFalse] type mismatch: (Issue.identityValue Unit (Issue.Owner.rec Issue.gateWitness fun (_ : Issue.proposition) => ... (Issue.transport Unit) (Issue.delayedOwner _x26 (#4298 #4563 #169))) Unit.unit) has type (Issue.preserveType Unit) but expected (Issue.preserveType Empty)"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/rec-rule-proof-irrel-nested.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [INVALID_IOTA_RULE] [decl=N] invalid iota rule for And.intro"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/rec-rule-proof-irrel.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [INVALID_IOTA_RULE] [decl=J] invalid iota rule for J.j1"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/rec-rule-wrong-arg.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004,
+      "detail": "REJECTED: [INVALID_IOTA_RULE] [decl=W] invalid iota rule for W.mk"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/rec-type-proof-irrel.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [INVALID_REC_TYPE] [decl=Q] invalid recursor type Q.rec"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/str-lit-utf8-bad.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.015,
+      "detail": "REJECTED: [TYPE_MISMATCH] [decl=strLitUtf8Bad] type mismatch: (Eq.refl String \"é\") has type (Eq String \"é\" \"é\") but expected (Eq String \"é\" (String.ofList (List.cons Char (Char.ofNat (#1038 #171 #10868 #10869)) (List.cons Char (#10865 #10864) (#1820 #1617)))))"
+    },
+    {
+      "category": "bad",
+      "path": "bad/bugs/unit-rec-rule.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [INVALID_IOTA_RULE] [decl=PUnit] invalid iota rule for PUnit.unit"
+    },
+    {
+      "category": "bad",
+      "path": "bad/other/extra-rec.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004,
+      "detail": "REJECTED: [REC_COUNT] [decl=False] missing or extra recursor"
+    },
+    {
+      "category": "bad",
+      "path": "bad/other/inductive-undeclared-universe.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004,
+      "detail": "REJECTED: [UNDECLARED_LEVEL_PARAM] expression in U references undeclared universe parameter"
+    },
+    {
+      "category": "bad",
+      "path": "bad/other/nat-lit-add-bad.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.006,
+      "detail": "REJECTED: [TYPE_MISMATCH] [decl=natAddLitBad] type mismatch: (Eq.refl Nat (Nat.add (OfNat.ofNat Nat 123456789 (#495 #502)) (OfNat.ofNat Nat 987654321 (#495 #499)))) has type (Eq Nat (Nat.add (OfNat.ofNat Nat 123456789 (instOfNatNat 123456789)) (OfNat.ofNat Nat 987654321 (instOfNatNat 987654321))) (Nat.add (OfNat.ofNat Nat 123456789 (instOfNatNat 123456789)) (OfNat.ofNat Nat 987654321 (instOfNatNat 987654321)))) but expected (Eq Nat (Nat.add (OfNat.ofNat Nat 123456789 (instOfNatNat 123456789)) (OfNat.ofNat Nat 987654321 (instOfNatNat 987654321))) (OfNat.ofNat Nat 1111111111 (instOfNatNat 1111111111)))"
+    },
+    {
+      "category": "bad",
+      "path": "bad/other/orphan-ctor.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.006,
+      "detail": "REJECTED: [REC_COUNT] [decl=False] missing or extra recursor"
+    },
+    {
+      "category": "bad",
+      "path": "bad/other/proj-of-prop.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [TYPE_MISMATCH] [decl=badFalse] type mismatch: True.intro has type True but expected False"
+    },
+    {
+      "category": "bad",
+      "path": "bad/perf/ite-taken-branch-bad.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.373,
+      "detail": "REJECTED: [TYPE_MISMATCH] [decl=ite_taken_branch_bad] type mismatch: (Eq.refl (Array Nat) piA) has type (Eq (Array Nat) piA piA) but expected (Eq (Array Nat) (ite (Array Nat) (Eq Bool Bool.false Bool.true) (instDecidableEqBool Bool.false Bool.true) piA tA) piA)"
+    },
+    {
+      "category": "bad",
+      "path": "bad/perf/loop-unfolded-once-bad.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.287,
+      "detail": "REJECTED: [TYPE_MISMATCH] [decl=loop_unfolded_once_bad] type mismatch: (Eq.refl Bool (Decidable.decide (Eq Bool (#84953 #84968 #84964) Bool.true) (instDecidableEqBool (#84953 #84968 #84964) Bool.true))) has type (Eq Bool (Decidable.decide (Eq Bool (Nat.allTR (#4264 #4 #4 #4 #4263 #84967 #668) fun (_ : #4) => ...) Bool.true) (instDecidableEqBool (Nat.allTR (#4264 #4 #4 #4 #4263 #84967 #668) fun (_ : #4) => ...) Bool.true)) (Decidable.decide (Eq Bool (Nat.allTR (#4264 #4 #4 #4 #4263 #84967 #668) fun (_ : #4) => ...) Bool.true) (instDecidableEqBool (Nat.allTR (#4264 #4 #4 #4 #4263 #84967 #668) fun (_ : #4) => ...) Bool.true))) but expected (Eq Bool (allInK (OfNat.ofNat Nat 0 (instOfNatNat 0)) (OfNat.ofNat Nat 300 (instOfNatNat 300)) fun (_ : Nat) => ...) (Decidable.decide (Eq Bool (Nat.allTR (#4264 #4 #4 #4 #4263 #84967 #668) fun (_ : #4) => ...) Bool.true) (instDecidableEqBool (Nat.allTR (#4264 #4 #4 #4 #4263 #84967 #668) fun (_ : #4) => ...) Bool.true)))"
+    },
+    {
+      "category": "bad",
+      "path": "bad/perf/proj-applied-struct-arg-bad.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.251,
+      "detail": "REJECTED: [TYPE_MISMATCH] [decl=proj_applied_struct_arg_bad_1] type mismatch: (Eq.refl Nat (S.fn (gC' slowA _x4) (HAdd.hAdd Nat Nat Nat (#2077 #4 #2076) _x5 (#2064 #4 #2061 #2063)))) has type (Eq Nat (S.fn (gC' slowA _x4) (HAdd.hAdd Nat Nat Nat (instHAdd Nat instAddNat) _x5 (OfNat.ofNat Nat 1 (#2062 #2061)))) (S.fn (gC' slowA _x4) (HAdd.hAdd Nat Nat Nat (instHAdd Nat instAddNat) _x5 (OfNat.ofNat Nat 1 (#2062 #2061))))) but expected (Eq Nat (S.fn (gC slowA _x4) _x5) (S.fn (gC' slowA _x4) (HAdd.hAdd Nat Nat Nat (instHAdd Nat instAddNat) _x5 (OfNat.ofNat Nat 1 (#2062 #2061)))))"
+    },
+    {
+      "category": "bad",
+      "path": "bad/perf/proj-applied-struct-bad.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.249,
+      "detail": "REJECTED: [TYPE_MISMATCH] [decl=proj_applied_struct_bad] type mismatch: (Eq.refl Nat (HAdd.hAdd Nat Nat Nat (instHAdd Nat instAddNat) _x5 _x4)) has type (Eq Nat (HAdd.hAdd Nat Nat Nat (instHAdd Nat instAddNat) _x5 _x4) (HAdd.hAdd Nat Nat Nat (instHAdd Nat instAddNat) _x5 _x4)) but expected (Eq Nat (S.fn (gC slowA _x4) _x5) (HAdd.hAdd Nat Nat Nat (instHAdd Nat instAddNat) _x5 _x4))"
+    },
+    {
+      "category": "bad",
+      "path": "bad/perf/refute-cheap-first.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [TYPE_MISMATCH] [decl=kernel_refute_cheap_first] type mismatch: (Eq.refl (Prod Bool N) (Prod.mk Bool N Bool.false (count (#168 #430)))) has type (Eq (Prod Bool N) (Prod.mk Bool N Bool.false (count (N.S (#168 #429)))) (Prod.mk Bool N Bool.false (count (N.S (#168 #429))))) but expected (Eq (Prod Bool N) (Prod.mk Bool N Bool.false (count (N.S (#168 #429)))) (Prod.mk Bool N Bool.true (count (N.S (#168 #430)))))"
+    },
+    {
+      "category": "bad",
+      "path": "bad/perf/refute-cheap-last.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.007,
+      "detail": "REJECTED: [TYPE_MISMATCH] [decl=kernel_refute_cheap_last] type mismatch: (Eq.refl (Prod N Bool) (Prod.mk N Bool (count (#133 #430)) Bool.false)) has type (Eq (Prod N Bool) (Prod.mk N Bool (count (N.S (#133 #429))) Bool.false) (Prod.mk N Bool (count (N.S (#133 #429))) Bool.false)) but expected (Eq (Prod N Bool) (Prod.mk N Bool (count (N.S (#133 #429))) Bool.false) (Prod.mk N Bool (count (N.S (#133 #430))) Bool.true))"
+    },
+    {
+      "category": "bad",
+      "path": "bad/perf/short-circuit-and-bad.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 3.322,
+      "detail": "REJECTED: [TYPE_MISMATCH] [decl=short_circuit_and_bad] type mismatch: (Eq.refl Bool (Bool.and Bool.true (Nat.beq _x4 _x5))) has type (Eq Bool (Bool.and Bool.true (Nat.beq _x4 _x5)) (Bool.and Bool.true (Nat.beq _x4 _x5))) but expected (Eq Bool (Bool.and Bool.true (eqA (OfNat.ofNat Nat 600 (#728 #76563)) (unpack (#730 #4 #76563 #76564) (#730 #4 #65579 #65580) _x4) (unpack (#730 #4 #76563 #76564) (#730 #4 #65579 #65580) _x5))) (Bool.and Bool.true (Nat.beq _x4 _x5)))"
+    },
+    {
+      "category": "bad",
+      "path": "bad/perf/unfold-before-literal-bad.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.253,
+      "detail": "REJECTED: [TYPE_MISMATCH] [decl=unfold_before_literal_bad] type mismatch: (Eq.refl Nat (HAdd.hAdd Nat Nat Nat (instHAdd Nat instAddNat) slowA (HAdd.hAdd Nat Nat Nat (#1187 #62 #1186) (#1184 #62 #1217 #1218) (#1184 #62 #899 #1208)))) has type (Eq Nat (HAdd.hAdd Nat Nat Nat (instHAdd Nat instAddNat) slowA (HAdd.hAdd Nat Nat Nat (instHAdd Nat instAddNat) (OfNat.ofNat Nat 2 (#1182 #1217)) (OfNat.ofNat Nat 0 (#1182 #899)))) (HAdd.hAdd Nat Nat Nat (instHAdd Nat instAddNat) slowA (HAdd.hAdd Nat Nat Nat (instHAdd Nat instAddNat) (OfNat.ofNat Nat 2 (#1182 #1217)) (OfNat.ofNat Nat 0 (#1182 #899))))) but expected (Eq Nat (List.sum Nat instAddNat (Zero.ofOfNat0 Nat (instOfNatNat 0)) (List.cons Nat slowA (List.cons Nat (#1184 #62 #1181 #1183) (#1223 #62)))) (HAdd.hAdd Nat Nat Nat (instHAdd Nat instAddNat) slowA (HAdd.hAdd Nat Nat Nat (instHAdd Nat instAddNat) (OfNat.ofNat Nat 2 (#1182 #1217)) (OfNat.ofNat Nat 0 (#1182 #899)))))"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/002_badDef.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004,
+      "detail": "REJECTED: [TYPE_MISMATCH] [decl=badDef] type mismatch: Type has type Sort(2) but expected Prop"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/009_forallSortBad.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [NOT_A_SORT] [decl=forallSortBad] expected a type, got _x17 : _x13"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/010_nonTypeType.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [NOT_A_SORT] [decl=nonTypeType] expected a type, got constType : (Type → ...)"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/011_nonTypeAxiom.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004,
+      "detail": "REJECTED: [NOT_A_SORT] [decl=nonTypeAxiom] expected a type, got constType : (Type → ...)"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/012_nonPropThm.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004,
+      "detail": "REJECTED: [NON_PROP_THEOREM] [decl=nonPropThm] theorem type is not a proposition"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/014_selfProof.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004,
+      "detail": "REJECTED: [UNKNOWN_CONST] [decl=selfProof] unknown constant selfProof"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/019_tut06_bad01.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004,
+      "detail": "REJECTED: [DUP_LEVEL_PARAM] duplicate level parameter u in tut06_bad01"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/046_inductBadNonSort.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [NOT_A_SORT] [decl=inductBadNonSort] expected a type, got constType : (Type → ...)"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/047_inductBadNonSort2.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [IND_NOT_SORT] [decl=inductBadNonSort2] expected an inductive sort"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/048_inductLevelParam.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.003,
+      "detail": "REJECTED: [DUP_LEVEL_PARAM] duplicate level parameter u in inductLevelParam"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/049_inductTooFewParams.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004,
+      "detail": "REJECTED: [IND_PARAM_BINDER] [decl=inductTooFewParams] expected an explicit parameter binder"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/050_inductWrongCtorParams.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004,
+      "detail": "REJECTED: [IND_NONUNIFORM_PARAM] [decl=inductWrongCtorParams] nonuniform parameter type"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/051_inductWrongCtorResParams.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [CTOR_WRONG_RETURN] [decl=inductWrongCtorResParams] constructor returns the wrong family"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/052_inductWrongCtorResLevel.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [CTOR_WRONG_RETURN] [decl=inductWrongCtorResLevel] constructor returns the wrong family"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/053_inductInIndex.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [REC_IN_CTOR_RESULT] [decl=inductInIndex] recursive occurrence in constructor result index"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/054_indNeg.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [NEG_OCCURRENCE] [decl=indNeg] negative recursive occurrence"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/056_reduceCtorType.mk.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [CTOR_WRONG_RETURN] [decl=reduceCtorType] constructor returns the wrong family"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/057_indNegReducible.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.003,
+      "detail": "REJECTED: [NEG_OCCURRENCE] [decl=indNegReducible] negative recursive occurrence"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/061_typeWithTooHighTypeField.mk.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004,
+      "detail": "REJECTED: [CTOR_UNIVERSE_TOO_HIGH] [decl=typeWithTooHighTypeField] constructor field in too high a universe"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/073_BogusRecursor.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [REC_LEVEL_PARAMS] [decl=BogusRecursor] wrong recursor universe parameters"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/087_projOutOfRange.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [PROJ_OOB] [decl=projOutOfRange] field 2 does not exist"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/088_projNotStruct.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [PROJ_NOT_STRUCT] [decl=projNotStruct] projection requires exactly one constructor"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/090_projProp2.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [PROJ_DATA_FROM_PROP] [decl=projProp2] data projection from Prop"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/092_projProp4.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [PROJ_DATA_FROM_PROP] [decl=projProp4] data projection from Prop"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/093_projProp5.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [PROJ_DATA_FROM_PROP] [decl=projProp5] data projection from Prop"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/094_projProp6.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [PROJ_DEP_DATA_FROM_PROP] [decl=projProp6] dependent data projection from Prop"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/096_projIndexData.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.007,
+      "detail": "REJECTED: [PROJ_NAME_MISMATCH] [decl=projIndexData] projection type name mismatch"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/097_projIndexData2.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.006,
+      "detail": "REJECTED: [PROJ_NAME_MISMATCH] [decl=projIndexData2] projection type name mismatch"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/100_ruleKbad.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.006,
+      "detail": "REJECTED: [TYPE_MISMATCH] [decl=ruleKbad] type mismatch: (Eq.refl Bool _x30) has type (Eq Bool _x30 _x30) but expected (Eq Bool (Eq.rec Bool Bool.true fun (_ : Bool) => ... _x30 Bool.false _x2) _x30)"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/101_ruleKAcc.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [TYPE_MISMATCH] [decl=ruleKAcc] type mismatch: (Eq.refl Bool _x5) has type (Eq Bool _x5 _x5) but expected (Eq Bool (Acc.rec _x0 _x4 fun (_ : _x0) => ... fun (_ : _x0) => ... _x3 _x13) _x5)"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/105_proofIrrelevanceBad.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.006,
+      "detail": "REJECTED: [TYPE_MISMATCH] [decl=proofIrrelevanceBad] type mismatch: (rfl _x9 _x13) has type (Eq _x9 _x13 _x13) but expected (Eq _x9 _x13 _x14)"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/111_indexedUnitEta.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.006,
+      "detail": "REJECTED: [TYPE_MISMATCH] [decl=indexedUnitEta] type mismatch: (Eq.refl (IndexedUnit Bool.true) _x12) has type (Eq (IndexedUnit Bool.true) _x12 _x12) but expected (Eq (IndexedUnit Bool.true) _x12 _x13)"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/113_indexedStructEta.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.006,
+      "detail": "REJECTED: [TYPE_MISMATCH] [decl=indexedStructEta] type mismatch: (Eq.refl (IndexedSingleton Bool.true) _x4) has type (Eq (IndexedSingleton Bool.true) _x4 _x4) but expected (Eq (IndexedSingleton Bool.true) (IndexedSingleton.mk True.intro) _x4)"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/116_funEtaBad.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [TYPE_MISMATCH] [decl=funEtaBad] type mismatch: (Eq.refl (_x9 → ...) _x6) has type (Eq (_x9 → ...) _x6 _x6) but expected (Eq (_x9 → ...) fun (_ : _x9) => ... _x6)"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/117_reflOccLeft.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [NEG_OCCURRENCE] [decl=reflOccLeft] negative recursive occurrence"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/118_reflOccInIndex.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [CTOR_UNIVERSE_TOO_HIGH] [decl=reflOccInIndex] constructor field in too high a universe"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/125_accRecNoEta.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.007,
+      "detail": "REJECTED: [TYPE_MISMATCH] [decl=accRecNoEta] type mismatch: (Eq.refl Bool _x5) has type (Eq Bool _x5 _x5) but expected (Eq Bool (Acc.rec _x10 _x2 fun (_ : _x10) => ... fun (_ : _x10) => ... _x1 _x9) _x5)"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/132_dup_defs.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004,
+      "detail": "REJECTED: [DUP_DECL] duplicate declaration: dup_defs"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/133_dup_ind_def.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.003,
+      "detail": "REJECTED: [DUP_DECL] duplicate declaration: dup_ind_def"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/134_dup_ctor_def.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.003,
+      "detail": "REJECTED: [DUP_DECL] duplicate declaration: dup_ctor_def.mk"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/135_dup_rec_def.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.003,
+      "detail": "REJECTED: [DUP_DECL] duplicate declaration: dup_rec_def.rec"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/136_misnamed_rec_user.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004,
+      "detail": "REJECTED: [REC_CANONICAL_NAME] [decl=misnamed_rec] expected canonical recursor name"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/137_dup_rec_def2.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [REC_CANONICAL_NAME] [decl=dup_rec_def2] expected canonical recursor name"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/138_dup_ctor_rec.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004,
+      "detail": "REJECTED: [DUP_DECL] duplicate declaration: dup_ctor_rec.rec"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/139_DupConCon.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004,
+      "detail": "REJECTED: [DUP_DECL] duplicate declaration: dup_ind_con_con.mk"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/140_falseFromUnsafe.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.003,
+      "detail": "REJECTED: [UNSAFE_DEF] non-safe definition unsafeLoop (Unsafe)"
+    },
+    {
+      "category": "bad",
+      "path": "bad/tutorial/141_falseFromPartial.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.003,
+      "detail": "REJECTED: [UNSAFE_DEF] non-safe definition partialLoop (Partial)"
+    },
+    {
+      "category": "extra",
+      "path": "lean-kernel-arena/tests/bugs/closure-level-subst.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.003,
+      "detail": "REJECTED: [TYPE_MISMATCH] [decl=lower] type mismatch: good has type Family but expected Family"
+    },
+    {
+      "category": "extra",
+      "path": "lean-kernel-arena/tests/bugs/constlevels.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [LEVEL_ARITY] [decl=_test] incorrect universe arity for Eq.casesOn"
+    },
+    {
+      "category": "extra",
+      "path": "lean-kernel-arena/tests/bugs/inductive-forged-all.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004,
+      "detail": "REJECTED: [IND_FORGED_ALL] [decl=Fake] inductive `all` list mismatch for Fake"
+    },
+    {
+      "category": "extra",
+      "path": "lean-kernel-arena/tests/bugs/inductive-split-all.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004,
+      "detail": "REJECTED: [IND_FORGED_ALL] [decl=A] inductive `all` list mismatch for A"
+    },
+    {
+      "category": "extra",
+      "path": "lean-kernel-arena/tests/bugs/large-elim-param.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004,
+      "detail": "REJECTED: [REC_LEVEL_PARAMS] [decl=MyBool] wrong recursor universe parameters"
+    },
+    {
+      "category": "extra",
+      "path": "lean-kernel-arena/tests/bugs/level-imax-leq.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004,
+      "detail": "REJECTED: [BAD_REC_META] [decl=False] inconsistent recursor metadata for False.rec"
+    },
+    {
+      "category": "extra",
+      "path": "lean-kernel-arena/tests/bugs/level-imax-normalization.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [TYPE_MISMATCH] [decl=down] type mismatch: _x11 has type Sort(5) but expected Sort(4)"
+    },
+    {
+      "category": "extra",
+      "path": "lean-kernel-arena/tests/bugs/loose-bvar-value.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.003,
+      "detail": "REJECTED: [LOOSE_BVAR] expression in f contains loose BVar (range=1)"
+    },
+    {
+      "category": "extra",
+      "path": "lean-kernel-arena/tests/bugs/nat-log2-not-native-bad.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.006,
+      "detail": "REJECTED: [TYPE_MISMATCH] [decl=T.final] type mismatch: (Eq.refl Nat 3) has type (Eq Nat 3 3) but expected (Eq Nat (Nat.log2 (OfNat.ofNat Nat 8 (instOfNatNat 8))) (OfNat.ofNat Nat 3 (instOfNatNat 3)))"
+    },
+    {
+      "category": "extra",
+      "path": "lean-kernel-arena/tests/bugs/nat-log2-not-native.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.005,
+      "detail": ""
+    },
+    {
+      "category": "extra",
+      "path": "lean-kernel-arena/tests/bugs/nat-rec-k-lie.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004,
+      "detail": "REJECTED: [BAD_REC_META] [decl=Nat] inconsistent recursor metadata for Nat.rec"
+    },
+    {
+      "category": "extra",
+      "path": "lean-kernel-arena/tests/bugs/nat-rec-rules.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.003,
+      "detail": "REJECTED: [BAD_REC_META] [decl=False] inconsistent recursor metadata for False.rec"
+    },
+    {
+      "category": "extra",
+      "path": "lean-kernel-arena/tests/bugs/nested-name-capture.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [UNKNOWN_CONST] [decl=Shadow] unknown constant _nested.Cov_1.mk"
+    },
+    {
+      "category": "extra",
+      "path": "lean-kernel-arena/tests/bugs/orphan-rec.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [REC_COUNT] [decl=False] missing or extra recursor"
+    },
+    {
+      "category": "extra",
+      "path": "lean-kernel-arena/tests/bugs/pi-closure-context.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [TYPE_MISMATCH] [decl=bad] type mismatch: FalseTy has type Prop but expected FalseTy"
+    },
+    {
+      "category": "extra",
+      "path": "lean-kernel-arena/tests/bugs/quot-bad-type.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [BAD_QUOT_TYPE] [decl=Quot] wrong type of Quot"
+    },
+    {
+      "category": "extra",
+      "path": "lean-kernel-arena/tests/bugs/rec-missing-ih.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.009,
+      "detail": "REJECTED: [REC_NON_IND] [decl=Native64TwoHashOwner] recursion through non-inductive type"
+    },
+    {
+      "category": "extra",
+      "path": "lean-kernel-arena/tests/bugs/unit-rec-rule.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [INVALID_IOTA_RULE] [decl=PUnit] invalid iota rule for PUnit.unit"
+    },
+    {
+      "category": "extra",
+      "path": "lean-kernel-arena/tests/corner-cases/large-elim-maybe-prop.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004,
+      "detail": "REJECTED: [REC_LEVEL_PARAMS] [decl=MaybePropBox] wrong recursor universe parameters"
+    },
+    {
+      "category": "extra",
+      "path": "lean-kernel-arena/tests/corner-cases/let-value-type-mismatch.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004,
+      "detail": "REJECTED: [TYPE_MISMATCH] [decl=EcosystemCase] type mismatch: Type has type Sort(2) but expected Type"
+    },
+    {
+      "category": "extra",
+      "path": "lean-kernel-arena/tests/corner-cases/positivity-whnf.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005,
+      "detail": "REJECTED: [NEG_OCCURRENCE] [decl=LALReduciblePositivity] negative recursive occurrence"
+    },
+    {
+      "category": "extra",
+      "path": "lean-kernel-arena/tests/corner-cases/proof-param-ok.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "extra",
+      "path": "lean-kernel-arena/tests/corner-cases/proof-param-swap.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004,
+      "detail": "REJECTED: [CTOR_WRONG_RETURN] [decl=LALProofParameterSwap] constructor returns the wrong family"
+    },
+    {
+      "category": "extra",
+      "path": "lean-kernel-arena/tests/other/extra-rec.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004,
+      "detail": "REJECTED: [REC_COUNT] [decl=False] missing or extra recursor"
+    },
+    {
+      "category": "extra",
+      "path": "lean-kernel-arena/tests/other/inductive-undeclared-universe.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004,
+      "detail": "REJECTED: [UNDECLARED_LEVEL_PARAM] expression in U references undeclared universe parameter"
+    },
+    {
+      "category": "extra",
+      "path": "lean-kernel-arena/tests/other/level-index-out-of-order.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "extra",
+      "path": "lean-kernel-arena/tests/other/orphan-ctor.ndjson",
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004,
+      "detail": "REJECTED: [REC_COUNT] [decl=False] missing or extra recursor"
+    },
+    {
+      "category": "extra",
+      "path": "lean-kernel-arena/tests/other/sparse-name-index.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/bugs/nat-log2-not-native.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.005,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/bugs/nat-shift-huge.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.009,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/bugs/str-lit-utf8.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.012,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/corner-cases/proof-param-ok.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/init-prelude.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.048,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/other/level-index-out-of-order.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/other/nat-lit-add.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/other/nat-lit-ble.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/other/nat-lit-sub.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/other/sparse-name-index.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/perf/app-lam.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.08,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/perf/args-before-unfold.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.011,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/perf/beta-ladder.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.029,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/perf/church-numerals.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.014,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/perf/discarded-argument-match.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.005,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/perf/discarded-argument.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.006,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/perf/folded-constant-first.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.009,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/perf/folded-constant-last.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.008,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/perf/fueled-chain.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.017,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/perf/gf3-matrix-product.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.929,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/perf/grind-field-kernel-cancel.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 2.594,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/perf/grind-ring-5.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.31,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/perf/identical-nesting.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/perf/irrelevance-before-evaluation.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/perf/irrelevance-refutes.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/perf/ite-taken-branch.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.069,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/perf/let-fold.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.008,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/perf/let-ladder.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.01,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/perf/loop-unfolded-once.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.064,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/perf/magma-list-deep-n21.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.84,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/perf/magma-list-deep-n36.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 12.091,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/perf/magma-list-pair-n21.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.93,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/perf/magma-list-pair-n7.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.209,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/perf/proj-app-lazy-delta.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.006,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/perf/proj-applied-struct.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.005,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/perf/proj-cheap-struct.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.006,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/perf/proj-lazy-struct.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.006,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/perf/proj-stuck-struct.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/perf/prop-struct-projections.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.009,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/perf/repeated-subproblem.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/perf/shared-subterm.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.013,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/perf/shift-cascade.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.011,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/perf/short-circuit-and.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.058,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/perf/unfold-before-literal-fallback.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.008,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/perf/unfold-before-literal.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/perf/unroll-versus-evaluate.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/001_basicDef.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/003_arrowType.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/004_dependentType.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/005_constType.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/006_betaReduction.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/007_betaReduction2.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/008_forallSortWhnf.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/013_thmProof.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/015_levelComp1.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/016_levelComp2.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/017_levelComp3.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/018_levelParams.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/020_levelComp4.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/021_levelComp5.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/022_imax1.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/023_imax2.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/024_levelMaxComm.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/025_levelMaxAssoc.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/026_levelMaxIdem.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/027_levelMaxAbsorb.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/028_inferVar.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/029_defEqLambda.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/030_peano1.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/031_peano2.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/032_peano3.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/033_letType.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/034_letTypeDep.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/035_letRed.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/036_empty.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/037_boolType.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/038_twoBool.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/039_andType.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/040_prodType.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/041_pprodType.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/042_pUnitType.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/043_eqType.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/044_natDef.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/045_rbTreeDef.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/055_reduceCtorParam.mk.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/058_predWithTypeField.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/059_typeWithTypeField.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/060_typeWithTypeFieldPoly.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/062_emptyRec.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/063_boolRec.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/064_twoBoolRec.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/065_andRec.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/066_prodRec.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/067_pprodRec.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/068_punitRec.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/069_eqRec.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/070_nRec.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/071_rbTreeRef.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/072_boolPropRec.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/074_existsRec.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/075_typeSingletonRecReduction.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/076_sortElimPropRec.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/077_sortElimProp2Rec.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/078_boolRecEqns.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/079_prodRecEqns.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/080_nRecReduction.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/081_listRecReduction.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/082_RBTree.id_spec.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/083_And.right.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/084_Prod.snd.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/085_PProd.snd.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/086_PSigma.snd.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/089_projProp1.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/091_projProp3.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/095_projDataIndexRec.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/098_projRed.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/099_ruleK.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/102_aNatLit.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/103_natLitEq.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/104_proofIrrelevance.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/106_proofIrrelevanceWhnf.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/107_proofIrrelevanceUnderBinder.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/108_unitEta1.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/109_unitEta2.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/110_unitEta3.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/112_structEta.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/114_funEta.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/115_funEtaDep.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/119_reduceCtorParamRefl.mk.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/120_reduceCtorParamRefl2.mk.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/121_rTreeRec.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/122_rtreeRecReduction.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/123_accRecType.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/124_accRecReduction.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/126_quotMkType.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/127_quotIndType.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/128_quotLiftType.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/129_quotSoundType.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/130_quotLiftReduction.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    },
+    {
+      "category": "good",
+      "path": "good/tutorial/131_quotIndReduction.ndjson",
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.004,
+      "detail": ""
+    }
+  ]
+}
