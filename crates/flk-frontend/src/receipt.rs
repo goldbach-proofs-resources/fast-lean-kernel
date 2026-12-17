@@ -2737,7 +2737,10 @@ mod tests {
             fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
                 if self.interrupt_next {
                     self.interrupt_next = false;
-                    return Err(io::Error::new(io::ErrorKind::Interrupted, "simulated EINTR"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "simulated EINTR",
+                    ));
                 }
                 if self.idx >= self.chunks.len() {
                     return Ok(0);
@@ -2763,10 +2766,8 @@ mod tests {
     #[cfg(all(feature = "native-io", unix))]
     #[test]
     fn from_file_rejects_symlink() {
-        let dir = std::env::temp_dir().join(format!(
-            "flk-receipt-symlink-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("flk-receipt-symlink-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let target = dir.join("real.json");
