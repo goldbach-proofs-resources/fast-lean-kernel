@@ -73,39 +73,6 @@ fn resolve_snapshot_threads(threads: u32) -> usize {
     }
 }
 
-/// SAFETY helper for converting raw FFI `(err_buf, err_buf_len)` into a `MaybeUninit<u8>` slice.
-unsafe fn err_buf_slice<'a>(
-    err_buf: *mut u8,
-    err_buf_len: usize,
-) -> Result<Option<&'a mut [MaybeUninit<u8>]>, ()> {
-    if err_buf.is_null() || err_buf_len == 0 {
-        return Ok(None);
-    }
-    if err_buf_len > isize::MAX as usize {
-        return Err(());
-    }
-    // SAFETY: Caller guarantees `err_buf` is valid for `err_buf_len` writable bytes (which may be
-    // uninitialized) and does not alias `data`. Using `MaybeUninit<u8>` avoids UB on uninit memory.
-    Ok(Some(unsafe {
-        std::slice::from_raw_parts_mut(err_buf.cast::<MaybeUninit<u8>>(), err_buf_len)
-    }))
-}
-
-/// SAFETY helper for converting raw FFI `(data, len)` into `&[u8]`.
-unsafe fn data_slice<'a>(data: *const u8, len: usize) -> Result<&'a [u8], &'static str> {
-    if len == 0 {
-        return Ok(&[]);
-    }
-    if data.is_null() {
-        return Err("INVALID_ARG: null data pointer with non-zero length");
-    }
-    if len > isize::MAX as usize {
-        return Err("INVALID_ARG: data length exceeds isize::MAX");
-    }
-    // SAFETY: Caller guarantees `data` is valid for `len` readable, immutable bytes.
-    Ok(unsafe { std::slice::from_raw_parts(data, len) })
-}
-
 /// Return a NUL-terminated static UTF-8 version string (`CARGO_PKG_VERSION`).
 #[no_mangle]
 pub extern "C" fn flk_version() -> *const c_char {
@@ -131,15 +98,28 @@ pub unsafe extern "C" fn flk_verify_ndjson(
     err_buf: *mut u8,
     err_buf_len: usize,
 ) -> i32 {
-    let Ok(err_slice) = (unsafe { err_buf_slice(err_buf, err_buf_len) }) else {
+    let err_slice = if err_buf.is_null() || err_buf_len == 0 {
+        None
+    } else if err_buf_len > isize::MAX as usize {
         return FLK_STATUS_INVALID_ARG;
+    } else {
+        // SAFETY: Caller guarantees `err_buf` is valid for `err_buf_len` writable (possibly
+        // uninitialized) bytes and does not alias `data`.
+        Some(unsafe {
+            std::slice::from_raw_parts_mut(err_buf.cast::<MaybeUninit<u8>>(), err_buf_len)
+        })
     };
-    let bytes = match unsafe { data_slice(data, len) } {
-        Ok(b) => b,
-        Err(msg) => {
-            write_err(err_slice, msg);
-            return FLK_STATUS_INVALID_ARG;
-        }
+    let bytes = if len == 0 {
+        &[][..]
+    } else if data.is_null() {
+        write_err(err_slice, "INVALID_ARG: null data pointer with non-zero length");
+        return FLK_STATUS_INVALID_ARG;
+    } else if len > isize::MAX as usize {
+        write_err(err_slice, "INVALID_ARG: data length exceeds isize::MAX");
+        return FLK_STATUS_INVALID_ARG;
+    } else {
+        // SAFETY: Caller guarantees `data` is valid for `len` readable, immutable bytes.
+        unsafe { std::slice::from_raw_parts(data, len) }
     };
     let config = CheckConfig {
         num_threads: threads as usize,
@@ -173,15 +153,28 @@ pub unsafe extern "C" fn flk_verify_kproof(
     err_buf: *mut u8,
     err_buf_len: usize,
 ) -> i32 {
-    let Ok(err_slice) = (unsafe { err_buf_slice(err_buf, err_buf_len) }) else {
+    let err_slice = if err_buf.is_null() || err_buf_len == 0 {
+        None
+    } else if err_buf_len > isize::MAX as usize {
         return FLK_STATUS_INVALID_ARG;
+    } else {
+        // SAFETY: Caller guarantees `err_buf` is valid for `err_buf_len` writable (possibly
+        // uninitialized) bytes and does not alias `data`.
+        Some(unsafe {
+            std::slice::from_raw_parts_mut(err_buf.cast::<MaybeUninit<u8>>(), err_buf_len)
+        })
     };
-    let bytes = match unsafe { data_slice(data, len) } {
-        Ok(b) => b,
-        Err(msg) => {
-            write_err(err_slice, msg);
-            return FLK_STATUS_INVALID_ARG;
-        }
+    let bytes = if len == 0 {
+        &[][..]
+    } else if data.is_null() {
+        write_err(err_slice, "INVALID_ARG: null data pointer with non-zero length");
+        return FLK_STATUS_INVALID_ARG;
+    } else if len > isize::MAX as usize {
+        write_err(err_slice, "INVALID_ARG: data length exceeds isize::MAX");
+        return FLK_STATUS_INVALID_ARG;
+    } else {
+        // SAFETY: Caller guarantees `data` is valid for `len` readable, immutable bytes.
+        unsafe { std::slice::from_raw_parts(data, len) }
     };
     let mut arena = GlobalArena::new_uninterned();
     if let Err(err) = load_kproof_bytes(bytes, &mut arena) {
@@ -223,15 +216,28 @@ pub unsafe extern "C" fn flk_verify_snapshot(
     err_buf: *mut u8,
     err_buf_len: usize,
 ) -> i32 {
-    let Ok(err_slice) = (unsafe { err_buf_slice(err_buf, err_buf_len) }) else {
+    let err_slice = if err_buf.is_null() || err_buf_len == 0 {
+        None
+    } else if err_buf_len > isize::MAX as usize {
         return FLK_STATUS_INVALID_ARG;
+    } else {
+        // SAFETY: Caller guarantees `err_buf` is valid for `err_buf_len` writable (possibly
+        // uninitialized) bytes and does not alias `data`.
+        Some(unsafe {
+            std::slice::from_raw_parts_mut(err_buf.cast::<MaybeUninit<u8>>(), err_buf_len)
+        })
     };
-    let bytes = match unsafe { data_slice(data, len) } {
-        Ok(b) => b,
-        Err(msg) => {
-            write_err(err_slice, msg);
-            return FLK_STATUS_INVALID_ARG;
-        }
+    let bytes = if len == 0 {
+        &[][..]
+    } else if data.is_null() {
+        write_err(err_slice, "INVALID_ARG: null data pointer with non-zero length");
+        return FLK_STATUS_INVALID_ARG;
+    } else if len > isize::MAX as usize {
+        write_err(err_slice, "INVALID_ARG: data length exceeds isize::MAX");
+        return FLK_STATUS_INVALID_ARG;
+    } else {
+        // SAFETY: Caller guarantees `data` is valid for `len` readable, immutable bytes.
+        unsafe { std::slice::from_raw_parts(data, len) }
     };
     match decode_snapshot_bytes(bytes, resolve_snapshot_threads(threads)) {
         Ok(_) => {
@@ -289,7 +295,7 @@ mod tests {
             )
         };
         assert_eq!(ok_rc, FLK_STATUS_ACCEPTED);
-        assert_eq!(unsafe { uninit_buf[0].assume_init() }, 0);
+        assert!(unsafe { CStr::from_ptr(err_ptr.cast::<c_char>()) }.to_bytes().is_empty());
 
         let bad_kp = b"GARBAGE";
         let kp_rc = unsafe {
@@ -303,7 +309,7 @@ mod tests {
             )
         };
         assert_eq!(kp_rc, FLK_STATUS_REJECTED);
-        assert_ne!(unsafe { uninit_buf[0].assume_init() }, 0);
+        assert!(!unsafe { CStr::from_ptr(err_ptr.cast::<c_char>()) }.to_bytes().is_empty());
 
         let snap_rc = unsafe {
             flk_verify_snapshot(
