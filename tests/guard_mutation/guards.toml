@@ -1241,3 +1241,38 @@ replacement = '''                    (Val::App(f, ..), Val::App(g, ..))
 target = "redteam_canonical_primitives"
 positive_test = "canonical_string_and_nat_positive_accepts"
 negative_test = "issue366_iter_non_canonical_nat_succ_stripping_requires_nat_canonical"
+
+[[guards]]
+id = "v2_eq_same_syntax_no_var_capture"
+category = "equality"
+file = "crates/flk-kernel/src/equality.rs"
+description = "Check::same_syntax must open binders with fresh eigen avoiding both scopes so ABS binders never capture free locals"
+anchor = "                                let x = self.eigen(d, merge(self.scope_top(s), self.scope_top(t)));"
+replacement = '''                                let x = if (s.0 & super::ABS) != 0 {
+                                    s.0 & !super::ABS
+                                } else if (t.0 & super::ABS) != 0 {
+                                    t.0 & !super::ABS
+                                } else {
+                                    self.local(d)
+                                };'''
+target = "lib"
+positive_test = "equality::tests::same_syntax_accepts_equal_const_levels"
+negative_test = "equality::tests::same_syntax_does_not_capture_abs_binder"
+
+[[guards]]
+id = "v2_mod_replace_scope_capture_uses_authoritative_domain"
+category = "mod"
+file = "crates/flk-kernel/src/lib.rs"
+description = "Check::replace_scope capture-avoidance must mint renamed binder from authoritative substituted domain nd, not stale y.ty"
+anchor = '''            let z = self.local(nd);
+            let t = self.replace(s.1, y, z)?;'''
+replacement = '''            let Val::Local(_, ty) = self.node(y) else {
+                unreachable!("Scope ABS must hold Local")
+            };
+            let _ = nd;
+            let d = self.replace(ty, x, a)?;
+            let z = self.local(d);
+            let t = self.replace(s.1, y, z)?;'''
+target = "lib"
+positive_test = "tests::replace_scope_non_capturing_substitutes"
+negative_test = "tests::replace_scope_chained_capture_uses_authoritative_domain_and_scales_linearly"
