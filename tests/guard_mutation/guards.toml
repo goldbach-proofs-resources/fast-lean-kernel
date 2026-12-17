@@ -1276,3 +1276,31 @@ replacement = '''            let Val::Local(_, ty) = self.node(y) else {
 target = "lib"
 positive_test = "tests::replace_scope_non_capturing_substitutes"
 negative_test = "tests::replace_scope_chained_capture_uses_authoritative_domain_and_scales_linearly"
+
+[[guards]]
+id = "main_standalone_kproof_non_consuming_compiler_axiom_gate"
+category = "cli"
+file = "crates/flk-cli/src/lib.rs"
+description = "Non-consuming standalone --kproof --allow-unsafe --verify-builtins must enforce enforce_kproof_compiler_axiom_gate to decline compiler axioms"
+anchor = '''            let (mut outcome, stats) = check_arena_v2(&arena, config);
+            enforce_builtins_pin(&arena, cli.verify_builtins, &mut outcome);
+            if mode == RunMode::KProof {'''
+replacement = '''            let (mut outcome, stats) = check_arena_v2(&arena, config);
+            enforce_builtins_pin(&arena, cli.verify_builtins, &mut outcome);
+            if false && mode == RunMode::KProof {'''
+target = "unit_kproof_cli"
+positive_test = "valid_kproof_with_propext_and_id_thm_passes_and_emits_json"
+negative_test = "ind202_standalone_kproof_allow_unsafe_declines_compiler_axioms"
+
+[[guards]]
+id = "olean_lazy_sidecar_file_identity_toctou_gate"
+category = "parse"
+file = "crates/flk-frontend/src/parse/olean_private.rs"
+description = "Lazy .olean.private/.olean.server sidecar decode must verify FileIdentity against discovery metadata before reading bytes"
+anchor = '''    let ident = FileIdentity::from_metadata(&meta);
+    if expected != Some(ident) {'''
+replacement = '''    let ident = FileIdentity::from_metadata(&meta);
+    if false && expected != Some(ident) {'''
+target = "unit_olean_lazy"
+positive_test = "phase2_lazy_one_wave_prefetch_and_uninterned_rollback_parity"
+negative_test = "issue367_lazy_sidecar_same_size_atomic_replace_rejected_by_file_identity"

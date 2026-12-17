@@ -936,6 +936,7 @@ impl<'a> Compact<'a> {
 
 struct NdjsonParser {
     arena: GlobalArena,
+    prealloc_failed: bool,
     name_map: IdMap,
     level_map: IdMap,
     expr_map: ExprIdMap,
@@ -949,8 +950,9 @@ impl NdjsonParser {
     fn with_input_len(byte_len: usize) -> Self {
         // Heuristic pre-sizing: lean4export NDJSON averages ~59 bytes per expression line
         // on large corpora (Mathlib: 59.1 B/expr). Reserve large tables fallibly via
-        // `try_reserve` so an adversarial multi-GiB sparse/whitespace file never aborts
-        // upfront before reading line 1, while real large corpora avoid realloc churn.
+        // `try_reserve` and short-circuit remaining reservations after the first failure
+        // so an adversarial multi-GiB sparse/whitespace file never aborts upfront or leaves
+        // partially over-reserved sibling vectors behind.
         let est_exprs = (byte_len / 59).min(1 << 27);
         let est_names = (est_exprs / 24).clamp(16, 1 << 23);
         let est_levels = (est_exprs / 64).clamp(16, 1 << 16);
@@ -962,19 +964,29 @@ impl NdjsonParser {
             0,
             0,
         );
-        let _ = arena.names.try_reserve(est_names);
-        let _ = arena.levels.try_reserve(est_levels);
-        let _ = arena.level_has_param.try_reserve(est_levels);
-        let _ = arena.expr_hot.try_reserve(est_exprs);
-        let _ = arena.expr_uses.try_reserve(est_exprs);
-        let _ = arena.cold_binders.try_reserve(est_exprs / 6);
-        let _ = arena.cold_levels.try_reserve(est_exprs / 12);
-        let _ = arena.decls.try_reserve(est_decls);
-        let _ = arena.decl_meta.try_reserve(est_decls);
-        let _ = arena.decl_by_name.try_reserve(est_decls);
+        let mut prealloc_failed = false;
+        let mut try_res = |res: Result<(), std::collections::TryReserveError>| {
+            if res.is_err() {
+                prealloc_failed = true;
+                false
+            } else {
+                true
+            }
+        };
+        let _ = try_res(arena.names.try_reserve(est_names))
+            && try_res(arena.levels.try_reserve(est_levels))
+            && try_res(arena.level_has_param.try_reserve(est_levels))
+            && try_res(arena.expr_hot.try_reserve(est_exprs))
+            && try_res(arena.expr_uses.try_reserve(est_exprs))
+            && try_res(arena.cold_binders.try_reserve(est_exprs / 6))
+            && try_res(arena.cold_levels.try_reserve(est_exprs / 12))
+            && try_res(arena.decls.try_reserve(est_decls))
+            && try_res(arena.decl_meta.try_reserve(est_decls))
+            && try_res(arena.decl_by_name.try_reserve(est_decls));
 
         Self {
             arena,
+            prealloc_failed,
             name_map: IdMap::new("name", est_names, Some(NameId::ANONYMOUS.0)),
             level_map: IdMap::new("level", est_levels, Some(LevelId::ZERO.0)),
             expr_map: ExprIdMap::new(),
@@ -2608,9 +2620,10 @@ fn parse_ndjson_reader_inner<R: std::io::Read>(
     let chunk_size = chunk_size.max(1);
     let max_line_bytes = DEFAULT_MAX_NDJSON_LINE_BYTES;
     let max_buf_len = max_line_bytes.saturating_add(1).max(chunk_size);
-    let mut parser = NdjsonParser::with_input_len(size_hint);
-    let initial_buf = if size_hint > 0 {
-        size_hint.saturating_add(1).min(chunk_size)
+    let clamped_hint = size_hint.min(usize::try_from(max_bytes).unwrap_or(usize::MAX));
+    let mut parser = NdjsonParser::with_input_len(clamped_hint);
+    let initial_buf = if clamped_hint > 0 {
+        clamped_hint.saturating_add(1).min(chunk_size)
     } else {
         chunk_size.min(64 * 1024)
     }
@@ -2652,7 +2665,7 @@ fn parse_ndjson_reader_inner<R: std::io::Read>(
                 .min(usize::try_from(remaining_plus_one).unwrap_or(usize::MAX))
                 .min(line_room)
                 .max(1);
-            if buf.try_reserve(grow).is_err() {
+            if buf.try_reserve_exact(grow).is_err() {
                 return Err(KernelError::new(
                     "NDJSON_LIMIT",
                     format!("{source_label}: single NDJSON line exceeds available memory"),
@@ -2785,12 +2798,18 @@ fn parse_ndjson_reader_inner<R: std::io::Read>(
     let result = match parse_err {
         Some(err) => Err(err),
         None => {
-            // Only shrink when actual parsed expressions are vastly smaller than the upfront
-            // heuristic hint (e.g., whitespace/comment-heavy or inflated-size inputs). Shrinking
-            // a close-fit large corpus (like `std`/`mathlib`) triggers a duplicate `realloc` copy
-            // that spikes peak RSS right before `OwnedProgram::from_arena`.
-            if parser.arena.expr_hot.capacity()
-                > parser.arena.expr_hot.len().saturating_mul(4).max(4096)
+            // Only shrink when preallocation partially failed or actual parsed tables are
+            // vastly smaller than the upfront heuristic hint (e.g., whitespace/comment-heavy
+            // or inflated-size inputs). Shrinking a close-fit large corpus (like `std`/`mathlib`)
+            // triggers a duplicate `realloc` copy that spikes peak RSS right before
+            // `OwnedProgram::from_arena`.
+            if parser.prealloc_failed
+                || parser.arena.expr_hot.capacity()
+                    > parser.arena.expr_hot.len().saturating_mul(4).max(4096)
+                || parser.arena.expr_uses.capacity()
+                    > parser.arena.expr_uses.len().saturating_mul(4).max(4096)
+                || parser.arena.names.capacity()
+                    > parser.arena.names.len().saturating_mul(4).max(4096)
             {
                 parser.arena.shrink_excess_capacity();
             }

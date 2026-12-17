@@ -20,7 +20,7 @@ use super::{
         metadata_with_private_reader, open_regular_contained_file, read_exact_file, LoadOptions,
         LoadedInputDigest, Metadata, OleanSearchPath, ResolveCache, Toolchain,
     },
-    olean_private::{open_sibling, read_sibling_bytes_with_identity, FileIdentity},
+    olean_private::{open_sibling, read_sibling_bytes_matching_identity, FileIdentity},
 };
 use crate::arena::intern::{DeclMeta, GlobalArena};
 use crate::types::*;
@@ -777,20 +777,16 @@ fn decode_lazy_module(
         ));
     }
     let pub_bytes = read_exact_file(pub_file, pub_len, "module")?;
-    let private_loaded = if include_private {
-        read_sibling_bytes_with_identity(&entry.public_path, "olean.private")?
+    let private = if include_private {
+        read_sibling_bytes_matching_identity(&entry.public_path, "olean.private", entry.private_id)?
     } else {
         None
     };
-    let server_loaded = if include_private {
-        read_sibling_bytes_with_identity(&entry.public_path, "olean.server")?
+    let server = if include_private {
+        read_sibling_bytes_matching_identity(&entry.public_path, "olean.server", entry.server_id)?
     } else {
         None
     };
-    let private_id = private_loaded.as_ref().map(|(_, id)| *id);
-    let server_id = server_loaded.as_ref().map(|(_, id)| *id);
-    let private = private_loaded.map(|(b, _)| b);
-    let server = server_loaded.map(|(b, _)| b);
     // Discovery and decoding are separated in time. Reject any on-disk drift
     // (missing/new private or server sidecars, size/inode/ctime changes, or
     // same-size header/import rewrites) instead of silently dropping a private
@@ -800,8 +796,6 @@ fn decode_lazy_module(
         || pub_bytes.len() as u64 != entry.public_bytes
         || private.as_ref().map_or(0, |b| b.len() as u64) != entry.private_bytes
         || server.as_ref().map_or(0, |b| b.len() as u64) != entry.server_bytes
-        || private_id != entry.private_id
-        || server_id != entry.server_id
     {
         return Err(KernelError::new(
             "olean_changed_since_discovery",
