@@ -13,14 +13,15 @@ use std::ops::Deref;
 use num_bigint::BigUint;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use super::direct::DirectCold;
 use super::index::{fold, mix, Index};
-use super::readback::format_name;
+use super::readback::{cold_binder_prefix, format_name};
 use super::{V2Error, R};
 use crate::arena::intern::{expr_uses, GlobalArena, WellKnownNames};
 use crate::decl::expr_has_loose_bvar_exact;
 use crate::types::{
-    expr_flags, Decl, DeclId, DefinitionSafety, ExprId, ExprTag, LevelNode, NameId, NameNode,
-    QuotKind, ReducibilityHints,
+    expr_flags, BinderInfo, Decl, DeclId, DefinitionSafety, ExprId, ExprTag, LevelNode, NameId,
+    NameNode, QuotKind, ReducibilityHints,
 };
 use crate::CheckPolicy;
 
@@ -52,7 +53,7 @@ pub(crate) const NAT_INLINE_U32: u32 = 0;
 pub(crate) const NAT_TABLE_U64: u32 = 1;
 pub(crate) const NAT_COLD_BIG: u32 = 2;
 
-const MAX_28BIT: usize = 1 << 28;
+pub(crate) const MAX_28BIT: usize = 1 << 28;
 const A_MASK: u32 = (1 << 28) - 1;
 
 pub(crate) const HIGH_USE: u16 = expr_uses::HIGH;
@@ -299,7 +300,7 @@ pub(crate) struct RecRuleEntry {
     pub(crate) simple_minor: u32,
 }
 
-fn detect_simple_rec_minor(exprs: &[u64], rhs: E, n_prefix: u32, n_fields: u32) -> u32 {
+pub(crate) fn detect_simple_rec_minor(exprs: &[u64], rhs: E, n_prefix: u32, n_fields: u32) -> u32 {
     let Some(total_lams) = n_prefix.checked_add(n_fields) else {
         return u32::MAX;
     };
@@ -440,9 +441,18 @@ pub(crate) struct OwnedProgram {
     pub(crate) cached_wk_names_len: usize,
 }
 
+/// Cold name/metadata backend for `ProgramView`: either a full `GlobalArena`
+/// (used by `.olean` / `.kproof` / `V2Session` / `V2Transaction`) or compact
+/// `DirectCold` tables decoded straight from NDJSON without `GlobalArena`.
+#[derive(Clone, Copy)]
+pub(crate) enum ColdNames<'a> {
+    Arena(&'a GlobalArena),
+    Direct(&'a DirectCold),
+}
+
 pub(crate) struct ProgramView<'a> {
     pub(crate) owned: &'a OwnedProgram,
-    pub(crate) arena: &'a GlobalArena,
+    pub(crate) cold: ColdNames<'a>,
     /// Direct slice caches eliminating double indirection through `owned` on the hottest reads.
     pub(crate) exprs: &'a [u64],
     pub(crate) decls: &'a [DeclEntry],
@@ -2316,7 +2326,7 @@ impl OwnedProgram {
         };
         ProgramView {
             owned: self,
-            arena,
+            cold: ColdNames::Arena(arena),
             exprs: &self.exprs,
             decls: &self.decls,
             by_name: &self.by_name,
@@ -2829,7 +2839,7 @@ impl OwnedProgram {
         ];
         ProgramView {
             owned: self,
-            arena,
+            cold: ColdNames::Arena(arena),
             exprs: &self.exprs,
             decls: &self.decls,
             by_name: &self.by_name,
@@ -2924,18 +2934,63 @@ impl<'a> ProgramView<'a> {
     }
 
     #[inline]
+    pub(crate) fn arena_ref(&self) -> Option<&'a GlobalArena> {
+        match self.cold {
+            ColdNames::Arena(a) => Some(a),
+            ColdNames::Direct(_) => None,
+        }
+    }
+
+    #[inline]
     pub(crate) fn lookup_child_str(&self, parent: Name, s: &str) -> Option<Name> {
-        self.arena.lookup_name_str(NameId(parent), s).map(|id| id.0)
+        match self.cold {
+            ColdNames::Arena(arena) => arena.lookup_name_str(NameId(parent), s).map(|id| id.0),
+            ColdNames::Direct(direct) => direct.lookup_child_str(parent, s),
+        }
     }
 
     #[inline]
     pub(crate) fn lookup_path(&self, path: &[&str]) -> Option<Name> {
-        self.arena.lookup_name_path(path).map(|id| id.0)
+        match self.cold {
+            ColdNames::Arena(arena) => arena.lookup_name_path(path).map(|id| id.0),
+            ColdNames::Direct(direct) => direct.lookup_path(path),
+        }
     }
 
     #[inline]
     pub(crate) fn display_name(&self, n: Name) -> String {
-        format_name(self.arena, NameId(n))
+        match self.cold {
+            ColdNames::Arena(arena) => format_name(arena, NameId(n)),
+            ColdNames::Direct(direct) => direct.format_name(n),
+        }
+    }
+
+    #[cold]
+    pub(crate) fn cold_binder_prefix(
+        &self,
+        src_expr_id: u32,
+    ) -> Option<(String, &'static str, &'static str)> {
+        match self.cold {
+            ColdNames::Arena(arena) => cold_binder_prefix(arena, src_expr_id),
+            ColdNames::Direct(_) => None,
+        }
+    }
+
+    #[cold]
+    pub(crate) fn cold_binder_meta(&self, src_expr_id: u32) -> (NameId, BinderInfo) {
+        match self.cold {
+            ColdNames::Arena(arena) => {
+                if let Some(hot) = arena.expr_hot.get(src_expr_id as usize) {
+                    if matches!(hot.tag, ExprTag::Lam | ExprTag::ForallE) {
+                        if let Some(b) = arena.cold_binders.get(hot.c as usize) {
+                            return (b.name, b.info);
+                        }
+                    }
+                }
+                (NameId::ANONYMOUS, BinderInfo::Default)
+            }
+            ColdNames::Direct(_) => (NameId::ANONYMOUS, BinderInfo::Default),
+        }
     }
 }
 

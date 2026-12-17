@@ -629,68 +629,73 @@ pub struct WellKnownNames {
 }
 
 impl WellKnownNames {
+    /// Resolve all well-known names via a generic hierarchical path lookup closure.
+    pub fn from_lookup(mut lookup: impl FnMut(&[&str]) -> Option<NameId>) -> Self {
+        Self {
+            nat: lookup(&["Nat"]),
+            nat_zero: lookup(&["Nat", "zero"]),
+            nat_succ: lookup(&["Nat", "succ"]),
+            nat_add: lookup(&["Nat", "add"]),
+            nat_sub: lookup(&["Nat", "sub"]),
+            nat_mul: lookup(&["Nat", "mul"]),
+            nat_pow: lookup(&["Nat", "pow"]),
+            nat_gcd: lookup(&["Nat", "gcd"]),
+            nat_mod: lookup(&["Nat", "mod"]),
+            nat_div: lookup(&["Nat", "div"]),
+            nat_beq: lookup(&["Nat", "beq"]),
+            nat_ble: lookup(&["Nat", "ble"]),
+            nat_land: lookup(&["Nat", "land"]),
+            nat_lor: lookup(&["Nat", "lor"]),
+            nat_xor: lookup(&["Nat", "xor"]),
+            nat_shift_left: lookup(&["Nat", "shiftLeft"]),
+            nat_shift_right: lookup(&["Nat", "shiftRight"]),
+
+            bool_: lookup(&["Bool"]),
+            bool_true: lookup(&["Bool", "true"]),
+            bool_false: lookup(&["Bool", "false"]),
+
+            string: lookup(&["String"]),
+            string_of_list: lookup(&["String", "ofList"]),
+            string_mk: lookup(&["String", "mk"]),
+            list: lookup(&["List"]),
+            list_nil: lookup(&["List", "nil"]),
+            list_cons: lookup(&["List", "cons"]),
+            char_: lookup(&["Char"]),
+            char_of_nat: lookup(&["Char", "ofNat"]),
+            uint32: lookup(&["UInt32"]),
+
+            quot: lookup(&["Quot"]),
+            quot_mk: lookup(&["Quot", "mk"]),
+            quot_lift: lookup(&["Quot", "lift"]),
+            quot_ind: lookup(&["Quot", "ind"]),
+            eq: lookup(&["Eq"]),
+            eq_refl: lookup(&["Eq", "refl"]),
+
+            decidable: lookup(&["Decidable"]),
+            decidable_intro: lookup(&["Decidable", "intro"]),
+            ite: lookup(&["ite"]),
+            dite: lookup(&["dite"]),
+            fin_mk: lookup(&["Fin", "mk"]),
+            option_none: lookup(&["Option", "none"]),
+            option_some: lookup(&["Option", "some"]),
+            list_rec: lookup(&["List", "rec"]),
+            list_brec_on: lookup(&["List", "brecOn"]),
+            list_length: lookup(&["List", "length"]),
+            list_get: lookup(&["List", "get"]),
+            list_get_opt_internal: lookup(&["List", "get?Internal"]),
+            list_get_bang_internal: lookup(&["List", "get!Internal"]),
+            pprod_mk: lookup(&["PProd", "mk"]),
+            punit_unit: lookup(&["PUnit", "unit"]),
+
+            lean_of_reduce_bool: lookup(&["Lean", "ofReduceBool"]),
+            lean_of_reduce_nat: lookup(&["Lean", "ofReduceNat"]),
+            lean_trust_compiler: lookup(&["Lean", "trustCompiler"]),
+        }
+    }
+
     /// Resolve all well-known names against `arena` using read-only O(1) hash lookups.
     pub fn from_arena(arena: &GlobalArena) -> Self {
-        Self {
-            nat: arena.lookup_name_path(&["Nat"]),
-            nat_zero: arena.lookup_name_path(&["Nat", "zero"]),
-            nat_succ: arena.lookup_name_path(&["Nat", "succ"]),
-            nat_add: arena.lookup_name_path(&["Nat", "add"]),
-            nat_sub: arena.lookup_name_path(&["Nat", "sub"]),
-            nat_mul: arena.lookup_name_path(&["Nat", "mul"]),
-            nat_pow: arena.lookup_name_path(&["Nat", "pow"]),
-            nat_gcd: arena.lookup_name_path(&["Nat", "gcd"]),
-            nat_mod: arena.lookup_name_path(&["Nat", "mod"]),
-            nat_div: arena.lookup_name_path(&["Nat", "div"]),
-            nat_beq: arena.lookup_name_path(&["Nat", "beq"]),
-            nat_ble: arena.lookup_name_path(&["Nat", "ble"]),
-            nat_land: arena.lookup_name_path(&["Nat", "land"]),
-            nat_lor: arena.lookup_name_path(&["Nat", "lor"]),
-            nat_xor: arena.lookup_name_path(&["Nat", "xor"]),
-            nat_shift_left: arena.lookup_name_path(&["Nat", "shiftLeft"]),
-            nat_shift_right: arena.lookup_name_path(&["Nat", "shiftRight"]),
-
-            bool_: arena.lookup_name_path(&["Bool"]),
-            bool_true: arena.lookup_name_path(&["Bool", "true"]),
-            bool_false: arena.lookup_name_path(&["Bool", "false"]),
-
-            string: arena.lookup_name_path(&["String"]),
-            string_of_list: arena.lookup_name_path(&["String", "ofList"]),
-            string_mk: arena.lookup_name_path(&["String", "mk"]),
-            list: arena.lookup_name_path(&["List"]),
-            list_nil: arena.lookup_name_path(&["List", "nil"]),
-            list_cons: arena.lookup_name_path(&["List", "cons"]),
-            char_: arena.lookup_name_path(&["Char"]),
-            char_of_nat: arena.lookup_name_path(&["Char", "ofNat"]),
-            uint32: arena.lookup_name_path(&["UInt32"]),
-
-            quot: arena.lookup_name_path(&["Quot"]),
-            quot_mk: arena.lookup_name_path(&["Quot", "mk"]),
-            quot_lift: arena.lookup_name_path(&["Quot", "lift"]),
-            quot_ind: arena.lookup_name_path(&["Quot", "ind"]),
-            eq: arena.lookup_name_path(&["Eq"]),
-            eq_refl: arena.lookup_name_path(&["Eq", "refl"]),
-
-            decidable: arena.lookup_name_path(&["Decidable"]),
-            decidable_intro: arena.lookup_name_path(&["Decidable", "intro"]),
-            ite: arena.lookup_name_path(&["ite"]),
-            dite: arena.lookup_name_path(&["dite"]),
-            fin_mk: arena.lookup_name_path(&["Fin", "mk"]),
-            option_none: arena.lookup_name_path(&["Option", "none"]),
-            option_some: arena.lookup_name_path(&["Option", "some"]),
-            list_rec: arena.lookup_name_path(&["List", "rec"]),
-            list_brec_on: arena.lookup_name_path(&["List", "brecOn"]),
-            list_length: arena.lookup_name_path(&["List", "length"]),
-            list_get: arena.lookup_name_path(&["List", "get"]),
-            list_get_opt_internal: arena.lookup_name_path(&["List", "get?Internal"]),
-            list_get_bang_internal: arena.lookup_name_path(&["List", "get!Internal"]),
-            pprod_mk: arena.lookup_name_path(&["PProd", "mk"]),
-            punit_unit: arena.lookup_name_path(&["PUnit", "unit"]),
-
-            lean_of_reduce_bool: arena.lookup_name_path(&["Lean", "ofReduceBool"]),
-            lean_of_reduce_nat: arena.lookup_name_path(&["Lean", "ofReduceNat"]),
-            lean_trust_compiler: arena.lookup_name_path(&["Lean", "trustCompiler"]),
-        }
+        Self::from_lookup(|path| arena.lookup_name_path(path))
     }
 
     /// Incrementally fill only missing (`None`) well-known names from `arena`.

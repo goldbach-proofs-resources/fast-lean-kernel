@@ -1432,3 +1432,51 @@ replacement = '''    if hot.loose_bvar_range > 0 {'''
 target = "lib"
 positive_test = "eval_workspace_tests::ancestor_and_single_slot_keys_respect_free_variables"
 negative_test = "eval_workspace_tests::ind205_validate_tx_expr_saturated_u16_max_exact_fallback"
+
+[[guards]]
+id = "v2_direct_compact_name_dedup"
+category = "parse"
+file = "crates/flk-kernel/src/direct.rs"
+description = "CompactNames::intern_str must deduplicate identical (parent, segment) names across distinct external NDJSON IDs"
+anchor = '''        if let Some(existing) = self.index.register_small(next_id, hash, |id| {
+            let n = nodes[id];
+            n.parent_and_tag == parent.0
+                && n.b as usize == sb.len()
+                && &bytes[n.a as usize..n.a as usize + n.b as usize] == sb
+        }) {
+            return Ok(NameId(existing));
+        }'''
+replacement = '''        let _ = (nodes, bytes, hash);
+        if false {
+            return Ok(NameId(0));
+        }'''
+target = "unit_kernel_v2"
+positive_test = "direct_ndjson_positive_full_feature_parity"
+negative_test = "direct_ndjson_adversarial_dedup_bvar_level_policy_parity"
+
+[[guards]]
+id = "v2_direct_loose_bvar_exact"
+category = "decl"
+file = "crates/flk-kernel/src/direct.rs"
+description = "DirectProgramBuilder::check_decl_root_expr must defer HIGH_USE roots to exact loose-BVar reachability verification"
+anchor = '''            self.pending_high_roots
+                .push((self.total_decls, decl_name, e));'''
+replacement = '''            let _ = (decl_name, e);'''
+target = "unit_kernel_v2"
+positive_test = "direct_ndjson_positive_full_feature_parity"
+negative_test = "direct_ndjson_adversarial_dedup_bvar_level_policy_parity"
+
+[[guards]]
+id = "v2_direct_undeclared_level_param"
+category = "decl"
+file = "crates/flk-kernel/src/direct.rs"
+description = "DirectProgramBuilder::check_decl_root_expr must reject undeclared universe parameters when level_params is empty"
+anchor = '''        if level_params.is_empty() && (u & OPEN_LEVELS) != 0 {
+            return Err(V2Error::invalid(
+                "UNDECLARED_LEVEL_PARAM",'''
+replacement = '''        if false && level_params.is_empty() && (u & OPEN_LEVELS) != 0 {
+            return Err(V2Error::invalid(
+                "UNDECLARED_LEVEL_PARAM",'''
+target = "unit_kernel_v2"
+positive_test = "direct_ndjson_positive_full_feature_parity"
+negative_test = "direct_ndjson_adversarial_dedup_bvar_level_policy_parity"

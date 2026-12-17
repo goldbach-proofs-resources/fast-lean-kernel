@@ -21,10 +21,12 @@ pub(crate) use flk_ir::arena;
 pub use flk_ir::nat_fast;
 pub(crate) use flk_ir::types;
 
+pub use self::direct::{check_direct_program, DirectProgram, DirectProgramBuilder};
 pub use self::readback::{format_level, pretty_print_expr, PrettyPrinter};
 mod capture;
 mod compute;
 pub mod decl;
+mod direct;
 mod equality;
 mod index;
 mod inductive;
@@ -2742,18 +2744,16 @@ impl HeavyProofHeads {
     fn from_program(program: &ProgramView<'_>) -> Self {
         Self {
             eq_refl: program.well_known.eq_refl.map(|n| n.0),
-            of_decide: program
-                .arena
-                .lookup_name_path(&["of_decide_eq_true"])
-                .map(|n| n.0),
-            decide: program
-                .arena
-                .lookup_name_path(&["Decidable", "decide"])
-                .map(|n| n.0),
-            bv_verify: program
-                .arena
-                .lookup_name_path(&["Std", "Tactic", "BVDecide", "Reflect", "Bool", "verifyCert"])
-                .map(|n| n.0),
+            of_decide: program.lookup_path(&["of_decide_eq_true"]),
+            decide: program.lookup_path(&["Decidable", "decide"]),
+            bv_verify: program.lookup_path(&[
+                "Std",
+                "Tactic",
+                "BVDecide",
+                "Reflect",
+                "Bool",
+                "verifyCert",
+            ]),
         }
     }
 
@@ -5162,13 +5162,17 @@ impl Check<'_> {
         let mut pushed_decls: Vec<LocalDecl> = Vec::with_capacity(tail.len());
         let mut pushed_locals: Vec<u32> = Vec::new();
 
+        let arena = self
+            .p
+            .arena_ref()
+            .expect("V2Transaction requires GlobalArena-backed ProgramView");
         let res: R<()> = (|| {
             for &decl in tail {
-                validate_tx_expr(self.p.arena, decl.ty)?;
+                validate_tx_expr(arena, decl.ty)?;
                 let ty_v = self.eval(decl.ty.0, root_env)?;
                 let _ = self.sort(ty_v)?;
                 if let Some(val_e) = decl.let_val {
-                    validate_tx_expr(self.p.arena, val_e)?;
+                    validate_tx_expr(arena, val_e)?;
                     let val_v = self.eval(val_e.0, root_env)?;
                     self.check(val_v, ty_v)?;
                     self.fvar_vals
