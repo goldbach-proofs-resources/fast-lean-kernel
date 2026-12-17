@@ -112,13 +112,19 @@ impl<'a> LevelPool<'a> {
 
 /// Canonical list of all Lean 4 built-in primitive names audited under `--verify-builtins`.
 ///
-/// Covers all 39 core kernel-dispatched and type-annotation primitives (`Nat`, `Nat.zero`,
+/// Covers all core kernel-dispatched and type-annotation primitives (`Nat`, `Nat.zero`,
 /// `Nat.succ`, 14 `Nat.*` binary operators, `Bool`, `Bool.false`, `Bool.true`, `String`,
 /// `String.ofList`, `String.mk`, `List`, `List.nil`, `List.cons`, `Char`, `Char.ofNat`,
-/// `UInt32`, `Eq`, `Eq.refl`, `Quot`, `Quot.mk`, `Quot.lift`, `Quot.ind`, `outParam`,
+/// `UInt32`, `Eq`, `Eq.refl`, `Eq.rec`, `Quot`, `Quot.mk`, `Quot.lift`, `Quot.ind`, `outParam`,
 /// `semiOutParam`, `optParam`, `autoParam`) together with Lean 4.25+/4.36 recursor and
 /// UTF-8 `String` representation companions (`Nat.rec`, `Bool.rec`, `String.ofByteArray`,
 /// `ByteArray`, `ByteArray.IsValidUTF8`).
+///
+/// Note (`IND-104`): `Decidable`, `dite`, and `ite` are NOT directly dispatched by `flk-kernel`
+/// after `IND-001` removed the unsafe `compute.rs` `dite`/`ite`/`List.*` shortcuts, so they live
+/// in `WATCHED_STATIC_PATHS` solely as structural companions referenced by `Nat.div`/`mod`/`gcd`/
+/// `bitwise`/`Char.ofNat`. Any future kernel shortcut dispatching on them MUST promote them into
+/// `CANONICAL_BUILTIN_NAMES` with direct pinning in `verify_builtins`.
 pub const CANONICAL_BUILTIN_NAMES: &[&str] = &[
     "Nat",
     "Nat.zero",
@@ -156,6 +162,7 @@ pub const CANONICAL_BUILTIN_NAMES: &[&str] = &[
     "UInt32",
     "Eq",
     "Eq.refl",
+    "Eq.rec",
     "Quot",
     "Quot.mk",
     "Quot.lift",
@@ -262,6 +269,7 @@ const WATCHED_STATIC_PATHS: &[&[&str]] = &[
     &["String", "utf8EncodeChar"],
     &["Eq"],
     &["Eq", "refl"],
+    &["Eq", "rec"],
     &["Quot"],
     &["Quot", "mk"],
     &["Quot", "lift"],
@@ -270,6 +278,78 @@ const WATCHED_STATIC_PATHS: &[&[&str]] = &[
     &["semiOutParam"],
     &["optParam"],
     &["autoParam"],
+];
+
+/// Structural companion paths watched by `DeclIndex` and `BuiltinsPinWatchlist` (in addition to
+/// `CANONICAL_BUILTIN_NAMES`) because canonical Lean 4 bodies of `Nat.div`/`mod`/`gcd`/`bitwise`,
+/// `UInt32`, `Char.ofNat`, `ByteArray`, and `String.ofList` transitively reference them.
+///
+/// **IND-104 boundary invariant**:
+/// - None of these companion-only symbols (including `Decidable`, `dite`, and `ite`, whose
+///   `compute.rs` shortcuts were removed in `IND-001`) are directly dispatched by `flk-kernel`
+///   native reduction.
+/// - Any future shortcut added to `flk-kernel` (e.g., `Decidable`/`dite`/`ite` or `List.*`)
+///   MUST promote its dispatched constant(s) out of `COMPANION_WATCHED_PATHS` into
+///   `CANONICAL_BUILTIN_NAMES` with direct structural/symbolic pinning in `verify_builtins`.
+#[cfg(test)]
+const COMPANION_WATCHED_PATHS: &[&[&str]] = &[
+    &["Nat", "pred"],
+    &["Nat", "modCore"],
+    &["Nat", "modCore", "go"],
+    &["Nat", "div", "go"],
+    &["Nat", "bitwise"],
+    &["Nat", "le"],
+    &["Nat", "le", "refl"],
+    &["Nat", "le", "step"],
+    &["Nat", "lt"],
+    &["Nat", "decEq"],
+    &["Nat", "decLe"],
+    &["Nat", "decLt"],
+    &["Bool", "and"],
+    &["Bool", "or"],
+    &["Bool", "bne"],
+    &["Or"],
+    &["Or", "inl"],
+    &["Or", "inr"],
+    &["And"],
+    &["And", "intro"],
+    &["PSigma"],
+    &["PSigma", "mk"],
+    &["Acc"],
+    &["Acc", "intro"],
+    &["Acc", "rec"],
+    &["WellFounded"],
+    &["WellFounded", "intro"],
+    &["WellFounded", "rec"],
+    &["WellFounded", "fix"],
+    &["WellFounded", "fixF"],
+    &["WellFounded", "Nat", "fix"],
+    &["WellFounded", "Nat", "fix", "go"],
+    &["Decidable"],
+    &["dite"],
+    &["ite"],
+    &["Fin"],
+    &["Fin", "mk"],
+    &["BitVec"],
+    &["BitVec", "ofFin"],
+    &["UInt8"],
+    &["UInt8", "ofBitVec"],
+    &["UInt8", "ofNat"],
+    &["UInt32", "ofBitVec"],
+    &["UInt32", "mk"],
+    &["Char", "mk"],
+    &["Char", "ofNatAux"],
+    &["List", "append"],
+    &["List", "concat"],
+    &["List", "flatMap"],
+    &["List", "toByteArray"],
+    &["List", "toByteArray", "loop"],
+    &["List", "utf8Encode"],
+    &["Array"],
+    &["Array", "mk"],
+    &["ByteArray", "mk"],
+    &["ByteArray", "IsValidUTF8", "intro"],
+    &["String", "utf8EncodeChar"],
 ];
 
 /// Summary report returned by `verify_builtins`.
@@ -1286,19 +1366,173 @@ fn check_list_family(
     }))
 }
 
+fn check_eq_motive_ty(
+    arena: &GlobalArena,
+    pool: &mut LevelPool<'_>,
+    e: ExprId,
+    eq_n: NameId,
+    u_motive: NameId,
+    u_alpha: NameId,
+) -> Option<()> {
+    // Pi(x : #1 -> Pi(t : Eq.{u_alpha} #2 #1 #0 -> Sort(u_motive)))
+    let (d_x, r1) = expect_forall(arena, e)?;
+    if !is_bvar(arena, d_x, 1) {
+        return None;
+    }
+    let (d_t, ret) = expect_forall(arena, r1)?;
+    let (eq_ax, arg_x) = expect_app(arena, d_t)?;
+    let (eq_a, arg_a) = expect_app(arena, eq_ax)?;
+    let (eq_c, arg_alpha) = expect_app(arena, eq_a)?;
+    if !is_const_with_param(arena, pool, eq_c, eq_n, u_alpha)
+        || !is_bvar(arena, arg_alpha, 2)
+        || !is_bvar(arena, arg_a, 1)
+        || !is_bvar(arena, arg_x, 0)
+    {
+        return None;
+    }
+    if !is_sort_param(arena, pool, ret, u_motive) {
+        return None;
+    }
+    Some(())
+}
+
+fn check_eq_refl_minor_ty(
+    arena: &GlobalArena,
+    pool: &mut LevelPool<'_>,
+    e: ExprId,
+    refl_n: NameId,
+    u_alpha: NameId,
+) -> Option<()> {
+    // App(App(#0, #1), App(App(Eq.refl.{u_alpha}, #2), #1))
+    let (m_a, refl_app) = expect_app(arena, e)?;
+    let (m, a) = expect_app(arena, m_a)?;
+    if !is_bvar(arena, m, 0) || !is_bvar(arena, a, 1) {
+        return None;
+    }
+    let (r_alpha, r_a) = expect_app(arena, refl_app)?;
+    let (r_c, alpha) = expect_app(arena, r_alpha)?;
+    if !is_const_with_param(arena, pool, r_c, refl_n, u_alpha)
+        || !is_bvar(arena, alpha, 2)
+        || !is_bvar(arena, r_a, 1)
+    {
+        return None;
+    }
+    Some(())
+}
+
+fn check_eq_rec(
+    arena: &GlobalArena,
+    pool: &mut LevelPool<'_>,
+    eq_n: NameId,
+    refl_n: NameId,
+    rec_d: &Decl,
+) -> Result<(), KernelError> {
+    let Decl::Recursor(r) = rec_d else {
+        return Err(pin_err("`Eq.rec` must be a recursor of `Eq`"));
+    };
+    if r.is_unsafe
+        || !r.k
+        || r.level_params.len() != 2
+        || r.level_params[0] == r.level_params[1]
+        || r.num_params != 2
+        || r.num_indices != 1
+        || r.num_motives != 1
+        || r.num_minors != 1
+        || r.all.as_ref() != [eq_n]
+        || r.rules.len() != 1
+        || r.rules[0].ctor != refl_n
+        || r.rules[0].nfields != 0
+    {
+        return Err(pin_err(
+            "`Eq.rec` recursor metadata does not match canonical `Eq.rec`",
+        ));
+    }
+    let u_motive = r.level_params[0];
+    let u_alpha = r.level_params[1];
+    let ty_ok = (|| {
+        let (d_alpha, r1) = expect_forall(arena, r.ty)?;
+        if !is_sort_param(arena, pool, d_alpha, u_alpha) {
+            return None;
+        }
+        let (d_a, r2) = expect_forall(arena, r1)?;
+        if !is_bvar(arena, d_a, 0) {
+            return None;
+        }
+        let (d_motive, r3) = expect_forall(arena, r2)?;
+        check_eq_motive_ty(arena, pool, d_motive, eq_n, u_motive, u_alpha)?;
+        let (d_refl, r4) = expect_forall(arena, r3)?;
+        check_eq_refl_minor_ty(arena, pool, d_refl, refl_n, u_alpha)?;
+        let (d_b, r5) = expect_forall(arena, r4)?;
+        if !is_bvar(arena, d_b, 3) {
+            return None;
+        }
+        let (d_t, ret) = expect_forall(arena, r5)?;
+        let (eq_ab, arg_b) = expect_app(arena, d_t)?;
+        let (eq_a, arg_a) = expect_app(arena, eq_ab)?;
+        let (eq_c, arg_alpha) = expect_app(arena, eq_a)?;
+        if !is_const_with_param(arena, pool, eq_c, eq_n, u_alpha)
+            || !is_bvar(arena, arg_alpha, 4)
+            || !is_bvar(arena, arg_a, 3)
+            || !is_bvar(arena, arg_b, 0)
+        {
+            return None;
+        }
+        let (m_b, arg_t) = expect_app(arena, ret)?;
+        let (m, b) = expect_app(arena, m_b)?;
+        if !is_bvar(arena, m, 3) || !is_bvar(arena, b, 1) || !is_bvar(arena, arg_t, 0) {
+            return None;
+        }
+        Some(())
+    })()
+    .is_some();
+    if !ty_ok {
+        return Err(pin_err(
+            "`Eq.rec` type does not match canonical eliminator signature",
+        ));
+    }
+
+    let rhs_ok = (|| {
+        let (l_alpha, b1) = expect_lam(arena, r.rules[0].rhs)?;
+        if !is_sort_param(arena, pool, l_alpha, u_alpha) {
+            return None;
+        }
+        let (l_a, b2) = expect_lam(arena, b1)?;
+        if !is_bvar(arena, l_a, 0) {
+            return None;
+        }
+        let (l_motive, b3) = expect_lam(arena, b2)?;
+        check_eq_motive_ty(arena, pool, l_motive, eq_n, u_motive, u_alpha)?;
+        let (l_refl, body) = expect_lam(arena, b3)?;
+        check_eq_refl_minor_ty(arena, pool, l_refl, refl_n, u_alpha)?;
+        if !is_bvar(arena, body, 0) {
+            return None;
+        }
+        Some(())
+    })()
+    .is_some();
+    if !rhs_ok {
+        return Err(pin_err(
+            "`Eq.rec` recursor rule RHS does not match canonical `Eq.rec`",
+        ));
+    }
+    Ok(())
+}
+
 fn check_eq_and_quot_family(
     arena: &GlobalArena,
     idx: &DeclIndex,
+    pool: &mut LevelPool<'_>,
 ) -> Result<Option<NameId>, KernelError> {
     let eq_decl = idx.get_path(arena, &["Eq"]);
     let eq_refl_decl = idx.get_path(arena, &["Eq", "refl"]);
+    let eq_rec_decl = idx.get_path(arena, &["Eq", "rec"]);
     let q_type = idx.get_path(arena, &["Quot"]);
     let q_ctor = idx.get_path(arena, &["Quot", "mk"]);
     let q_lift = idx.get_path(arena, &["Quot", "lift"]);
     let q_ind = idx.get_path(arena, &["Quot", "ind"]);
 
     let has_any_quot = q_type.is_some() || q_ctor.is_some() || q_lift.is_some() || q_ind.is_some();
-    if eq_decl.is_none() && eq_refl_decl.is_none() && !has_any_quot {
+    if eq_decl.is_none() && eq_refl_decl.is_none() && eq_rec_decl.is_none() && !has_any_quot {
         return Ok(None);
     }
 
@@ -1319,7 +1553,7 @@ fn check_eq_and_quot_family(
             "`Eq` inductive metadata does not match canonical Eq",
         ));
     }
-    let (_, _, refl_d) = idx.require_path(arena, &["Eq", "refl"], "Eq")?;
+    let (refl_n, _, refl_d) = idx.require_path(arena, &["Eq", "refl"], "Eq")?;
     let Decl::Constructor(refl_info) = refl_d else {
         return Err(pin_err("`Eq.refl` must be a constructor"));
     };
@@ -1332,6 +1566,9 @@ fn check_eq_and_quot_family(
         return Err(pin_err(
             "`Eq.refl` constructor metadata does not match canonical Eq.refl",
         ));
+    }
+    if let Some((_, _, eq_rec_d)) = eq_rec_decl {
+        check_eq_rec(arena, pool, eq_n, refl_n, eq_rec_d)?;
     }
 
     let pin_prog = PinProgram::from_arena(arena)?;
@@ -5462,7 +5699,7 @@ pub fn verify_builtins(arena: &GlobalArena) -> Result<BuiltinsPinReport, KernelE
     let nat_family = check_nat_family(arena, &idx, &mut pool)?;
     let bool_family = check_bool_family(arena, &idx, &mut pool)?;
     let list_family = check_list_family(arena, &idx, &mut pool)?;
-    let eq_n = check_eq_and_quot_family(arena, &idx)?;
+    let eq_n = check_eq_and_quot_family(arena, &idx, &mut pool)?;
     check_type_annotations(arena, &idx, &mut pool)?;
 
     // Build a single scoped non-native `KernelEnv` only if any symbolic check is required
@@ -5579,7 +5816,9 @@ pub fn verify_builtins(arena: &GlobalArena) -> Result<BuiltinsPinReport, KernelE
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flk_ir::types::{BinderInfo, ReducibilityHints};
+    use flk_ir::types::{
+        BinderInfo, ConstructorInfo, InductiveInfo, RecursorInfo, RecursorRule, ReducibilityHints,
+    };
 
     #[test]
     fn empty_arena_passes_verify_builtins_with_zero_verified() {
@@ -5674,5 +5913,225 @@ mod tests {
             is_unsafe: false,
         });
         assert!(wl.delta_touches_builtins(&arena, base_len, &[], &[]));
+    }
+
+    fn build_canonical_eq_arena(include_eq_rec: bool, forge_eq_rec_k_false: bool) -> GlobalArena {
+        let mut arena = GlobalArena::new();
+        let n_u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+        let n_u1 = arena.intern_name_str(NameId::ANONYMOUS, "u_1");
+        let n_eq = arena.intern_name_str(NameId::ANONYMOUS, "Eq");
+        let n_refl = arena.intern_name_str(n_eq, "refl");
+        let n_rec = arena.intern_name_str(n_eq, "rec");
+
+        let lv_u = arena.intern_level(LevelNode::Param(n_u));
+        let lv_u1 = arena.intern_level(LevelNode::Param(n_u1));
+        let sort_u = arena.intern_sort(lv_u);
+        let sort_u1 = arena.intern_sort(lv_u1);
+        let prop = arena.intern_sort(LevelId::ZERO);
+
+        let b0 = arena.intern_bvar(0);
+        let b1 = arena.intern_bvar(1);
+        let b2 = arena.intern_bvar(2);
+        let b3 = arena.intern_bvar(3);
+        let b4 = arena.intern_bvar(4);
+
+        // Eq.{u_1} : (α : Sort u_1) → α → α → Prop
+        let eq_ty_2 = arena.intern_forall(NameId::ANONYMOUS, b1, prop, BinderInfo::Default);
+        let eq_ty_1 = arena.intern_forall(NameId::ANONYMOUS, b0, eq_ty_2, BinderInfo::Default);
+        let eq_ty = arena.intern_forall(NameId::ANONYMOUS, sort_u1, eq_ty_1, BinderInfo::Implicit);
+
+        // Eq.refl.{u_1} : (α : Sort u_1) → (a : α) → Eq.{u_1} α a a
+        let eq_c = arena.intern_const(n_eq, &[lv_u1]);
+        let eq_b1 = arena.intern_app(eq_c, b1);
+        let eq_b1_b0 = arena.intern_app(eq_b1, b0);
+        let eq_b1_b0_b0 = arena.intern_app(eq_b1_b0, b0);
+        let refl_ty_1 =
+            arena.intern_forall(NameId::ANONYMOUS, b0, eq_b1_b0_b0, BinderInfo::Default);
+        let refl_ty =
+            arena.intern_forall(NameId::ANONYMOUS, sort_u1, refl_ty_1, BinderInfo::Implicit);
+
+        arena.push_decl(Decl::Inductive(InductiveInfo {
+            name: n_eq,
+            level_params: vec![n_u1].into(),
+            ty: eq_ty,
+            num_params: 2,
+            num_indices: 1,
+            all: vec![n_eq].into(),
+            ctors: vec![n_refl].into(),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }));
+        arena.push_decl(Decl::Constructor(ConstructorInfo {
+            name: n_refl,
+            level_params: vec![n_u1].into(),
+            ty: refl_ty,
+            indep_ind: n_eq,
+            cidx: 0,
+            num_params: 2,
+            num_fields: 0,
+            is_unsafe: false,
+        }));
+
+        if include_eq_rec {
+            // motive : (x : #1) → (t : Eq.{u_1} #2 #1 #0) → Sort u
+            let m_eq_0 = arena.intern_app(eq_c, b2);
+            let m_eq_1 = arena.intern_app(m_eq_0, b1);
+            let m_eq_2 = arena.intern_app(m_eq_1, b0);
+            let m_r1 = arena.intern_forall(NameId::ANONYMOUS, m_eq_2, sort_u, BinderInfo::Default);
+            let motive_ty = arena.intern_forall(NameId::ANONYMOUS, b1, m_r1, BinderInfo::Default);
+
+            // refl_minor : (#0 #1) (Eq.refl.{u_1} #2 #1)
+            let refl_c = arena.intern_const(n_refl, &[lv_u1]);
+            let r_app_0 = arena.intern_app(refl_c, b2);
+            let r_app_1 = arena.intern_app(r_app_0, b1);
+            let m_app_0 = arena.intern_app(b0, b1);
+            let refl_minor_ty = arena.intern_app(m_app_0, r_app_1);
+
+            // major_eq : Eq.{u_1} #4 #3 #0
+            let maj_0 = arena.intern_app(eq_c, b4);
+            let maj_1 = arena.intern_app(maj_0, b3);
+            let maj_2 = arena.intern_app(maj_1, b0);
+            let ret_0 = arena.intern_app(b3, b1);
+            let ret_1 = arena.intern_app(ret_0, b0);
+
+            let t5 = arena.intern_forall(NameId::ANONYMOUS, maj_2, ret_1, BinderInfo::Default);
+            let t4 = arena.intern_forall(NameId::ANONYMOUS, b3, t5, BinderInfo::Implicit);
+            let t3 = arena.intern_forall(NameId::ANONYMOUS, refl_minor_ty, t4, BinderInfo::Default);
+            let t2 = arena.intern_forall(NameId::ANONYMOUS, motive_ty, t3, BinderInfo::Implicit);
+            let t1 = arena.intern_forall(NameId::ANONYMOUS, b0, t2, BinderInfo::Implicit);
+            let rec_ty = arena.intern_forall(NameId::ANONYMOUS, sort_u1, t1, BinderInfo::Implicit);
+
+            let rhs3 = arena.intern_lam(NameId::ANONYMOUS, refl_minor_ty, b0, BinderInfo::Default);
+            let rhs2 = arena.intern_lam(NameId::ANONYMOUS, motive_ty, rhs3, BinderInfo::Implicit);
+            let rhs1 = arena.intern_lam(NameId::ANONYMOUS, b0, rhs2, BinderInfo::Implicit);
+            let rhs = arena.intern_lam(NameId::ANONYMOUS, sort_u1, rhs1, BinderInfo::Implicit);
+
+            arena.push_decl(Decl::Recursor(RecursorInfo {
+                name: n_rec,
+                level_params: vec![n_u, n_u1].into(),
+                ty: rec_ty,
+                all: vec![n_eq].into(),
+                num_params: 2,
+                num_indices: 1,
+                num_motives: 1,
+                num_minors: 1,
+                rules: vec![RecursorRule {
+                    ctor: n_refl,
+                    nfields: 0,
+                    rhs,
+                }]
+                .into(),
+                k: !forge_eq_rec_k_false,
+                is_unsafe: false,
+            }));
+        }
+        arena
+    }
+
+    #[test]
+    fn ind104_canonical_eq_rec_verified_and_forged_eq_rec_rejected() {
+        // 1. Canonical Eq + Eq.refl + Eq.rec passes and reports "Eq.rec".
+        let ok_arena = build_canonical_eq_arena(true, false);
+        let report = verify_builtins(&ok_arena).expect("canonical Eq.rec must pass");
+        assert!(
+            report.verified_names.contains(&"Eq.rec"),
+            "verified_names must include Eq.rec, got {:?}",
+            report.verified_names
+        );
+
+        // 2. Forged Eq.rec with k=false must be rejected.
+        let bad_k = build_canonical_eq_arena(true, true);
+        let err = verify_builtins(&bad_k).expect_err("Eq.rec with k=false must fail");
+        assert_eq!(err.code, ERR_CODE);
+
+        // 3. Forged Eq.rec as an Axiom alongside canonical Eq/Eq.refl must be rejected.
+        let mut bad_ax = build_canonical_eq_arena(false, false);
+        let n_eq = bad_ax.lookup_name_path(&["Eq"]).unwrap();
+        let n_rec = bad_ax.intern_name_str(n_eq, "rec");
+        let prop = bad_ax.intern_sort(LevelId::ZERO);
+        bad_ax.push_decl(Decl::Axiom {
+            name: n_rec,
+            level_params: Box::default(),
+            ty: prop,
+            is_unsafe: false,
+        });
+        let err = verify_builtins(&bad_ax).expect_err("forged axiom Eq.rec must fail");
+        assert_eq!(err.code, ERR_CODE);
+
+        // 4. Orphan forged Eq.rec without Eq must be rejected.
+        let mut orphan = GlobalArena::new();
+        let n_eq2 = orphan.intern_name_str(NameId::ANONYMOUS, "Eq");
+        let n_rec2 = orphan.intern_name_str(n_eq2, "rec");
+        let prop2 = orphan.intern_sort(LevelId::ZERO);
+        orphan.push_decl(Decl::Axiom {
+            name: n_rec2,
+            level_params: Box::default(),
+            ty: prop2,
+            is_unsafe: false,
+        });
+        let err = verify_builtins(&orphan).expect_err("orphan Eq.rec without Eq must fail");
+        assert_eq!(err.code, ERR_CODE);
+
+        // 5. BuiltinsPinWatchlist must detect a delta introducing Eq.rec.
+        let mut base = build_canonical_eq_arena(false, false);
+        let wl = BuiltinsPinWatchlist::from_arena(&base);
+        let base_len = base.decls.len();
+        let n_eq3 = base.lookup_name_path(&["Eq"]).unwrap();
+        let n_rec3 = base.intern_name_str(n_eq3, "rec");
+        let prop3 = base.intern_sort(LevelId::ZERO);
+        base.push_decl(Decl::Axiom {
+            name: n_rec3,
+            level_params: Box::default(),
+            ty: prop3,
+            is_unsafe: false,
+        });
+        assert!(wl.delta_touches_builtins(&base, base_len, &[], &[]));
+    }
+
+    #[test]
+    fn ind104_watched_paths_and_canonical_builtins_partition_is_exhaustive() {
+        let canonical: FxHashSet<String> = CANONICAL_BUILTIN_NAMES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let watched: Vec<String> = WATCHED_STATIC_PATHS.iter().map(|p| p.join(".")).collect();
+        let watched_set: FxHashSet<String> = watched.iter().cloned().collect();
+        assert_eq!(
+            watched.len(),
+            watched_set.len(),
+            "WATCHED_STATIC_PATHS must not contain duplicate entries"
+        );
+        for name in &canonical {
+            assert!(
+                watched_set.contains(name),
+                "CANONICAL_BUILTIN_NAMES entry `{name}` missing from WATCHED_STATIC_PATHS"
+            );
+        }
+        // Every watched path not directly in CANONICAL_BUILTIN_NAMES must be explicitly accounted
+        // for as a structural companion (including Decidable/dite/ite, which are companion-only
+        // after IND-001 removed compute.rs dite/ite shortcuts).
+        let companions: FxHashSet<String> = COMPANION_WATCHED_PATHS
+            .iter()
+            .map(|p| p.join("."))
+            .collect();
+        assert_eq!(companions.len(), COMPANION_WATCHED_PATHS.len());
+        for c in &companions {
+            assert!(
+                !canonical.contains(c),
+                "path `{c}` listed in both CANONICAL_BUILTIN_NAMES and COMPANION_WATCHED_PATHS"
+            );
+            assert!(
+                watched_set.contains(c),
+                "companion path `{c}` missing from WATCHED_STATIC_PATHS"
+            );
+        }
+        for w in &watched_set {
+            assert!(
+                canonical.contains(w) || companions.contains(w),
+                "WATCHED_STATIC_PATHS entry `{w}` is neither canonical nor in COMPANION_WATCHED_PATHS"
+            );
+        }
     }
 }
