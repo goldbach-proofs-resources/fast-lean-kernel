@@ -2773,7 +2773,7 @@ mod tests {
         let target = dir.join("real.json");
         let link = dir.join("link.json");
         let r = sample_clean_receipt();
-        fs::write(&target, r.to_canonical_json()).unwrap();
+        fs::write(&target, r.to_json_compact()).unwrap();
         std::os::unix::fs::symlink(&target, &link).unwrap();
 
         let err = ReceiptV1::from_file(&link).expect_err("symlink receipt must be rejected");
