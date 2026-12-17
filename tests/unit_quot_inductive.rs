@@ -747,3 +747,117 @@ fn inductive_block_positivity_and_mdata_boundaries() {
         ));
     }
 }
+
+#[test]
+fn ind205_reflexive_inductive_behind_abbrev_detected_after_whnf() {
+    let build = |declared_reflexive: bool| -> GlobalArena {
+        let b = B::new();
+        let l1 = b.level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = b.sort(l1);
+        let u = b.name(&["u"]);
+        let lu = b.level(LevelNode::Param(u));
+        let su = b.sort(lu);
+
+        // `axiom Base : Type 0`
+        let base_n = b.name(&["Base"]);
+        let base_c = b.cnst(base_n, &[]);
+        b.push_decl(Decl::Axiom {
+            name: base_n,
+            level_params: Box::new([]),
+            ty: type0,
+            is_unsafe: false,
+        });
+
+        // `abbrev Arrow (X : Type 0) : Type 0 := Base -> X`
+        let arrow_n = b.name(&["Arrow"]);
+        let arrow_c = b.cnst(arrow_n, &[]);
+        b.push_decl(Decl::Definition {
+            name: arrow_n,
+            level_params: Box::new([]),
+            ty: b.pi(&[type0], type0),
+            val: b.lam(&[type0], b.pi(&[base_c], b.bv(1))),
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([arrow_n]),
+        });
+
+        // `inductive R : Type 0 | mk : Arrow R -> R`
+        let r_n = b.name(&["R"]);
+        let mk_n = b.name(&["R", "mk"]);
+        let rec_n = b.name(&["R", "rec"]);
+        let r_c = b.cnst(r_n, &[]);
+        let mk_c = b.cnst(mk_n, &[]);
+        let rec_c = b.cnst(rec_n, &[lu]);
+        let arrow_r = b.app(arrow_c, &[r_c]);
+
+        let mot = b.pi(&[r_c], su);
+        let ih_ty = b.pi(&[base_c], b.app(b.bv(2), &[b.app(b.bv(1), &[b.bv(0)])]));
+        let minor = b.pi(
+            &[arrow_r, ih_ty],
+            b.app(b.bv(2), &[b.app(mk_c, &[b.bv(1)])]),
+        );
+        let rec_ty = b.pi(&[mot, minor, r_c], b.app(b.bv(2), &[b.bv(0)]));
+        let ih_arg = b.lam(
+            &[base_c],
+            b.app(rec_c, &[b.bv(3), b.bv(2), b.app(b.bv(1), &[b.bv(0)])]),
+        );
+        let rhs = b.lam(&[mot, minor, arrow_r], b.app(b.bv(1), &[b.bv(0), ih_arg]));
+
+        b.push_ind(
+            vec![InductiveInfo {
+                name: r_n,
+                level_params: Box::new([]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([r_n]),
+                ctors: Box::new([mk_n]),
+                num_nested: 0,
+                is_rec: true,
+                is_unsafe: false,
+                is_reflexive: declared_reflexive,
+            }],
+            vec![ConstructorInfo {
+                name: mk_n,
+                level_params: Box::new([]),
+                ty: b.pi(&[arrow_r], r_c),
+                indep_ind: r_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: rec_n,
+                level_params: Box::new([u]),
+                ty: rec_ty,
+                all: Box::new([r_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: mk_n,
+                    nfields: 1,
+                    rhs,
+                }]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+        b.finish()
+    };
+
+    // Positive: `Arrow R` unfolds via `whnf` to `Base -> R`, so `is_reflexive = true` is accepted.
+    assert!(
+        matches!(check_arena(&build(true)), KernelOutcome::Accepted),
+        "reflexive inductive hidden behind abbrev must accept when is_reflexive = true"
+    );
+
+    // Negative: forging `is_reflexive = false` must be rejected with `BAD_IND_FLAGS`.
+    let bad_out = check_arena(&build(false));
+    assert!(
+        matches!(bad_out, KernelOutcome::Rejected(ref e) if e.code == "BAD_IND_FLAGS"),
+        "forged is_reflexive = false behind abbrev must reject with BAD_IND_FLAGS, got {bad_out:?}"
+    );
+}

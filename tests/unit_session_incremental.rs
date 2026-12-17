@@ -596,6 +596,14 @@ fn issue328_v2_tx_persistent_cache_transparency_modes_and_step_budget() {
     assert!(tx.is_def_eq(&empty_ctx, e_reg_c0, e_c0, &[]).unwrap());
     assert!(!tx.is_def_eq(&empty_ctx, e_opaq_c0, e_c0, &[]).unwrap());
 
+    // Kernel IR carries only `ReducibilityHints` (no `@[instance]` extension table),
+    // so `Instances` intentionally matches `Default`.
+    tx.set_transparency(TransparencyMode::Instances);
+    assert_eq!(tx.transparency(), TransparencyMode::Instances);
+    assert!(tx.is_def_eq(&empty_ctx, e_abbr_c0, e_c0, &[]).unwrap());
+    assert!(tx.is_def_eq(&empty_ctx, e_reg_c0, e_c0, &[]).unwrap());
+    assert!(!tx.is_def_eq(&empty_ctx, e_opaq_c0, e_c0, &[]).unwrap());
+
     tx.set_transparency(TransparencyMode::All);
     assert!(tx.is_def_eq(&empty_ctx, e_abbr_c0, e_c0, &[]).unwrap());
     assert!(tx.is_def_eq(&empty_ctx, e_reg_c0, e_c0, &[]).unwrap());
