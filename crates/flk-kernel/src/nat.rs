@@ -325,6 +325,97 @@ impl Check<'_> {
         self.h.levels.eq(lv, expected).unwrap_or(false)
     }
 
+    /// True iff source level `lv_id` equals `Param(params[0]) + offset` without mutating
+    /// `self.h.levels` (whose `subs` indices must stay in lockstep with `self.h.roots`).
+    fn src_level_is_param_plus(&self, lv_id: u32, params: List, offset: u32) -> bool {
+        let ps = self.p.lists.get(params);
+        if ps.len() != 1 {
+            return false;
+        }
+        let param_name = ps[0];
+        match (offset, self.p.levels.get(lv_id as usize).copied()) {
+            (0, Some(crate::types::LevelNode::Param(p))) if p.0 == param_name => return true,
+            (1, Some(crate::types::LevelNode::Succ(inner)))
+                if matches!(
+                    self.p.levels.get(inner.0 as usize),
+                    Some(crate::types::LevelNode::Param(p)) if p.0 == param_name
+                ) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        let mut scratch = super::level::Levels::new();
+        let us = scratch.fresh(self.p, params);
+        let u = scratch.lists.get(us)[0];
+        let sub = scratch.bind(params, us);
+        let Ok(lv) = scratch.instantiate(self.p, lv_id, sub) else {
+            return false;
+        };
+        let mut expected = u;
+        for _ in 0..offset {
+            expected = scratch.succ(expected);
+        }
+        scratch.eq(lv, expected).unwrap_or(false)
+    }
+
+    /// True iff `e` is `Sort (u + 1)` where `u == params[0]`.
+    fn src_is_type_param(&self, e: E, params: List) -> bool {
+        let node = self.p.expr(e);
+        node.tag() == TAG_SORT && self.src_level_is_param_plus(node.b(), params, 1)
+    }
+
+    /// True iff `e` is `Const(list_n, [u]) (BVar bvar_idx)` where `u == params[0]`.
+    fn src_is_list_app_bvar(&self, e: E, list_n: Name, params: List, bvar_idx: u32) -> bool {
+        let app = self.p.expr(e);
+        if app.tag() != TAG_APP || self.p.expr(app.b()) != SrcExpr::new(TAG_BVAR, 0, bvar_idx) {
+            return false;
+        }
+        let head = self.p.expr(app.a());
+        if head.tag() != TAG_CONST || head.a() != list_n {
+            return false;
+        }
+        let ls = self.p.lists.get(head.b());
+        ls.len() == 1 && self.src_level_is_param_plus(ls[0], params, 0)
+    }
+
+    /// True iff `list_d` has canonical signature `List.{u} : Type u -> Type u`.
+    fn src_is_canonical_list_ty(&self, list_d: super::source::DeclEntry) -> bool {
+        let ty = self.p.expr(list_d.ty);
+        ty.tag() == TAG_PI
+            && self.src_is_type_param(ty.a(), list_d.params)
+            && self.src_is_type_param(ty.b(), list_d.params)
+    }
+
+    /// True iff `nil_d` has canonical signature `List.nil.{u} : (α : Type u) -> List.{u} α`.
+    fn src_is_canonical_list_nil_ty(&self, list_n: Name, nil_d: super::source::DeclEntry) -> bool {
+        let ty = self.p.expr(nil_d.ty);
+        ty.tag() == TAG_PI
+            && self.src_is_type_param(ty.a(), nil_d.params)
+            && self.src_is_list_app_bvar(ty.b(), list_n, nil_d.params, 0)
+    }
+
+    /// True iff `cons_d` has canonical signature
+    /// `List.cons.{u} : (α : Type u) -> α -> List.{u} α -> List.{u} α`.
+    fn src_is_canonical_list_cons_ty(
+        &self,
+        list_n: Name,
+        cons_d: super::source::DeclEntry,
+    ) -> bool {
+        let ty = self.p.expr(cons_d.ty);
+        if ty.tag() != TAG_PI || !self.src_is_type_param(ty.a(), cons_d.params) {
+            return false;
+        }
+        let p1 = self.p.expr(ty.b());
+        if p1.tag() != TAG_PI || self.p.expr(p1.a()) != SrcExpr::new(TAG_BVAR, 0, 0) {
+            return false;
+        }
+        let p2 = self.p.expr(p1.b());
+        p2.tag() == TAG_PI
+            && self.src_is_list_app_bvar(p2.a(), list_n, cons_d.params, 1)
+            && self.src_is_list_app_bvar(p2.b(), list_n, cons_d.params, 2)
+    }
+
     pub(crate) fn validate_nat(&mut self) -> R<()> {
         if self.limit > self.nat_valid_after {
             return Ok(());
@@ -540,28 +631,33 @@ impl Check<'_> {
                             let li = &self.p.inds[idx as usize];
                             let nil_n = self.prim.list_nil;
                             let cons_n = self.prim.list_cons;
-                            let nil_ok = nil_n != 0
-                                && self.decl(nil_n).is_ok()
-                                && self.p.ctor(nil_n).is_some_and(|c| {
-                                    c.induct == list_n && c.params == 1 && c.fields == 0
-                                });
-                            let cons_ok = cons_n != 0
-                                && self.decl(cons_n).is_ok()
-                                && self.p.ctor(cons_n).is_some_and(|c| {
-                                    c.induct == list_n && c.params == 1 && c.fields == 2
-                                });
-                            self.p.lists.get(ld.params).len() == 1
+                            let shape_ok = self.p.lists.get(ld.params).len() == 1
                                 && li.params == 1
                                 && li.indices == 0
                                 && li.nested == 0
                                 && li.all.as_ref() == [list_n]
                                 && li.ctors.len() == 2
                                 && li.ctors.contains(&nil_n)
-                                && li.ctors.contains(&cons_n)
-                                && nil_ok
-                                && cons_ok
+                                && li.ctors.contains(&cons_n);
+                            if !shape_ok || !self.src_is_canonical_list_ty(ld) {
+                                false
+                            } else {
+                                let nil_ok = nil_n != 0
+                                    && self.decl(nil_n).ok().is_some_and(|nd| {
+                                        self.p.ctor(nil_n).is_some_and(|c| {
+                                            c.induct == list_n && c.params == 1 && c.fields == 0
+                                        }) && self.src_is_canonical_list_nil_ty(list_n, nd)
+                                    });
+                                let cons_ok = cons_n != 0
+                                    && self.decl(cons_n).ok().is_some_and(|cd| {
+                                        self.p.ctor(cons_n).is_some_and(|c| {
+                                            c.induct == list_n && c.params == 1 && c.fields == 2
+                                        }) && self.src_is_canonical_list_cons_ty(list_n, cd)
+                                    });
+                                nil_ok && cons_ok
+                            }
                         }
-                        DeclKind::Axiom => self.p.lists.get(ld.params).len() == 1,
+                        DeclKind::Axiom => self.src_is_canonical_list_ty(ld),
                         DeclKind::Def { .. }
                         | DeclKind::Thm(_)
                         | DeclKind::Opaque(_)
@@ -615,6 +711,12 @@ impl Check<'_> {
                                 .max(self.p.by_name[ctor_name as usize])
                                 .max(self.p.by_name[list_n as usize])
                                 .max(self.p.by_name[char_n as usize]);
+                            if matches!(self.p.get(list_n).map(|d| d.kind), Some(DeclKind::Ind(_)))
+                            {
+                                max_ix = max_ix
+                                    .max(self.p.by_name[self.prim.list_nil as usize])
+                                    .max(self.p.by_name[self.prim.list_cons as usize]);
+                            }
                             if char_of_nat_in_scope {
                                 max_ix = max_ix.max(self.p.by_name[self.prim.char_of_nat as usize]);
                             }
@@ -665,74 +767,41 @@ impl Check<'_> {
         let list_d = self.decl(list_n)?;
         let nil_d = self.decl(nil_n)?;
         let cons_d = self.decl(cons_n)?;
-        let list_ok = match list_d.kind {
-            DeclKind::Ind(idx) => {
-                let li = &self.p.inds[idx as usize];
-                let nil_ok = self.p.lists.get(nil_d.params).len() == 1
-                    && self
+        let list_sigs_ok = self.src_is_canonical_list_ty(list_d)
+            && self.src_is_canonical_list_nil_ty(list_n, nil_d)
+            && self.src_is_canonical_list_cons_ty(list_n, cons_d);
+        let list_ok = list_sigs_ok
+            && match list_d.kind {
+                DeclKind::Ind(idx) => {
+                    let li = &self.p.inds[idx as usize];
+                    let nil_ok = self
                         .p
                         .ctor(nil_n)
                         .is_some_and(|c| c.induct == list_n && c.params == 1 && c.fields == 0);
-                let cons_ok = self.p.lists.get(cons_d.params).len() == 1
-                    && self
+                    let cons_ok = self
                         .p
                         .ctor(cons_n)
                         .is_some_and(|c| c.induct == list_n && c.params == 1 && c.fields == 2);
-                self.p.lists.get(list_d.params).len() == 1
-                    && li.params == 1
-                    && li.indices == 0
-                    && li.nested == 0
-                    && li.all.as_ref() == [list_n]
-                    && li.ctors.len() == 2
-                    && li.ctors.contains(&nil_n)
-                    && li.ctors.contains(&cons_n)
-                    && nil_ok
-                    && cons_ok
-            }
-            DeclKind::Axiom => {
-                let list_app_bvar = |e: E, bvar_idx: u32| {
-                    let app = self.p.expr(e);
-                    if app.tag() != TAG_APP
-                        || self.p.expr(app.b()) != SrcExpr::new(TAG_BVAR, 0, bvar_idx)
-                    {
-                        return false;
-                    }
-                    let head = self.p.expr(app.a());
-                    head.tag() == TAG_CONST
-                        && head.a() == list_n
-                        && self.p.lists.get(head.b()).len() == 1
-                };
-                let nil_ty = self.p.expr(nil_d.ty);
-                let nil_ok = matches!(nil_d.kind, DeclKind::Axiom)
-                    && self.p.lists.get(nil_d.params).len() == 1
-                    && nil_ty.tag() == TAG_PI
-                    && self.p.expr(nil_ty.a()).tag() == TAG_SORT
-                    && list_app_bvar(nil_ty.b(), 0);
-                let cons_ty = self.p.expr(cons_d.ty);
-                let cons_ok = matches!(cons_d.kind, DeclKind::Axiom)
-                    && self.p.lists.get(cons_d.params).len() == 1
-                    && cons_ty.tag() == TAG_PI
-                    && self.p.expr(cons_ty.a()).tag() == TAG_SORT
-                    && {
-                        let p1 = self.p.expr(cons_ty.b());
-                        p1.tag() == TAG_PI
-                            && self.p.expr(p1.a()) == SrcExpr::new(TAG_BVAR, 0, 0)
-                            && {
-                                let p2 = self.p.expr(p1.b());
-                                p2.tag() == TAG_PI
-                                    && list_app_bvar(p2.a(), 1)
-                                    && list_app_bvar(p2.b(), 2)
-                            }
-                    };
-                self.p.lists.get(list_d.params).len() == 1 && nil_ok && cons_ok
-            }
-            DeclKind::Def { .. }
-            | DeclKind::Thm(_)
-            | DeclKind::Opaque(_)
-            | DeclKind::Quot(_)
-            | DeclKind::Ctor(_)
-            | DeclKind::Rec(_) => false,
-        };
+                    li.params == 1
+                        && li.indices == 0
+                        && li.nested == 0
+                        && li.all.as_ref() == [list_n]
+                        && li.ctors.len() == 2
+                        && li.ctors.contains(&nil_n)
+                        && li.ctors.contains(&cons_n)
+                        && nil_ok
+                        && cons_ok
+                }
+                DeclKind::Axiom => {
+                    matches!(nil_d.kind, DeclKind::Axiom) && matches!(cons_d.kind, DeclKind::Axiom)
+                }
+                DeclKind::Def { .. }
+                | DeclKind::Thm(_)
+                | DeclKind::Opaque(_)
+                | DeclKind::Quot(_)
+                | DeclKind::Ctor(_)
+                | DeclKind::Rec(_) => false,
+            };
         if !list_ok {
             return Err(V2Error::invalid(
                 "INVALID_STRING",
@@ -809,15 +878,19 @@ impl Check<'_> {
             ));
         }
 
-        let max_ix = self.p.by_name[str_n as usize]
-            .max(self.p.by_name[self.prim.nat as usize])
-            .max(self.p.by_name[list_n as usize])
-            .max(self.p.by_name[nil_n as usize])
-            .max(self.p.by_name[cons_n as usize])
-            .max(self.p.by_name[char_n as usize])
-            .max(self.p.by_name[char_of_nat_n as usize])
-            .max(self.p.by_name[of_list_n as usize]);
-        self.string_expand_valid_after = max_ix;
+        if self.string_valid_after < self.limit && self.nat_valid_after < self.limit {
+            let max_ix = self.p.by_name[str_n as usize]
+                .max(self.p.by_name[self.prim.nat as usize])
+                .max(self.p.by_name[list_n as usize])
+                .max(self.p.by_name[nil_n as usize])
+                .max(self.p.by_name[cons_n as usize])
+                .max(self.p.by_name[char_n as usize])
+                .max(self.p.by_name[char_of_nat_n as usize])
+                .max(self.p.by_name[of_list_n as usize])
+                .max(self.string_valid_after)
+                .max(self.nat_valid_after);
+            self.string_expand_valid_after = max_ix;
+        }
         Ok(())
     }
 

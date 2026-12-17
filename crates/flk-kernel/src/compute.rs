@@ -942,7 +942,7 @@ impl<'a> Machine<'a> {
         }
         if kind == DATA0_TAG {
             let name = t & ID_MASK;
-            return (self.has_canonical_nat() && name == self.prim.zero && name != 0).then_some(0);
+            return (name == self.prim.zero && name != 0 && self.has_canonical_nat()).then_some(0);
         }
         if kind != 0 || t == 0 {
             return None;
@@ -2644,27 +2644,29 @@ impl<'a> Machine<'a> {
 
         match d.kind {
             DeclKind::Def { rhs, .. } => {
-                if arity >= 2 && self.has_canonical_nat() {
+                if arity >= 2 {
                     if let Some(op) = self.prim.nat_op(name) {
-                        if matches!(op, NatOp::Beq | NatOp::Ble) && !self.has_canonical_bool() {
-                            return Some(Control::Code(rhs, 0));
-                        }
-                        if SYMBOLIC {
-                            if arity == 2
-                                && self.s.args == [2, 1]
-                                && self.base == 0
-                                && self.s.frames.is_empty()
-                                && self.update == 0
-                            {
-                                self.found_binop = Some(op);
+                        if self.has_canonical_nat() {
+                            if matches!(op, NatOp::Beq | NatOp::Ble) && !self.has_canonical_bool() {
+                                return Some(Control::Code(rhs, 0));
                             }
-                            return None;
+                            if SYMBOLIC {
+                                if arity == 2
+                                    && self.s.args == [2, 1]
+                                    && self.base == 0
+                                    && self.s.frames.is_empty()
+                                    && self.update == 0
+                                {
+                                    self.found_binop = Some(op);
+                                }
+                                return None;
+                            }
+                            let a = self.s.args.pop()?;
+                            let b = self.s.args.pop()?;
+                            self.s.args.push(b);
+                            self.push_frame(Need::Left(op));
+                            return Some(Control::Atom(a));
                         }
-                        let a = self.s.args.pop()?;
-                        let b = self.s.args.pop()?;
-                        self.s.args.push(b);
-                        self.push_frame(Need::Left(op));
-                        return Some(Control::Atom(a));
                     }
                 } else if !SYMBOLIC && arity == 0 {
                     let nat_ret = self.is_syntactic_nat_type(d.ty);
@@ -2693,7 +2695,7 @@ impl<'a> Machine<'a> {
                 Some(Control::Code(rhs, 0))
             }
             DeclKind::Ctor(ci) => {
-                if self.has_canonical_nat() && name == self.prim.succ && name != 0 && arity >= 1 {
+                if name == self.prim.succ && name != 0 && arity >= 1 && self.has_canonical_nat() {
                     if SYMBOLIC {
                         return None;
                     }
@@ -2782,7 +2784,7 @@ impl<'a> Machine<'a> {
                 if SYMBOLIC {
                     return None;
                 }
-                if arity == 1 && self.has_canonical_nat() && self.p.lists.get(d.params).is_empty() {
+                if arity == 1 && self.p.lists.get(d.params).is_empty() {
                     let th = self.p.expr(d.ty);
                     if th.tag() == TAG_PI {
                         let dh = self.p.expr(th.a());
@@ -2791,6 +2793,7 @@ impl<'a> Machine<'a> {
                             && dh.a() == self.prim.nat
                             && self.p.lists.get(dh.b()).is_empty()
                             && ch.tag() == TAG_SORT
+                            && self.has_canonical_nat()
                         {
                             let arg = self.s.args.pop()?;
                             let fam = self.alloc(Cell::Family(name, arg))?;
@@ -3060,13 +3063,10 @@ impl<'a> Machine<'a> {
             if n == 0 {
                 return None;
             }
-            if self.has_canonical_nat() && n == self.prim.zero {
-                return Some(Scalar::Small(0));
-            }
-            if self.has_canonical_bool() && n == self.prim.yes {
+            if n == self.prim.yes && self.has_canonical_bool() {
                 return Some(Scalar::Bool(true));
             }
-            if self.has_canonical_bool() && n == self.prim.no {
+            if n == self.prim.no && self.has_canonical_bool() {
                 return Some(Scalar::Bool(false));
             }
             return None;
@@ -3144,8 +3144,8 @@ impl<'a> Machine<'a> {
                 continue;
             }
 
-            // 2. Concrete `Bool` comparison.
-            if self.prim.yes != 0 && self.prim.no != 0 {
+            // 2. Concrete `Bool` comparison (only when `Bool : Type 0` is canonical).
+            if self.has_canonical_bool() {
                 let bt = DATA0_TAG | self.prim.yes;
                 let bf = DATA0_TAG | self.prim.no;
                 if (vx == bt || vx == bf) && (vy == bt || vy == bf) {
@@ -3223,13 +3223,17 @@ impl Check<'_> {
             return true;
         }
         let s = self.prim.string;
-        if s == 0 {
+        let of_list = self.prim.string_of_list;
+        if s == 0 || of_list == 0 {
             return false;
         }
         let Some(&ix) = self.p.by_name.get(s as usize) else {
             return false;
         };
-        if ix >= self.limit {
+        let Some(&of_list_ix) = self.p.by_name.get(of_list as usize) else {
+            return false;
+        };
+        if ix >= self.limit || of_list_ix >= self.limit {
             return false;
         }
         self.validate_string_expansion().is_ok()
