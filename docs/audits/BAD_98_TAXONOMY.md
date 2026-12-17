@@ -1,6 +1,7 @@
 # 官方 98 个 `bad/` 攻击用例全景分类与防线矩阵 (`BAD_98_TAXONOMY.md`)
 
-> **审计作者**：4 号哈基米（红队破壁 & 规格考古专家）  
+> **项目与版本说明**：本项目现名 **`Sieve`**（原 `fast-lean-kernel`）；本文档基于 v1 考古整理，仅供参考，如有差异以 v2 源码与 `docs/ARCHITECTURE_AND_METHODS.md` 为准。  
+> **审计作者**：Track D / Role-4（红队审计 & 规格考古工程师）  
 > **审计范围**：`/root/fast-lean-kernel-assets/bad/**/*.ndjson` 全量 **98 个** 必须拒收（`exit 1 = Rejected`）的测试文件  
 > **证据来源**：逐一解析全部 98 个 `.ndjson` 声明结构 + 核对 `lean-kernel-arena/tests/**/*.yaml` 与 `tutorial/Tutorial.lean` 原始攻击说明  
 > **红线铁律**：**98 / 98 必须 0 误放行（`exit 0`）**，且尽量 **0 退避（`exit 2 = Declined`）**（特别注意 `140_falseFromUnsafe`、`141_falseFromPartial` 须 `Rejected` 拿分）。

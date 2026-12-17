@@ -1,7 +1,8 @@
 # `lean4export` NDJSON v3.1.0 精确规格考古笔记 (`NDJSON_SPEC_NOTES.md`)
 
-> **考古作者**：4 号哈基米（红队破壁 & 规格考古专家）  
-> **适用对象**：1 号哈基米（手写零拷贝解析器 `src/parse/ndjson.rs` + Tier-1 Arena）、0 号总控（`src/types.rs` 契约复核）、2/3 号内核开发  
+> **项目与版本说明**：本项目现名 **`Sieve`**（原 `fast-lean-kernel`）；本文档基于 v1 考古整理，仅供参考，如有差异以 v2 源码与 `docs/ARCHITECTURE_AND_METHODS.md` 为准。  
+> **考古作者**：Track D / Role-4（红队审计 & 规格考古工程师）  
+> **适用对象**：Track B / Role-1（手写零拷贝解析器 `src/parse/ndjson.rs` + Tier-1 Arena）、0 号总控（`src/types.rs` 契约复核）、2/3 号内核开发  
 > **数据来源**：全量机扫 `/root/fast-lean-kernel-assets/` 下全部 **266 个** 真实 `.ndjson` 文件（`good/` 140 个 / 38.67 MiB、`bad/` 98 个 / 14.86 MiB、`lean-kernel-arena/` 28 个 / 0.49 MiB），共计 **1,093,179 行**，并交叉核对 `lean-kernel-arena/test-printer/TestPrinter/NdjsonParser.lean` 及各测试 YAML 规范。  
 > **铁律**：以下每一条字段名、类型、值域、键顺序与样例均来自真实文件实测，**零凭记忆猜测**。
 
