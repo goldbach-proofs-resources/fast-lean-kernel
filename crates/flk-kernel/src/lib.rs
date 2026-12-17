@@ -1779,12 +1779,12 @@ impl<'a> Check<'a> {
             }
             Val::Lam(d, s) => {
                 let nd = this.replace(d, local, arg)?;
-                let ns = this.replace_scope(s, local, arg)?;
+                let ns = this.replace_scope(s, local, arg, nd)?;
                 Ok(this.v(Val::Lam(nd, ns)))
             }
             Val::Pi(d, s) => {
                 let nd = this.replace(d, local, arg)?;
-                let ns = this.replace_scope(s, local, arg)?;
+                let ns = this.replace_scope(s, local, arg, nd)?;
                 Ok(this.v(Val::Pi(nd, ns)))
             }
             Val::Let(d, x, b) => {
@@ -2026,8 +2026,9 @@ impl<'a> Check<'a> {
                                 cur = scope.1;
                                 continue 'dispatch;
                             } else {
-                                // Rare capture-avoiding alpha rename: run through `replace_scope`.
-                                let ns = self.replace_scope(scope, local, arg)?;
+                                // Rare capture-avoiding alpha rename: delegate to `replace_scope`
+                                // with the authoritative substituted outer domain `nd`.
+                                let ns = self.replace_scope(scope, local, arg, nd)?;
                                 let node = if is_pi {
                                     Val::Pi(nd, ns)
                                 } else {
@@ -2185,7 +2186,24 @@ impl<'a> Check<'a> {
         false
     }
 
-    fn replace_scope(&mut self, s: Scope, x: V, a: V) -> R<Scope> {
+    /// Substitute `x := a` into binder scope `s`, given the already-substituted outer
+    /// domain `nd` of the enclosing `Val::Pi(nd, s)` / `Val::Lam(nd, s)`.
+    ///
+    /// # Binder Domain Invariant (`ABS` scopes)
+    /// For `Scope(ABS | y, body)`, the enclosing `Val::Pi(d, s)` / `Val::Lam(d, s)` owns
+    /// the sole authoritative binder domain `d`. The abstracted token `y` is strictly an
+    /// opaque binder placeholder that is never extracted as a typed local (`same_syntax`,
+    /// `infer`, `equality`, `inductive`, and `readback` always open scopes via `inst` with
+    /// a fresh local of type `d` or a checked argument of type `d`).
+    ///
+    /// Leaving `y` unrefreshed on the non-capturing path preserves O(N) linear substitution
+    /// on deep dependent telescopes (eagerly refreshing `y` on every dependent binder causes
+    /// O(2^N) blowup because `replace(s.1, y, z)` triggers recursive re-renaming at every
+    /// nested binder). On the capture-avoiding path (`self.captures(a, y)`), the fresh
+    /// binder `z` is created directly from the authoritative substituted domain `nd` rather
+    /// than `y`'s original stored type, so chained non-capturing + capturing substitutions
+    /// always keep `local_type(z) == nd`.
+    fn replace_scope(&mut self, s: Scope, x: V, a: V, nd: V) -> R<Scope> {
         if (s.0 & ABS) != 0 {
             let y = s.0 & !ABS;
             if x == y {
@@ -2194,11 +2212,7 @@ impl<'a> Check<'a> {
             if !self.captures(a, y) {
                 return Ok(Scope(s.0, self.replace(s.1, x, a)?));
             }
-            let Val::Local(_, ty) = self.node(y) else {
-                unreachable!("Scope ABS must hold Local")
-            };
-            let d = self.replace(ty, x, a)?;
-            let z = self.local(d);
+            let z = self.local(nd);
             let t = self.replace(s.1, y, z)?;
             return Ok(Scope(ABS | z, self.replace(t, x, a)?));
         }
@@ -6151,7 +6165,7 @@ mod tests {
         let z = c.local(prop);
         let body = c.app(x, y);
         let scope = Scope(ABS | y, body);
-        let replaced = c.replace_scope(scope, x, w).unwrap();
+        let replaced = c.replace_scope(scope, x, w, prop).unwrap();
         let inst = c.inst(replaced, z).unwrap();
         assert_eq!(inst, c.app(w, z));
     }
@@ -6173,7 +6187,7 @@ mod tests {
         // `fun y => f x`: substituting `x := y` MUST alpha-rename binder `y` so `y` is NOT captured!
         let body = c.app(f, x);
         let scope = Scope(ABS | y, body);
-        let replaced = c.replace_scope(scope, x, y).unwrap();
+        let replaced = c.replace_scope(scope, x, y, prop).unwrap();
         assert_ne!(
             replaced.0,
             ABS | y,
@@ -6185,6 +6199,98 @@ mod tests {
             c.app(f, y),
             "instantiating renamed binder with w must preserve free y"
         );
+    }
+
+    #[test]
+    fn replace_scope_chained_capture_uses_authoritative_domain_and_scales_linearly() {
+        let mut a = GlobalArena::new();
+        a.finalize_readonly();
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut c = Check::new(&view, prim, &nats);
+        let type0 = c.v(Val::Sort(1));
+        let prop = c.v(Val::Sort(0));
+        let x = c.local(type0);
+        let w = c.local(type0);
+        let u = c.local(type0);
+        let y = c.local(x); // dependent binder: `y : x`
+        let body = c.app(u, y);
+        let lam = c.abstract_lam(y, body);
+        let pi = c.abstract_pi(y, body);
+
+        // 1. Chained non-capturing `[x := w]` followed by capturing `[u := y]` on both
+        //    recursive and iterative paths must mint the renamed binder from the updated
+        //    authoritative domain `w`, never stale `y`'s original type `x`.
+        for force_iter in [false, true] {
+            c.h.replaced.clear();
+            c.depth = if force_iter { NATIVE_DEPTH_LIMIT } else { 0 };
+
+            let lam1 = c.replace(lam, x, w).unwrap();
+            let lam2 = c.replace(lam1, u, y).unwrap();
+            let Val::Lam(dom, scope) = c.node(lam2) else {
+                panic!("expected Val::Lam");
+            };
+            assert_eq!(dom, w);
+            assert_ne!(scope.0 & ABS, 0);
+            let renamed = scope.0 & !ABS;
+            assert_ne!(renamed, y, "capturing substitution must alpha-rename y");
+            let Val::Local(_, renamed_ty) = c.node(renamed) else {
+                panic!("expected Val::Local for renamed binder");
+            };
+            assert_eq!(
+                renamed_ty,
+                w,
+                "renamed binder must inherit authoritative substituted domain w (force_iter={force_iter})"
+            );
+            let fresh = c.local(dom);
+            assert_eq!(c.inst(scope, fresh).unwrap(), c.app(y, fresh));
+
+            let pi1 = c.replace(pi, x, w).unwrap();
+            let pi2 = c.replace(pi1, u, y).unwrap();
+            let Val::Pi(pdom, pscope) = c.node(pi2) else {
+                panic!("expected Val::Pi");
+            };
+            assert_eq!(pdom, w);
+            let prenamed = pscope.0 & !ABS;
+            assert_ne!(prenamed, y);
+            let Val::Local(_, prenamed_ty) = c.node(prenamed) else {
+                panic!("expected Val::Local for renamed Pi binder");
+            };
+            assert_eq!(prenamed_ty, w);
+        }
+
+        // 2. Linear scaling on a 64-deep dependent Pi telescope `(x1 : P x0) -> ... -> (x64 : P x63) -> Prop`:
+        //    non-capturing substitution `[x0 := w]` must remain O(N) instead of O(2^N).
+        c.h.replaced.clear();
+        c.depth = 0;
+        let pred = c.local(type0);
+        let x0 = c.local(type0);
+        let mut vars = Vec::with_capacity(64);
+        let mut prev = x0;
+        for _ in 0..64 {
+            let d = c.app(pred, prev);
+            let v = c.local(d);
+            vars.push(v);
+            prev = v;
+        }
+        let mut tele = prop;
+        for &v in vars.iter().rev() {
+            tele = c.abstract_pi(v, tele);
+        }
+        let mut cur = c.replace(tele, x0, w).unwrap();
+        let mut expected_prev = w;
+        for _ in 0..64 {
+            let Val::Pi(dom, sc) = c.node(cur) else {
+                panic!("expected Val::Pi in dependent telescope");
+            };
+            assert_eq!(dom, c.app(pred, expected_prev));
+            let next_local = c.local(dom);
+            cur = c.inst(sc, next_local).unwrap();
+            expected_prev = next_local;
+        }
+        assert_eq!(cur, prop);
     }
 
     #[test]

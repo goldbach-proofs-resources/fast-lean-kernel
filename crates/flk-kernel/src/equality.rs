@@ -7,8 +7,8 @@ use super::locals::merge;
 use super::nat::{NatOp, NatStep};
 use super::source::{DeclKind, TAG_APP, TAG_BVAR, TAG_CONST, TAG_LAM};
 use super::{
-    eq_key, Check, Scope, V2Error, Val, ABS, MAX_EQUAL_CACHE, MAX_SEMANTIC_DEPTH,
-    NATIVE_DEPTH_LIMIT, R, V,
+    eq_key, Check, Scope, V2Error, Val, MAX_EQUAL_CACHE, MAX_SEMANTIC_DEPTH, NATIVE_DEPTH_LIMIT, R,
+    V,
 };
 
 impl Check<'_> {
@@ -75,13 +75,7 @@ impl Check<'_> {
                                 if d != e {
                                     stack.push(Task::Compare(d, e));
                                 }
-                                let x = if (s.0 & ABS) != 0 {
-                                    s.0 & !ABS
-                                } else if (t.0 & ABS) != 0 {
-                                    t.0 & !ABS
-                                } else {
-                                    self.local(d)
-                                };
+                                let x = self.eigen(d, merge(self.scope_top(s), self.scope_top(t)));
                                 a = self.inst(s, x)?;
                                 b = self.inst(t, x)?;
                                 continue;
@@ -2192,6 +2186,45 @@ mod tests {
             !c.same_syntax(c0, c1).unwrap(),
             "same_syntax must reject Val::Const with distinct universe arguments"
         );
+    }
+
+    #[test]
+    fn same_syntax_does_not_capture_abs_binder() {
+        let mut a = GlobalArena::new();
+        a.finalize_readonly();
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut c = Check::new(&view, prim, &nats);
+        let prop = c.v(Val::Sort(0));
+        let y = c.local(prop);
+        let z = c.local(prop);
+
+        // `fun y => y` vs `fun z => y` (free `y`!): MUST NOT conflate bound `y` with free `y`!
+        let lam_id_y = c.abstract_lam(y, y);
+        let lam_const_y = c.abstract_lam(z, y);
+        let lam_id_z = c.abstract_lam(z, z);
+        assert!(
+            !c.same_syntax(lam_id_y, lam_const_y).unwrap(),
+            "same_syntax must not capture free y in RHS when LHS binds y"
+        );
+        assert!(
+            !c.same_syntax(lam_const_y, lam_id_y).unwrap(),
+            "same_syntax must not capture free y in LHS when RHS binds y"
+        );
+        assert!(
+            c.same_syntax(lam_id_y, lam_id_z).unwrap(),
+            "alpha-equivalent ABS lambdas must remain equal under same_syntax"
+        );
+
+        // Same capture test for dependent `Pi`: `(y : Prop) -> y` vs `(z : Prop) -> y`.
+        let pi_id_y = c.abstract_pi(y, y);
+        let pi_const_y = c.abstract_pi(z, y);
+        let pi_id_z = c.abstract_pi(z, z);
+        assert!(!c.same_syntax(pi_id_y, pi_const_y).unwrap());
+        assert!(!c.same_syntax(pi_const_y, pi_id_y).unwrap());
+        assert!(c.same_syntax(pi_id_y, pi_id_z).unwrap());
     }
 
     fn mk_chain_arena(len: u32) -> (GlobalArena, NameId, NameId, NameId, NameId) {
