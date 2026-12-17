@@ -3161,6 +3161,19 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
         let can_consume = cli.snapshot_out.is_none() && !cli.verify_builtins;
         if can_consume {
             let mut pre_audit_outcome = KernelOutcome::Accepted;
+            if mode == RunMode::KProof {
+                let name_to_decls = build_name_to_decls(&arena);
+                enforce_kproof_compiler_axiom_gate(
+                    &arena,
+                    &name_to_decls,
+                    &kproof_root_names,
+                    Some(0),
+                    &[],
+                    None,
+                    &[],
+                    &mut pre_audit_outcome,
+                );
+            }
             let audit = audit_axioms(
                 &arena,
                 mode,
@@ -3194,6 +3207,19 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
         } else {
             let (mut outcome, stats) = check_arena_v2(&arena, config);
             enforce_builtins_pin(&arena, cli.verify_builtins, &mut outcome);
+            if mode == RunMode::KProof {
+                let name_to_decls = build_name_to_decls(&arena);
+                enforce_kproof_compiler_axiom_gate(
+                    &arena,
+                    &name_to_decls,
+                    &kproof_root_names,
+                    Some(0),
+                    &[],
+                    None,
+                    &[],
+                    &mut outcome,
+                );
+            }
             let audit = audit_axioms(
                 &arena,
                 mode,

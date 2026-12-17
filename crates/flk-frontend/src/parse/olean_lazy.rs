@@ -20,7 +20,7 @@ use super::{
         metadata_with_private_reader, open_regular_contained_file, read_exact_file, LoadOptions,
         LoadedInputDigest, Metadata, OleanSearchPath, ResolveCache, Toolchain,
     },
-    olean_private::{open_sibling, read_sibling_bytes},
+    olean_private::{open_sibling, read_sibling_bytes_with_identity, FileIdentity},
 };
 use crate::arena::intern::{DeclMeta, GlobalArena};
 use crate::types::*;
@@ -74,6 +74,9 @@ pub struct LazyModuleEntry {
     pub server_bytes: u64,
     pub imports: Vec<String>,
     canonical_root: PathBuf,
+    public_id: Option<FileIdentity>,
+    private_id: Option<FileIdentity>,
+    server_id: Option<FileIdentity>,
     has_server: bool,
     toolchain: Toolchain,
     is_module: bool,
@@ -193,36 +196,67 @@ fn inspect_module_metadata(
     // Stream only header/import bytes via small BufReaders so discovery never loads full
     // `.olean` payloads into memory (avoiding 2x disk reads on multi-GB Mathlib closures).
     let (canonical_root, path, pub_file, public_bytes) = cache.resolve_and_open(module)?;
-    let (meta, has_private, has_server, private_bytes, server_bytes) = if include_private {
-        let priv_sidecar = open_sibling(&path, "olean.private")?;
-        let has_private = priv_sidecar.is_some();
-        let private_bytes = priv_sidecar.as_ref().map_or(0, |&(_, len)| len);
-        let srv_sidecar = open_sibling(&path, "olean.server")?;
-        let has_server = srv_sidecar.is_some();
-        let server_bytes = srv_sidecar.as_ref().map_or(0, |&(_, len)| len);
-        let pub_reader = (BufReader::with_capacity(8192, pub_file), public_bytes);
-        let meta = if let Some((priv_f, priv_len)) = priv_sidecar {
-            let mut srv_slot = srv_sidecar.map(|(f, len)| (BufReader::with_capacity(8192, f), len));
-            metadata_with_private_reader(
-                pub_reader,
-                Some((BufReader::with_capacity(8192, priv_f), priv_len)),
-                || Ok(srv_slot.take()),
-            )?
-        } else if let Some((srv_f, srv_len)) = srv_sidecar {
-            metadata_with_private_reader(
-                pub_reader,
-                Some((BufReader::with_capacity(8192, srv_f), srv_len)),
-                || Ok(None),
-            )?
+    let public_id = Some(FileIdentity::from_metadata(
+        &pub_file
+            .metadata()
+            .map_err(|e| KernelError::new("olean_io", e.to_string()))?,
+    ));
+    let (meta, has_private, has_server, private_bytes, server_bytes, private_id, server_id) =
+        if include_private {
+            let priv_sidecar = open_sibling(&path, "olean.private")?;
+            let has_private = priv_sidecar.is_some();
+            let private_bytes = priv_sidecar.as_ref().map_or(0, |&(_, len)| len);
+            let private_id = match priv_sidecar.as_ref() {
+                Some((f, _)) => Some(FileIdentity::from_metadata(
+                    &f.metadata()
+                        .map_err(|e| KernelError::new("olean_io", e.to_string()))?,
+                )),
+                None => None,
+            };
+            let srv_sidecar = open_sibling(&path, "olean.server")?;
+            let has_server = srv_sidecar.is_some();
+            let server_bytes = srv_sidecar.as_ref().map_or(0, |&(_, len)| len);
+            let server_id = match srv_sidecar.as_ref() {
+                Some((f, _)) => Some(FileIdentity::from_metadata(
+                    &f.metadata()
+                        .map_err(|e| KernelError::new("olean_io", e.to_string()))?,
+                )),
+                None => None,
+            };
+            let pub_reader = (BufReader::with_capacity(8192, pub_file), public_bytes);
+            let meta = if let Some((priv_f, priv_len)) = priv_sidecar {
+                let mut srv_slot =
+                    srv_sidecar.map(|(f, len)| (BufReader::with_capacity(8192, f), len));
+                metadata_with_private_reader(
+                    pub_reader,
+                    Some((BufReader::with_capacity(8192, priv_f), priv_len)),
+                    || Ok(srv_slot.take()),
+                )?
+            } else if let Some((srv_f, srv_len)) = srv_sidecar {
+                metadata_with_private_reader(
+                    pub_reader,
+                    Some((BufReader::with_capacity(8192, srv_f), srv_len)),
+                    || Ok(None),
+                )?
+            } else {
+                metadata_with_private_reader::<BufReader<File>>(pub_reader, None, || Ok(None))?
+            };
+            (
+                meta,
+                has_private,
+                has_server,
+                private_bytes,
+                server_bytes,
+                private_id,
+                server_id,
+            )
         } else {
-            metadata_with_private_reader::<BufReader<File>>(pub_reader, None, || Ok(None))?
+            let meta = super::olean_loader::metadata(
+                BufReader::with_capacity(8192, pub_file),
+                public_bytes,
+            )?;
+            (meta, false, false, 0, 0, None, None)
         };
-        (meta, has_private, has_server, private_bytes, server_bytes)
-    } else {
-        let meta =
-            super::olean_loader::metadata(BufReader::with_capacity(8192, pub_file), public_bytes)?;
-        (meta, false, false, 0, 0)
-    };
     let entry = LazyModuleEntry {
         name: module.to_owned(),
         public_path: path,
@@ -232,6 +266,9 @@ fn inspect_module_metadata(
         server_bytes,
         imports: meta.imports.clone(),
         canonical_root,
+        public_id,
+        private_id,
+        server_id,
         has_server,
         toolchain: meta.toolchain.clone(),
         is_module: meta.is_module,
@@ -725,36 +762,50 @@ fn decode_lazy_module(
         &entry.canonical_root,
         &entry.public_path,
     )?;
-    if resolved != entry.public_path {
+    let public_id = Some(FileIdentity::from_metadata(
+        &pub_file
+            .metadata()
+            .map_err(|e| KernelError::new("olean_io", e.to_string()))?,
+    ));
+    if resolved != entry.public_path
+        || pub_len != entry.public_bytes
+        || public_id != entry.public_id
+    {
         return Err(KernelError::new(
             "olean_changed_since_discovery",
-            "module path target changed between discovery and decode",
+            "module path, size, or file identity changed between discovery and decode",
         ));
     }
     let pub_bytes = read_exact_file(pub_file, pub_len, "module")?;
-    let private = if include_private {
-        read_sibling_bytes(&entry.public_path, "olean.private")?
+    let private_loaded = if include_private {
+        read_sibling_bytes_with_identity(&entry.public_path, "olean.private")?
     } else {
         None
     };
-    let server = if include_private {
-        read_sibling_bytes(&entry.public_path, "olean.server")?
+    let server_loaded = if include_private {
+        read_sibling_bytes_with_identity(&entry.public_path, "olean.server")?
     } else {
         None
     };
+    let private_id = private_loaded.as_ref().map(|(_, id)| *id);
+    let server_id = server_loaded.as_ref().map(|(_, id)| *id);
+    let private = private_loaded.map(|(b, _)| b);
+    let server = server_loaded.map(|(b, _)| b);
     // Discovery and decoding are separated in time. Reject any on-disk drift
-    // (missing/new private or server sidecars, size changes, or same-size
-    // header/import rewrites) instead of silently dropping a private part or
-    // checking an inconsistent import closure.
+    // (missing/new private or server sidecars, size/inode/ctime changes, or
+    // same-size header/import rewrites) instead of silently dropping a private
+    // part or checking an inconsistent import closure.
     if private.is_some() != entry.has_private
         || server.is_some() != entry.has_server
         || pub_bytes.len() as u64 != entry.public_bytes
         || private.as_ref().map_or(0, |b| b.len() as u64) != entry.private_bytes
         || server.as_ref().map_or(0, |b| b.len() as u64) != entry.server_bytes
+        || private_id != entry.private_id
+        || server_id != entry.server_id
     {
         return Err(KernelError::new(
             "olean_changed_since_discovery",
-            "module size or sidecar set changed between discovery and decode",
+            "module size, sidecar set, or file identity changed between discovery and decode",
         ));
     }
     let current = if let Some(priv_bytes) = private.as_deref() {

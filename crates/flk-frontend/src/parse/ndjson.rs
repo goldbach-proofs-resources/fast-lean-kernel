@@ -17,6 +17,8 @@ const DENSE_ID_LIMIT: usize = 1 << 27; // 134M dense entries max (~512 MB)
 const MAX_DENSE_GAP: usize = 65_536;
 const MAX_SKIP_DEPTH: usize = 1024;
 const DEFAULT_STREAM_CHUNK_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
+/// Maximum single NDJSON line length allowed by the streaming parser (64 MiB).
+pub const DEFAULT_MAX_NDJSON_LINE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Hybrid external-ID (`u64`) -> internal arena ID (`u32`) mapper.
 ///
@@ -31,7 +33,11 @@ struct IdMap {
 
 impl IdMap {
     fn new(kind: &'static str, initial_cap: usize, pre_zero: Option<u32>) -> Self {
-        let mut dense = Vec::with_capacity(initial_cap.max(usize::from(pre_zero.is_some())));
+        let mut dense = Vec::new();
+        let min_cap = usize::from(pre_zero.is_some());
+        if dense.try_reserve(initial_cap.max(min_cap)).is_err() {
+            dense.reserve(min_cap);
+        }
         let mut count = 0;
         if let Some(z) = pre_zero {
             dense.push(z);
@@ -942,18 +948,33 @@ struct NdjsonParser {
 impl NdjsonParser {
     fn with_input_len(byte_len: usize) -> Self {
         // Heuristic pre-sizing: lean4export NDJSON averages ~59 bytes per expression line
-        // on large corpora (Mathlib: 59.1 B/expr). Using `/ 59` avoids triggering a 2+ GiB
-        // synchronous `shrink_to_fit` copy while capping `est_names` at 16M avoids 3 rounds
-        // of name-table doubling on Mathlib (4.27M names).
-        let est_exprs = (byte_len / 59).min(1 << 28);
-        let est_names = (est_exprs / 24).clamp(16, 1 << 24);
+        // on large corpora (Mathlib: 59.1 B/expr). Reserve large tables fallibly via
+        // `try_reserve` so an adversarial multi-GiB sparse/whitespace file never aborts
+        // upfront before reading line 1, while real large corpora avoid realloc churn.
+        let est_exprs = (byte_len / 59).min(1 << 27);
+        let est_names = (est_exprs / 24).clamp(16, 1 << 23);
         let est_levels = (est_exprs / 64).clamp(16, 1 << 16);
-        let est_decls = (est_exprs / 32).min(1 << 20);
+        let est_decls = (est_exprs / 256).clamp(16, 1 << 19);
+
+        let mut arena = GlobalArena::with_capacity_uninterned_exprs(
+            est_names.min(1 << 16),
+            est_levels.min(1 << 16),
+            0,
+            0,
+        );
+        let _ = arena.names.try_reserve(est_names);
+        let _ = arena.levels.try_reserve(est_levels);
+        let _ = arena.level_has_param.try_reserve(est_levels);
+        let _ = arena.expr_hot.try_reserve(est_exprs);
+        let _ = arena.expr_uses.try_reserve(est_exprs);
+        let _ = arena.cold_binders.try_reserve(est_exprs / 6);
+        let _ = arena.cold_levels.try_reserve(est_exprs / 12);
+        let _ = arena.decls.try_reserve(est_decls);
+        let _ = arena.decl_meta.try_reserve(est_decls);
+        let _ = arena.decl_by_name.try_reserve(est_decls);
 
         Self {
-            arena: GlobalArena::with_capacity_uninterned_exprs(
-                est_names, est_levels, est_exprs, est_decls,
-            ),
+            arena,
             name_map: IdMap::new("name", est_names, Some(NameId::ANONYMOUS.0)),
             level_map: IdMap::new("level", est_levels, Some(LevelId::ZERO.0)),
             expr_map: ExprIdMap::new(),
@@ -2585,6 +2606,8 @@ fn parse_ndjson_reader_inner<R: std::io::Read>(
     chunk_size: usize,
 ) -> Result<(Result<GlobalArena, KernelError>, NdjsonStreamSummary), KernelError> {
     let chunk_size = chunk_size.max(1);
+    let max_line_bytes = DEFAULT_MAX_NDJSON_LINE_BYTES;
+    let max_buf_len = max_line_bytes.saturating_add(1).max(chunk_size);
     let mut parser = NdjsonParser::with_input_len(size_hint);
     let initial_buf = if size_hint > 0 {
         size_hint.saturating_add(1).min(chunk_size)
@@ -2602,14 +2625,32 @@ fn parse_ndjson_reader_inner<R: std::io::Read>(
 
     loop {
         if valid == buf.len() {
+            if valid > max_line_bytes {
+                return Err(KernelError::new(
+                    "NDJSON_LIMIT",
+                    format!(
+                        "{source_label}: single NDJSON line exceeds limit {max_line_bytes} bytes"
+                    ),
+                ));
+            }
             let target_grow = if buf.len() < chunk_size {
                 buf.len().saturating_mul(2).min(chunk_size) - buf.len()
             } else {
                 buf.len().min(64 * 1024 * 1024).max(chunk_size)
             };
             let remaining_plus_one = max_bytes.saturating_sub(total_bytes).saturating_add(1);
+            let line_room = max_buf_len.saturating_sub(buf.len());
+            if line_room == 0 {
+                return Err(KernelError::new(
+                    "NDJSON_LIMIT",
+                    format!(
+                        "{source_label}: single NDJSON line exceeds limit {max_line_bytes} bytes"
+                    ),
+                ));
+            }
             let grow = target_grow
                 .min(usize::try_from(remaining_plus_one).unwrap_or(usize::MAX))
+                .min(line_room)
                 .max(1);
             if buf.try_reserve(grow).is_err() {
                 return Err(KernelError::new(
@@ -2658,6 +2699,24 @@ fn parse_ndjson_reader_inner<R: std::io::Read>(
         let start = valid - n;
         if let Some(last_nl) = memrchr(b'\n', &buf[start..valid]) {
             let split = start + last_nl + 1;
+            if split > max_line_bytes {
+                let mut pos = 0usize;
+                while pos < split {
+                    let end = match memchr(b'\n', &buf[pos..split]) {
+                        Some(rel) => pos + rel,
+                        None => split,
+                    };
+                    if end - pos > max_line_bytes {
+                        return Err(KernelError::new(
+                            "NDJSON_LIMIT",
+                            format!(
+                                "{source_label}: single NDJSON line exceeds limit {max_line_bytes} bytes"
+                            ),
+                        ));
+                    }
+                    pos = end + 1;
+                }
+            }
             if let Err(err) =
                 parse_complete_slice(&mut parser, &buf[..split], &mut line_no, &mut saw_non_ws)
             {
@@ -2680,6 +2739,14 @@ fn parse_ndjson_reader_inner<R: std::io::Read>(
                 ));
             }
             let rem = valid - split;
+            if rem > max_line_bytes {
+                return Err(KernelError::new(
+                    "NDJSON_LIMIT",
+                    format!(
+                        "{source_label}: single NDJSON line exceeds limit {max_line_bytes} bytes"
+                    ),
+                ));
+            }
             if rem > 0 {
                 buf.copy_within(split..valid, 0);
             }
@@ -2688,10 +2755,21 @@ fn parse_ndjson_reader_inner<R: std::io::Read>(
                 buf.truncate(chunk_size);
                 buf.shrink_to_fit();
             }
+        } else if valid > max_line_bytes {
+            return Err(KernelError::new(
+                "NDJSON_LIMIT",
+                format!("{source_label}: single NDJSON line exceeds limit {max_line_bytes} bytes"),
+            ));
         }
     }
 
     if parse_err.is_none() && valid > 0 {
+        if valid > max_line_bytes {
+            return Err(KernelError::new(
+                "NDJSON_LIMIT",
+                format!("{source_label}: single NDJSON line exceeds limit {max_line_bytes} bytes"),
+            ));
+        }
         if let Err(err) =
             parse_complete_slice(&mut parser, &buf[..valid], &mut line_no, &mut saw_non_ws)
         {
@@ -2706,7 +2784,18 @@ fn parse_ndjson_reader_inner<R: std::io::Read>(
     };
     let result = match parse_err {
         Some(err) => Err(err),
-        None => Ok(parser.arena),
+        None => {
+            // Only shrink when actual parsed expressions are vastly smaller than the upfront
+            // heuristic hint (e.g., whitespace/comment-heavy or inflated-size inputs). Shrinking
+            // a close-fit large corpus (like `std`/`mathlib`) triggers a duplicate `realloc` copy
+            // that spikes peak RSS right before `OwnedProgram::from_arena`.
+            if parser.arena.expr_hot.capacity()
+                > parser.arena.expr_hot.len().saturating_mul(4).max(4096)
+            {
+                parser.arena.shrink_excess_capacity();
+            }
+            Ok(parser.arena)
+        }
     };
     Ok((result, summary))
 }

@@ -3894,3 +3894,45 @@ fn phase2_lazy_one_wave_prefetch_and_uninterned_rollback_parity() {
     assert_eq!(a_no_pf.num_decls(), a_pf.num_decls());
     assert_eq!(a_no_pf.num_exprs(), a_pf.num_exprs());
 }
+
+/// Red-Before-Fix regression for IND-202(a):
+/// Replacing a downstream `.olean` with an identical-size, identical-header file between
+/// discovery (Wave 0) and Wave 1 decode MUST be rejected via `FileIdentity` TOCTOU checking.
+#[cfg(unix)]
+#[test]
+fn ind202_lazy_same_size_atomic_replace_between_waves_rejected_by_file_identity() {
+    let dir = TempDir::new("ind202-lazy-toctou");
+    let lib = dir.path();
+    let m0_bytes = OleanBuilder::build_chain_module(&[], Some("BaseP"), "BaseP", "M0", 2, 4);
+    let m1_bytes = OleanBuilder::build_chain_module(&["M0"], None, "BaseP", "M1", 2, 4);
+    write_mod(lib, "M0", &m0_bytes);
+    write_mod(lib, "M1", &m1_bytes);
+
+    let search = OleanSearchPath::new(vec![lib.to_path_buf()]);
+    let opts = LazyLoadOptions {
+        base: LoadOptions::default(),
+        wave_budget_bytes: 1, // force M0 in wave 0 and M1 in wave 1
+        include_private: true,
+        prefetch_next_wave: false,
+    };
+    let m1_path = lib.join("M1.olean");
+    let swapped = std::cell::Cell::new(false);
+    let res = load_closure_lazy_with_two_phase_hooks(&search, &["M1"], &opts, 1, |_a, stage| {
+        if let LazyWaveStage::Durable(d) = stage {
+            if d.wave_index == 0 && !swapped.get() {
+                swapped.set(true);
+                // Atomically swap M1.olean with a fresh inode having the EXACT same bytes/size/metadata.
+                let tmp = lib.join("M1.olean.swap");
+                fs::write(&tmp, &m1_bytes).unwrap();
+                fs::rename(&tmp, &m1_path).unwrap();
+            }
+        }
+        Ok(())
+    });
+    assert!(swapped.get(), "wave 0 hook must have executed the swap");
+    let err = res.expect_err("same-size atomic replace between waves must fail FileIdentity check");
+    assert_eq!(
+        err.code, "olean_changed_since_discovery",
+        "unexpected error: {err:?}"
+    );
+}

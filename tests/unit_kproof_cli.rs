@@ -1444,8 +1444,34 @@ fn kproof_default_policy_is_strict_arena_unless_allow_unsafe() {
     );
     assert_eq!(run1.get("exit_code").and_then(JsonVal::as_f64), Some(2.0));
 
-    // `--allow-unsafe` switches to `olean_library` and accepts unless disallowed by `--allowed-axioms`.
-    let allow = run_bin(&["--kproof", kp_s, "--allow-unsafe", "--json"], None);
+    // Even under `--allow-unsafe`, standalone `--kproof` enforces the compiler-axiom gate
+    // (`Lean.trustCompiler` is still declined with exit 2, matching `--olean --kproof` and daemon).
+    let trust_allow = run_bin(&["--kproof", kp_s, "--allow-unsafe", "--json"], None);
+    assert_eq!(trust_allow.status.code(), Some(2));
+    let (_root_ta, run_ta) = parse_first_run(&trust_allow);
+    assert_eq!(
+        run_ta.get("policy").and_then(JsonVal::as_str),
+        Some("olean_library")
+    );
+    assert_eq!(
+        run_ta.get("outcome").and_then(JsonVal::as_str),
+        Some("declined")
+    );
+
+    // For a regular `unsafe` axiom (non-compiler-trust), default `strict_arena` rejects (exit 1),
+    // while `--allow-unsafe` switches to `olean_library` and accepts unless disallowed by `--allowed-axioms`.
+    let mut bu = KProofBuilder::new();
+    let u_mod = bu.name_path(&["UnsafeMod"]);
+    let u_ax = bu.name_path(&["UnsafeAx"]);
+    let u_prop = bu.expr_sort(0);
+    bu.decl_axiom(u_ax, &[], u_prop, true);
+    let ukp = dir.write_file("unsafe.kproof", &bu.finish(u_mod, &[u_ax]));
+    let ukp_s = ukp.to_str().unwrap();
+
+    let strict_u = run_bin(&["--kproof", ukp_s, "--json"], None);
+    assert_eq!(strict_u.status.code(), Some(1));
+
+    let allow = run_bin(&["--kproof", ukp_s, "--allow-unsafe", "--json"], None);
     assert_eq!(allow.status.code(), Some(0));
     let (_root2, run2) = parse_first_run(&allow);
     assert_eq!(
@@ -1456,7 +1482,7 @@ fn kproof_default_policy_is_strict_arena_unless_allow_unsafe() {
     let rej = run_bin(
         &[
             "--kproof",
-            kp_s,
+            ukp_s,
             "--allow-unsafe",
             "--allowed-axioms",
             "propext",
@@ -1468,7 +1494,7 @@ fn kproof_default_policy_is_strict_arena_unless_allow_unsafe() {
     let (_root3, run3) = parse_first_run(&rej);
     assert_eq!(
         run3.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
-        Some(vec!["Lean.trustCompiler"])
+        Some(vec!["UnsafeAx"])
     );
 }
 
@@ -4752,4 +4778,64 @@ fn e2e_olean_and_kproof_subset_or_empty_root_names_cannot_bypass_audit() {
         .map(|t| t.get("name").and_then(JsonVal::as_str).unwrap())
         .collect();
     assert!(empty_targets.contains(&"Delta.EmptyRootSorry"));
+}
+
+/// Red-Before-Fix regression for IND-202(c):
+/// Standalone `--kproof --allow-unsafe` MUST STILL enforce `enforce_kproof_compiler_axiom_gate`
+/// and decline `Lean.trustCompiler`, `Lean.ofReduceBool`, and `Lean.ofReduceNat` with exit 2
+/// (in both consuming and non-consuming `--snapshot-out` paths).
+#[test]
+fn ind202_standalone_kproof_allow_unsafe_declines_compiler_axioms() {
+    let dir = TempDir::new("ind202-kproof-compiler-gate");
+    for (label, segs) in [
+        ("trust", &["Lean", "trustCompiler"][..]),
+        ("bool", &["Lean", "ofReduceBool"][..]),
+        ("nat", &["Lean", "ofReduceNat"][..]),
+    ] {
+        let mut b = KProofBuilder::new();
+        let n_mod = b.name_path(&["CompilerMod"]);
+        let n_ax = b.name_path(segs);
+        let e_prop = b.expr_sort(0);
+        b.decl_axiom(n_ax, &[], e_prop, false);
+        let kp = dir.write_file(&format!("{label}.kproof"), &b.finish(n_mod, &[n_ax]));
+        let kp_s = kp.to_str().unwrap();
+
+        // Consuming path (`--kproof --allow-unsafe --json`)
+        let out1 = run_bin(&["--kproof", kp_s, "--allow-unsafe", "--json"], None);
+        assert_eq!(
+            out1.status.code(),
+            Some(2),
+            "standalone --kproof --allow-unsafe must decline {segs:?} (consuming), stdout={} stderr={}",
+            String::from_utf8_lossy(&out1.stdout),
+            String::from_utf8_lossy(&out1.stderr),
+        );
+        let (_r1, run1) = parse_first_run(&out1);
+        assert_eq!(
+            run1.get("outcome").and_then(JsonVal::as_str),
+            Some("declined")
+        );
+
+        // Non-consuming path (`--kproof --allow-unsafe --snapshot-out ... --json`)
+        let snap = dir.path().join(format!("{label}.flksnap"));
+        let out2 = run_bin(
+            &[
+                "--kproof",
+                kp_s,
+                "--allow-unsafe",
+                "--snapshot-out",
+                snap.to_str().unwrap(),
+                "--json",
+            ],
+            None,
+        );
+        assert_eq!(
+            out2.status.code(),
+            Some(2),
+            "standalone --kproof --allow-unsafe --snapshot-out must decline {segs:?} (non-consuming)"
+        );
+        assert!(
+            !snap.exists(),
+            "declined standalone kproof must not write snapshot"
+        );
+    }
 }
