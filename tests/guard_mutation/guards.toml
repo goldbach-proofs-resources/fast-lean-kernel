@@ -1146,3 +1146,35 @@ replacement = '''            eq_refl,
 target = "redteam_canonical_primitives"
 positive_test = "canonical_string_and_nat_positive_accepts"
 negative_test = "non_canonical_nat_add_zero_cannot_prove_false_with_zero_axioms"
+
+[[guards]]
+id = "main_standalone_kproof_compiler_axiom_gate"
+category = "cli"
+file = "crates/flk-cli/src/lib.rs"
+description = "Standalone --kproof --allow-unsafe must enforce enforce_kproof_compiler_axiom_gate to decline Lean.trustCompiler/ofReduceBool/ofReduceNat"
+anchor = '''            let mut pre_audit_outcome = KernelOutcome::Accepted;
+            if mode == RunMode::KProof {
+                let name_to_decls = build_name_to_decls(&arena);
+                enforce_kproof_compiler_axiom_gate('''
+replacement = '''            let mut pre_audit_outcome = KernelOutcome::Accepted;
+            if false && mode == RunMode::KProof {
+                let name_to_decls = build_name_to_decls(&arena);
+                enforce_kproof_compiler_axiom_gate('''
+target = "unit_kproof_cli"
+positive_test = "valid_kproof_with_propext_and_id_thm_passes_and_emits_json"
+negative_test = "ind202_standalone_kproof_allow_unsafe_declines_compiler_axioms"
+
+[[guards]]
+id = "olean_lazy_file_identity_toctou_gate"
+category = "parse"
+file = "crates/flk-frontend/src/parse/olean_lazy.rs"
+description = "Lazy .olean decode must enforce FileIdentity equality against discovery metadata to reject same-size cross-wave TOCTOU swaps"
+anchor = '''    if resolved != entry.public_path
+        || pub_len != entry.public_bytes
+        || public_id != entry.public_id'''
+replacement = '''    if resolved != entry.public_path
+        || pub_len != entry.public_bytes
+        || (false && public_id != entry.public_id)'''
+target = "unit_olean_lazy"
+positive_test = "phase2_lazy_one_wave_prefetch_and_uninterned_rollback_parity"
+negative_test = "ind202_lazy_same_size_atomic_replace_between_waves_rejected_by_file_identity"

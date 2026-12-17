@@ -130,7 +130,7 @@ pub(crate) fn open_sibling(public: &Path, extension: &str) -> Result<Option<(Fil
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileIdentity {
+pub(super) struct FileIdentity {
     len: u64,
     modified: Option<std::time::SystemTime>,
     #[cfg(unix)]
@@ -144,7 +144,7 @@ struct FileIdentity {
 }
 
 impl FileIdentity {
-    fn from_metadata(meta: &fs::Metadata) -> Self {
+    pub(super) fn from_metadata(meta: &fs::Metadata) -> Self {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         Self {
@@ -162,7 +162,7 @@ impl FileIdentity {
     }
 }
 
-fn read_sibling_bytes_with_identity(
+pub(super) fn read_sibling_bytes_with_identity(
     public: &Path,
     extension: &str,
 ) -> Result<Option<(Vec<u8>, FileIdentity)>> {
@@ -187,10 +187,6 @@ fn read_sibling_bytes_with_identity(
         return Err(KernelError::new("olean_io", "sidecar grew during read"));
     }
     Ok(Some((bytes, ident)))
-}
-
-pub(crate) fn read_sibling_bytes(public: &Path, extension: &str) -> Result<Option<Vec<u8>>> {
-    Ok(read_sibling_bytes_with_identity(public, extension)?.map(|(bytes, _)| bytes))
 }
 
 pub(super) fn stub_signature(d: &Decl) -> Option<(ExprId, &[NameId], bool)> {

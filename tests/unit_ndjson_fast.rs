@@ -1,5 +1,76 @@
 //! Run the full old/new comparison with ARENA_ASSETS set and --release -- --ignored --nocapture.
-use fast_lean_kernel::parse::ndjson::parse_ndjson;
+use fast_lean_kernel::parse::ndjson::{parse_ndjson, parse_ndjson_reader_with_summary};
+
+struct EndlessSpacesReader {
+    remaining: usize,
+    bytes_read: usize,
+}
+
+impl std::io::Read for EndlessSpacesReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 {
+            return Ok(0);
+        }
+        let n = buf.len().min(self.remaining);
+        buf[..n].fill(b' ');
+        self.remaining -= n;
+        self.bytes_read += n;
+        Ok(n)
+    }
+}
+
+/// Red-Before-Fix regression for IND-202(b):
+/// A single newline-free line exceeding the per-line cap (64 MiB) MUST fail with `NDJSON_LIMIT`
+/// before reading up to `max_bytes` (256 MiB).
+#[test]
+fn ind202_ndjson_oversized_single_line_rejected_before_max_bytes() {
+    let mut reader = EndlessSpacesReader {
+        remaining: 128 * 1024 * 1024,
+        bytes_read: 0,
+    };
+    let res = parse_ndjson_reader_with_summary(
+        &mut reader,
+        0,
+        256 * 1024 * 1024,
+        "<oversized-line>",
+        false,
+    );
+    let err = res.expect_err("single line > 64 MiB must fail with NDJSON_LIMIT");
+    assert_eq!(err.code, "NDJSON_LIMIT", "got {err:?}");
+    assert!(
+        reader.bytes_read <= 68 * 1024 * 1024,
+        "reader must abort near 64 MiB per-line cap, not consume {} bytes",
+        reader.bytes_read
+    );
+}
+
+/// Red-Before-Fix regression for IND-202(b):
+/// An inflated `size_hint` on a tiny NDJSON stream MUST NOT panic/abort upfront and MUST
+/// shrink excess arena capacity before returning.
+#[test]
+fn ind202_ndjson_inflated_size_hint_uses_fallible_prealloc_and_shrinks() {
+    let tiny = br#"{"in":1,"str":{"pre":0,"str":"A"}}
+{"ie":0,"bvar":0}
+"#;
+    let mut cursor = std::io::Cursor::new(&tiny[..]);
+    // 1 GiB inflated hint on a 53-byte stream (safe even on tight RAM with fallible try_reserve).
+    let (res, summary) = parse_ndjson_reader_with_summary(
+        &mut cursor,
+        1024 * 1024 * 1024,
+        2 * 1024 * 1024 * 1024,
+        "<tiny-hint>",
+        false,
+    )
+    .expect("streaming reader must succeed");
+    assert_eq!(summary.bytes_read, tiny.len() as u64);
+    let arena = res.expect("tiny NDJSON must parse");
+    assert_eq!(arena.num_exprs(), 1);
+    assert!(
+        arena.expr_hot.capacity() <= 1024,
+        "parse_ndjson_reader_with_summary must shrink over-reserved expr_hot capacity (got {})",
+        arena.expr_hot.capacity()
+    );
+}
 
 #[test]
 fn compact_and_reordered_records_share_id_maps() {
