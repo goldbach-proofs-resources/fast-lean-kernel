@@ -1535,15 +1535,8 @@ id = "v2_heap_maybe_clear_bounds_env"
 category = "mod"
 file = "crates/flk-kernel/src/lib.rs"
 description = "Heap::maybe_clear must bound cross-declaration env growth when val.len() stays below 350_000"
-anchor = '''        if self.val.len() > 350_000
-            || self.env.len() > 700_000
-            || self.eval.len() > 700_000
-            || self.big_bytes > (24 << 20)
-        {'''
-replacement = '''        if self.val.len() > 350_000
-            || self.eval.len() > 700_000
-            || self.big_bytes > (24 << 20)
-        {'''
+anchor = '''        if self.val.len() > 350_000 || self.env.len() > 700_000 || self.big_bytes > (24 << 20) {'''
+replacement = '''        if self.val.len() > 350_000 || self.big_bytes > (24 << 20) {'''
 target = "lib"
 positive_test = "eval_workspace_tests::captures_free_cleared_on_program_invalidation"
 negative_test = "eval_workspace_tests::heap_lazy_captures_maybe_clear_env_bound_and_spike_shrink"
@@ -1595,12 +1588,14 @@ positive_test = "capture::tests::projected_scopes_match_explicit_slots_across_wo
 negative_test = "capture::tests::capture_sparse_declines_cleanly_when_env_room_exceeded"
 
 [[guards]]
-id = "v2_value_cache_writes_saturating_add"
+id = "v2_value_cache_dirty_clear_gate"
 category = "mod"
 file = "crates/flk-kernel/src/index.rs"
-description = "ValueCache::put must increment writes with saturating_add(1) so 32-bit wasm32 cannot wrap writes back to 0 and skip clear()"
-anchor = '''        self.writes = self.writes.saturating_add(1);'''
-replacement = '''        self.writes = self.writes.wrapping_add(1);'''
+description = "ValueCache::put must set dirty = true so ValueCache::clear() invalidates prior entries"
+anchor = '''        self.dirty = true;
+        let key = self.gen_tag | ((a as u64) << 31) | (b as u64);'''
+replacement = '''        self.dirty = false;
+        let key = self.gen_tag | ((a as u64) << 31) | (b as u64);'''
 target = "lib"
 positive_test = "index::tests::index_sparse_next_id_does_not_bloat_table_and_tracks_len"
 negative_test = "index::tests::value_cache_o1_clear_and_generation_wraparound"
@@ -1611,8 +1606,12 @@ category = "mod"
 file = "crates/flk-kernel/src/index.rs"
 description = "EqCache::clear must invalidate prior entries by advancing gen_tag when dirty"
 anchor = '''        self.dirty = false;
-        self.gen_tag = self.gen_tag.wrapping_add(Self::GEN_STEP);'''
-replacement = '''        self.dirty = false;'''
+        self.gen_tag = self.gen_tag.wrapping_add(Self::GEN_STEP);
+        if self.gen_tag == 0 {
+            self.slots.fill(0);'''
+replacement = '''        self.dirty = false;
+        if self.gen_tag == 0 {
+            self.slots.fill(0);'''
 target = "lib"
 positive_test = "index::tests::index_sparse_next_id_does_not_bloat_table_and_tracks_len"
 negative_test = "index::tests::eq_cache_lazy_4way_eviction_gen_clear_wraparound_and_val_bound"
@@ -1640,3 +1639,20 @@ replacement = '''            DeclKind::Axiom
 target = "lib"
 positive_test = "reduce::tests::reduce_app_abs_lambda_charges_step_budget"
 negative_test = "reduce::tests::memo_16b_core_and_delta_do_not_clobber_rec_or_def"
+
+[[guards]]
+id = "v2_q2_backward_steal_monotonicity"
+category = "mod"
+file = "crates/flk-kernel/src/lib.rs"
+description = "Contiguous Queue 2 tail work-stealing must clear checker.h whenever stealing backward below q2_max_decl"
+anchor = '''        if first_decl < q2_max_decl {
+            checker.h.clear();
+            q2_max_decl = 0;
+        }'''
+replacement = '''        if false && first_decl < q2_max_decl {
+            checker.h.clear();
+            q2_max_decl = 0;
+        }'''
+target = "lib"
+positive_test = "tests::dual_queue_deterministic_earliest_error_across_threads"
+negative_test = "eval_workspace_tests::contiguous_q2_backward_steal_monotonicity_prevents_visibility_leak"

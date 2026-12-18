@@ -90,7 +90,7 @@ pub enum TransparencyMode {
 use std::ops::{Deref, DerefMut};
 #[cfg(feature = "native-io")]
 use std::sync::{
-    atomic::{AtomicU32, AtomicUsize, Ordering},
+    atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
     Condvar, Mutex,
 };
 use std::time::Duration;
@@ -640,11 +640,7 @@ impl Heap {
 
     #[inline]
     pub(crate) fn maybe_clear(&mut self) {
-        if self.val.len() > 350_000
-            || self.env.len() > 700_000
-            || self.eval.len() > 700_000
-            || self.big_bytes > (24 << 20)
-        {
+        if self.val.len() > 350_000 || self.env.len() > 700_000 || self.big_bytes > (24 << 20) {
             self.clear();
         }
     }
@@ -2872,19 +2868,27 @@ impl HeavyProofHeads {
     }
 
     #[inline]
-    fn is_compute_proof_root(&self, program: &ProgramView<'_>, mut rhs: E) -> bool {
+    fn compute_proof_bonus(
+        &self,
+        program: &ProgramView<'_>,
+        ty: E,
+        mut rhs: E,
+        delta_e: u64,
+    ) -> u64 {
         if self.eq_refl.is_none()
             && self.of_decide.is_none()
             && self.decide.is_none()
             && self.bv_verify.is_none()
         {
-            return false;
+            return 4;
         }
         // Peel up to 8 outer lambdas, then up to 8 app spines to inspect the proof root head.
+        let mut n_lams = 0u32;
         for _ in 0..8 {
             let n = program.expr(rhs);
             if n.tag() == TAG_LAM {
                 rhs = n.b();
+                n_lams += 1;
             } else {
                 break;
             }
@@ -2896,15 +2900,35 @@ impl HeavyProofHeads {
                 TAG_APP => cur = n.a(),
                 TAG_CONST => {
                     let k = Some(n.a());
-                    return k == self.eq_refl
-                        || k == self.of_decide
-                        || k == self.decide
-                        || k == self.bv_verify;
+                    if k == self.of_decide || k == self.decide || k == self.bv_verify {
+                        return 8192;
+                    }
+                    if k == self.eq_refl {
+                        if delta_e >= 256 || n_lams == 0 {
+                            // Keep computational `rfl` theorems (ground or large-delta) in Queue 1
+                            // while preventing trivial syntactic `x = x` theorems from thrashing Q1.
+                            let tn = program.expr(ty);
+                            if tn.tag() == TAG_APP {
+                                let lhs_app = program.expr(tn.a());
+                                if lhs_app.tag() == TAG_APP && lhs_app.b() == tn.b() {
+                                    return 4;
+                                }
+                            }
+                            return 4096;
+                        }
+                        // Quantified `fun ... => Eq.refl _` theorems with non-syntactic Eq types
+                        // on small compute-heavy corpora (e.g. reachability) still benefit from Q1
+                        // when their body references definitions; otherwise keep them in Q2.
+                        if program.groups.len() < 16_384 {
+                            return 4096;
+                        }
+                    }
+                    return 4;
                 }
-                _ => return false,
+                _ => return 4,
             }
         }
-        false
+        4
     }
 }
 
@@ -2920,6 +2944,7 @@ fn estimate_group_weight(
     let first = program.decls[g.first as usize];
     let mut cur_max_e = first.ty;
     let mut bonus = 1u64;
+    let mut thm_rhs: Option<E> = None;
     match first.kind {
         DeclKind::Def { rhs, height } => {
             cur_max_e = cur_max_e.max(rhs);
@@ -2927,11 +2952,7 @@ fn estimate_group_weight(
         }
         DeclKind::Thm(rhs) | DeclKind::Opaque(rhs) => {
             cur_max_e = cur_max_e.max(rhs);
-            bonus = if heavy_heads.is_compute_proof_root(program, rhs) {
-                4096
-            } else {
-                4
-            };
+            thm_rhs = Some(rhs);
         }
         DeclKind::Ind(ind_idx) => {
             for ix in (g.first + 1)..g.end {
@@ -2956,25 +2977,174 @@ fn estimate_group_weight(
     }
     let delta_e = cur_max_e.saturating_sub(*prev_max_e) as u64;
     *prev_max_e = (*prev_max_e).max(cur_max_e);
+    if let Some(rhs) = thm_rhs {
+        bonus = heavy_heads.compute_proof_bonus(program, first.ty, rhs, delta_e);
+    }
     delta_e.saturating_add(bonus)
+}
+
+#[cfg(feature = "native-io")]
+#[repr(align(64))]
+struct PartitionState {
+    /// Lock-free packed `(head: u32) << 32 | (tail: u32)` range `[head, tail)` inside `plan.light`.
+    bounds: AtomicU64,
+}
+
+#[cfg(feature = "native-io")]
+impl PartitionState {
+    #[inline]
+    fn new(start: usize, end: usize) -> Self {
+        let s = u32::try_from(start).expect("q2 partition start fits in u32");
+        let e = u32::try_from(end).expect("q2 partition end fits in u32");
+        Self {
+            bounds: AtomicU64::new((u64::from(s) << 32) | u64::from(e)),
+        }
+    }
+
+    #[inline(always)]
+    fn unpack(raw: u64) -> (usize, usize) {
+        ((raw >> 32) as usize, (raw as u32) as usize)
+    }
+
+    #[inline(always)]
+    fn pack(head: usize, tail: usize) -> u64 {
+        ((head as u64) << 32) | u64::from(tail as u32)
+    }
+
+    #[inline(always)]
+    fn snapshot(&self) -> (usize, usize) {
+        Self::unpack(self.bounds.load(Ordering::Relaxed))
+    }
+
+    #[inline(always)]
+    fn reset(&self, start: usize, end: usize) {
+        self.bounds.store(Self::pack(start, end), Ordering::Release);
+    }
+
+    #[inline(always)]
+    fn clear_empty(&self) {
+        self.bounds.store(0, Ordering::Release);
+    }
+
+    /// Owner claims an ascending batch `[head, head + take)` from the front.
+    #[inline]
+    fn claim_front(&self, max_batch: usize) -> Option<(usize, usize)> {
+        let mut cur = self.bounds.load(Ordering::Relaxed);
+        loop {
+            let (head, tail) = Self::unpack(cur);
+            if head >= tail {
+                return None;
+            }
+            let rem = tail - head;
+            let take = (rem / 16).clamp(1, max_batch).min(rem);
+            let next = Self::pack(head + take, tail);
+            match self
+                .bounds
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed)
+            {
+                Ok(_) => return Some((head, head + take)),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Idle thief splits and claims the upper contiguous half `[tail - take, tail)` from the
+    /// busiest victim so the thief can drain its new sub-partition strictly ascending with
+    /// O(log N) total `Heap::clear()` transitions instead of wiping `Heap` on every small steal.
+    #[inline]
+    fn steal_upper_half(&self) -> Option<(usize, usize)> {
+        let mut cur = self.bounds.load(Ordering::Relaxed);
+        loop {
+            let (head, tail) = Self::unpack(cur);
+            if head >= tail {
+                return None;
+            }
+            let rem = tail - head;
+            let take = rem.div_ceil(2);
+            let next_tail = tail - take;
+            let next = Self::pack(head, next_tail);
+            match self
+                .bounds
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed)
+            {
+                Ok(_) => return Some((next_tail, tail)),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
 }
 
 #[cfg(feature = "native-io")]
 struct DualQueuePlan {
     /// Queue 1 (Heavy-LPT): indices into `groups`, sorted descending by static weight.
     heavy: Vec<usize>,
-    /// Queue 2 (Ascending-Tapered): remaining indices into `groups`, strictly ascending.
+    /// Queue 2 (Contiguous Equal-Weight Macro-Partitions): remaining indices into `groups`, strictly ascending.
     light: Vec<usize>,
+    /// One contiguous partition per worker covering `0..light.len()`, with lock-free tail stealing.
+    partitions: Vec<PartitionState>,
 }
 
 #[cfg(feature = "native-io")]
 impl DualQueuePlan {
+    fn make_partitions(
+        light: &[usize],
+        weights: Option<&[u64]>,
+        workers: usize,
+    ) -> Vec<PartitionState> {
+        let w_cnt = workers.max(1);
+        let q2_len = light.len();
+        let mut parts = Vec::with_capacity(w_cnt);
+        if q2_len == 0 {
+            for _ in 0..w_cnt {
+                parts.push(PartitionState::new(0, 0));
+            }
+            return parts;
+        }
+        if w_cnt == 1 || q2_len < w_cnt {
+            parts.push(PartitionState::new(0, q2_len));
+            for _ in 1..w_cnt {
+                parts.push(PartitionState::new(q2_len, q2_len));
+            }
+            return parts;
+        }
+        let Some(ws) = weights else {
+            let mut start = 0usize;
+            for w in 0..w_cnt {
+                let end = ((w + 1) * q2_len) / w_cnt;
+                parts.push(PartitionState::new(start, end));
+                start = end;
+            }
+            return parts;
+        };
+        let total_w: u128 = light.iter().map(|&gi| u128::from(ws[gi].max(1))).sum();
+        let mut start = 0usize;
+        let mut acc = 0u128;
+        let mut idx = 0usize;
+        for w in 0..w_cnt {
+            if w + 1 == w_cnt {
+                parts.push(PartitionState::new(start, q2_len));
+                break;
+            }
+            let target = (total_w * ((w + 1) as u128)) / (w_cnt as u128);
+            while idx < q2_len && acc < target {
+                acc += u128::from(ws[light[idx]].max(1));
+                idx += 1;
+            }
+            parts.push(PartitionState::new(start, idx));
+            start = idx;
+        }
+        parts
+    }
+
     fn build(program: &ProgramView<'_>, groups: &[source::Group], workers: usize) -> Self {
         let n = groups.len();
         if workers <= 1 || n < 16 {
+            let light: Vec<usize> = (0..n).collect();
+            let partitions = Self::make_partitions(&light, None, workers);
             return Self {
                 heavy: Vec::new(),
-                light: (0..n).collect(),
+                light,
+                partitions,
             };
         }
         let mut weights = Vec::with_capacity(n);
@@ -3001,9 +3171,12 @@ impl DualQueuePlan {
             }
         }
         if heavy_pairs.is_empty() {
+            let light: Vec<usize> = (0..n).collect();
+            let partitions = Self::make_partitions(&light, Some(&weights), workers);
             return Self {
                 heavy: Vec::new(),
-                light: (0..n).collect(),
+                light,
+                partitions,
             };
         }
         if heavy_pairs.len() > k_max {
@@ -3025,7 +3198,12 @@ impl DualQueuePlan {
                 light.push(idx);
             }
         }
-        Self { heavy, light }
+        let partitions = Self::make_partitions(&light, Some(&weights), workers);
+        Self {
+            heavy,
+            light,
+            partitions,
+        }
     }
 }
 
@@ -3038,15 +3216,15 @@ fn record_earliest_err(slot: &mut Option<(u32, V2Error)>, decl_idx: u32, err: V2
 }
 
 /// Worker loop for Dual-Queue Heavy-LPT (Queue 1, 1-by-1 with `h_max_decl` monotonicity guard)
-/// followed by a single `Heap::clear()` transition into Ascending-Tapered Queue 2.
+/// followed by a single `Heap::clear()` transition into Contiguous Equal-Weight Queue 2
+/// with tail work-stealing (preserving strict `q2_max_decl` backward-steal visibility monotonicity).
 #[cfg(feature = "native-io")]
 fn run_dual_queue_worker(
     checker: &mut Check<'_>,
     groups: &[source::Group],
     plan: &DualQueuePlan,
-    workers: usize,
+    worker_id: usize,
     q1_next: &AtomicUsize,
-    q2_next: &AtomicUsize,
     earliest_err: &AtomicU32,
 ) -> (usize, Option<(u32, V2Error)>) {
     let mut checked = 0usize;
@@ -3081,52 +3259,104 @@ fn run_dual_queue_worker(
         }
     }
 
-    // Single Q1 -> Q2 transition clear before ascending Queue 2.
+    // Single Q1 -> Q2 transition clear before contiguous Queue 2.
     let q2_len = plan.light.len();
     if ran_q1 && q2_len > 0 {
         checker.h.clear();
     }
+    if q2_len == 0 {
+        return (checked, best_err);
+    }
 
-    // Queue 2: Strictly ascending `g.first` with CAS-tapering chunk size down to 1.
-    // Larger contiguous chunks on huge libraries preserve module-local heap sharing.
-    let max_chunk = if q2_len < 512 {
+    // Queue 2: Contiguous equal-weight macro-partition per worker (strictly ascending `g.first`,
+    // maximizing intra-module Heap/ValueCache locality) plus tail work-stealing on idle workers.
+    let max_owner_batch: usize = if q2_len < 512 {
         16
     } else if q2_len < 16_384 {
         64
-    } else if q2_len < 80_000 {
-        512
     } else {
-        (q2_len / workers.saturating_mul(32).max(1)).clamp(512, 4096)
+        128
     };
-    let denom = workers.saturating_mul(16).max(1);
-    loop {
-        let cur = q2_next.load(Ordering::Relaxed);
-        if cur >= q2_len {
-            break;
+    let mut q2_max_decl = 0u32;
+
+    let mut run_batch = |checker: &mut Check<'_>, s: usize, e: usize| {
+        if s >= e {
+            return;
         }
-        if groups[plan.light[cur]].first >= earliest_err.load(Ordering::Acquire) {
-            break;
+        let first_decl = groups[plan.light[s]].first;
+        if first_decl >= earliest_err.load(Ordering::Acquire) {
+            return;
         }
-        let remaining = q2_len - cur;
-        let chunk = (remaining / denom).clamp(1, max_chunk);
-        let end = (cur + chunk).min(q2_len);
-        if q2_next
-            .compare_exchange_weak(cur, end, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-        {
-            for &gi in &plan.light[cur..end] {
-                let g = groups[gi];
-                if g.first >= earliest_err.load(Ordering::Acquire) {
+        if first_decl < q2_max_decl {
+            checker.h.clear();
+            q2_max_decl = 0;
+        }
+        for &gi in &plan.light[s..e] {
+            let g = groups[gi];
+            if g.first >= earliest_err.load(Ordering::Acquire) {
+                break;
+            }
+            q2_max_decl = g.first;
+            match checker.check_group(g) {
+                Ok(n) => checked += n,
+                Err(e) => {
+                    earliest_err.fetch_min(g.first, Ordering::AcqRel);
+                    record_earliest_err(&mut best_err, g.first, e);
                     break;
                 }
-                match checker.check_group(g) {
-                    Ok(n) => checked += n,
-                    Err(e) => {
-                        earliest_err.fetch_min(g.first, Ordering::AcqRel);
-                        record_earliest_err(&mut best_err, g.first, e);
-                        break;
+            }
+        }
+    };
+
+    // Drain own contiguous partition monotonically from front; when empty, split the upper half
+    // off the busiest remaining partition and install it as our new contiguous ascending partition.
+    let num_parts = plan.partitions.len();
+    loop {
+        if let Some(my_part) = plan.partitions.get(worker_id) {
+            while let Some((s, e)) = my_part.claim_front(max_owner_batch) {
+                if groups[plan.light[s]].first >= earliest_err.load(Ordering::Acquire) {
+                    my_part.clear_empty();
+                    break;
+                }
+                run_batch(checker, s, e);
+            }
+        }
+        if num_parts <= 1 {
+            break;
+        }
+        let err_bound = earliest_err.load(Ordering::Acquire);
+        let mut best_victim = None;
+        let mut best_rem = 0usize;
+        for (v, part) in plan.partitions.iter().enumerate() {
+            if v == worker_id {
+                continue;
+            }
+            let (h, t) = part.snapshot();
+            let rem = t.saturating_sub(h);
+            if rem > best_rem && groups[plan.light[h]].first < err_bound {
+                best_rem = rem;
+                best_victim = Some(v);
+            }
+        }
+        let Some(victim) = best_victim else {
+            break;
+        };
+        if let Some((s, e)) = plan.partitions[victim].steal_upper_half() {
+            if groups[plan.light[s]].first < earliest_err.load(Ordering::Acquire) {
+                // Immediately consume at least one local ascending batch before publishing any
+                // remainder back into `my_part`, eliminating single-element tail-steal ping-pong
+                // livelocks and avoiding redundant atomic publish/claim round-trips on small tails.
+                let rem = e - s;
+                let take = (rem / 16).clamp(1, max_owner_batch).min(rem);
+                if s + take < e {
+                    if let Some(my_part) = plan.partitions.get(worker_id) {
+                        my_part.reset(s + take, e);
+                    } else {
+                        run_batch(checker, s, e);
+                        continue;
                     }
                 }
+                run_batch(checker, s, s + take);
             }
         }
     }
@@ -3202,7 +3432,6 @@ fn run_parallel_program_phases(
     const WORKER_STACK: usize = 8 * 1024 * 1024;
     let plan = DualQueuePlan::build(program, &program.groups, workers);
     let q1_next = AtomicUsize::new(0);
-    let q2_next = AtomicUsize::new(0);
     let g_earliest_err = AtomicU32::new(u32::MAX);
 
     let p2a_next = AtomicUsize::new(0);
@@ -3224,7 +3453,6 @@ fn run_parallel_program_phases(
         for worker_id in 0..workers {
             let plan = &plan;
             let q1_next = &q1_next;
-            let q2_next = &q2_next;
             let g_earliest_err = &g_earliest_err;
             let p2a_next = &p2a_next;
             let p2a_earliest_err = &p2a_earliest_err;
@@ -3244,14 +3472,13 @@ fn run_parallel_program_phases(
                     };
                     let mut checker = Check::new(program, prim, naturals);
 
-                    // Phase 1: Safe groups (Dual-Queue Heavy-LPT + Ascending-Tapered).
+                    // Phase 1: Safe groups (Dual-Queue Heavy-LPT + Contiguous Equal-Weight Q2).
                     let (checked_g, err_g) = run_dual_queue_worker(
                         &mut checker,
                         &program.groups,
                         plan,
-                        workers,
+                        worker_id,
                         q1_next,
-                        q2_next,
                         g_earliest_err,
                     );
                     if !need_barrier {
@@ -3375,7 +3602,6 @@ fn run_parallel_groups(
     const WORKER_STACK: usize = 8 * 1024 * 1024;
     let plan = DualQueuePlan::build(program, groups, workers);
     let q1_next = AtomicUsize::new(0);
-    let q2_next = AtomicUsize::new(0);
     let earliest_err = AtomicU32::new(u32::MAX);
 
     std::thread::scope(|scope| {
@@ -3383,7 +3609,6 @@ fn run_parallel_groups(
         for worker_id in 0..workers {
             let plan = &plan;
             let q1_next = &q1_next;
-            let q2_next = &q2_next;
             let earliest_err = &earliest_err;
             let prim = prim.clone();
             let join = std::thread::Builder::new()
@@ -3395,9 +3620,8 @@ fn run_parallel_groups(
                         &mut checker,
                         groups,
                         plan,
-                        workers,
+                        worker_id,
                         q1_next,
-                        q2_next,
                         earliest_err,
                     )
                 })
@@ -7648,7 +7872,17 @@ mod eval_workspace_tests {
         assert_eq!(h.equal.capacity_slots(), 0);
 
         // 2. `Heap::maybe_clear()` must bound cross-declaration `env` growth even when
-        //    `val.len() <= 350_000` and `eval.len() <= 700_000`.
+        //    `val.len() <= 350_000`, AND must NOT spuriously clear warm heaps on repeated
+        //    fixed-size `ValueCache::put()` writes alone.
+        for i in 0..800_000u32 {
+            h.eval.put(i & 0xff, 1, 2);
+        }
+        h.maybe_clear();
+        assert_eq!(
+            h.eval.get(0, 1),
+            2,
+            "Heap::maybe_clear must not wipe warm fixed-size ValueCache on cumulative writes"
+        );
         let dummy = Binding {
             slot: 1,
             sub: 0,
@@ -7658,7 +7892,6 @@ mod eval_workspace_tests {
         };
         h.env.resize(700_001, dummy);
         assert!(h.val.len() <= 350_000);
-        assert!(h.eval.len() <= 700_000);
         h.maybe_clear();
         assert!(
             h.env.len() <= 4,
@@ -7775,6 +8008,220 @@ mod eval_workspace_tests {
             .expect_err("evaluate() must decline on heap cap");
         assert!(
             matches!(err.into_outcome(), KernelOutcome::Declined(ref msg) if msg.contains("heap capacity"))
+        );
+    }
+
+    #[test]
+    fn hybrid_free_mask_deep_tree_safe_on_1mib_stack() {
+        let handle = std::thread::Builder::new()
+            .name("free-mask-1mib".to_string())
+            .stack_size(1024 * 1024)
+            .spawn(|| {
+                let mut a = GlobalArena::new();
+                let prop = a.intern_expr(ExprInput::Sort(crate::types::LevelId::ZERO));
+                let bv20 = a.intern_expr(ExprInput::BVar(20));
+
+                // 1. Right-nested `App` chain with depth = 150 strictly inside
+                //    `(FREE_NATIVE_DEPTH, FREE_DEPTH_LIMIT=192)` in EVERY profile (debug=24,
+                //    wasm32=48, release=64), forcing a real `free_mask_rec -> free_mask_iter_inner`
+                //    exact-mask handoff.
+                let mut mid_app = bv20;
+                for _ in 0..150 {
+                    mid_app = a.intern_expr(ExprInput::App {
+                        fn_id: prop,
+                        arg_id: mid_app,
+                    });
+                }
+
+                // 2. Left-leaning `App` spine combined with cross-boundary `Lam`/`ForallE` binders
+                //    straddling `FREE_NATIVE_DEPTH` (depth = 150 < 192), verifying `spine_acc | tail`
+                //    and `shift_under_binder` across the exact native->iterative handoff boundary.
+                let mut mid_binder = a.intern_expr(ExprInput::BVar(23));
+                for step in 0..150 {
+                    if step == 63 || step == 64 || step == 23 || step == 24 {
+                        mid_binder = if step % 2 == 0 {
+                            a.intern_expr(ExprInput::Lam {
+                                binder_name: NameId::ANONYMOUS,
+                                domain_ty: prop,
+                                body: mid_binder,
+                                binder_info: crate::types::BinderInfo::Default,
+                            })
+                        } else {
+                            a.intern_expr(ExprInput::ForallE {
+                                binder_name: NameId::ANONYMOUS,
+                                domain_ty: prop,
+                                body: mid_binder,
+                                binder_info: crate::types::BinderInfo::Default,
+                            })
+                        };
+                    } else if step % 7 == 0 {
+                        // Left-spine app node carrying an additional free var `BVar(17)` in arg
+                        let bv17 = a.intern_expr(ExprInput::BVar(17));
+                        mid_binder = a.intern_expr(ExprInput::App {
+                            fn_id: mid_binder,
+                            arg_id: bv17,
+                        });
+                    } else {
+                        mid_binder = a.intern_expr(ExprInput::App {
+                            fn_id: prop,
+                            arg_id: mid_binder,
+                        });
+                    }
+                }
+
+                // 3. Very deep uncached chain (depth = 250 > 192) must hit depth cap conservatively
+                //    on 1 MiB stack without relying on cached subtrees from `mid_app`.
+                let mut deep = a.intern_expr(ExprInput::BVar(21));
+                for _ in 0..250 {
+                    deep = a.intern_expr(ExprInput::App {
+                        fn_id: prop,
+                        arg_id: deep,
+                    });
+                }
+
+                let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+                let p = owned.view(&a);
+                let ns = SharedNaturals::default();
+                let mut c = Check::new(&p, Primitives::new(&p), &ns);
+                let mut env = 0;
+                for i in 0..25u64 {
+                    let v = c.v(Val::Small(500 + i));
+                    env = c.push(env, v);
+                }
+
+                // Exact bit-for-bit parity between hybrid `free_mask` and pure `free_mask_iter_inner`
+                // across both handoff trees!
+                let m_app_hyb = c.free_mask_for_test(mid_app.0);
+                let m_app_iter = c.free_mask_iter_for_test(mid_app.0);
+                assert_eq!(m_app_hyb, m_app_iter, "mid_app handoff mask mismatch");
+                assert_eq!(m_app_hyb, 1u128 << 20);
+
+                let m_bind_hyb = c.free_mask_for_test(mid_binder.0);
+                let m_bind_iter = c.free_mask_iter_for_test(mid_binder.0);
+                assert_eq!(
+                    m_bind_hyb, m_bind_iter,
+                    "mid_binder cross-boundary handoff mask mismatch"
+                );
+                assert_eq!(m_bind_hyb & (1u128 << 127), 0, "must compute exact mask");
+
+                let s_mid = c.capture(mid_app.0, env).unwrap();
+                assert_eq!(c.slot(s_mid.1, 18).unwrap(), 1);
+                assert_eq!(c.slot(s_mid.1, 19).unwrap(), c.slot(env, 19).unwrap());
+                let s_deep = c.capture(deep.0, env).unwrap();
+                assert_eq!(s_deep.1, env);
+            })
+            .expect("spawn 1 MiB stack thread");
+        handle.join().expect("1 MiB stack thread must not overflow");
+    }
+
+    #[cfg(feature = "native-io")]
+    #[test]
+    fn contiguous_q2_tail_steal_makes_strict_progress_without_ping_pong_livelock() {
+        use crate::types::LevelId;
+
+        let mut a = GlobalArena::new();
+        let prop = a.intern_sort(LevelId::ZERO);
+        // Create 18 tiny axioms so Q2 partitions have 1-element tails across 4 workers and
+        // repeatedly exercise `steal_upper_half()` + immediate local consumption.
+        for i in 0..18 {
+            let nm = a.intern_name_str(NameId::ANONYMOUS, &format!("ax_tail_{i}"));
+            a.push_decl(Decl::Axiom {
+                name: nm,
+                level_params: Box::default(),
+                ty: prop,
+                is_unsafe: false,
+            });
+        }
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 4).unwrap();
+        let p = owned.view(&a);
+        let ns = SharedNaturals::default();
+        for _ in 0..32 {
+            let checked = run_program_phases(&p, &Primitives::new(&p), &ns, 4)
+                .expect("4-worker Q2 tail steal must terminate without livelock");
+            assert_eq!(checked, 18);
+        }
+    }
+
+    #[cfg(feature = "native-io")]
+    #[test]
+    fn contiguous_q2_backward_steal_monotonicity_prevents_visibility_leak() {
+        use crate::types::{DefinitionSafety, LevelId, ReducibilityHints};
+
+        let mut a = GlobalArena::new();
+        let prop = a.intern_sort(LevelId::ZERO);
+        let p_name = a.intern_name_str(NameId::ANONYMOUS, "P");
+        let p_const = a.intern_const(p_name, &[]);
+        let late_name = a.intern_name_str(NameId::ANONYMOUS, "late_axiom");
+        // Interned `Const(late_axiom)` shared by BOTH `early_bad` (decl 1) and `late_ok` (decl 3)!
+        let late_const = a.intern_const(late_name, &[]);
+
+        // Decl 0: Axiom P : Prop
+        a.push_decl(Decl::Axiom {
+            name: p_name,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        // Decl 1: Def early_bad : P := late_axiom  (ILLEGAL forward reference!)
+        let early_bad = a.intern_name_str(NameId::ANONYMOUS, "early_bad");
+        a.push_decl(Decl::Definition {
+            name: early_bad,
+            level_params: Box::new([]),
+            ty: p_const,
+            val: late_const,
+            hints: ReducibilityHints::Opaque,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([early_bad]),
+        });
+        // Decl 2: Axiom late_axiom : P
+        a.push_decl(Decl::Axiom {
+            name: late_name,
+            level_params: Box::new([]),
+            ty: p_const,
+            is_unsafe: false,
+        });
+        // Decl 3: Def late_ok : P := late_axiom  (VALID; populates Heap.eval & memo.ty for `late_const`)
+        let late_ok = a.intern_name_str(NameId::ANONYMOUS, "late_ok");
+        a.push_decl(Decl::Definition {
+            name: late_ok,
+            level_params: Box::new([]),
+            ty: p_const,
+            val: late_const,
+            hints: ReducibilityHints::Opaque,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([late_ok]),
+        });
+        a.finalize_readonly();
+
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let ns = SharedNaturals::default();
+        let mut checker = Check::new(&view, Primitives::new(&view), &ns);
+
+        // Construct a 2-partition Queue 2 plan where worker 1 owns `[2..4)` (`late_axiom`, `late_ok`)
+        // and worker 0 owns `[0..2)` (`P`, `early_bad`). Running ONLY worker 1 forces it to check
+        // `[2..4)` into its warm Heap first and then steal `[0..2)` backward.
+        let plan = DualQueuePlan {
+            heavy: Vec::new(),
+            light: vec![0, 1, 2, 3],
+            partitions: vec![PartitionState::new(0, 2), PartitionState::new(2, 4)],
+        };
+        let q1_next = AtomicUsize::new(0);
+        let earliest_err = AtomicU32::new(u32::MAX);
+        let (_, err_opt) = run_dual_queue_worker(
+            &mut checker,
+            &view.groups,
+            &plan,
+            1,
+            &q1_next,
+            &earliest_err,
+        );
+        let (decl_idx, err) = err_opt
+            .expect("backward work-steal must clear warm Heap and reject forward ref `early_bad`");
+        assert_eq!(decl_idx, 1);
+        assert!(
+            matches!(err.into_outcome(), KernelOutcome::Rejected(ref d) if d.code == "UNKNOWN_CONST"),
+            "expected UNKNOWN_CONST on forward ref"
         );
     }
 }

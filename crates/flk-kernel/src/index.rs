@@ -308,7 +308,7 @@ impl DenseIndex {
 pub(crate) struct ValueCache {
     slots: Box<[(u64, V); 1 << Self::BITS]>,
     gen_tag: u64,
-    writes: usize,
+    dirty: bool,
 }
 
 impl Default for ValueCache {
@@ -319,7 +319,7 @@ impl Default for ValueCache {
                 .try_into()
                 .expect("fixed ValueCache slot count"),
             gen_tag: Self::GEN_STEP,
-            writes: 0,
+            dirty: false,
         }
     }
 }
@@ -351,22 +351,17 @@ impl ValueCache {
     #[inline(always)]
     pub(crate) fn put(&mut self, a: u32, b: u32, v: V) {
         debug_assert!(a < Self::MAX_A && b < Self::MAX_B);
-        self.writes = self.writes.saturating_add(1);
+        self.dirty = true;
         let key = self.gen_tag | ((a as u64) << 31) | (b as u64);
         self.slots[Self::pos(key)] = (key, v);
     }
 
-    #[inline(always)]
-    pub(crate) fn len(&self) -> usize {
-        self.writes
-    }
-
     #[inline]
     pub(crate) fn clear(&mut self) {
-        if self.writes == 0 {
+        if !self.dirty {
             return;
         }
-        self.writes = 0;
+        self.dirty = false;
         self.gen_tag = self.gen_tag.wrapping_add(Self::GEN_STEP);
         if self.gen_tag == 0 {
             self.slots.fill((0, 0));
@@ -509,11 +504,11 @@ mod tests {
         cache.put(7, 9, 123);
         assert_eq!(cache.get(0, 0), 42);
         assert_eq!(cache.get(7, 9), 123);
-        assert_eq!(cache.len(), 2);
+        assert!(cache.dirty);
 
         // O(1) generation-bumped clear invalidates prior entries without touching slots.
         cache.clear();
-        assert_eq!(cache.len(), 0);
+        assert!(!cache.dirty);
         assert_eq!(cache.get(0, 0), 0);
         assert_eq!(cache.get(7, 9), 0);
 
@@ -526,13 +521,12 @@ mod tests {
         }
         assert_eq!(cache.gen_tag, ValueCache::GEN_STEP * 2);
 
-        // `writes` must saturate instead of wrapping back to 0 (critical on 32-bit wasm32).
-        cache.writes = usize::MAX;
+        // Repeated puts keep `dirty == true` with zero counter overflow risk (including 32-bit wasm32).
         cache.put(9, 10, 55);
-        assert_eq!(cache.len(), usize::MAX);
+        assert!(cache.dirty);
         assert_eq!(cache.get(9, 10), 55);
         cache.clear();
-        assert_eq!(cache.len(), 0);
+        assert!(!cache.dirty);
         assert_eq!(cache.get(9, 10), 0);
     }
 
