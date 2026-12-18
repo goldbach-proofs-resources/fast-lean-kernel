@@ -1187,7 +1187,7 @@ fn validate_inductive_block_spans_range(
     Ok(())
 }
 
-fn validate_inductive_block_spans(arena: &GlobalArena) -> Result<(), KernelError> {
+pub fn validate_inductive_block_spans(arena: &GlobalArena) -> Result<(), KernelError> {
     let mut block_idx = 0usize;
     let mut decl_idx = 0usize;
 

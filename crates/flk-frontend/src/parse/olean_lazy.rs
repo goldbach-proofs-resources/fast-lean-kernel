@@ -877,12 +877,9 @@ fn decode_lazy_module(
             digests,
         });
     }
-    let est_exprs = (pub_bytes.len() / 64).clamp(64, 1 << 24);
-    let est_names = (est_exprs / 16).clamp(32, 1 << 20);
-    let est_levels = (est_exprs / 64).clamp(16, 1 << 16);
-    let est_decls = (est_exprs / 32).clamp(16, 1 << 18);
-    let mut arena =
-        GlobalArena::with_capacity_uninterned_exprs(est_names, est_levels, est_exprs, est_decls);
+    // `load_olean_into_arena` immediately allocates an exact-sized staged arena for
+    // empty targets, so avoid redundant upfront preallocation here.
+    let mut arena = GlobalArena::new();
     load_olean_into_arena(&pub_bytes, &mut arena)?;
     Ok(DecodedLazyModule {
         arena,

@@ -1294,7 +1294,7 @@ negative_test = "captured_cache_rejects_distinct_open_levels"
 id = "main_standalone_kproof_non_consuming_compiler_axiom_gate"
 category = "cli"
 file = "crates/flk-cli/src/lib.rs"
-description = "Non-consuming standalone --kproof --allow-unsafe --verify-builtins must enforce enforce_kproof_compiler_axiom_gate to decline compiler axioms"
+description = "Non-consuming standalone --kproof --allow-unsafe (--snapshot-out) must enforce enforce_kproof_compiler_axiom_gate to decline compiler axioms"
 anchor = '''            let (mut outcome, stats) = check_arena_v2(&arena, config);
             enforce_builtins_pin(&arena, cli.verify_builtins, &mut outcome);
             if mode == RunMode::KProof {'''
@@ -1304,6 +1304,36 @@ replacement = '''            let (mut outcome, stats) = check_arena_v2(&arena, c
 target = "unit_kproof_cli"
 positive_test = "valid_kproof_with_propext_and_id_thm_passes_and_emits_json"
 negative_test = "ind202_standalone_kproof_allow_unsafe_declines_compiler_axioms"
+
+[[guards]]
+id = "main_consuming_verify_builtins_pin_gate"
+category = "cli"
+file = "crates/flk-cli/src/lib.rs"
+description = "Consuming-mode CLI verification must enforce enforce_builtins_pin on the verified builtin subset after check_arena_v2_consuming returns Accepted"
+anchor = '''            if let Some(mini_arena) = builtins_mini.as_ref() {
+                enforce_builtins_pin(mini_arena, cli.verify_builtins, &mut outcome);
+            }'''
+replacement = '''            if let Some(mini_arena) = builtins_mini.as_ref() {
+                enforce_builtins_pin(mini_arena, false, &mut outcome);
+            }'''
+target = "unit_kproof_cli"
+positive_test = "valid_kproof_with_propext_and_id_thm_passes_and_emits_json"
+negative_test = "issue387_verify_builtins_consuming_mode_preserves_error_precedence"
+
+[[guards]]
+id = "main_ndjson_consuming_verify_builtins_pin_gate"
+category = "cli"
+file = "crates/flk-cli/src/lib.rs"
+description = "Consuming-mode NDJSON audit verification must enforce enforce_builtins_pin on the verified builtin subset after check_arena_v2_consuming returns Accepted"
+anchor = '''                if let Some(mini_arena) = builtins_mini.as_ref() {
+                    enforce_builtins_pin(mini_arena, verify_builtins_flag, &mut o);
+                }'''
+replacement = '''                if let Some(mini_arena) = builtins_mini.as_ref() {
+                    enforce_builtins_pin(mini_arena, false, &mut o);
+                }'''
+target = "unit_kproof_cli"
+positive_test = "valid_kproof_with_propext_and_id_thm_passes_and_emits_json"
+negative_test = "issue387_verify_builtins_consuming_mode_preserves_error_precedence"
 
 [[guards]]
 id = "olean_lazy_sidecar_file_identity_toctou_gate"

@@ -1,7 +1,7 @@
 #![deny(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::wildcard_enum_match_arm))]
 
-use flk_builtins_audit::{verify_builtins, BuiltinsPinWatchlist};
+use flk_builtins_audit::{extract_builtins_audit_subset, verify_builtins, BuiltinsPinWatchlist};
 use flk_frontend::daemon::{serve_stdio, CheckOutcome, CheckRequest, CheckResponse, DaemonBackend};
 use flk_frontend::io::check_file_v2;
 use flk_frontend::parse::kproof::{
@@ -42,7 +42,8 @@ use flk_frontend::snapshot::{
 use flk_ir::arena::intern::{ArenaCheckpoint, GlobalArena, WellKnownNames};
 use flk_ir::types::{Decl, ExprId, ExprTag, KernelError, KernelOutcome, NameId, NameNode};
 use flk_kernel::decl::{
-    topo_sort_arena_range_with_upgrades, topo_sort_olean_arena, CheckConfig, CheckStats,
+    topo_sort_arena_range_with_upgrades, topo_sort_olean_arena, validate_inductive_block_spans,
+    CheckConfig, CheckStats,
 };
 use flk_kernel::{
     check_arena_v2, check_arena_v2_consuming, check_direct_program, CheckPolicy, DirectProgram,
@@ -2283,6 +2284,20 @@ fn enforce_kproof_compiler_axiom_gate(
     }
 }
 
+fn prepare_olean_arena_order(
+    arena: &mut GlobalArena,
+    load_summary: Option<&ModuleClosureSummary>,
+    single_root_olean: bool,
+) -> Result<(), KernelError> {
+    if single_root_olean
+        && load_summary.is_some_and(|s| s.pre_sorted && s.cross_module_upgrades == 0)
+    {
+        validate_inductive_block_spans(arena)
+    } else {
+        topo_sort_olean_arena(arena)
+    }
+}
+
 fn enforce_builtins_pin(arena: &GlobalArena, verify: bool, outcome: &mut KernelOutcome) {
     if verify && matches!(outcome, KernelOutcome::Accepted) {
         if let Err(err) = verify_builtins(arena) {
@@ -3084,7 +3099,11 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                     }
                 }
             } else {
-                if let Err(err) = topo_sort_olean_arena(&mut arena) {
+                if let Err(err) = prepare_olean_arena_order(
+                    &mut arena,
+                    load_summary.as_ref(),
+                    cli.olean_modules.len() == 1,
+                ) {
                     let total_wall = wall_start.elapsed();
                     let (outcome, stats, audit, receipt_data) = fail_loaded_arena(
                         &arena,
@@ -3312,7 +3331,11 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             }
         }
 
-        if let Err(err) = topo_sort_olean_arena(&mut arena) {
+        if let Err(err) = prepare_olean_arena_order(
+            &mut arena,
+            load_summary.as_ref(),
+            mode == RunMode::Olean && cli.olean_modules.len() == 1,
+        ) {
             let total_wall = wall_start.elapsed();
             let (outcome, stats, audit, receipt_data) = fail_loaded_arena(
                 &arena,
@@ -3337,7 +3360,18 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             policy,
             ..CheckConfig::default()
         };
-        let can_consume = cli.snapshot_out.is_none() && !cli.verify_builtins;
+        // When `--verify-builtins` is active in consuming mode, extract ONLY the pure-structural
+        // watched-builtins declaration subgraph (< 1 MiB, zero symbolic evaluation) BEFORE
+        // consuming `arena`, then run `enforce_builtins_pin(&mini_arena, ...)` STRICTLY AFTER
+        // `check_arena_v2_consuming` returns `Accepted`. This guarantees `AuditEval` NEVER touches
+        // an unverified arena (preventing Ω infinite loops, OOMs, and malformed-RecEntry aborts).
+        let builtins_mini = if cli.snapshot_out.is_none() && cli.verify_builtins {
+            extract_builtins_audit_subset(&arena)
+        } else {
+            None
+        };
+        let can_consume =
+            cli.snapshot_out.is_none() && (!cli.verify_builtins || builtins_mini.is_some());
         if can_consume {
             let mut pre_audit_outcome = KernelOutcome::Accepted;
             if mode == RunMode::KProof {
@@ -3378,6 +3412,9 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 ReceiptData::default()
             };
             let (mut outcome, stats) = check_arena_v2_consuming(&mut arena, config);
+            if let Some(mini_arena) = builtins_mini.as_ref() {
+                enforce_builtins_pin(mini_arena, cli.verify_builtins, &mut outcome);
+            }
             if matches!(outcome, KernelOutcome::Accepted) {
                 outcome = pre_audit_outcome;
             }
@@ -3543,68 +3580,52 @@ fn check_ndjson_parse_result_for_audit(
         Ok(mut arena) => {
             arena.finalize_readonly();
             arena.drop_expr_intern_tables();
-            if !verify_builtins_flag {
-                let mut pre_audit_outcome = KernelOutcome::Accepted;
-                let audit = audit_axioms(
-                    &arena,
-                    RunMode::Ndjson,
-                    &[],
-                    allowed,
-                    check_axioms_of,
-                    &mut pre_audit_outcome,
-                );
-                let receipt_data = if receipt_summary_needed {
-                    collect_receipt_data(
-                        &arena,
-                        RunMode::Ndjson,
-                        &[],
-                        None,
-                        &[],
-                        check_axioms_of,
-                        None,
-                        &[],
-                        audit.as_ref(),
-                        receipt_opts,
-                    )
-                } else {
-                    ReceiptData::default()
-                };
-                let (mut outcome, stats) = check_arena_v2_consuming(&mut arena, config);
-                if matches!(outcome, KernelOutcome::Accepted) {
-                    outcome = pre_audit_outcome;
-                }
-                let total_wall = wall_start.map_or(Duration::ZERO, |t| t.elapsed());
-                (outcome, stats, audit, receipt_data, total_wall)
+            let builtins_mini = if verify_builtins_flag {
+                extract_builtins_audit_subset(&arena)
             } else {
-                let (mut outcome, stats) = check_arena_v2(&arena, config);
-                enforce_builtins_pin(&arena, verify_builtins_flag, &mut outcome);
-                let audit = audit_axioms(
+                None
+            };
+            let mut pre_audit_outcome = KernelOutcome::Accepted;
+            let audit = audit_axioms(
+                &arena,
+                RunMode::Ndjson,
+                &[],
+                allowed,
+                check_axioms_of,
+                &mut pre_audit_outcome,
+            );
+            let receipt_data = if receipt_summary_needed {
+                collect_receipt_data(
                     &arena,
                     RunMode::Ndjson,
                     &[],
-                    allowed,
+                    None,
+                    &[],
                     check_axioms_of,
-                    &mut outcome,
-                );
-                let total_wall = wall_start.map_or(Duration::ZERO, |t| t.elapsed());
-                let receipt_data = if receipt_summary_needed {
-                    collect_receipt_data(
-                        &arena,
-                        RunMode::Ndjson,
-                        &[],
-                        None,
-                        &[],
-                        check_axioms_of,
-                        None,
-                        &[],
-                        audit.as_ref(),
-                        receipt_opts,
-                    )
-                } else {
-                    ReceiptData::default()
-                };
-                (outcome, stats, audit, receipt_data, total_wall)
+                    None,
+                    &[],
+                    audit.as_ref(),
+                    receipt_opts,
+                )
+            } else {
+                ReceiptData::default()
+            };
+            let (mut outcome, stats) = if !verify_builtins_flag || builtins_mini.is_some() {
+                let (mut o, s) = check_arena_v2_consuming(&mut arena, config);
+                if let Some(mini_arena) = builtins_mini.as_ref() {
+                    enforce_builtins_pin(mini_arena, verify_builtins_flag, &mut o);
+                }
+                (o, s)
+            } else {
+                let (mut o, s) = check_arena_v2(&arena, config);
+                enforce_builtins_pin(&arena, verify_builtins_flag, &mut o);
+                (o, s)
+            };
+            if matches!(outcome, KernelOutcome::Accepted) {
+                outcome = pre_audit_outcome;
             }
+            let total_wall = wall_start.map_or(Duration::ZERO, |t| t.elapsed());
+            (outcome, stats, audit, receipt_data, total_wall)
         }
         Err(e) if e.code == "UNIMPLEMENTED" => (
             KernelOutcome::Declined(e.detail),
@@ -4601,7 +4622,11 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
             }
         }
 
-        if let Err(err) = topo_sort_olean_arena(&mut arena) {
+        if let Err(err) = prepare_olean_arena_order(
+            &mut arena,
+            load_summary.as_ref(),
+            cli.olean_modules.len() == 1,
+        ) {
             exit_for_outcome(&KernelOutcome::Rejected(err));
         }
 

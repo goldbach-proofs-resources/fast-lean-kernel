@@ -181,19 +181,6 @@ fn read_open_sibling_bytes(mut file: File, raw_len: u64, extension: &str) -> Res
     Ok(bytes)
 }
 
-pub(super) fn read_sibling_bytes_with_identity(
-    public: &Path,
-    extension: &str,
-) -> Result<Option<(Vec<u8>, FileIdentity)>> {
-    let Some((file, raw_len)) = open_sibling(public, extension)? else {
-        return Ok(None);
-    };
-    let meta = file.metadata().map_err(io_error)?;
-    let ident = FileIdentity::from_metadata(&meta);
-    let bytes = read_open_sibling_bytes(file, raw_len, extension)?;
-    Ok(Some((bytes, ident)))
-}
-
 /// Open a sibling sidecar and verify its `FileIdentity` against `expected` BEFORE allocating
 /// or reading its payload bytes, rejecting disappeared, newly appeared, or same-size-swapped
 /// sidecars with `olean_changed_since_discovery`.
@@ -202,7 +189,7 @@ pub(super) fn read_sibling_bytes_matching_identity(
     extension: &str,
     expected: Option<FileIdentity>,
 ) -> Result<Option<Vec<u8>>> {
-    let Some((file, raw_len)) = open_sibling(public, extension)? else {
+    let Some((file, _raw_len)) = open_sibling(public, extension)? else {
         if expected.is_some() {
             return Err(KernelError::new(
                 "olean_changed_since_discovery",
@@ -219,7 +206,7 @@ pub(super) fn read_sibling_bytes_matching_identity(
             format!("{extension} sidecar appeared or changed between discovery and decode"),
         ));
     }
-    let bytes = read_open_sibling_bytes(file, raw_len, extension)?;
+    let bytes = read_open_sibling_bytes(file, meta.len(), extension)?;
     Ok(Some(bytes))
 }
 
@@ -372,12 +359,10 @@ fn load_parts(
         ));
     }
     let pub_bytes = read_exact_file(pub_file, pub_len, "module")?;
-    let private_loaded = read_sibling_bytes_with_identity(&file.path, "olean.private")?;
-    let server_loaded = read_sibling_bytes_with_identity(&file.path, "olean.server")?;
-    let private_id = private_loaded.as_ref().map(|(_, id)| *id);
-    let server_id = server_loaded.as_ref().map(|(_, id)| *id);
-    let private = private_loaded.map(|(b, _)| b);
-    let server = server_loaded.map(|(b, _)| b);
+    let private =
+        read_sibling_bytes_matching_identity(&file.path, "olean.private", expected.private_id)?;
+    let server =
+        read_sibling_bytes_matching_identity(&file.path, "olean.server", expected.server_id)?;
     // Discovery and loading are separated in time. Fail closed on any public/sidecar
     // disappearance, appearance, size/inode/ctime change, or metadata drift instead
     // of silently downgrading or mixing snapshots.
@@ -386,8 +371,6 @@ fn load_parts(
         || server.is_some() != expected.has_server
         || private.as_ref().map_or(0, |b| b.len() as u64) != expected.private_bytes
         || server.as_ref().map_or(0, |b| b.len() as u64) != expected.server_bytes
-        || private_id != expected.private_id
-        || server_id != expected.server_id
     {
         return Err(KernelError::new(
             "olean_changed_since_discovery",
@@ -481,13 +464,9 @@ fn load_parts(
             bytes: (pub_bytes.len() as u64).saturating_add(server.len() as u64),
         })
     } else {
-        let est_exprs = (pub_bytes.len() / 48).clamp(64, 1 << 24);
-        let est_names = (est_exprs / 16).clamp(32, 1 << 20);
-        let est_levels = (est_exprs / 64).clamp(16, 1 << 16);
-        let est_decls = (est_exprs / 32).clamp(16, 1 << 18);
-        let mut arena = GlobalArena::with_capacity_uninterned_exprs(
-            est_names, est_levels, est_exprs, est_decls,
-        );
+        // `load_olean_into_arena` immediately allocates an exact-sized staged arena for
+        // empty targets, so avoid redundant upfront preallocation here.
+        let mut arena = GlobalArena::new();
         let stats = load_olean_into_arena(&pub_bytes, &mut arena)?;
         crate::kernel::decl::topo_sort_olean_arena(&mut arena)?;
         Ok(DecodedShard {
@@ -770,6 +749,8 @@ fn load_module_closure_with_private_inner<F: FnOnce()>(
         constants: merged.constants,
         unique_constants: merged.arena.num_decls(),
         expr_nodes: merged.arena.num_exprs(),
+        cross_module_upgrades: merged.cross_module_upgrades,
+        pre_sorted: true,
         discovery_time: loading - start,
         loading_time: end - loading,
         elapsed: end - start,
@@ -1197,5 +1178,68 @@ mod tests {
             estimate_closure_capacities(10, 1_000_000, 0, 0),
             (0, 0, 0, 0)
         );
+    }
+
+    #[test]
+    fn issue387_private_sidecar_toctou_and_cross_module_upgrade_flag() {
+        let dir = ScratchDir::new();
+        let search = OleanSearchPath::new([&dir.0]);
+
+        // 1. Closure without cross-module axiom upgrades sets `pre_sorted = true` and `cross_module_upgrades = 0`.
+        let mut w_leaf = OleanTestWriter::new(0x10000);
+        let d_leaf = w_leaf.axiom_decl("leaf_ax");
+        write_mod(&dir.0, "Leaf", "olean", &w_leaf.finish(&[], &[d_leaf]));
+
+        let mut w_root_pub = OleanTestWriter::new(0x10000);
+        let d_root = w_root_pub.axiom_decl("root_ax");
+        write_mod(
+            &dir.0,
+            "Root",
+            "olean",
+            &w_root_pub.finish(&[("Leaf", true)], &[d_root]),
+        );
+        let mut w_root_priv = OleanTestWriter::new(0x40000);
+        let d_root_priv = w_root_priv.thm_decl("root_priv_thm");
+        let priv_bytes = w_root_priv.finish(&[("Leaf", true)], &[d_root, d_root_priv]);
+        write_mod(&dir.0, "Root", "olean.private", &priv_bytes);
+
+        let (_arena, summary) =
+            load_module_closure_with_private(&search, &["Root"], LoadOptions::default(), 2)
+                .unwrap();
+        assert!(summary.pre_sorted);
+        assert_eq!(summary.cross_module_upgrades, 0);
+
+        // 2. Same-size atomic sidecar replacement between discovery and decode MUST be rejected
+        //    via `FileIdentity` before reading bytes.
+        let priv_path = dir.0.join("Root.olean.private");
+        let swap_path = dir.0.join("Root.olean.private.swap");
+        let err = load_module_closure_with_private_with_after_discovery_hook(
+            &search,
+            &["Root"],
+            LoadOptions::default(),
+            2,
+            || {
+                fs::write(&swap_path, &priv_bytes).unwrap();
+                fs::rename(&swap_path, &priv_path).unwrap();
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "olean_changed_since_discovery", "{err}");
+
+        // 3. Cross-module axiom upgrade in a downstream module increments `cross_module_upgrades > 0`
+        //    so callers trigger full-closure topological sorting.
+        let mut w_upg = OleanTestWriter::new(0x10000);
+        let d_upg = w_upg.thm_decl("leaf_ax");
+        write_mod(
+            &dir.0,
+            "Upgrader",
+            "olean",
+            &w_upg.finish(&[("Leaf", true)], &[d_upg]),
+        );
+        let (_arena2, summary2) =
+            load_module_closure_with_private(&search, &["Upgrader"], LoadOptions::default(), 2)
+                .unwrap();
+        assert!(summary2.pre_sorted);
+        assert_eq!(summary2.cross_module_upgrades, 1);
     }
 }
