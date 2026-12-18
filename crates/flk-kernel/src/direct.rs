@@ -113,10 +113,11 @@ pub(crate) struct CompactNames {
 }
 
 impl CompactNames {
-    fn with_capacity(est_names: usize, preallocate_index: bool) -> Self {
+    fn with_capacity(est_names: usize, preallocate_index: bool) -> (Self, bool) {
+        let mut prealloc_failed = false;
         let mut nodes = Vec::new();
-        if nodes.try_reserve(est_names.max(1)).is_err() {
-            nodes.reserve(1);
+        if est_names > 0 && nodes.try_reserve(est_names).is_err() {
+            prealloc_failed = true;
         }
         nodes.push(CompactName {
             parent_and_tag: 0,
@@ -124,21 +125,39 @@ impl CompactNames {
             b: 0,
         });
         let mut bytes = Vec::new();
-        let _ = bytes.try_reserve(est_names.saturating_mul(6));
-        let index = if preallocate_index {
-            Index::with_capacity(est_names)
+        if !prealloc_failed
+            && est_names > 0
+            && bytes.try_reserve(est_names.saturating_mul(6)).is_err()
+        {
+            prealloc_failed = true;
+        }
+        let index = if !prealloc_failed && preallocate_index {
+            let idx = Index::with_capacity(est_names);
+            if est_names > 0 && idx.is_empty_storage() {
+                prealloc_failed = true;
+            }
+            idx
         } else {
             Index::default()
         };
-        Self {
-            nodes,
-            bytes,
-            index,
-            lean_root: None,
-            lean_of_reduce_bool: None,
-            lean_of_reduce_nat: None,
-            lean_trust_compiler: None,
-        }
+        (
+            Self {
+                nodes,
+                bytes,
+                index,
+                lean_root: None,
+                lean_of_reduce_bool: None,
+                lean_of_reduce_nat: None,
+                lean_trust_compiler: None,
+            },
+            prealloc_failed,
+        )
+    }
+
+    #[inline]
+    fn has_excess_capacity(&self) -> bool {
+        self.nodes.capacity() > self.nodes.len().saturating_mul(4).max(4_096)
+            || self.bytes.capacity() > self.bytes.len().saturating_mul(4).max(16_384)
     }
 
     #[inline]
@@ -208,7 +227,12 @@ impl CompactNames {
 
     #[inline]
     fn intern_str(&mut self, parent: NameId, s: &str) -> Result<NameId, KernelError> {
-        debug_assert!((parent.0 as usize) < self.nodes.len());
+        if (parent.0 as usize) >= self.nodes.len() {
+            return Err(KernelError::new(
+                "INVALID_NAME",
+                format!("parent NameId({}) out of bounds", parent.0),
+            ));
+        }
         let sb = s.as_bytes();
         let hash = hash_name_str(parent.0, sb);
         let next_id = self.nodes.len();
@@ -268,7 +292,12 @@ impl CompactNames {
 
     #[inline]
     fn intern_num(&mut self, parent: NameId, n: u64) -> Result<NameId, KernelError> {
-        debug_assert!((parent.0 as usize) < self.nodes.len());
+        if (parent.0 as usize) >= self.nodes.len() {
+            return Err(KernelError::new(
+                "INVALID_NAME",
+                format!("parent NameId({}) out of bounds", parent.0),
+            ));
+        }
         let tagged_parent = parent.0 | NAME_NUM_BIT;
         let lo = n as u32;
         let hi = (n >> 32) as u32;
@@ -593,6 +622,36 @@ fn src_expr_has_loose_bvar_exact_with_scratch(
     false
 }
 
+/// Join all parallel `verify_pending_high_roots` worker threads and propagate the first
+/// worker panic (if any) via `resume_unwind`, so a panicking soundness shard can never
+/// be silently treated as `None` (no loose BVar).
+#[cfg(feature = "native-io")]
+fn join_high_root_workers(
+    handles: Vec<std::thread::ScopedJoinHandle<'_, Option<(usize, NameId)>>>,
+) -> Option<(usize, NameId)> {
+    let mut best: Option<(usize, NameId)> = None;
+    let mut first_panic: Option<Box<dyn std::any::Any + Send>> = None;
+    for h in handles {
+        match h.join() {
+            Ok(Some(hit)) => {
+                if best.is_none_or(|b| hit.0 < b.0) {
+                    best = Some(hit);
+                }
+            }
+            Ok(None) => {}
+            Err(payload) => {
+                if first_panic.is_none() {
+                    first_panic = Some(payload);
+                }
+            }
+        }
+    }
+    if let Some(payload) = first_panic {
+        std::panic::resume_unwind(payload);
+    }
+    best
+}
+
 /// Validate all deferred `HIGH_USE` declaration roots (those with `seq <= max_seq`),
 /// returning the earliest `(seq, V2Error)` in declaration order if any root has a loose BVar.
 fn verify_pending_high_roots(
@@ -646,15 +705,7 @@ fn verify_pending_high_roots(
                     for chunk in pending.chunks(chunk_len) {
                         handles.push(scope.spawn(move || check_slice(chunk)));
                     }
-                    let mut best: Option<(usize, NameId)> = None;
-                    for h in handles {
-                        if let Ok(Some(hit)) = h.join() {
-                            if best.is_none_or(|b| hit.0 < b.0) {
-                                best = Some(hit);
-                            }
-                        }
-                    }
-                    best
+                    join_high_root_workers(handles)
                 })
             } else {
                 check_slice(pending)
@@ -738,6 +789,7 @@ pub struct DirectProgramBuilder {
     /// Exact maximum loose `BVar` binder depth (`0..=254`, sticky `255` = `>= 255`).
     /// Dropped at `finish()` before kernel checking begins (zero Peak RSS overhead).
     max_loose: Vec<u8>,
+    prealloc_failed: bool,
     format_version: Option<Box<str>>,
 }
 
@@ -746,8 +798,9 @@ impl DirectProgramBuilder {
         // Heuristic pre-sizing: lean4export NDJSON averages 56.2–61.4 B/expr across
         // init/std/cedar/con-leche/navier-stokes-euler/cslib/mathlib. Using `/ 55`
         // prevents 2x Vec realloc doubling near EOF while keeping virtual slack <= 7%.
-        // All large reservations use `try_reserve` so adversarial sparse/whitespace
-        // inputs never OOM upfront before parsing line 1.
+        // All large reservations use `try_reserve` and short-circuit on the first failure
+        // so adversarial sparse/whitespace inputs never OOM upfront or leave partially
+        // over-reserved sibling tables behind.
         let est_exprs = (byte_len / 55).min(1 << 27);
         let est_names = (est_exprs / 24).clamp(16, 1 << 23);
         let est_levels = (est_exprs / 64).clamp(16, 1 << 16);
@@ -755,26 +808,48 @@ impl DirectProgramBuilder {
 
         let mut owned = OwnedProgram::new();
         owned.lists = Lists::with_singletons(est_levels.min(4_096));
-        let _ = owned.exprs.try_reserve(est_exprs);
-        let _ = owned.decls.try_reserve(est_decls);
-        let _ = owned.groups.try_reserve(est_decls);
-        let _ = owned.by_name.try_reserve(est_names);
-
         let mut uses = Vec::new();
-        let _ = uses.try_reserve(est_exprs);
         let mut max_loose = Vec::new();
-        let _ = max_loose.try_reserve(est_exprs);
-
-        let names = CompactNames::with_capacity(est_names, byte_len >= 65_536);
-
         let mut levels = Vec::new();
-        let _ = levels.try_reserve(est_levels.max(1));
-        levels.push(LevelNode::Zero);
         let mut level_has_param = Vec::new();
-        let _ = level_has_param.try_reserve(est_levels.max(1));
+
+        let mut prealloc_failed = false;
+        let mut try_res = |res: Result<(), std::collections::TryReserveError>| {
+            if res.is_err() {
+                prealloc_failed = true;
+                false
+            } else {
+                true
+            }
+        };
+        let _ = try_res(owned.exprs.try_reserve(est_exprs))
+            && try_res(uses.try_reserve(est_exprs))
+            && try_res(max_loose.try_reserve(est_exprs))
+            && try_res(owned.decls.try_reserve(est_decls))
+            && try_res(owned.groups.try_reserve(est_decls))
+            && try_res(owned.by_name.try_reserve(est_names))
+            && try_res(levels.try_reserve(est_levels.max(1)))
+            && try_res(level_has_param.try_reserve(est_levels.max(1)));
+
+        levels.push(LevelNode::Zero);
         level_has_param.push(false);
-        let level_index = if byte_len >= 65_536 {
-            Index::with_capacity(est_levels)
+
+        let names = if prealloc_failed {
+            CompactNames::with_capacity(0, false).0
+        } else {
+            let (names, names_failed) = CompactNames::with_capacity(est_names, byte_len >= 65_536);
+            if names_failed {
+                prealloc_failed = true;
+            }
+            names
+        };
+
+        let level_index = if !prealloc_failed && byte_len >= 65_536 {
+            let idx = Index::with_capacity(est_levels);
+            if est_levels > 0 && idx.is_empty_storage() {
+                prealloc_failed = true;
+            }
+            idx
         } else {
             Index::default()
         };
@@ -797,8 +872,14 @@ impl DirectProgramBuilder {
             first_validation_err: None,
             pending_high_roots: Vec::new(),
             max_loose,
+            prealloc_failed,
             format_version: None,
         }
+    }
+
+    #[inline]
+    pub fn prealloc_failed(&self) -> bool {
+        self.prealloc_failed
     }
 
     #[inline]
@@ -831,9 +912,39 @@ impl DirectProgramBuilder {
 
     #[inline]
     pub fn intern_level(&mut self, node: LevelNode) -> Result<LevelId, KernelError> {
-        if node == LevelNode::Zero {
-            return Ok(LevelId::ZERO);
-        }
+        let has_param = match node {
+            LevelNode::Zero => return Ok(LevelId::ZERO),
+            LevelNode::Succ(u) => *self.level_has_param.get(u.0 as usize).ok_or_else(|| {
+                KernelError::new(
+                    "INVALID_LEVEL",
+                    format!("LevelId({}) out of bounds in Level::Succ", u.0),
+                )
+            })?,
+            LevelNode::Max(u, v) | LevelNode::IMax(u, v) => {
+                let hu = *self.level_has_param.get(u.0 as usize).ok_or_else(|| {
+                    KernelError::new(
+                        "INVALID_LEVEL",
+                        format!("LevelId({}) out of bounds in Level::Max/IMax", u.0),
+                    )
+                })?;
+                let hv = *self.level_has_param.get(v.0 as usize).ok_or_else(|| {
+                    KernelError::new(
+                        "INVALID_LEVEL",
+                        format!("LevelId({}) out of bounds in Level::Max/IMax", v.0),
+                    )
+                })?;
+                hu || hv
+            }
+            LevelNode::Param(n) => {
+                if (n.0 as usize) >= self.names.len() {
+                    return Err(KernelError::new(
+                        "INVALID_NAME",
+                        format!("NameId({}) out of bounds in Level::Param", n.0),
+                    ));
+                }
+                true
+            }
+        };
         let hash = hash_level_node(node);
         let next_id = self.levels.len();
         if next_id >= u32::MAX as usize {
@@ -853,14 +964,6 @@ impl DirectProgramBuilder {
         {
             return Ok(LevelId(existing));
         }
-        let has_param = match node {
-            LevelNode::Zero => false,
-            LevelNode::Succ(u) => self.level_has_param[u.0 as usize],
-            LevelNode::Max(u, v) | LevelNode::IMax(u, v) => {
-                self.level_has_param[u.0 as usize] || self.level_has_param[v.0 as usize]
-            }
-            LevelNode::Param(_) => true,
-        };
         self.levels.push(node);
         self.level_has_param.push(has_param);
         Ok(LevelId(next_id as u32))
@@ -903,22 +1006,33 @@ impl DirectProgramBuilder {
 
     #[inline]
     pub fn push_sort(&mut self, level: LevelId) -> Result<ExprId, KernelError> {
-        let uses = if self.level_has_param[level.0 as usize] {
-            OPEN_LEVELS
-        } else {
-            0
+        let Some(&has_param) = self.level_has_param.get(level.0 as usize) else {
+            return Err(KernelError::new(
+                "INVALID_LEVEL",
+                format!("LevelId({}) out of bounds in Sort expr", level.0),
+            ));
         };
+        let uses = if has_param { OPEN_LEVELS } else { 0 };
         self.push_expr_raw(SrcExpr::new(TAG_SORT, 0, level.0), uses, 0)
     }
 
     #[inline]
     pub fn push_const(&mut self, name: NameId, levels: &[LevelId]) -> Result<ExprId, KernelError> {
+        if (name.0 as usize) >= self.names.len() {
+            return Err(KernelError::new(
+                "INVALID_NAME",
+                format!("NameId({}) out of bounds in Const expr", name.0),
+            ));
+        }
         let mut has_param = false;
         for &l in levels {
-            if self.level_has_param[l.0 as usize] {
-                has_param = true;
-                break;
-            }
+            let Some(&hp) = self.level_has_param.get(l.0 as usize) else {
+                return Err(KernelError::new(
+                    "INVALID_LEVEL",
+                    format!("LevelId({}) out of bounds in Const expr", l.0),
+                ));
+            };
+            has_param |= hp;
         }
         let list_id = if levels.is_empty() {
             0
@@ -938,7 +1052,7 @@ impl DirectProgramBuilder {
     #[inline(always)]
     pub fn push_app_fast(&mut self, fn_id: u32, arg_id: u32) -> Option<u32> {
         let id = self.owned.exprs.len();
-        if self.has_mdata || id >= MAX_28BIT {
+        if self.has_mdata || id >= MAX_28BIT || (fn_id as usize) >= id || (arg_id as usize) >= id {
             return None;
         }
         let uses = self.uses[fn_id as usize] | self.uses[arg_id as usize];
@@ -955,6 +1069,16 @@ impl DirectProgramBuilder {
     pub fn push_app(&mut self, fn_id: ExprId, arg_id: ExprId) -> Result<ExprId, KernelError> {
         let f = self.resolve_mdata(fn_id.0);
         let a = self.resolve_mdata(arg_id.0);
+        let n = self.uses.len();
+        if (f as usize) >= n || (a as usize) >= n {
+            return Err(KernelError::new(
+                "INVALID_EXPR",
+                format!(
+                    "ExprId({}, {}) out of bounds in App expr",
+                    fn_id.0, arg_id.0
+                ),
+            ));
+        }
         let uses = self.uses[f as usize] | self.uses[a as usize];
         let ml = self.max_loose[f as usize].max(self.max_loose[a as usize]);
         self.push_expr_raw(SrcExpr::new(TAG_APP, f, a), uses, ml)
@@ -964,6 +1088,16 @@ impl DirectProgramBuilder {
     pub fn push_lam(&mut self, domain_ty: ExprId, body: ExprId) -> Result<ExprId, KernelError> {
         let d = self.resolve_mdata(domain_ty.0);
         let b = self.resolve_mdata(body.0);
+        let n = self.uses.len();
+        if (d as usize) >= n || (b as usize) >= n {
+            return Err(KernelError::new(
+                "INVALID_EXPR",
+                format!(
+                    "ExprId({}, {}) out of bounds in Lam expr",
+                    domain_ty.0, body.0
+                ),
+            ));
+        }
         let uses = self.uses[d as usize] | expr_uses::under_binder(self.uses[b as usize]);
         let ml = self.max_loose[d as usize]
             .max(Self::max_loose_under_binder(self.max_loose[b as usize]));
@@ -974,6 +1108,16 @@ impl DirectProgramBuilder {
     pub fn push_forall(&mut self, domain_ty: ExprId, body: ExprId) -> Result<ExprId, KernelError> {
         let d = self.resolve_mdata(domain_ty.0);
         let b = self.resolve_mdata(body.0);
+        let n = self.uses.len();
+        if (d as usize) >= n || (b as usize) >= n {
+            return Err(KernelError::new(
+                "INVALID_EXPR",
+                format!(
+                    "ExprId({}, {}) out of bounds in Forall expr",
+                    domain_ty.0, body.0
+                ),
+            ));
+        }
         let uses = self.uses[d as usize] | expr_uses::under_binder(self.uses[b as usize]);
         let ml = self.max_loose[d as usize]
             .max(Self::max_loose_under_binder(self.max_loose[b as usize]));
@@ -990,6 +1134,16 @@ impl DirectProgramBuilder {
         let t = self.resolve_mdata(ty.0);
         let v = self.resolve_mdata(val.0);
         let b = self.resolve_mdata(body.0);
+        let n = self.uses.len();
+        if (t as usize) >= n || (v as usize) >= n || (b as usize) >= n {
+            return Err(KernelError::new(
+                "INVALID_EXPR",
+                format!(
+                    "ExprId({}, {}, {}) out of bounds in Let expr",
+                    ty.0, val.0, body.0
+                ),
+            ));
+        }
         let let_idx = self.owned.lets.len();
         if let_idx >= MAX_28BIT {
             return Err(KernelError::new(
@@ -1049,7 +1203,19 @@ impl DirectProgramBuilder {
         field_idx: u32,
         struct_expr: ExprId,
     ) -> Result<ExprId, KernelError> {
+        if (struct_name.0 as usize) >= self.names.len() {
+            return Err(KernelError::new(
+                "INVALID_NAME",
+                format!("NameId({}) out of bounds in Proj expr", struct_name.0),
+            ));
+        }
         let se = self.resolve_mdata(struct_expr.0);
+        if (se as usize) >= self.uses.len() {
+            return Err(KernelError::new(
+                "INVALID_EXPR",
+                format!("ExprId({}) out of bounds in Proj expr", struct_expr.0),
+            ));
+        }
         let proj_idx = self.owned.projs.len();
         if proj_idx >= MAX_28BIT {
             return Err(KernelError::new(
@@ -1067,6 +1233,12 @@ impl DirectProgramBuilder {
     #[inline]
     pub fn push_mdata(&mut self, inner: ExprId) -> Result<ExprId, KernelError> {
         let canon = self.resolve_mdata(inner.0);
+        if (canon as usize) >= self.owned.exprs.len() {
+            return Err(KernelError::new(
+                "INVALID_EXPR",
+                format!("ExprId({}) out of bounds in MData expr", inner.0),
+            ));
+        }
         let raw = self.owned.exprs[canon as usize];
         let uses = self.uses[canon as usize];
         let ml = self.max_loose[canon as usize];
@@ -1102,6 +1274,12 @@ impl DirectProgramBuilder {
     #[inline]
     fn register_name(&mut self, name: NameId, encoded_id: u32) -> R<()> {
         let ni = name.0 as usize;
+        if ni >= self.names.len() {
+            return Err(V2Error::invalid(
+                "INVALID_NAME",
+                format!("NameId({}) out of bounds in declaration", name.0),
+            ));
+        }
         if ni >= self.owned.by_name.len() {
             let target = self.names.len().max(ni + 1);
             self.owned.by_name.resize(target, u32::MAX);
@@ -1117,6 +1295,18 @@ impl DirectProgramBuilder {
     }
 
     fn check_dup_level_params(&self, decl_name: NameId, params: &[NameId]) -> R<()> {
+        for &lp in params {
+            if (lp.0 as usize) >= self.names.len() {
+                return Err(V2Error::invalid(
+                    "INVALID_NAME",
+                    format!(
+                        "level parameter NameId({}) out of bounds in {}",
+                        lp.0,
+                        self.names.format_name(decl_name.0)
+                    ),
+                ));
+            }
+        }
         if params.len() <= 1 {
             return Ok(());
         }
@@ -1801,19 +1991,33 @@ impl DirectProgramBuilder {
         self.mdata_alias = FxHashMap::default();
         self.lvl_buf = Vec::new();
 
-        // Only shrink large expression/uses vectors when vastly over-reserved (e.g.
-        // adversarial whitespace-heavy files); shrinking close-fit large corpora triggers
-        // a temporary 2x realloc copy that spikes Peak RSS.
-        let shrink_excess =
-            self.owned.exprs.capacity() > self.owned.exprs.len().saturating_mul(4).max(4_096);
+        // Only shrink tables when preallocation partially failed or actual parsed length is
+        // vastly smaller than reserved capacity (e.g. adversarial whitespace-heavy or inflated
+        // size_hint inputs). Checking each buffer independently avoids duplicate 2x realloc
+        // copies on close-fit large corpora while still reclaiming every over-reserved table
+        // (including `groups`, `uses`, `names`, `decls`, `by_name`, and `levels`).
+        let shrink_exprs = self.prealloc_failed
+            || self.owned.exprs.capacity() > self.owned.exprs.len().saturating_mul(4).max(4_096);
+        let shrink_uses = self.prealloc_failed
+            || self.uses.capacity() > self.uses.len().saturating_mul(4).max(4_096);
+        let shrink_names = self.prealloc_failed || self.names.has_excess_capacity();
+        let shrink_decls = self.prealloc_failed
+            || self.owned.decls.capacity() > self.owned.decls.len().saturating_mul(4).max(4_096);
+        let shrink_groups = self.prealloc_failed
+            || self.owned.groups.capacity() > self.owned.groups.len().saturating_mul(4).max(4_096);
+        let shrink_levels = self.prealloc_failed
+            || self.levels.capacity() > self.levels.len().saturating_mul(4).max(4_096);
 
-        let (well_known, type_anns) = self.names.finalize(&self.owned.decls, shrink_excess);
+        let (well_known, type_anns) = self.names.finalize(&self.owned.decls, shrink_names);
 
         // Ensure `by_name` covers every interned name ID so `ProgramView::get` stays dense.
         let target_names = self.names.len().max(1);
         if self.owned.by_name.len() < target_names {
             self.owned.by_name.resize(target_names, u32::MAX);
         }
+        let shrink_by_name = self.prealloc_failed
+            || self.owned.by_name.capacity()
+                > self.owned.by_name.len().saturating_mul(4).max(4_096);
 
         self.owned.synced_exprs = self.owned.exprs.len();
         self.owned.synced_decls = self.total_decls;
@@ -1823,11 +2027,22 @@ impl DirectProgramBuilder {
         self.owned.cached_wk_names_len = self.names.len();
         self.owned.freeze();
 
-        if shrink_excess {
+        if shrink_exprs {
             self.owned.exprs.shrink_to_fit();
+        }
+        if shrink_uses {
             self.uses.shrink_to_fit();
+        }
+        if shrink_decls {
             self.owned.decls.shrink_to_fit();
+        }
+        if shrink_groups {
+            self.owned.groups.shrink_to_fit();
+        }
+        if shrink_by_name {
             self.owned.by_name.shrink_to_fit();
+        }
+        if shrink_levels {
             self.levels.shrink_to_fit();
         }
 
@@ -1919,5 +2134,194 @@ pub fn check_direct_program(
             (KernelOutcome::Accepted, stats)
         }
         Err(e) => (e.into_outcome(), stats),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(all(feature = "native-io", panic = "unwind"))]
+    #[test]
+    fn direct_high_root_worker_panic_propagates_via_resume_unwind() {
+        let res = std::panic::catch_unwind(|| {
+            std::thread::scope(|scope| {
+                let h1 = scope.spawn(|| Some((42usize, NameId::ANONYMOUS)));
+                let h2 = scope.spawn(|| -> Option<(usize, NameId)> {
+                    panic!("simulated high-root soundness shard panic");
+                });
+                let h3 = scope.spawn(|| None);
+                join_high_root_workers(vec![h1, h2, h3])
+            })
+        });
+        assert!(
+            res.is_err(),
+            "join_high_root_workers MUST propagate worker panics instead of swallowing them as None"
+        );
+    }
+
+    #[test]
+    fn direct_builder_inflated_hint_and_partial_prealloc_shrink_all_tables() {
+        // 1. Inflated input hint (64 MiB) for a tiny 1-expr program must shrink ALL tables,
+        // including `groups`, `uses`, `names`, `decls`, `by_name`, and `levels`.
+        let mut b =
+            DirectProgramBuilder::with_input_len(64 * 1024 * 1024, CheckPolicy::StrictArena);
+        let n = b.intern_name_str(NameId::ANONYMOUS, "A").unwrap();
+        let prop = b.push_sort(LevelId::ZERO).unwrap();
+        b.push_axiom(n, &[], prop, false);
+        let prog = b.finish();
+        assert!(
+            prog.owned.exprs.capacity() <= 1024,
+            "exprs capacity not shrunk: {}",
+            prog.owned.exprs.capacity()
+        );
+        assert!(
+            prog.uses.capacity() <= 1024,
+            "uses capacity not shrunk: {}",
+            prog.uses.capacity()
+        );
+        assert!(
+            prog.cold.names.nodes.capacity() <= 1024,
+            "names.nodes capacity not shrunk: {}",
+            prog.cold.names.nodes.capacity()
+        );
+        assert!(
+            prog.cold.names.bytes.capacity() <= 1024,
+            "names.bytes capacity not shrunk: {}",
+            prog.cold.names.bytes.capacity()
+        );
+        assert!(
+            prog.owned.decls.capacity() <= 1024,
+            "decls capacity not shrunk: {}",
+            prog.owned.decls.capacity()
+        );
+        assert!(
+            prog.owned.groups.capacity() <= 1024,
+            "groups capacity not shrunk: {}",
+            prog.owned.groups.capacity()
+        );
+        assert!(
+            prog.owned.by_name.capacity() <= 1024,
+            "by_name capacity not shrunk: {}",
+            prog.owned.by_name.capacity()
+        );
+        assert!(
+            prog.cold.levels.capacity() <= 1024,
+            "levels capacity not shrunk: {}",
+            prog.cold.levels.capacity()
+        );
+
+        // 2. Even if `exprs` is small/not over-reserved while `groups` / `uses` / `names`
+        // were over-reserved (simulating partial preallocation failure), `finish()` must
+        // still shrink every over-reserved table.
+        let mut b2 = DirectProgramBuilder::with_input_len(0, CheckPolicy::StrictArena);
+        b2.uses.reserve(16_384);
+        b2.owned.groups.reserve(16_384);
+        b2.owned.decls.reserve(16_384);
+        b2.owned.by_name.reserve(16_384);
+        b2.names.nodes.reserve(16_384);
+        b2.names.bytes.reserve(65_536);
+        let n2 = b2.intern_name_str(NameId::ANONYMOUS, "B").unwrap();
+        let prop2 = b2.push_sort(LevelId::ZERO).unwrap();
+        b2.push_axiom(n2, &[], prop2, false);
+        let prog2 = b2.finish();
+        assert!(prog2.uses.capacity() <= 1024);
+        assert!(prog2.owned.groups.capacity() <= 1024);
+        assert!(prog2.owned.decls.capacity() <= 1024);
+        assert!(prog2.owned.by_name.capacity() <= 1024);
+        assert!(prog2.cold.names.nodes.capacity() <= 1024);
+        assert!(prog2.cold.names.bytes.capacity() <= 1024);
+    }
+
+    #[test]
+    fn direct_builder_public_api_rejects_forged_and_oob_ids_without_panic() {
+        let mut b = DirectProgramBuilder::with_input_len(0, CheckPolicy::StrictArena);
+        let valid_name = b.intern_name_str(NameId::ANONYMOUS, "A").unwrap();
+        let valid_expr = b.push_sort(LevelId::ZERO).unwrap();
+
+        // 1. Forged 28-bit aliasing NameId (`1 << 28` masks to 0 = ANONYMOUS in SrcExpr!)
+        let alias_name = NameId(1 << 28);
+        let err_const = b
+            .push_const(alias_name, &[])
+            .expect_err("28-bit aliasing NameId must be rejected by push_const");
+        assert_eq!(err_const.code, "INVALID_NAME");
+
+        // 2. OOB NameId in intern_name_str / intern_name_num / intern_level(Param) / push_proj
+        assert_eq!(
+            b.intern_name_str(NameId(99), "x").unwrap_err().code,
+            "INVALID_NAME"
+        );
+        assert_eq!(
+            b.intern_name_num(NameId(99), 1).unwrap_err().code,
+            "INVALID_NAME"
+        );
+        assert_eq!(
+            b.intern_level(LevelNode::Param(NameId(99)))
+                .unwrap_err()
+                .code,
+            "INVALID_NAME"
+        );
+        assert_eq!(
+            b.push_proj(NameId(99), 0, valid_expr).unwrap_err().code,
+            "INVALID_NAME"
+        );
+
+        // 3. OOB LevelId in intern_level / push_sort / push_const (even after a Param level)
+        let u_param = b.intern_level(LevelNode::Param(valid_name)).unwrap();
+        assert_eq!(
+            b.intern_level(LevelNode::Succ(LevelId(99)))
+                .unwrap_err()
+                .code,
+            "INVALID_LEVEL"
+        );
+        assert_eq!(
+            b.intern_level(LevelNode::Max(LevelId::ZERO, LevelId(99)))
+                .unwrap_err()
+                .code,
+            "INVALID_LEVEL"
+        );
+        assert_eq!(b.push_sort(LevelId(99)).unwrap_err().code, "INVALID_LEVEL");
+        assert_eq!(
+            b.push_const(valid_name, &[u_param, LevelId(99)])
+                .unwrap_err()
+                .code,
+            "INVALID_LEVEL"
+        );
+
+        // 4. OOB ExprId in push_app_fast / push_app / push_lam / push_forall / push_let / push_proj / push_mdata
+        assert_eq!(b.push_app_fast(0, 99), None);
+        assert_eq!(b.push_app_fast(99, 0), None);
+        assert_eq!(
+            b.push_app(valid_expr, ExprId(99)).unwrap_err().code,
+            "INVALID_EXPR"
+        );
+        assert_eq!(
+            b.push_lam(valid_expr, ExprId(99)).unwrap_err().code,
+            "INVALID_EXPR"
+        );
+        assert_eq!(
+            b.push_forall(ExprId(99), valid_expr).unwrap_err().code,
+            "INVALID_EXPR"
+        );
+        assert_eq!(
+            b.push_let(valid_expr, valid_expr, ExprId(99))
+                .unwrap_err()
+                .code,
+            "INVALID_EXPR"
+        );
+        assert_eq!(
+            b.push_proj(valid_name, 0, ExprId(99)).unwrap_err().code,
+            "INVALID_EXPR"
+        );
+        assert_eq!(b.push_mdata(ExprId(99)).unwrap_err().code, "INVALID_EXPR");
+
+        // 5. Huge forged NameId in push_axiom must NOT allocate 16 GiB in by_name; must reject cleanly.
+        b.push_axiom(NameId(u32::MAX - 1), &[], valid_expr, false);
+        let prog = b.finish();
+        let (outcome, _) = check_direct_program(&prog, CheckConfig::default());
+        assert!(
+            matches!(outcome, KernelOutcome::Rejected(ref e) if e.code == "INVALID_NAME"),
+            "expected INVALID_NAME for forged decl NameId, got {outcome:?}"
+        );
     }
 }

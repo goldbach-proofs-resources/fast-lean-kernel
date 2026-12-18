@@ -107,6 +107,11 @@ impl Index {
         }
     }
 
+    #[inline]
+    pub(crate) fn is_empty_storage(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     pub(crate) fn drop_storage(&mut self) {
         self.entries = Vec::new();
         self.len = 0;

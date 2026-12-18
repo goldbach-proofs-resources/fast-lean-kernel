@@ -1439,7 +1439,12 @@ impl NdjsonParser<GlobalArena> {
             && try_res(arena.decl_meta.try_reserve(est_decls))
             && try_res(arena.decl_by_name.try_reserve(est_decls));
 
-        Self::with_sink(arena, prealloc_failed, est_names, est_levels)
+        let (id_names, id_levels) = if prealloc_failed {
+            (0, 0)
+        } else {
+            (est_names, est_levels)
+        };
+        Self::with_sink(arena, prealloc_failed, id_names, id_levels)
     }
 }
 
@@ -1449,7 +1454,13 @@ impl NdjsonParser<DirectProgramBuilder> {
         let est_names = (est_exprs / 24).clamp(16, 1 << 23);
         let est_levels = (est_exprs / 64).clamp(16, 1 << 16);
         let builder = DirectProgramBuilder::with_input_len(byte_len, policy);
-        Self::with_sink(builder, false, est_names, est_levels)
+        let prealloc_failed = builder.prealloc_failed();
+        let (id_names, id_levels) = if prealloc_failed {
+            (0, 0)
+        } else {
+            (est_names, est_levels)
+        };
+        Self::with_sink(builder, prealloc_failed, id_names, id_levels)
     }
 }
 
