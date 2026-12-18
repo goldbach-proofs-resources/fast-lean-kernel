@@ -162,15 +162,7 @@ impl FileIdentity {
     }
 }
 
-pub(super) fn read_sibling_bytes_with_identity(
-    public: &Path,
-    extension: &str,
-) -> Result<Option<(Vec<u8>, FileIdentity)>> {
-    let Some((mut file, raw_len)) = open_sibling(public, extension)? else {
-        return Ok(None);
-    };
-    let meta = file.metadata().map_err(io_error)?;
-    let ident = FileIdentity::from_metadata(&meta);
+fn read_open_sibling_bytes(mut file: File, raw_len: u64, extension: &str) -> Result<Vec<u8>> {
     if raw_len > DEFAULT_MAX_OLEAN_FILE_BYTES {
         return Err(invalid(&format!(
             "{extension} sidecar size {raw_len} exceeds limit {DEFAULT_MAX_OLEAN_FILE_BYTES} bytes"
@@ -186,7 +178,49 @@ pub(super) fn read_sibling_bytes_with_identity(
     if file.read(&mut [0]).map_err(io_error)? != 0 {
         return Err(KernelError::new("olean_io", "sidecar grew during read"));
     }
+    Ok(bytes)
+}
+
+pub(super) fn read_sibling_bytes_with_identity(
+    public: &Path,
+    extension: &str,
+) -> Result<Option<(Vec<u8>, FileIdentity)>> {
+    let Some((file, raw_len)) = open_sibling(public, extension)? else {
+        return Ok(None);
+    };
+    let meta = file.metadata().map_err(io_error)?;
+    let ident = FileIdentity::from_metadata(&meta);
+    let bytes = read_open_sibling_bytes(file, raw_len, extension)?;
     Ok(Some((bytes, ident)))
+}
+
+/// Open a sibling sidecar and verify its `FileIdentity` against `expected` BEFORE allocating
+/// or reading its payload bytes, rejecting disappeared, newly appeared, or same-size-swapped
+/// sidecars with `olean_changed_since_discovery`.
+pub(super) fn read_sibling_bytes_matching_identity(
+    public: &Path,
+    extension: &str,
+    expected: Option<FileIdentity>,
+) -> Result<Option<Vec<u8>>> {
+    let Some((file, raw_len)) = open_sibling(public, extension)? else {
+        if expected.is_some() {
+            return Err(KernelError::new(
+                "olean_changed_since_discovery",
+                format!("{extension} sidecar disappeared between discovery and decode"),
+            ));
+        }
+        return Ok(None);
+    };
+    let meta = file.metadata().map_err(io_error)?;
+    let ident = FileIdentity::from_metadata(&meta);
+    if expected != Some(ident) {
+        return Err(KernelError::new(
+            "olean_changed_since_discovery",
+            format!("{extension} sidecar appeared or changed between discovery and decode"),
+        ));
+    }
+    let bytes = read_open_sibling_bytes(file, raw_len, extension)?;
+    Ok(Some(bytes))
 }
 
 pub(super) fn stub_signature(d: &Decl) -> Option<(ExprId, &[NameId], bool)> {

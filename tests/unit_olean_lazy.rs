@@ -3936,3 +3936,74 @@ fn ind202_lazy_same_size_atomic_replace_between_waves_rejected_by_file_identity(
         "unexpected error: {err:?}"
     );
 }
+
+/// Regression for #367 (P2):
+/// Replacing `.olean.private` OR `.olean.server` with an identical-size, identical-bytes file
+/// (new inode via atomic rename) between discovery (Wave 0) and Wave 1 decode MUST be rejected
+/// via `FileIdentity` TOCTOU checking before reading payload bytes.
+#[cfg(unix)]
+#[test]
+fn issue367_lazy_sidecar_same_size_atomic_replace_rejected_by_file_identity() {
+    let mod_a = {
+        let mut b = OleanBuilder::new();
+        let sort_prop = b.ctor(3, &[1], &[0; 8]);
+        let ax_p = b.axiom_entry(&["P"], sort_prop, false);
+        let n_p = b.name(&["P"]);
+        let e_p = b.ctor(4, &[n_p, 1], &[0; 8]);
+        let ax_h = b.axiom_entry(&["H"], e_p, false);
+        b.finish(&[], &[ax_p, ax_h])
+    };
+    let mod_b_pub = {
+        let mut b = OleanBuilder::with_base(0x50000);
+        let n_p = b.name(&["P"]);
+        let e_p = b.ctor(4, &[n_p, 1], &[0; 8]);
+        let ax_t = b.axiom_entry(&["T"], e_p, false);
+        b.finish(&["A"], &[ax_t])
+    };
+    let mod_b_sidecar = {
+        let mut b = OleanBuilder::with_base(0x90000);
+        let n_p = b.name(&["P"]);
+        let e_p = b.ctor(4, &[n_p, 1], &[0; 8]);
+        let n_h = b.name(&["H"]);
+        let e_h = b.ctor(4, &[n_h, 1], &[0; 8]);
+        let thm_t = b.theorem_entry(&["T"], e_p, e_h);
+        b.finish(&["A"], &[thm_t])
+    };
+    let opts = LazyLoadOptions {
+        base: LoadOptions::default(),
+        wave_budget_bytes: 1, // force A in wave 0, B in wave 1
+        include_private: true,
+        prefetch_next_wave: false,
+    };
+
+    for ext in ["olean.private", "olean.server"] {
+        let dir = TempDir::new(&format!("issue367-sidecar-toctou-{ext}"));
+        let lib = dir.path();
+        write_mod(lib, "A", &mod_a);
+        write_mod(lib, "B", &mod_b_pub);
+        write_mod_ext(lib, "B", ext, &mod_b_sidecar);
+
+        let sidecar_path = lib.join(format!("B.{ext}"));
+        let swapped = std::cell::Cell::new(false);
+        let search = OleanSearchPath::new(vec![lib.to_path_buf()]);
+        let res = load_closure_lazy_with_two_phase_hooks(&search, &["B"], &opts, 1, |_a, stage| {
+            if let LazyWaveStage::Durable(d) = stage {
+                if d.wave_index == 0 && !swapped.get() {
+                    swapped.set(true);
+                    let tmp = lib.join(format!("B.{ext}.swap"));
+                    fs::write(&tmp, &mod_b_sidecar).unwrap();
+                    fs::rename(&tmp, &sidecar_path).unwrap();
+                }
+            }
+            Ok(())
+        });
+        assert!(swapped.get(), "wave 0 hook must have swapped {ext}");
+        let err = res.expect_err(&format!(
+            "same-size atomic replace of {ext} must fail FileIdentity"
+        ));
+        assert_eq!(
+            err.code, "olean_changed_since_discovery",
+            "unexpected error for {ext}: {err:?}"
+        );
+    }
+}

@@ -2139,6 +2139,10 @@ impl GlobalArena {
         shrink_vec(&mut self.level_has_param);
         shrink_vec(&mut self.decls);
         shrink_vec(&mut self.decl_meta);
+        let map_slack = (self.decl_by_name.len() / 8).max(1024);
+        if self.decl_by_name.capacity() > self.decl_by_name.len().saturating_add(map_slack) {
+            self.decl_by_name.shrink_to_fit();
+        }
     }
 
     /// Finalize a one-shot read-only arena before typechecking: drop `level_table`
