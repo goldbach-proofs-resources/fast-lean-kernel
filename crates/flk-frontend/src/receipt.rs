@@ -191,12 +191,11 @@ impl Sha256 {
                 self.block_len = 0;
             }
         }
-        while data.len() >= 64 {
-            let mut chunk = [0u8; 64];
-            chunk.copy_from_slice(&data[..64]);
-            Self::compress_block(&mut self.state, &chunk);
-            data = &data[64..];
+        let (blocks, rem) = data.as_chunks::<64>();
+        for block in blocks {
+            Self::compress_block(&mut self.state, block);
         }
+        data = rem;
         if !data.is_empty() {
             self.block[..data.len()].copy_from_slice(data);
             self.block_len = data.len();

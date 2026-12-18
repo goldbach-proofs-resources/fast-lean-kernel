@@ -1766,9 +1766,11 @@ fn e2e_issue320_resigned_forged_flksnap_semantic_caches_duplicates_and_ind_block
 
 #[test]
 fn e2e_issue320_snapshot_taint_propagation_flag_chaining_and_lazy_daemon_guard() {
+    use fast_lean_kernel::kernel::CheckPolicy;
     use fast_lean_kernel::receipt::{ReceiptV1, Verdict, VerificationTaint};
     use fast_lean_kernel::snapshot::{
-        load_snapshot_file, SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS, SNAPSHOT_FLAG_PUBLIC_ONLY,
+        load_snapshot_file, save_snapshot_file, SnapshotSaveOptions,
+        SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS, SNAPSHOT_FLAG_PUBLIC_ONLY, SNAPSHOT_MAGIC_V2,
     };
 
     let dir = TempDir::new("flksnap-issue320-taint");
@@ -1987,42 +1989,101 @@ fn e2e_issue320_snapshot_taint_propagation_flag_chaining_and_lazy_daemon_guard()
         lazy_chained_loaded.meta.flags & SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS,
         0
     );
+    assert!(
+        lazy_chained_loaded.lazy_meta.is_some(),
+        "FLKSNAP v2 lazy snapshot must preserve lazy_meta across chaining"
+    );
+    assert_eq!(
+        &fs::read(&lazy_snap).unwrap()[0..8],
+        SNAPSHOT_MAGIC_V2,
+        "CLI --snapshot-out should emit FLKSNAP\\x02"
+    );
 
-    let lazy_daemon = run_bin(
+    // Modern FLKSNAP v2 lazy snapshot unlocks `--serve-kproof` while preserving taint.
+    let v2_lazy_daemon = run_bin(
         &[
             "--snapshot-in",
             lazy_snap.to_str().unwrap(),
             "--serve-kproof",
         ],
         &[],
-        Some(b""),
+        Some(b"{\"cmd\":\"shutdown\"}\n"),
     );
-    assert_eq!(lazy_daemon.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&lazy_daemon.stderr)
-            .contains("SNAPSHOT_LAZY_UNSUPPORTED_IN_DAEMON"),
+    assert_eq!(
+        v2_lazy_daemon.status.code(),
+        Some(0),
         "stderr={}",
-        String::from_utf8_lossy(&lazy_daemon.stderr)
+        String::from_utf8_lossy(&v2_lazy_daemon.stderr)
     );
 
-    let dummy_kp = dir.write_file("dummy.kproof", b"");
-    let lazy_kproof = run_bin(
+    // Legacy FLKSNAP v1 lazy snapshot (without `SEC_LAZY_META`) MUST remain rejected in
+    // `--serve-kproof` and `--kproof`, even after `--snapshot-in -> --snapshot-out` chaining!
+    let legacy_v1_lazy = dir.path().join("legacy_v1_lazy.flksnap");
+    let legacy_v1_chained = dir.path().join("legacy_v1_chained.flksnap");
+    save_snapshot_file(
+        &legacy_v1_lazy,
+        &lazy_chained_loaded.arena,
+        &SnapshotSaveOptions {
+            policy: CheckPolicy::StrictArena,
+            flags: SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS,
+            modules: &["CleanMod".to_string()],
+            provenance: &[],
+            threads: 1,
+        },
+    )
+    .unwrap();
+    let chain_legacy = run_bin(
         &[
             "--snapshot-in",
-            lazy_snap.to_str().unwrap(),
-            "--kproof",
-            dummy_kp.to_str().unwrap(),
+            legacy_v1_lazy.to_str().unwrap(),
+            "--strict-arena",
+            "--snapshot-out",
+            legacy_v1_chained.to_str().unwrap(),
+            "-j",
+            "1",
         ],
         &[],
         None,
     );
-    assert_eq!(lazy_kproof.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&lazy_kproof.stderr)
-            .contains("SNAPSHOT_LAZY_UNSUPPORTED_WITH_KPROOF"),
-        "stderr={}",
-        String::from_utf8_lossy(&lazy_kproof.stderr)
-    );
+    assert_eq!(chain_legacy.status.code(), Some(0));
+
+    for snap_path in [&legacy_v1_lazy, &legacy_v1_chained] {
+        let lazy_daemon = run_bin(
+            &[
+                "--snapshot-in",
+                snap_path.to_str().unwrap(),
+                "--serve-kproof",
+            ],
+            &[],
+            Some(b""),
+        );
+        assert_eq!(lazy_daemon.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&lazy_daemon.stderr)
+                .contains("SNAPSHOT_LAZY_UNSUPPORTED_IN_DAEMON"),
+            "stderr={}",
+            String::from_utf8_lossy(&lazy_daemon.stderr)
+        );
+
+        let dummy_kp = dir.write_file("dummy.kproof", b"");
+        let lazy_kproof = run_bin(
+            &[
+                "--snapshot-in",
+                snap_path.to_str().unwrap(),
+                "--kproof",
+                dummy_kp.to_str().unwrap(),
+            ],
+            &[],
+            None,
+        );
+        assert_eq!(lazy_kproof.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&lazy_kproof.stderr)
+                .contains("SNAPSHOT_LAZY_UNSUPPORTED_WITH_KPROOF"),
+            "stderr={}",
+            String::from_utf8_lossy(&lazy_kproof.stderr)
+        );
+    }
 }
 
 #[test]
@@ -2220,7 +2281,9 @@ fn e2e_ind201_snapshot_security_and_five_cli_defects() {
     let thm_olean_path = root.join("ThmMod.olean");
     fs::write(&thm_olean_path, build_theorem_olean("BaseThm")).unwrap();
 
-    // --- Defect 1: `--lazy-proofs` snapshot rejects axiom audit & does NOT misreport demoted theorems ---
+    // --- Defect 1: Legacy v1 `--lazy-proofs` snapshot fails closed on axiom audit & withholds
+    //     targets, while modern FLKSNAP v2 lazy snapshots accurately audit without misreporting
+    //     demoted theorems as axioms ---
     let lazy_snap = dir.path().join("lazy_thm.flksnap");
     let save_lazy = run_bin(
         &[
@@ -2244,7 +2307,8 @@ fn e2e_ind201_snapshot_security_and_five_cli_defects() {
         "stderr={}",
         String::from_utf8_lossy(&save_lazy.stderr)
     );
-    let lazy_audit = run_bin(
+    // Modern v2 lazy snapshot accurately audits clean `BaseThm` with `--allowed-axioms ""` (0 axioms!).
+    let v2_lazy_audit = run_bin(
         &[
             "--snapshot-in",
             lazy_snap.to_str().unwrap(),
@@ -2255,12 +2319,11 @@ fn e2e_ind201_snapshot_security_and_five_cli_defects() {
         &[],
         None,
     );
-    assert_eq!(lazy_audit.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&lazy_audit.stderr)
-            .contains("SNAPSHOT_LAZY_UNSUPPORTED_WITH_AXIOM_AUDIT"),
+    assert_eq!(
+        v2_lazy_audit.status.code(),
+        Some(0),
         "stderr={}",
-        String::from_utf8_lossy(&lazy_audit.stderr)
+        String::from_utf8_lossy(&v2_lazy_audit.stderr)
     );
     let lazy_rcpt_path = dir.path().join("lazy_thm_rcpt.json");
     let load_lazy_rcpt = run_bin(
@@ -2280,9 +2343,9 @@ fn e2e_ind201_snapshot_security_and_five_cli_defects() {
     let lazy_rcpt = ReceiptV1::from_file(&lazy_rcpt_path).unwrap();
     assert_eq!(lazy_rcpt.verdict, Verdict::TaintedVerified);
     assert!(
-        lazy_rcpt.targets.is_empty(),
-        "lazy snapshot receipt must withhold unaudited targets: {:?}",
-        lazy_rcpt.targets
+        lazy_rcpt.axioms.is_empty(),
+        "demoted clean theorem must NOT be misreported as an axiom: {:?}",
+        lazy_rcpt.axioms
     );
     assert!(lazy_rcpt
         .taint_reasons
@@ -2290,6 +2353,63 @@ fn e2e_ind201_snapshot_security_and_five_cli_defects() {
     assert!(lazy_rcpt
         .taint_reasons
         .contains(&VerificationTaint::SnapshotLoadedBase));
+
+    // Legacy v1 lazy snapshot (without `SEC_LAZY_META`) MUST STILL reject `--allowed-axioms`
+    // and withhold targets in `--receipt-out`.
+    let loaded_v2_lazy = load_snapshot_file(&lazy_snap, 1).unwrap();
+    let legacy_v1_lazy_thm = dir.path().join("legacy_v1_lazy_thm.flksnap");
+    save_snapshot_file(
+        &legacy_v1_lazy_thm,
+        &loaded_v2_lazy.arena,
+        &SnapshotSaveOptions {
+            policy: CheckPolicy::StrictArena,
+            flags: fast_lean_kernel::snapshot::SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS,
+            modules: &["ThmMod".to_string()],
+            provenance: &[],
+            threads: 1,
+        },
+    )
+    .unwrap();
+    let legacy_lazy_audit = run_bin(
+        &[
+            "--snapshot-in",
+            legacy_v1_lazy_thm.to_str().unwrap(),
+            "--strict-arena",
+            "--allowed-axioms",
+            "",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(legacy_lazy_audit.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&legacy_lazy_audit.stderr)
+            .contains("SNAPSHOT_LAZY_UNSUPPORTED_WITH_AXIOM_AUDIT"),
+        "stderr={}",
+        String::from_utf8_lossy(&legacy_lazy_audit.stderr)
+    );
+    let legacy_lazy_rcpt_path = dir.path().join("legacy_lazy_thm_rcpt.json");
+    let load_legacy_lazy_rcpt = run_bin(
+        &[
+            "--snapshot-in",
+            legacy_v1_lazy_thm.to_str().unwrap(),
+            "--strict-arena",
+            "--receipt-out",
+            legacy_lazy_rcpt_path.to_str().unwrap(),
+            "-j",
+            "1",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(load_legacy_lazy_rcpt.status.code(), Some(0));
+    let legacy_lazy_rcpt = ReceiptV1::from_file(&legacy_lazy_rcpt_path).unwrap();
+    assert_eq!(legacy_lazy_rcpt.verdict, Verdict::TaintedVerified);
+    assert!(
+        legacy_lazy_rcpt.targets.is_empty(),
+        "legacy v1 lazy snapshot receipt must withhold unaudited targets: {:?}",
+        legacy_lazy_rcpt.targets
+    );
 
     // Lazy snapshot with genuine `sorryAx` + custom axiom MUST retain both axioms & taints
     // (never silently dropping real axioms/sorry when reloading a lazy snapshot).
@@ -2330,7 +2450,6 @@ fn e2e_ind201_snapshot_security_and_five_cli_defects() {
     assert_eq!(load_lazy_sorry.status.code(), Some(0));
     let lazy_sorry_rcpt = ReceiptV1::from_file(&lazy_sorry_rcpt_path).unwrap();
     assert_eq!(lazy_sorry_rcpt.verdict, Verdict::TaintedVerified);
-    assert!(lazy_sorry_rcpt.targets.is_empty());
     assert!(
         lazy_sorry_rcpt.axioms.contains(&"sorryAx".to_string()),
         "lazy snapshot receipt must retain genuine sorryAx: {:?}",
@@ -2710,4 +2829,409 @@ fn e2e_ind201_snapshot_security_and_five_cli_defects() {
         "stderr={}",
         String::from_utf8_lossy(&empty_prov_out.stderr)
     );
+}
+
+#[test]
+fn e2e_issue388_flksnap_v2_lazy_to_serve_kproof_and_kproof_soundness() {
+    use fast_lean_kernel::kernel::decl::CheckConfig;
+    use fast_lean_kernel::kernel::{CheckPolicy, V2Session};
+    use fast_lean_kernel::snapshot::{load_snapshot_file, SNAPSHOT_MAGIC_V2};
+    use fast_lean_kernel::types::{Decl, ExprId, KernelOutcome, NameId};
+
+    fn encode_var_u64(buf: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            buf.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    // Build an `.olean` with:
+    //   - `axiom P : Prop`
+    //   - `axiom HiddenAx : P`
+    //   - `theorem TaintedThm : P := HiddenAx`
+    //   - `theorem CleanThm : ∀ (x : P), P := fun h => h`
+    fn build_base_olean() -> Vec<u8> {
+        let mut b = OleanBuilder::new();
+        let imports = b.array(&[]);
+        let n_p = b.name(["P"]);
+        let n_h = b.name(["HiddenAx"]);
+        let n_t = b.name(["TaintedThm"]);
+        let n_c = b.name(["CleanThm"]);
+        let n_x = b.name(["x"]);
+
+        let e_prop = b.ctor(3, &[1], &[0; 8]); // Sort(Level.zero=1)
+        let e_p = b.ctor(4, &[n_p, 1], &[0; 8]); // Const(P, [])
+        let e_h = b.ctor(4, &[n_h, 1], &[0; 8]); // Const(HiddenAx, [])
+        let e_b0 = b.ctor(0, &[1], &[0; 8]); // BVar(0)
+        let e_p_to_p = b.ctor(7, &[n_x, e_p, e_p], &[0; 9]);
+        let e_id_p = b.ctor(6, &[n_x, e_p, e_b0], &[0; 9]);
+
+        let cv_p = b.ctor(0, &[n_p, 1, e_prop], &[]);
+        let ax_p = b.ctor(0, &[cv_p], &[0u8]);
+        let c_p = b.ctor(0, &[ax_p], &[]);
+
+        let cv_h = b.ctor(0, &[n_h, 1, e_p], &[]);
+        let ax_h = b.ctor(0, &[cv_h], &[0u8]);
+        let c_h = b.ctor(0, &[ax_h], &[]);
+
+        let all_t = b.ctor(1, &[n_t, 1], &[]);
+        let cv_t = b.ctor(0, &[n_t, 1, e_p], &[]);
+        let tv_t = b.ctor(0, &[cv_t, e_h, all_t], &[]);
+        let c_t = b.ctor(2, &[tv_t], &[]);
+
+        let all_c = b.ctor(1, &[n_c, 1], &[]);
+        let cv_c = b.ctor(0, &[n_c, 1, e_p_to_p], &[]);
+        let tv_c = b.ctor(0, &[cv_c, e_id_p, all_c], &[]);
+        let c_c = b.ctor(2, &[tv_c], &[]);
+
+        let names_arr = b.array(&[n_p, n_h, n_t, n_c]);
+        let consts_arr = b.array(&[c_p, c_h, c_t, c_c]);
+        let empty_arr = b.array(&[]);
+        let root = b.ctor(
+            0,
+            &[imports, names_arr, consts_arr, empty_arr, empty_arr],
+            &[1],
+        );
+        b.0[88..96].copy_from_slice(&root.to_le_bytes());
+        b.0
+    }
+
+    // Build a KPRF\x01 file containing `theorem <thm_name> : P := <ref_name>`.
+    fn build_user_kproof(mod_name: &str, thm_name: &str, ref_name: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"KPRF\x01");
+        // Names: 0=Anon (implicit), 1=mod_name, 2=thm_name, 3="P", 4=ref_name
+        encode_var_u64(&mut out, 5);
+        for s in [mod_name, thm_name, "P", ref_name] {
+            out.push(1);
+            encode_var_u64(&mut out, 0);
+            encode_var_u64(&mut out, s.len() as u64);
+            out.extend_from_slice(s.as_bytes());
+        }
+        // Levels: 0=Zero (implicit)
+        encode_var_u64(&mut out, 1);
+        // Exprs: 0=Const(P, []), 1=Const(ref_name, [])
+        encode_var_u64(&mut out, 2);
+        out.push(2);
+        encode_var_u64(&mut out, 3);
+        encode_var_u64(&mut out, 0);
+        out.push(2);
+        encode_var_u64(&mut out, 4);
+        encode_var_u64(&mut out, 0);
+        // Header: module=1, extras=[]
+        encode_var_u64(&mut out, 1);
+        encode_var_u64(&mut out, 0);
+        // Constants: 1 Theorem
+        encode_var_u64(&mut out, 1);
+        out.push(0); // Theorem
+        encode_var_u64(&mut out, 2);
+        encode_var_u64(&mut out, 0);
+        encode_var_u64(&mut out, 0); // ty = P
+        encode_var_u64(&mut out, 1); // val = Const(ref_name)
+        encode_var_u64(&mut out, 1);
+        encode_var_u64(&mut out, 2);
+        out
+    }
+
+    let dir = TempDir::new("e2e-issue388-v2-lazy-daemon");
+    let root = dir.path().join("lib");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("LazyBase.olean"), build_base_olean()).unwrap();
+
+    // 1. Save a `--lazy-proofs` snapshot -> MUST emit FLKSNAP\x02 with populated `lazy_meta`.
+    let lazy_v2_snap = dir.path().join("lazy_base_v2.flksnap");
+    let save_out = run_bin(
+        &[
+            "--olean",
+            "LazyBase",
+            "--lean-path",
+            root.to_str().unwrap(),
+            "--strict-arena",
+            "--lazy-proofs",
+            "--snapshot-out",
+            lazy_v2_snap.to_str().unwrap(),
+            "-j",
+            "2",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(
+        save_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&save_out.stderr)
+    );
+    assert_eq!(&fs::read(&lazy_v2_snap).unwrap()[0..8], SNAPSHOT_MAGIC_V2);
+    let loaded_v2 = load_snapshot_file(&lazy_v2_snap, 2).unwrap();
+    let lm = loaded_v2
+        .lazy_meta
+        .as_ref()
+        .expect("v2 lazy snapshot must contain SnapshotLazyMeta");
+    assert_eq!(
+        lm.demoted_theorem_slots.len(),
+        2,
+        "both TaintedThm and CleanThm must be recorded as demoted: {:?}",
+        lm.demoted_theorem_slots
+    );
+    assert!(
+        !lm.elided_proof_deps.is_empty() && !lm.stripped_val_deps.is_empty(),
+        "elided & stripped deps must be persisted: {lm:?}"
+    );
+
+    // 2. `--serve-kproof --snapshot-in lazy_base_v2.flksnap`:
+    //    - Request 1: `UserThm` referencing `TaintedThm` (whose stripped proof used `HiddenAx`)
+    //      MUST succeed AND report `HiddenAx` (NOT `TaintedThm`) in `used_axioms` + lazy/snapshot taints!
+    //    - Request 2: Same `.kproof` with `allowed_axioms: []` MUST be rejected (`DISALLOWED_AXIOM`)!
+    //    - Request 3: `UserClean` referencing `CleanThm` with `allowed_axioms: ["P"]` MUST pass
+    //      (demoted `CleanThm` is NOT misreported as an axiom!).
+    let tainted_kp = dir.write_file(
+        "user_tainted.kproof",
+        &build_user_kproof("UserMod1", "UserTainted", "TaintedThm"),
+    );
+    // Build a theorem `UserClean : ∀ _ : P, P := CleanThm` to prove demoted `CleanThm` passes
+    // under `allowed_axioms: ["P"]` and is NOT misreported as an axiom.
+    let build_clean_user_kproof = || -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"KPRF\x01");
+        // Names: 0=Anon, 1="UserMod2", 2="UserClean", 3="P", 4="CleanThm"
+        encode_var_u64(&mut out, 5);
+        for s in ["UserMod2", "UserClean", "P", "CleanThm"] {
+            out.push(1);
+            encode_var_u64(&mut out, 0);
+            encode_var_u64(&mut out, s.len() as u64);
+            out.extend_from_slice(s.as_bytes());
+        }
+        // Levels: 0=Zero (implicit)
+        encode_var_u64(&mut out, 1);
+        // Exprs: 0=Const(P, []), 1=ForallE(_, P, P, 0), 2=Const(CleanThm, [])
+        encode_var_u64(&mut out, 3);
+        out.push(2);
+        encode_var_u64(&mut out, 3);
+        encode_var_u64(&mut out, 0);
+        out.push(5);
+        encode_var_u64(&mut out, 0);
+        encode_var_u64(&mut out, 0);
+        encode_var_u64(&mut out, 0);
+        out.push(0);
+        out.push(2);
+        encode_var_u64(&mut out, 4);
+        encode_var_u64(&mut out, 0);
+        // Header: module=1, extras=[]
+        encode_var_u64(&mut out, 1);
+        encode_var_u64(&mut out, 0);
+        // Constants: 1 Theorem UserClean : P -> P := CleanThm
+        encode_var_u64(&mut out, 1);
+        out.push(0);
+        encode_var_u64(&mut out, 2);
+        encode_var_u64(&mut out, 0);
+        encode_var_u64(&mut out, 1); // ty = P -> P
+        encode_var_u64(&mut out, 2); // val = Const(CleanThm)
+        encode_var_u64(&mut out, 1);
+        encode_var_u64(&mut out, 2);
+        out
+    };
+    let clean_kp = dir.write_file("user_clean.kproof", &build_clean_user_kproof());
+    let kp_escaped = tainted_kp.to_str().unwrap().replace('\\', "\\\\");
+    let clean_escaped = clean_kp.to_str().unwrap().replace('\\', "\\\\");
+    let stdin_reqs = format!(
+        "{{\"cmd\":\"check\",\"id\":\"r1\",\"kproof\":\"{kp_escaped}\"}}\n\
+         {{\"cmd\":\"check\",\"id\":\"r2\",\"kproof\":\"{kp_escaped}\",\"allowed_axioms\":[\"P\"]}}\n\
+         {{\"cmd\":\"check\",\"id\":\"r3\",\"kproof\":\"{kp_escaped}\",\"allowed_axioms\":[\"P\",\"HiddenAx\"]}}\n\
+         {{\"cmd\":\"check\",\"id\":\"r4\",\"kproof\":\"{clean_escaped}\",\"allowed_axioms\":[\"P\"]}}\n\
+         {{\"cmd\":\"shutdown\"}}\n"
+    );
+    let daemon_out = run_bin(
+        &[
+            "--serve-kproof",
+            "--snapshot-in",
+            lazy_v2_snap.to_str().unwrap(),
+            "--strict-arena",
+            "-j",
+            "2",
+        ],
+        &[],
+        Some(stdin_reqs.as_bytes()),
+    );
+    assert_eq!(
+        daemon_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&daemon_out.stderr)
+    );
+    let lines: Vec<&str> = std::str::from_utf8(&daemon_out.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    assert!(lines.len() >= 3, "stdout={lines:?}");
+
+    let r1 = JsonParser::parse(lines[0]).unwrap();
+    assert_eq!(
+        r1.get("ok").and_then(JsonVal::as_bool),
+        Some(true),
+        "{r1:?}"
+    );
+    let r1_axioms: Vec<&str> = r1
+        .get("used_axioms")
+        .and_then(JsonVal::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    assert!(
+        r1_axioms.contains(&"HiddenAx"),
+        "daemon must transitively discover HiddenAx through stripped TaintedThm proof: {r1_axioms:?}"
+    );
+    assert!(
+        !r1_axioms.contains(&"TaintedThm"),
+        "demoted TaintedThm must NOT be misreported as an axiom: {r1_axioms:?}"
+    );
+    let r1_taints: Vec<&str> = r1
+        .get("taint_reasons")
+        .and_then(JsonVal::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    assert!(r1_taints.contains(&"lazy_proofs_partial"), "{r1_taints:?}");
+    assert!(r1_taints.contains(&"snapshot_loaded_base"), "{r1_taints:?}");
+
+    let r2 = JsonParser::parse(lines[1]).unwrap();
+    assert_eq!(
+        r2.get("ok").and_then(JsonVal::as_bool),
+        Some(false),
+        "r2 must reject HiddenAx via DISALLOWED_AXIOM: {r2:?}"
+    );
+    assert!(
+        r2.get("error")
+            .and_then(JsonVal::as_str)
+            .is_some_and(|e| e.contains("DISALLOWED_AXIOM")),
+        "{r2:?}"
+    );
+
+    let r3 = JsonParser::parse(lines[2]).unwrap();
+    assert_eq!(
+        r3.get("ok").and_then(JsonVal::as_bool),
+        Some(true),
+        "r3 must accept when P and HiddenAx are allowed (proving TaintedThm is not an axiom): {r3:?}"
+    );
+
+    let r4 = JsonParser::parse(lines[3]).unwrap();
+    assert_eq!(
+        r4.get("ok").and_then(JsonVal::as_bool),
+        Some(true),
+        "r4 (UserClean -> CleanThm) must pass under allowed_axioms=[P]: {r4:?}"
+    );
+
+    // 3b. Rejection receipt on `--snapshot-in lazy_v2 --kproof <corrupt> --receipt-out`:
+    //     `fail_loaded_arena` must thread `loaded_lazy_tracker` so demoted theorems (`TaintedThm`,
+    //     `CleanThm`) are NOT misreported as axioms in the rejection receipt!
+    let corrupt_kp = dir.write_file("corrupt.kproof", b"NOT_A_VALID_KPROOF");
+    let rej_receipt = dir.path().join("lazy_reject_receipt.json");
+    let fail_out = run_bin(
+        &[
+            "--snapshot-in",
+            lazy_v2_snap.to_str().unwrap(),
+            "--kproof",
+            corrupt_kp.to_str().unwrap(),
+            "--strict-arena",
+            "--receipt-out",
+            rej_receipt.to_str().unwrap(),
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(fail_out.status.code(), Some(1));
+    let rej_json = JsonParser::parse(&fs::read_to_string(&rej_receipt).unwrap()).unwrap();
+    let rej_axioms: Vec<&str> = rej_json
+        .get("axioms")
+        .and_then(JsonVal::as_array)
+        .map(|arr| arr.iter().filter_map(JsonVal::as_str).collect())
+        .unwrap_or_default();
+    assert!(
+        !rej_axioms.contains(&"TaintedThm") && !rej_axioms.contains(&"CleanThm"),
+        "fail_loaded_arena rejection receipt must not misreport demoted theorems as axioms: {rej_axioms:?}"
+    );
+
+    // 3. One-shot `--snapshot-in lazy_v2 --kproof ... --allowed-axioms P` MUST also reject HiddenAx!
+    let oneshot_reject = run_bin(
+        &[
+            "--snapshot-in",
+            lazy_v2_snap.to_str().unwrap(),
+            "--kproof",
+            tainted_kp.to_str().unwrap(),
+            "--strict-arena",
+            "--allowed-axioms",
+            "P",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(oneshot_reject.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&oneshot_reject.stderr).contains("DISALLOWED_AXIOM"),
+        "stderr={}",
+        String::from_utf8_lossy(&oneshot_reject.stderr)
+    );
+
+    // 4. Cross-wave cycle detection soundness via restored `ElidedProofDepGraph`:
+    //    `TaintedThm` (slot 2) has persisted elided edge `2 -> 1 (HiddenAx)`.
+    //    Upgrading `HiddenAx` (slot 1) to `Decl::Theorem { val = Const(TaintedThm) }` closes
+    //    cycle `1 -> 2 -> 1` and MUST be rejected by `V2Session`!
+    let mut cyc_arena = loaded_v2.arena;
+    let (sess_res, _) = V2Session::from_verified_snapshot_with_elided_deps(
+        &cyc_arena,
+        CheckConfig {
+            num_threads: 1,
+            policy: CheckPolicy::StrictArena,
+            ..CheckConfig::default()
+        },
+        &lm.elided_proof_deps,
+    );
+    let mut sess = sess_res.expect("restore v2 lazy session");
+    let hidden_slot = cyc_arena
+        .decls
+        .iter()
+        .position(|d| cyc_arena.format_name(d.name()) == "HiddenAx")
+        .unwrap();
+    let tainted_name = cyc_arena
+        .decls
+        .iter()
+        .find(|d| cyc_arena.format_name(d.name()) == "TaintedThm")
+        .unwrap()
+        .name();
+    let hidden_name = cyc_arena.decls[hidden_slot].name();
+    let hidden_ty: ExprId = match &cyc_arena.decls[hidden_slot] {
+        Decl::Axiom { ty, .. } => *ty,
+        other => panic!("expected Axiom for HiddenAx, got {other:?}"),
+    };
+    let ref_tainted = cyc_arena.push_uninterned_const(tainted_name, &[]);
+    cyc_arena.decls[hidden_slot] = Decl::Theorem {
+        name: hidden_name,
+        level_params: Box::new([]),
+        ty: hidden_ty,
+        val: ref_tainted,
+        all: Box::new([hidden_name]),
+    };
+    let (cyc_out, _) =
+        sess.check_delta_with_policy(&cyc_arena, 1, &[], &[hidden_slot], CheckPolicy::StrictArena);
+    match cyc_out {
+        KernelOutcome::Rejected(err) => {
+            assert_eq!(
+                err.code, "CYCLIC_DECL",
+                "expected CYCLIC_DECL rejection across stripped proof edge, got: {err}"
+            );
+        }
+        other => panic!(
+            "upgrading HiddenAx to reference stripped TaintedThm MUST reject cycle, got {other:?}"
+        ),
+    }
+    let _ = NameId::ANONYMOUS;
 }

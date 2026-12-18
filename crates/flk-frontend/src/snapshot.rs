@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::wildcard_enum_match_arm))]
 
-//! Persistent binary `.flksnap` verified environment snapshots (`FLKSNAP\x01`).
+//! Persistent binary `.flksnap` verified environment snapshots (`FLKSNAP\x01` & `FLKSNAP\x02`).
 //!
 //! Integrity & trust-boundary guarantees:
 //! - 100% safe Rust (`#![forbid(unsafe_code)]`), zero external serialization crates.
@@ -24,9 +24,9 @@ use crate::arena::intern::{DeclMeta, GlobalArena, InductiveBlockSpan, SnapshotAr
 use crate::kernel::CheckPolicy;
 use crate::receipt::Sha256;
 use crate::types::{
-    BinderInfo, ColdBinder, ConstructorInfo, Decl, DefinitionSafety, ExprHot, ExprId, ExprTag,
-    InductiveInfo, KernelError, LevelId, LevelNode, NameId, NameNode, QuotKind, RecursorInfo,
-    RecursorRule, ReducibilityHints,
+    expr_flags, BinderInfo, ColdBinder, ConstructorInfo, Decl, DefinitionSafety, ExprHot, ExprId,
+    ExprTag, InductiveInfo, KernelError, LevelId, LevelNode, NameId, NameNode, QuotKind,
+    RecursorInfo, RecursorRule, ReducibilityHints,
 };
 use num_bigint::BigUint;
 use std::fmt::Write as _;
@@ -41,18 +41,22 @@ use crate::parse::olean_loader::{
 #[cfg(feature = "native-io")]
 use crate::parse::olean_private::open_sibling;
 #[cfg(feature = "native-io")]
+use crate::receipt::sha256_bytes;
+#[cfg(feature = "native-io")]
 use std::fs::{self, File};
 #[cfg(feature = "native-io")]
-use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 #[cfg(feature = "native-io")]
 use std::path::{Component, Path, PathBuf};
 #[cfg(feature = "native-io")]
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[cfg(feature = "native-io")]
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex};
 
 pub const SNAPSHOT_MAGIC: &[u8; 8] = b"FLKSNAP\x01";
 pub const SNAPSHOT_FORMAT_VERSION: u32 = 1;
+pub const SNAPSHOT_MAGIC_V2: &[u8; 8] = b"FLKSNAP\x02";
+pub const SNAPSHOT_FORMAT_VERSION_V2: u32 = 2;
 pub const MIN_SNAPSHOT_STRIPE_SIZE: usize = 64 * 1024; // 64 KiB floor prevents stripe-table OOM
 pub const SNAPSHOT_STRIPE_SIZE: usize = 16 * 1024 * 1024; // 16 MiB
 pub const MAX_SNAPSHOT_STRIPE_SIZE: usize = 64 * 1024 * 1024;
@@ -62,7 +66,8 @@ pub const MAX_SNAPSHOT_STRIPES: usize =
 const _: () = assert!(MAX_SNAPSHOT_STRIPES > 0);
 const HEADER_LEN: usize = 80;
 const TOC_ENTRY_LEN: usize = 20;
-const MERKLE_DOMAIN_TAG: &[u8] = b"FLKSNAP_V1_ROOT";
+const MERKLE_DOMAIN_TAG_V1: &[u8] = b"FLKSNAP_V1_ROOT";
+const MERKLE_DOMAIN_TAG_V2: &[u8] = b"FLKSNAP_V2_ROOT";
 
 pub const SNAPSHOT_FLAG_UNINTERNED_EXPRS: u32 = 1 << 0;
 pub const SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS: u32 = 1 << 1;
@@ -78,7 +83,15 @@ const SEC_COLD: u32 = 5;
 const SEC_DECLS: u32 = 6;
 const SEC_IND_BLOCKS: u32 = 7;
 const SEC_EXTRA_THEOREMS: u32 = 8;
+const SEC_EXPRS_V2: u32 = 9;
+const SEC_DECLS_V2: u32 = 10;
+const SEC_LAZY_META: u32 = 11;
+#[cfg(test)]
 const NUM_SECTIONS: usize = 8;
+const MAX_SECTION_ID: usize = 11;
+
+type TocEntry = (u32, u64, u64);
+type TocList = Vec<TocEntry>;
 
 /// SHA-256 integrity provenance of one `.olean`, sidecar, or `.kproof` file verified to build a snapshot.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -116,11 +129,28 @@ pub struct SnapshotMeta {
     pub payload_bytes: u64,
 }
 
+/// Persistent `--lazy-proofs` soundness metadata stored in `FLKSNAP\x02` (`SEC_LAZY_META`),
+/// enabling sound `--serve-kproof`, `--kproof` overlays, and transitive axiom auditing on
+/// proof-elided snapshot bases.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SnapshotLazyMeta {
+    /// Strictly ascending `arena.decls` indices that were verified `Decl::Theorem`s
+    /// subsequently demoted to `Decl::Axiom` when their proof bodies were stripped.
+    pub demoted_theorem_slots: Vec<u32>,
+    /// Strictly ascending `(decl_slot, dep_unit_starts)` lists restoring `V2Session`'s
+    /// `ElidedProofDepGraph` for cross-wave cycle detection.
+    pub elided_proof_deps: Vec<(u32, Vec<u32>)>,
+    /// Strictly ascending `(decl_slot, dep_decl_indices)` lists restoring `LazyAxiomTracker`
+    /// for transitive axiom / `sorryAx` / compiler-axiom auditing.
+    pub stripped_val_deps: Vec<(u32, Vec<u32>)>,
+}
+
 /// Fully verified and reconstructed `.flksnap` snapshot.
 #[derive(Debug)]
 pub struct LoadedSnapshot {
     pub arena: GlobalArena,
     pub meta: SnapshotMeta,
+    pub lazy_meta: Option<SnapshotLazyMeta>,
 }
 
 /// Parameters controlling snapshot encoding.
@@ -235,13 +265,19 @@ fn compute_stripe_digests(payload: &[u8], stripe_size: usize, threads: usize) ->
 /// Single-level unkeyed SHA-256 integrity digest over header prefix, TOC, and stripe digests.
 /// Detects accidental corruption/truncation (not cryptographic authentication against forgery).
 fn compute_integrity_root(
+    version: u32,
     header_prefix: &[u8; 48],
     toc_bytes: &[u8],
     stripes: &[[u8; 32]],
 ) -> [u8; 32] {
+    let domain_tag = match version {
+        SNAPSHOT_FORMAT_VERSION => MERKLE_DOMAIN_TAG_V1,
+        SNAPSHOT_FORMAT_VERSION_V2 => MERKLE_DOMAIN_TAG_V2,
+        _ => unreachable!("validated snapshot version"),
+    };
     let mut h = Sha256::new();
     h.update(header_prefix);
-    h.update(MERKLE_DOMAIN_TAG);
+    h.update(domain_tag);
     h.update(toc_bytes);
     for d in stripes {
         h.update(d);
@@ -258,30 +294,9 @@ trait SnapSink {
     fn written(&self) -> u64;
 }
 
-#[cfg(feature = "native-io")]
-struct CountingSink {
-    written: u64,
-}
-
-#[cfg(feature = "native-io")]
-impl SnapSink for CountingSink {
-    #[inline]
-    fn write_bytes(&mut self, data: &[u8]) -> Result<(), KernelError> {
-        self.written = self
-            .written
-            .checked_add(data.len() as u64)
-            .ok_or_else(|| corrupt("snapshot payload length overflow"))?;
-        Ok(())
-    }
-
-    #[inline]
-    fn written(&self) -> u64 {
-        self.written
-    }
-}
-
 struct VecSink {
     buf: Vec<u8>,
+    start_offset: usize,
 }
 
 impl SnapSink for VecSink {
@@ -293,58 +308,59 @@ impl SnapSink for VecSink {
 
     #[inline]
     fn written(&self) -> u64 {
-        self.buf.len() as u64
+        (self.buf.len() - self.start_offset) as u64
     }
 }
 
 #[cfg(feature = "native-io")]
-struct StreamingStripeSink<'a> {
+struct SerialStripeSink<'a> {
     out: BufWriter<&'a mut File>,
-    batch_buf: Vec<u8>,
-    batch_limit: usize,
+    stripe_buf: Vec<u8>,
     stripe_size: usize,
-    threads: usize,
     stripes: Vec<[u8; 32]>,
     written: u64,
 }
 
 #[cfg(feature = "native-io")]
-impl<'a> StreamingStripeSink<'a> {
-    fn new(file: &'a mut File, stripe_size: usize, threads: usize) -> Self {
-        // Cap batch buffer at <= 4 stripes (64 MiB default) to bound RAM while hashing in parallel.
-        let batch_stripes = threads.clamp(1, 4);
-        let batch_limit = stripe_size.saturating_mul(batch_stripes).max(stripe_size);
-        Self {
+impl<'a> SerialStripeSink<'a> {
+    fn new(
+        file: &'a mut File,
+        stripe_size: usize,
+        expected_payload: usize,
+    ) -> Result<Self, KernelError> {
+        let cap = stripe_size.min(expected_payload.max(64 * 1024));
+        let mut stripe_buf = Vec::new();
+        stripe_buf
+            .try_reserve_exact(cap)
+            .map_err(|_| corrupt("snapshot serial stripe buffer allocation failed"))?;
+        Ok(Self {
             out: BufWriter::with_capacity(1024 * 1024, file),
-            batch_buf: Vec::with_capacity(batch_limit.min(64 * 1024 * 1024)),
-            batch_limit,
+            stripe_buf,
             stripe_size,
-            threads,
             stripes: Vec::new(),
             written: 0,
-        }
+        })
     }
 
-    fn flush_batch(&mut self) -> Result<(), KernelError> {
-        if self.batch_buf.is_empty() {
+    fn flush_stripe(&mut self) -> Result<(), KernelError> {
+        if self.stripe_buf.is_empty() {
             return Ok(());
         }
-        let digests = compute_stripe_digests(&self.batch_buf, self.stripe_size, self.threads);
-        self.stripes.extend_from_slice(&digests);
-        self.out.write_all(&self.batch_buf).map_err(|e| {
+        let dig = sha256_bytes(&self.stripe_buf);
+        self.stripes.push(dig);
+        self.out.write_all(&self.stripe_buf).map_err(|e| {
             KernelError::new(
                 "SNAPSHOT_IO",
                 format!("failed to write snapshot payload: {e}"),
             )
         })?;
-        self.batch_buf.clear();
+        self.stripe_buf.clear();
         Ok(())
     }
 
     fn finish(mut self) -> Result<Vec<[u8; 32]>, KernelError> {
-        self.flush_batch()?;
+        self.flush_stripe()?;
         if self.stripes.is_empty() {
-            // Match `compute_stripe_digests(&[], ...)` which always emits 1 empty SHA-256 digest.
             self.stripes.push(Sha256::new().finalize());
         }
         self.out.flush().map_err(|e| {
@@ -358,7 +374,7 @@ impl<'a> StreamingStripeSink<'a> {
 }
 
 #[cfg(feature = "native-io")]
-impl SnapSink for StreamingStripeSink<'_> {
+impl SnapSink for SerialStripeSink<'_> {
     #[inline]
     fn write_bytes(&mut self, mut data: &[u8]) -> Result<(), KernelError> {
         self.written = self
@@ -366,12 +382,124 @@ impl SnapSink for StreamingStripeSink<'_> {
             .checked_add(data.len() as u64)
             .ok_or_else(|| corrupt("snapshot payload length overflow"))?;
         while !data.is_empty() {
-            let space = self.batch_limit - self.batch_buf.len();
+            let space = self.stripe_size - self.stripe_buf.len();
             let take = data.len().min(space);
-            self.batch_buf.extend_from_slice(&data[..take]);
+            self.stripe_buf.extend_from_slice(&data[..take]);
             data = &data[take..];
-            if self.batch_buf.len() == self.batch_limit {
-                self.flush_batch()?;
+            if self.stripe_buf.len() == self.stripe_size {
+                self.flush_stripe()?;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn written(&self) -> u64 {
+        self.written
+    }
+}
+
+/// Pipelined multi-stripe sink: encodes into bounded 16 MiB stripe buffers on the caller thread
+/// while background worker threads compute SHA-256 digests in parallel and a dedicated writer
+/// thread flushes stripes sequentially to disk and recycles buffers.
+#[cfg(feature = "native-io")]
+struct PipelinedStripeSink<'a> {
+    cur: Vec<u8>,
+    stripe_size: usize,
+    stripe_idx: usize,
+    raw_tx: Option<mpsc::Sender<(usize, Vec<u8>)>>,
+    recycle_rx: mpsc::Receiver<Vec<u8>>,
+    abort: &'a AtomicBool,
+    written: u64,
+}
+
+#[cfg(feature = "native-io")]
+impl<'a> PipelinedStripeSink<'a> {
+    fn new(
+        first_buf: Vec<u8>,
+        stripe_size: usize,
+        raw_tx: mpsc::Sender<(usize, Vec<u8>)>,
+        recycle_rx: mpsc::Receiver<Vec<u8>>,
+        abort: &'a AtomicBool,
+    ) -> Self {
+        Self {
+            cur: first_buf,
+            stripe_size,
+            stripe_idx: 0,
+            raw_tx: Some(raw_tx),
+            recycle_rx,
+            abort,
+            written: 0,
+        }
+    }
+
+    fn flush_full_stripe(&mut self) -> Result<(), KernelError> {
+        if self.abort.load(Ordering::Acquire) {
+            return Err(KernelError::new(
+                "SNAPSHOT_IO",
+                "snapshot background writer aborted",
+            ));
+        }
+        let idx = self.stripe_idx;
+        self.stripe_idx += 1;
+        let full = std::mem::take(&mut self.cur);
+        if let Some(tx) = &self.raw_tx {
+            if tx.send((idx, full)).is_err() {
+                return Err(KernelError::new(
+                    "SNAPSHOT_IO",
+                    "snapshot background hash worker closed",
+                ));
+            }
+        }
+        let mut next = self.recycle_rx.recv().map_err(|_| {
+            KernelError::new("SNAPSHOT_IO", "snapshot background writer terminated early")
+        })?;
+        next.clear();
+        self.cur = next;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(), KernelError> {
+        if !self.cur.is_empty() {
+            if self.abort.load(Ordering::Acquire) {
+                return Err(KernelError::new(
+                    "SNAPSHOT_IO",
+                    "snapshot background writer aborted",
+                ));
+            }
+            let idx = self.stripe_idx;
+            self.stripe_idx += 1;
+            let tail = std::mem::take(&mut self.cur);
+            if let Some(tx) = &self.raw_tx {
+                if tx.send((idx, tail)).is_err() {
+                    return Err(KernelError::new(
+                        "SNAPSHOT_IO",
+                        "snapshot background hash worker closed",
+                    ));
+                }
+            }
+        }
+        // Drop `raw_tx` so hash workers drain and terminate cleanly.
+        self.raw_tx = None;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "native-io")]
+impl SnapSink for PipelinedStripeSink<'_> {
+    #[inline]
+    fn write_bytes(&mut self, mut data: &[u8]) -> Result<(), KernelError> {
+        self.written = self
+            .written
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| corrupt("snapshot payload length overflow"))?;
+        while !data.is_empty() {
+            let space = self.stripe_size - self.cur.len();
+            let take = data.len().min(space);
+            self.cur.extend_from_slice(&data[..take]);
+            data = &data[take..];
+            if self.cur.len() == self.stripe_size {
+                self.flush_full_stripe()?;
             }
         }
         Ok(())
@@ -388,11 +516,10 @@ struct Writer<S: SnapSink> {
 }
 
 impl Writer<VecSink> {
-    fn with_capacity(cap: usize) -> Self {
+    fn with_prefixed_vec(buf: Vec<u8>) -> Self {
+        let start_offset = buf.len();
         Self {
-            sink: VecSink {
-                buf: Vec::with_capacity(cap),
-            },
+            sink: VecSink { buf, start_offset },
         }
     }
 }
@@ -411,11 +538,6 @@ impl<S: SnapSink> Writer<S> {
     #[inline]
     fn push_u8(&mut self, v: u8) -> Result<(), KernelError> {
         self.sink.write_bytes(&[v])
-    }
-
-    #[inline]
-    fn push_u16(&mut self, v: u16) -> Result<(), KernelError> {
-        self.sink.write_bytes(&v.to_le_bytes())
     }
 
     #[inline]
@@ -596,6 +718,11 @@ impl<S: SnapSink> Writer<S> {
 
 trait SnapSource {
     fn remaining(&self) -> usize;
+    /// Return a non-empty contiguous verified slice of upcoming bytes (<= `remaining()`),
+    /// or an empty slice iff `remaining() == 0`.
+    fn peek_slice(&mut self) -> Result<&[u8], KernelError>;
+    /// Advance past `n` bytes previously returned by `peek_slice()`.
+    fn consume(&mut self, n: usize);
     fn read_exact_bytes(&mut self, dst: &mut [u8]) -> Result<(), KernelError>;
     fn read_byte_vec(&mut self, len: usize) -> Result<Vec<u8>, KernelError>;
 }
@@ -615,6 +742,16 @@ impl SnapSource for SliceSource<'_> {
     #[inline]
     fn remaining(&self) -> usize {
         self.data.len() - self.pos
+    }
+
+    #[inline]
+    fn peek_slice(&mut self) -> Result<&[u8], KernelError> {
+        Ok(&self.data[self.pos..])
+    }
+
+    #[inline]
+    fn consume(&mut self, n: usize) {
+        self.pos += n;
     }
 
     #[inline]
@@ -648,93 +785,71 @@ impl SnapSource for SliceSource<'_> {
     }
 }
 
-/// Single-pass streaming payload reader that verifies every stripe's SHA-256 digest inline
-/// as bytes are consumed, eliminating verify-then-read TOCTOU windows on disk.
+/// Source of SHA-256-verified 16 MiB (or custom `stripe_size`) payload stripes read in a single
+/// forward pass over the snapshot file (zero seeks, zero TOCTOU).
 #[cfg(feature = "native-io")]
-struct VerifyingStripeReader {
-    reader: BufReader<File>,
+trait StripePuller {
+    fn next_stripe(&mut self) -> Result<Option<Vec<u8>>, KernelError>;
+    fn recycle_stripe(&mut self, buf: Vec<u8>);
+    fn abort(&mut self);
+}
+
+#[cfg(feature = "native-io")]
+fn verify_no_trailing_bytes(file: &mut File) -> Result<(), KernelError> {
+    let mut extra = [0u8; 1];
+    loop {
+        match file.read(&mut extra) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {
+                return Err(corrupt(
+                    "snapshot file grew or has trailing bytes during verification",
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(KernelError::new(
+                    "SNAPSHOT_IO",
+                    format!("failed checking snapshot EOF: {e}"),
+                ));
+            }
+        }
+    }
+}
+
+/// Single-threaded single-pass stripe verifier: reads each full stripe once, hashes the entire
+/// stripe in one `sha256_bytes` call (eliminating per-field I/O and SHA-256 calls), and exposes
+/// contiguous verified `&[u8]` slices to the decoder.
+#[cfg(feature = "native-io")]
+struct SerialStripePuller {
+    file: File,
     recorded_stripes: Vec<[u8; 32]>,
     stripe_size: usize,
     payload_len: usize,
     bytes_read: usize,
     stripe_idx: usize,
-    stripe_pos: usize,
-    hasher: Sha256,
     full_hasher: Option<Sha256>,
+    spare: Option<Vec<u8>>,
 }
 
 #[cfg(feature = "native-io")]
-impl VerifyingStripeReader {
+impl SerialStripePuller {
     fn new(
-        reader: BufReader<File>,
+        file: File,
         recorded_stripes: Vec<[u8; 32]>,
         stripe_size: usize,
         payload_len: usize,
         full_hasher: Option<Sha256>,
     ) -> Self {
         Self {
-            reader,
+            file,
             recorded_stripes,
             stripe_size,
             payload_len,
             bytes_read: 0,
             stripe_idx: 0,
-            stripe_pos: 0,
-            hasher: Sha256::new(),
             full_hasher,
+            spare: None,
         }
-    }
-
-    fn read_exact_payload(&mut self, dst: &mut [u8]) -> Result<(), KernelError> {
-        if dst.len() > self.payload_len.saturating_sub(self.bytes_read) {
-            return Err(corrupt("unexpected EOF in snapshot section"));
-        }
-        self.reader.read_exact(dst).map_err(|e| {
-            if e.kind() == io::ErrorKind::UnexpectedEof {
-                corrupt("snapshot truncated during streaming verification")
-            } else {
-                KernelError::new(
-                    "SNAPSHOT_IO",
-                    format!("failed reading snapshot section: {e}"),
-                )
-            }
-        })?;
-        if let Some(fh) = &mut self.full_hasher {
-            fh.update(dst);
-        }
-        let mut off = 0usize;
-        while off < dst.len() {
-            let room = self.stripe_size - self.stripe_pos;
-            let take = (dst.len() - off).min(room);
-            self.hasher.update(&dst[off..off + take]);
-            off += take;
-            self.stripe_pos += take;
-            self.bytes_read += take;
-            if self.stripe_pos == self.stripe_size || self.bytes_read == self.payload_len {
-                let actual = std::mem::take(&mut self.hasher).finalize();
-                let Some(expected) = self.recorded_stripes.get(self.stripe_idx) else {
-                    return Err(corrupt("snapshot stripe index out of bounds"));
-                };
-                if actual != *expected {
-                    return Err(corrupt(
-                        "snapshot payload stripe SHA-256 verification failed (corrupted or tampered payload)",
-                    ));
-                }
-                self.stripe_idx += 1;
-                self.stripe_pos = 0;
-            }
-        }
-        Ok(())
-    }
-
-    fn skip_and_hash(&mut self, mut len: usize) -> Result<(), KernelError> {
-        let mut scratch = [0u8; 16 * 1024];
-        while len > 0 {
-            let chunk = len.min(scratch.len());
-            self.read_exact_payload(&mut scratch[..chunk])?;
-            len -= chunk;
-        }
-        Ok(())
     }
 
     fn finish(mut self) -> Result<Option<[u8; 32]>, KernelError> {
@@ -746,59 +861,284 @@ impl VerifyingStripeReader {
                 ));
             }
             self.stripe_idx = 1;
-        } else if self.bytes_read < self.payload_len {
-            let rem = self.payload_len - self.bytes_read;
-            self.skip_and_hash(rem)?;
         }
         if self.stripe_idx != self.recorded_stripes.len() {
             return Err(corrupt(
                 "snapshot payload stripe count mismatch after streaming verification",
             ));
         }
-        // Reject concurrent file growth / trailing bytes beyond header total length.
-        let mut extra = [0u8; 1];
-        loop {
-            match self.reader.read(&mut extra) {
-                Ok(0) => break,
-                Ok(_) => {
-                    return Err(corrupt(
-                        "snapshot file grew or has trailing bytes during verification",
-                    ));
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => {
-                    return Err(KernelError::new(
-                        "SNAPSHOT_IO",
-                        format!("failed checking snapshot EOF: {e}"),
-                    ));
-                }
-            }
-        }
+        verify_no_trailing_bytes(&mut self.file)?;
         Ok(self.full_hasher.map(|h| h.finalize()))
     }
 }
 
 #[cfg(feature = "native-io")]
-struct VerifyingSectionSource<'a> {
-    verifier: &'a mut VerifyingStripeReader,
+impl StripePuller for SerialStripePuller {
+    fn next_stripe(&mut self) -> Result<Option<Vec<u8>>, KernelError> {
+        if self.bytes_read >= self.payload_len {
+            return Ok(None);
+        }
+        let take = self.stripe_size.min(self.payload_len - self.bytes_read);
+        let mut buf = self.spare.take().unwrap_or_default();
+        if buf.capacity() < take {
+            buf.clear();
+            buf.try_reserve_exact(take)
+                .map_err(|_| corrupt("snapshot stripe buffer allocation failed"))?;
+        }
+        buf.resize(take, 0);
+        self.file.read_exact(&mut buf).map_err(|e| {
+            if e.kind() == io::ErrorKind::UnexpectedEof {
+                corrupt("snapshot truncated during streaming verification")
+            } else {
+                KernelError::new(
+                    "SNAPSHOT_IO",
+                    format!("failed reading snapshot section: {e}"),
+                )
+            }
+        })?;
+        if let Some(fh) = &mut self.full_hasher {
+            fh.update(&buf);
+        }
+        let actual = sha256_bytes(&buf);
+        let Some(expected) = self.recorded_stripes.get(self.stripe_idx) else {
+            return Err(corrupt("snapshot stripe index out of bounds"));
+        };
+        if actual != *expected {
+            return Err(corrupt(
+                "snapshot payload stripe SHA-256 verification failed (corrupted or tampered payload)",
+            ));
+        }
+        self.bytes_read += take;
+        self.stripe_idx += 1;
+        Ok(Some(buf))
+    }
+
+    fn recycle_stripe(&mut self, buf: Vec<u8>) {
+        self.spare = Some(buf);
+    }
+
+    fn abort(&mut self) {
+        self.spare = None;
+    }
+}
+
+/// Multi-threaded bounded stripe consumer receiving SHA-256-verified stripes in strict order from
+/// parallel hash workers while recycling buffers back to the sequential file reader thread.
+#[cfg(feature = "native-io")]
+struct ParallelStripePuller<'a> {
+    verified_rx: mpsc::Receiver<Result<(usize, Vec<u8>), KernelError>>,
+    recycle_tx: Option<mpsc::Sender<Vec<u8>>>,
+    abort: &'a AtomicBool,
+    next_expected: usize,
+    stripe_count: usize,
+    pending: Vec<Option<Vec<u8>>>,
+}
+
+#[cfg(feature = "native-io")]
+impl<'a> ParallelStripePuller<'a> {
+    fn new(
+        verified_rx: mpsc::Receiver<Result<(usize, Vec<u8>), KernelError>>,
+        recycle_tx: mpsc::Sender<Vec<u8>>,
+        abort: &'a AtomicBool,
+        stripe_count: usize,
+        num_bufs: usize,
+    ) -> Self {
+        Self {
+            verified_rx,
+            recycle_tx: Some(recycle_tx),
+            abort,
+            next_expected: 0,
+            stripe_count,
+            pending: vec![None; num_bufs + 2],
+        }
+    }
+
+    fn finish(mut self) -> Result<(), KernelError> {
+        self.recycle_tx = None;
+        if self.next_expected != self.stripe_count {
+            return Err(corrupt(
+                "snapshot payload stripe count mismatch after streaming verification",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "native-io")]
+impl StripePuller for ParallelStripePuller<'_> {
+    fn next_stripe(&mut self) -> Result<Option<Vec<u8>>, KernelError> {
+        if self.next_expected >= self.stripe_count {
+            return Ok(None);
+        }
+        let cap = self.pending.len();
+        let slot = self.next_expected % cap;
+        if let Some(buf) = self.pending[slot].take() {
+            self.next_expected += 1;
+            return Ok(Some(buf));
+        }
+        loop {
+            match self.verified_rx.recv() {
+                Ok(Ok((idx, buf))) => {
+                    if idx == self.next_expected {
+                        self.next_expected += 1;
+                        return Ok(Some(buf));
+                    }
+                    self.pending[idx % cap] = Some(buf);
+                }
+                Ok(Err(err)) => {
+                    self.abort();
+                    return Err(err);
+                }
+                Err(_) => {
+                    self.abort();
+                    return Err(corrupt("snapshot truncated during streaming verification"));
+                }
+            }
+        }
+    }
+
+    fn recycle_stripe(&mut self, buf: Vec<u8>) {
+        if let Some(tx) = &self.recycle_tx {
+            let _ = tx.send(buf);
+        }
+    }
+
+    fn abort(&mut self) {
+        self.abort.store(true, Ordering::Release);
+        self.recycle_tx = None;
+        self.pending.fill(None);
+    }
+}
+
+/// Forward-only buffered cursor over verified payload stripes.
+#[cfg(feature = "native-io")]
+struct BufferedStripeStream<P: StripePuller> {
+    puller: P,
+    cur: Vec<u8>,
+    pos: usize,
+    bytes_consumed: usize,
+    payload_len: usize,
+}
+
+#[cfg(feature = "native-io")]
+impl<P: StripePuller> BufferedStripeStream<P> {
+    fn new(puller: P, payload_len: usize) -> Self {
+        Self {
+            puller,
+            cur: Vec::new(),
+            pos: 0,
+            bytes_consumed: 0,
+            payload_len,
+        }
+    }
+
+    #[inline]
+    fn ensure_buffered(&mut self) -> Result<(), KernelError> {
+        if self.pos < self.cur.len() {
+            return Ok(());
+        }
+        if !self.cur.is_empty() {
+            let old = std::mem::take(&mut self.cur);
+            self.puller.recycle_stripe(old);
+            self.pos = 0;
+        }
+        match self.puller.next_stripe()? {
+            Some(next) => {
+                self.cur = next;
+                self.pos = 0;
+                Ok(())
+            }
+            None => Err(corrupt("unexpected EOF in snapshot section")),
+        }
+    }
+
+    #[inline]
+    fn peek_slice(&mut self, max_len: usize) -> Result<&[u8], KernelError> {
+        if max_len == 0 {
+            return Ok(&[]);
+        }
+        self.ensure_buffered()?;
+        let avail = (self.cur.len() - self.pos).min(max_len);
+        Ok(&self.cur[self.pos..self.pos + avail])
+    }
+
+    #[inline]
+    fn consume(&mut self, n: usize) {
+        self.pos += n;
+        self.bytes_consumed += n;
+    }
+
+    fn read_exact_payload(&mut self, mut dst: &mut [u8]) -> Result<(), KernelError> {
+        while !dst.is_empty() {
+            let avail = self.peek_slice(dst.len())?;
+            let n = avail.len();
+            dst[..n].copy_from_slice(avail);
+            self.consume(n);
+            dst = &mut dst[n..];
+        }
+        Ok(())
+    }
+
+    fn skip_and_verify(&mut self, mut len: usize) -> Result<(), KernelError> {
+        while len > 0 {
+            let n = self.peek_slice(len)?.len();
+            self.consume(n);
+            len -= n;
+        }
+        Ok(())
+    }
+
+    fn drain_remaining(mut self) -> Result<P, KernelError> {
+        if self.bytes_consumed < self.payload_len {
+            let rem = self.payload_len - self.bytes_consumed;
+            self.skip_and_verify(rem)?;
+        }
+        if !self.cur.is_empty() {
+            let old = std::mem::take(&mut self.cur);
+            self.puller.recycle_stripe(old);
+        }
+        Ok(self.puller)
+    }
+
+    fn abort(&mut self) {
+        self.cur.clear();
+        self.pos = 0;
+        self.puller.abort();
+    }
+}
+
+#[cfg(feature = "native-io")]
+struct BufferedSectionSource<'a, P: StripePuller> {
+    stream: &'a mut BufferedStripeStream<P>,
     remaining: usize,
 }
 
 #[cfg(feature = "native-io")]
-impl<'a> VerifyingSectionSource<'a> {
-    fn new(verifier: &'a mut VerifyingStripeReader, len: usize) -> Self {
+impl<'a, P: StripePuller> BufferedSectionSource<'a, P> {
+    fn new(stream: &'a mut BufferedStripeStream<P>, len: usize) -> Self {
         Self {
-            verifier,
+            stream,
             remaining: len,
         }
     }
 }
 
 #[cfg(feature = "native-io")]
-impl SnapSource for VerifyingSectionSource<'_> {
+impl<P: StripePuller> SnapSource for BufferedSectionSource<'_, P> {
     #[inline]
     fn remaining(&self) -> usize {
         self.remaining
+    }
+
+    #[inline]
+    fn peek_slice(&mut self) -> Result<&[u8], KernelError> {
+        self.stream.peek_slice(self.remaining)
+    }
+
+    #[inline]
+    fn consume(&mut self, n: usize) {
+        self.stream.consume(n);
+        self.remaining -= n;
     }
 
     #[inline]
@@ -806,7 +1146,7 @@ impl SnapSource for VerifyingSectionSource<'_> {
         if dst.len() > self.remaining {
             return Err(corrupt("unexpected EOF in snapshot section"));
         }
-        self.verifier.read_exact_payload(dst)?;
+        self.stream.read_exact_payload(dst)?;
         self.remaining -= dst.len();
         Ok(())
     }
@@ -854,11 +1194,15 @@ impl<S: SnapSource> Reader<S> {
 
     #[inline]
     fn read_u8(&mut self) -> Result<u8, KernelError> {
-        let mut b = [0u8; 1];
-        self.src.read_exact_bytes(&mut b)?;
-        Ok(b[0])
+        let avail = self.src.peek_slice()?;
+        if let Some(&b) = avail.first() {
+            self.src.consume(1);
+            return Ok(b);
+        }
+        Err(corrupt("unexpected EOF in snapshot section"))
     }
 
+    #[inline]
     fn read_bool(&mut self) -> Result<bool, KernelError> {
         match self.read_u8()? {
             0 => Ok(false),
@@ -869,6 +1213,12 @@ impl<S: SnapSource> Reader<S> {
 
     #[inline]
     fn read_u16(&mut self) -> Result<u16, KernelError> {
+        let avail = self.src.peek_slice()?;
+        if avail.len() >= 2 {
+            let v = u16::from_le_bytes([avail[0], avail[1]]);
+            self.src.consume(2);
+            return Ok(v);
+        }
         let mut b = [0u8; 2];
         self.src.read_exact_bytes(&mut b)?;
         Ok(u16::from_le_bytes(b))
@@ -876,6 +1226,12 @@ impl<S: SnapSource> Reader<S> {
 
     #[inline]
     fn read_u32(&mut self) -> Result<u32, KernelError> {
+        let avail = self.src.peek_slice()?;
+        if avail.len() >= 4 {
+            let v = u32::from_le_bytes([avail[0], avail[1], avail[2], avail[3]]);
+            self.src.consume(4);
+            return Ok(v);
+        }
         let mut b = [0u8; 4];
         self.src.read_exact_bytes(&mut b)?;
         Ok(u32::from_le_bytes(b))
@@ -883,6 +1239,14 @@ impl<S: SnapSource> Reader<S> {
 
     #[inline]
     fn read_u64(&mut self) -> Result<u64, KernelError> {
+        let avail = self.src.peek_slice()?;
+        if avail.len() >= 8 {
+            let v = u64::from_le_bytes([
+                avail[0], avail[1], avail[2], avail[3], avail[4], avail[5], avail[6], avail[7],
+            ]);
+            self.src.consume(8);
+            return Ok(v);
+        }
         let mut b = [0u8; 8];
         self.src.read_exact_bytes(&mut b)?;
         Ok(u64::from_le_bytes(b))
@@ -1194,142 +1558,917 @@ pub fn encode_snapshot_bytes(
     encode_snapshot_bytes_with_stripe_size(arena, opts, SNAPSHOT_STRIPE_SIZE)
 }
 
-fn write_snapshot_sections<S: SnapSink>(
+/// Encode a verified `GlobalArena`, metadata, and optional `--lazy-proofs` soundness metadata
+/// into a compact `FLKSNAP\x02` byte buffer (omitting recomputable semantic caches on disk and
+/// persisting `ElidedProofDepGraph` + `demoted_theorem_slots` + `stripped_val_deps` when lazy).
+pub fn encode_snapshot_v2_bytes(
+    arena: &GlobalArena,
+    opts: &SnapshotSaveOptions<'_>,
+    lazy_meta: Option<&SnapshotLazyMeta>,
+) -> Result<(Vec<u8>, SnapshotMeta), KernelError> {
+    encode_snapshot_v2_bytes_with_stripe_size(arena, opts, lazy_meta, SNAPSHOT_STRIPE_SIZE)
+}
+
+#[inline]
+fn checked_add_u64(acc: &mut u64, delta: u64) -> Result<(), KernelError> {
+    *acc = acc
+        .checked_add(delta)
+        .ok_or_else(|| corrupt("snapshot payload length overflow"))?;
+    Ok(())
+}
+
+#[inline]
+fn bytes_len_u64(len: usize, what: &str) -> Result<u64, KernelError> {
+    let n = u32::try_from(len).map_err(|_| corrupt(format!("{what} exceed u32")))?;
+    Ok(4 + n as u64)
+}
+
+#[inline]
+fn name_slice_encoded_len(names: &[NameId]) -> Result<u64, KernelError> {
+    let n = u32::try_from(names.len()).map_err(|_| corrupt("name slice exceeds u32"))?;
+    Ok(4 + (n as u64) * 4)
+}
+
+fn decl_encoded_len(d: &Decl) -> Result<u64, KernelError> {
+    let mut n = 0u64;
+    match d {
+        Decl::Axiom { level_params, .. } | Decl::Quot { level_params, .. } => {
+            checked_add_u64(
+                &mut n,
+                1 + 4 + name_slice_encoded_len(level_params)? + 4 + 1,
+            )?;
+        }
+        Decl::Definition {
+            level_params,
+            hints,
+            all,
+            ..
+        } => {
+            let hints_len = match *hints {
+                ReducibilityHints::Opaque | ReducibilityHints::Abbrev => 1u64,
+                ReducibilityHints::Regular(_) => 5u64,
+            };
+            checked_add_u64(
+                &mut n,
+                1 + 4
+                    + name_slice_encoded_len(level_params)?
+                    + 4
+                    + 4
+                    + hints_len
+                    + 1
+                    + name_slice_encoded_len(all)?,
+            )?;
+        }
+        Decl::Theorem {
+            level_params, all, ..
+        } => {
+            checked_add_u64(
+                &mut n,
+                1 + 4
+                    + name_slice_encoded_len(level_params)?
+                    + 4
+                    + 4
+                    + name_slice_encoded_len(all)?,
+            )?;
+        }
+        Decl::Opaque {
+            level_params, all, ..
+        } => {
+            checked_add_u64(
+                &mut n,
+                1 + 4
+                    + name_slice_encoded_len(level_params)?
+                    + 4
+                    + 4
+                    + 1
+                    + name_slice_encoded_len(all)?,
+            )?;
+        }
+        Decl::Inductive(info) => {
+            checked_add_u64(
+                &mut n,
+                1 + 4
+                    + name_slice_encoded_len(&info.level_params)?
+                    + 4
+                    + 4
+                    + 4
+                    + name_slice_encoded_len(&info.all)?
+                    + name_slice_encoded_len(&info.ctors)?
+                    + 4
+                    + 1
+                    + 1
+                    + 1,
+            )?;
+        }
+        Decl::Constructor(info) => {
+            checked_add_u64(
+                &mut n,
+                1 + 4 + name_slice_encoded_len(&info.level_params)? + 4 + 4 + 4 + 4 + 4 + 1,
+            )?;
+        }
+        Decl::Recursor(info) => {
+            let nrules = u32::try_from(info.rules.len())
+                .map_err(|_| corrupt("recursor rules exceed u32"))?;
+            checked_add_u64(
+                &mut n,
+                1 + 4
+                    + name_slice_encoded_len(&info.level_params)?
+                    + 4
+                    + name_slice_encoded_len(&info.all)?
+                    + 4
+                    + 4
+                    + 4
+                    + 4
+                    + 4
+                    + (nrules as u64) * 12
+                    + 1
+                    + 1,
+            )?;
+        }
+    }
+    Ok(n)
+}
+
+#[inline]
+fn expr_v2_encoded_len(e: &ExprHot) -> u64 {
+    match e.tag {
+        ExprTag::BVar => {
+            if e.a <= u8::MAX as u32 {
+                2
+            } else {
+                5
+            }
+        }
+        ExprTag::Sort | ExprTag::LitStr | ExprTag::MData | ExprTag::FVar => 5,
+        ExprTag::Const => {
+            if e.b == 0 && e.c == 0 {
+                5
+            } else {
+                13
+            }
+        }
+        ExprTag::App => 9,
+        ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE | ExprTag::Proj => 13,
+        ExprTag::LitNat => {
+            if e.b == 0 && e.c == 0 {
+                5
+            } else {
+                13
+            }
+        }
+    }
+}
+
+fn validate_and_measure_dep_table(
+    entries: &[(u32, Vec<u32>)],
+    decl_count: usize,
+    label: &str,
+) -> Result<u64, KernelError> {
+    let n_entries =
+        u32::try_from(entries.len()).map_err(|_| corrupt(format!("{label} entries exceed u32")))?;
+    let mut prev_slot: Option<u32> = None;
+    let mut total_deps: u64 = 0;
+    for (slot, deps) in entries {
+        if (*slot as usize) >= decl_count {
+            return Err(corrupt(format!("{label} slot {slot} out of bounds")));
+        }
+        if let Some(prev) = prev_slot {
+            if *slot <= prev {
+                return Err(corrupt(format!("{label} slots must be strictly ascending")));
+            }
+        }
+        prev_slot = Some(*slot);
+        let mut prev_dep: Option<u32> = None;
+        for &dep in deps {
+            if (dep as usize) >= decl_count {
+                return Err(corrupt(format!("{label} dep {dep} out of bounds")));
+            }
+            if let Some(pd) = prev_dep {
+                if dep <= pd {
+                    return Err(corrupt(format!(
+                        "{label} deps for slot {slot} must be strictly ascending"
+                    )));
+                }
+            }
+            prev_dep = Some(dep);
+        }
+        checked_add_u64(&mut total_deps, deps.len() as u64)?;
+    }
+    let _ = u32::try_from(total_deps).map_err(|_| corrupt(format!("{label} deps exceed u32")))?;
+    let mut len = 8u64;
+    checked_add_u64(&mut len, (n_entries as u64) * 8)?;
+    checked_add_u64(&mut len, total_deps * 4)?;
+    Ok(len)
+}
+
+fn decl_unit_span_in_arena(arena: &GlobalArena, decl_idx: usize) -> (usize, usize, bool) {
+    let pos = arena
+        .inductive_blocks
+        .partition_point(|s| (s.types_start as usize) <= decl_idx);
+    if pos > 0 {
+        let span = arena.inductive_blocks[pos - 1];
+        if (span.types_start as usize) <= decl_idx && decl_idx < (span.recs_end as usize) {
+            return (span.types_start as usize, span.recs_end as usize, true);
+        }
+    }
+    (decl_idx, decl_idx + 1, false)
+}
+
+fn validate_lazy_meta_against_arena(
+    lazy: &SnapshotLazyMeta,
+    arena: &GlobalArena,
+) -> Result<(), KernelError> {
+    let decl_count = arena.decls.len();
+    for &slot in &lazy.demoted_theorem_slots {
+        let idx = slot as usize;
+        let Some(decl) = arena.decls.get(idx) else {
+            return Err(corrupt(format!(
+                "demoted_theorem_slots entry {slot} out of bounds"
+            )));
+        };
+        if !matches!(
+            decl,
+            Decl::Axiom {
+                is_unsafe: false,
+                ..
+            }
+        ) {
+            return Err(corrupt(format!(
+                "demoted_theorem_slots entry {slot} must point to a safe Decl::Axiom stub"
+            )));
+        }
+        if decl_unit_span_in_arena(arena, idx).2 {
+            return Err(corrupt(format!(
+                "demoted_theorem_slots entry {slot} lies inside an inductive block"
+            )));
+        }
+    }
+    for (slot, _deps) in &lazy.stripped_val_deps {
+        if lazy.demoted_theorem_slots.binary_search(slot).is_err() {
+            return Err(corrupt(format!(
+                "stripped_val_deps key {slot} is not listed in demoted_theorem_slots"
+            )));
+        }
+    }
+    for (slot, deps) in &lazy.elided_proof_deps {
+        let idx = *slot as usize;
+        let Some(decl) = arena.decls.get(idx) else {
+            return Err(corrupt(format!(
+                "elided_proof_deps key {slot} out of bounds"
+            )));
+        };
+        let is_demoted = lazy.demoted_theorem_slots.binary_search(slot).is_ok();
+        if !is_demoted && !matches!(decl, Decl::Theorem { .. }) {
+            return Err(corrupt(format!(
+                "elided_proof_deps key {slot} must belong to demoted_theorem_slots or Decl::Theorem"
+            )));
+        }
+        if decl_unit_span_in_arena(arena, idx).2 {
+            return Err(corrupt(format!(
+                "elided_proof_deps key {slot} lies inside an inductive block"
+            )));
+        }
+        for &dep in deps {
+            let dep_idx = dep as usize;
+            if dep_idx >= decl_count {
+                return Err(corrupt(format!(
+                    "elided_proof_deps target {dep} out of bounds"
+                )));
+            }
+            if dep == *slot {
+                return Err(corrupt(format!(
+                    "elided_proof_deps contains self-loop at slot {slot}"
+                )));
+            }
+            if decl_unit_span_in_arena(arena, dep_idx).0 != dep_idx {
+                return Err(corrupt(format!(
+                    "elided_proof_deps target {dep} is not a canonical declaration unit start"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_and_measure_lazy_meta(
+    lazy: &SnapshotLazyMeta,
+    arena: &GlobalArena,
+) -> Result<u64, KernelError> {
+    let decl_count = arena.decls.len();
+    let n_demoted = u32::try_from(lazy.demoted_theorem_slots.len())
+        .map_err(|_| corrupt("demoted_theorem_slots exceed u32"))?;
+    let mut prev: Option<u32> = None;
+    for &slot in &lazy.demoted_theorem_slots {
+        if (slot as usize) >= decl_count {
+            return Err(corrupt(format!(
+                "demoted_theorem_slots entry {slot} out of bounds"
+            )));
+        }
+        if let Some(p) = prev {
+            if slot <= p {
+                return Err(corrupt("demoted_theorem_slots must be strictly ascending"));
+            }
+        }
+        prev = Some(slot);
+    }
+    let mut len = 4u64 + (n_demoted as u64) * 4;
+    checked_add_u64(
+        &mut len,
+        validate_and_measure_dep_table(&lazy.elided_proof_deps, decl_count, "elided_proof_deps")?,
+    )?;
+    checked_add_u64(
+        &mut len,
+        validate_and_measure_dep_table(&lazy.stripped_val_deps, decl_count, "stripped_val_deps")?,
+    )?;
+    validate_lazy_meta_against_arena(lazy, arena)?;
+    Ok(len)
+}
+
+fn measure_common_sections(
+    arena: &GlobalArena,
+    opts: &SnapshotSaveOptions<'_>,
+    cached_bignats: &[Vec<u8>],
+) -> Result<(u64, u64, u64, u64, u64, u64), KernelError> {
+    // SEC_METADATA
+    let mut meta_len = 0u64;
+    let _ = u32::try_from(opts.modules.len()).map_err(|_| corrupt("modules exceed u32"))?;
+    checked_add_u64(&mut meta_len, 4)?;
+    for m in opts.modules {
+        checked_add_u64(&mut meta_len, bytes_len_u64(m.len(), "module string")?)?;
+    }
+    let _ = u32::try_from(opts.provenance.len()).map_err(|_| corrupt("provenance exceeds u32"))?;
+    checked_add_u64(&mut meta_len, 4)?;
+    for p in opts.provenance {
+        checked_add_u64(
+            &mut meta_len,
+            bytes_len_u64(p.module.len(), "provenance module")?,
+        )?;
+        checked_add_u64(
+            &mut meta_len,
+            bytes_len_u64(p.kind.len(), "provenance kind")?,
+        )?;
+        checked_add_u64(&mut meta_len, bytes_len_u64(p.ext.len(), "provenance ext")?)?;
+        checked_add_u64(&mut meta_len, 8)?;
+        checked_add_u64(
+            &mut meta_len,
+            bytes_len_u64(p.sha256.len(), "provenance sha256")?,
+        )?;
+    }
+
+    // SEC_NAMES
+    let _ = u32::try_from(arena.names.len()).map_err(|_| corrupt("names exceed u32"))?;
+    let mut names_len = 4u64;
+    for node in &arena.names {
+        let delta = match node {
+            NameNode::Anonymous => 1u64,
+            NameNode::Str { s, .. } => 1 + 4 + bytes_len_u64(s.len(), "name string")?,
+            NameNode::Num { .. } => 1 + 4 + 8,
+        };
+        checked_add_u64(&mut names_len, delta)?;
+    }
+
+    // SEC_LEVELS
+    let _ = u32::try_from(arena.levels.len()).map_err(|_| corrupt("levels exceed u32"))?;
+    let mut levels_len = 4u64;
+    for &lv in &arena.levels {
+        let delta = match lv {
+            LevelNode::Zero => 1u64,
+            LevelNode::Succ(_) | LevelNode::Param(_) => 5u64,
+            LevelNode::Max(_, _) | LevelNode::IMax(_, _) => 9u64,
+        };
+        checked_add_u64(&mut levels_len, delta)?;
+    }
+
+    // SEC_COLD (O(1) for binders & levels, cached_bignats avoids duplicate BigUint::to_bytes_be)
+    let nb =
+        u32::try_from(arena.cold_binders.len()).map_err(|_| corrupt("cold_binders exceed u32"))?;
+    let nl =
+        u32::try_from(arena.cold_levels.len()).map_err(|_| corrupt("cold_levels exceed u32"))?;
+    let _ = u32::try_from(cached_bignats.len()).map_err(|_| corrupt("cold_bignats exceed u32"))?;
+    let _ =
+        u32::try_from(arena.cold_strings.len()).map_err(|_| corrupt("cold_strings exceed u32"))?;
+    let mut cold_len = 4u64;
+    checked_add_u64(&mut cold_len, (nb as u64) * 5)?;
+    checked_add_u64(&mut cold_len, 4 + (nl as u64) * 4)?;
+    checked_add_u64(&mut cold_len, 4)?;
+    for b in cached_bignats {
+        checked_add_u64(&mut cold_len, bytes_len_u64(b.len(), "bignat bytes")?)?;
+    }
+    checked_add_u64(&mut cold_len, 4)?;
+    for s in &arena.cold_strings {
+        checked_add_u64(&mut cold_len, bytes_len_u64(s.len(), "cold string")?)?;
+    }
+
+    // SEC_IND_BLOCKS (O(1))
+    let nib = u32::try_from(arena.inductive_blocks.len())
+        .map_err(|_| corrupt("inductive_blocks exceed u32"))?;
+    let ind_len = 4u64 + (nib as u64) * 24;
+
+    // SEC_EXTRA_THEOREMS
+    let _ = u32::try_from(arena.extra_theorems.len())
+        .map_err(|_| corrupt("extra_theorems exceed u32"))?;
+    let mut extra_len = 4u64;
+    for d in &arena.extra_theorems {
+        checked_add_u64(&mut extra_len, decl_encoded_len(d)?)?;
+    }
+
+    Ok((
+        meta_len, names_len, levels_len, cold_len, ind_len, extra_len,
+    ))
+}
+
+fn measure_snapshot_sections_v1(
+    arena: &GlobalArena,
+    opts: &SnapshotSaveOptions<'_>,
+    cached_bignats: &[Vec<u8>],
+) -> Result<(TocList, u64), KernelError> {
+    let (meta_len, names_len, levels_len, cold_len, ind_len, extra_len) =
+        measure_common_sections(arena, opts, cached_bignats)?;
+
+    // SEC_EXPRS: pure O(1) arithmetic (4 + n * 18)
+    let ne = u32::try_from(arena.expr_hot.len()).map_err(|_| corrupt("exprs exceed u32"))?;
+    let mut exprs_len = 4u64;
+    checked_add_u64(&mut exprs_len, (ne as u64) * 18)?;
+
+    // SEC_DECLS (+ 14B DeclMeta per decl)
+    let _ = u32::try_from(arena.decls.len()).map_err(|_| corrupt("decls exceed u32"))?;
+    let mut decls_len = 4u64;
+    for d in &arena.decls {
+        checked_add_u64(&mut decls_len, decl_encoded_len(d)? + 14)?;
+    }
+
+    let mut toc = Vec::with_capacity(8);
+    let mut off = 0u64;
+    for (sec_id, len) in [
+        (SEC_METADATA, meta_len),
+        (SEC_NAMES, names_len),
+        (SEC_LEVELS, levels_len),
+        (SEC_EXPRS, exprs_len),
+        (SEC_COLD, cold_len),
+        (SEC_DECLS, decls_len),
+        (SEC_IND_BLOCKS, ind_len),
+        (SEC_EXTRA_THEOREMS, extra_len),
+    ] {
+        toc.push((sec_id, off, len));
+        checked_add_u64(&mut off, len)?;
+    }
+    Ok((toc, off))
+}
+
+fn measure_snapshot_sections_v2(
+    arena: &GlobalArena,
+    opts: &SnapshotSaveOptions<'_>,
+    cached_bignats: &[Vec<u8>],
+    lazy_meta: Option<&SnapshotLazyMeta>,
+) -> Result<(TocList, u64), KernelError> {
+    let (meta_len, names_len, levels_len, cold_len, ind_len, extra_len) =
+        measure_common_sections(arena, opts, cached_bignats)?;
+
+    // SEC_EXPRS_V2: compact tag-driven length sum
+    let _ = u32::try_from(arena.expr_hot.len()).map_err(|_| corrupt("exprs exceed u32"))?;
+    let mut exprs_len = 4u64;
+    for e in &arena.expr_hot {
+        checked_add_u64(&mut exprs_len, expr_v2_encoded_len(e))?;
+    }
+
+    // SEC_DECLS_V2 (omits zero DeclMeta)
+    let _ = u32::try_from(arena.decls.len()).map_err(|_| corrupt("decls exceed u32"))?;
+    let mut decls_len = 4u64;
+    for d in &arena.decls {
+        checked_add_u64(&mut decls_len, decl_encoded_len(d)?)?;
+    }
+
+    let mut toc = Vec::with_capacity(if lazy_meta.is_some() { 9 } else { 8 });
+    let mut off = 0u64;
+    for (sec_id, len) in [
+        (SEC_METADATA, meta_len),
+        (SEC_NAMES, names_len),
+        (SEC_LEVELS, levels_len),
+        (SEC_COLD, cold_len),
+        (SEC_EXPRS_V2, exprs_len),
+        (SEC_DECLS_V2, decls_len),
+        (SEC_IND_BLOCKS, ind_len),
+        (SEC_EXTRA_THEOREMS, extra_len),
+    ] {
+        toc.push((sec_id, off, len));
+        checked_add_u64(&mut off, len)?;
+    }
+    if let Some(lazy) = lazy_meta {
+        let lazy_len = validate_and_measure_lazy_meta(lazy, arena)?;
+        toc.push((SEC_LAZY_META, off, lazy_len));
+        checked_add_u64(&mut off, lazy_len)?;
+    }
+    Ok((toc, off))
+}
+
+fn write_u32_slice_batched<S: SnapSink>(
+    payload: &mut Writer<S>,
+    vals: &[u32],
+) -> Result<(), KernelError> {
+    let mut batch = [0u8; 4096];
+    for chunk in vals.chunks(1024) {
+        for (i, &v) in chunk.iter().enumerate() {
+            batch[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        payload.sink.write_bytes(&batch[..chunk.len() * 4])?;
+    }
+    Ok(())
+}
+
+fn write_sec_metadata<S: SnapSink>(
+    payload: &mut Writer<S>,
+    opts: &SnapshotSaveOptions<'_>,
+) -> Result<(u32, u64, u64), KernelError> {
+    let start = payload.pos();
+    let mod_len = u32::try_from(opts.modules.len()).map_err(|_| corrupt("modules exceed u32"))?;
+    payload.push_u32(mod_len)?;
+    for m in opts.modules {
+        payload.push_str(m)?;
+    }
+    let prov_len =
+        u32::try_from(opts.provenance.len()).map_err(|_| corrupt("provenance exceeds u32"))?;
+    payload.push_u32(prov_len)?;
+    for p in opts.provenance {
+        payload.push_str(&p.module)?;
+        payload.push_str(&p.kind)?;
+        payload.push_str(&p.ext)?;
+        payload.push_u64(p.bytes)?;
+        payload.push_str(&p.sha256)?;
+    }
+    Ok((SEC_METADATA, start, payload.pos() - start))
+}
+
+fn write_sec_names<S: SnapSink>(
+    payload: &mut Writer<S>,
+    arena: &GlobalArena,
+) -> Result<(u32, u64, u64), KernelError> {
+    let start = payload.pos();
+    let n = u32::try_from(arena.names.len()).map_err(|_| corrupt("names exceed u32"))?;
+    payload.push_u32(n)?;
+    for node in &arena.names {
+        match node {
+            NameNode::Anonymous => payload.push_u8(0)?,
+            NameNode::Str { parent, s } => {
+                let mut hdr = [0u8; 9];
+                let slen = u32::try_from(s.len())
+                    .map_err(|_| corrupt("snapshot byte slice exceeds u32"))?;
+                hdr[0] = 1;
+                hdr[1..5].copy_from_slice(&parent.0.to_le_bytes());
+                hdr[5..9].copy_from_slice(&slen.to_le_bytes());
+                payload.sink.write_bytes(&hdr)?;
+                payload.sink.write_bytes(s.as_bytes())?;
+            }
+            NameNode::Num { parent, n } => {
+                let mut rec = [0u8; 13];
+                rec[0] = 2;
+                rec[1..5].copy_from_slice(&parent.0.to_le_bytes());
+                rec[5..13].copy_from_slice(&n.to_le_bytes());
+                payload.sink.write_bytes(&rec)?;
+            }
+        }
+    }
+    Ok((SEC_NAMES, start, payload.pos() - start))
+}
+
+fn write_sec_levels<S: SnapSink>(
+    payload: &mut Writer<S>,
+    arena: &GlobalArena,
+) -> Result<(u32, u64, u64), KernelError> {
+    let start = payload.pos();
+    let n = u32::try_from(arena.levels.len()).map_err(|_| corrupt("levels exceed u32"))?;
+    payload.push_u32(n)?;
+    let mut batch = [0u8; 4096];
+    let mut used = 0usize;
+    for &lv in &arena.levels {
+        if used + 9 > batch.len() {
+            payload.sink.write_bytes(&batch[..used])?;
+            used = 0;
+        }
+        match lv {
+            LevelNode::Zero => {
+                batch[used] = 0;
+                used += 1;
+            }
+            LevelNode::Succ(u) => {
+                batch[used] = 1;
+                batch[used + 1..used + 5].copy_from_slice(&u.0.to_le_bytes());
+                used += 5;
+            }
+            LevelNode::Max(u, v) => {
+                batch[used] = 2;
+                batch[used + 1..used + 5].copy_from_slice(&u.0.to_le_bytes());
+                batch[used + 5..used + 9].copy_from_slice(&v.0.to_le_bytes());
+                used += 9;
+            }
+            LevelNode::IMax(u, v) => {
+                batch[used] = 3;
+                batch[used + 1..used + 5].copy_from_slice(&u.0.to_le_bytes());
+                batch[used + 5..used + 9].copy_from_slice(&v.0.to_le_bytes());
+                used += 9;
+            }
+            LevelNode::Param(p) => {
+                batch[used] = 4;
+                batch[used + 1..used + 5].copy_from_slice(&p.0.to_le_bytes());
+                used += 5;
+            }
+        }
+    }
+    if used > 0 {
+        payload.sink.write_bytes(&batch[..used])?;
+    }
+    Ok((SEC_LEVELS, start, payload.pos() - start))
+}
+
+fn write_sec_exprs_v1<S: SnapSink>(
+    payload: &mut Writer<S>,
+    arena: &GlobalArena,
+) -> Result<(u32, u64, u64), KernelError> {
+    let start = payload.pos();
+    let n = u32::try_from(arena.expr_hot.len()).map_err(|_| corrupt("exprs exceed u32"))?;
+    payload.push_u32(n)?;
+    let mut batch = [0u8; 4096];
+    for chunk in arena.expr_hot.chunks(256) {
+        for (i, &e) in chunk.iter().enumerate() {
+            let off = i * 16;
+            batch[off] = tag_to_u8(e.tag);
+            batch[off + 1] = e.flags;
+            batch[off + 2..off + 4].copy_from_slice(&e.loose_bvar_range.to_le_bytes());
+            batch[off + 4..off + 8].copy_from_slice(&e.a.to_le_bytes());
+            batch[off + 8..off + 12].copy_from_slice(&e.b.to_le_bytes());
+            batch[off + 12..off + 16].copy_from_slice(&e.c.to_le_bytes());
+        }
+        payload.sink.write_bytes(&batch[..chunk.len() * 16])?;
+    }
+    for chunk in arena.expr_uses.chunks(2048) {
+        for (i, &u) in chunk.iter().enumerate() {
+            batch[i * 2..i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+        }
+        payload.sink.write_bytes(&batch[..chunk.len() * 2])?;
+    }
+    Ok((SEC_EXPRS, start, payload.pos() - start))
+}
+
+fn write_sec_exprs_v2<S: SnapSink>(
+    payload: &mut Writer<S>,
+    arena: &GlobalArena,
+) -> Result<(u32, u64, u64), KernelError> {
+    let start = payload.pos();
+    let n = u32::try_from(arena.expr_hot.len()).map_err(|_| corrupt("exprs exceed u32"))?;
+    payload.push_u32(n)?;
+    let mut batch = [0u8; 4096];
+    let mut used = 0usize;
+    for &e in &arena.expr_hot {
+        if used + 13 > batch.len() {
+            payload.sink.write_bytes(&batch[..used])?;
+            used = 0;
+        }
+        match e.tag {
+            ExprTag::BVar => {
+                if e.a <= u8::MAX as u32 {
+                    batch[used] = 0;
+                    batch[used + 1] = e.a as u8;
+                    used += 2;
+                } else {
+                    batch[used] = 1;
+                    batch[used + 1..used + 5].copy_from_slice(&e.a.to_le_bytes());
+                    used += 5;
+                }
+            }
+            ExprTag::Sort => {
+                batch[used] = 2;
+                batch[used + 1..used + 5].copy_from_slice(&e.a.to_le_bytes());
+                used += 5;
+            }
+            ExprTag::Const => {
+                if e.b == 0 && e.c == 0 {
+                    batch[used] = 3;
+                    batch[used + 1..used + 5].copy_from_slice(&e.a.to_le_bytes());
+                    used += 5;
+                } else {
+                    batch[used] = 4;
+                    batch[used + 1..used + 5].copy_from_slice(&e.a.to_le_bytes());
+                    batch[used + 5..used + 9].copy_from_slice(&e.b.to_le_bytes());
+                    batch[used + 9..used + 13].copy_from_slice(&e.c.to_le_bytes());
+                    used += 13;
+                }
+            }
+            ExprTag::App => {
+                batch[used] = 5;
+                batch[used + 1..used + 5].copy_from_slice(&e.a.to_le_bytes());
+                batch[used + 5..used + 9].copy_from_slice(&e.b.to_le_bytes());
+                used += 9;
+            }
+            ExprTag::Lam => {
+                batch[used] = 6;
+                batch[used + 1..used + 5].copy_from_slice(&e.a.to_le_bytes());
+                batch[used + 5..used + 9].copy_from_slice(&e.b.to_le_bytes());
+                batch[used + 9..used + 13].copy_from_slice(&e.c.to_le_bytes());
+                used += 13;
+            }
+            ExprTag::ForallE => {
+                batch[used] = 7;
+                batch[used + 1..used + 5].copy_from_slice(&e.a.to_le_bytes());
+                batch[used + 5..used + 9].copy_from_slice(&e.b.to_le_bytes());
+                batch[used + 9..used + 13].copy_from_slice(&e.c.to_le_bytes());
+                used += 13;
+            }
+            ExprTag::LetE => {
+                batch[used] = if (e.flags & expr_flags::NON_DEP_LET) != 0 {
+                    9
+                } else {
+                    8
+                };
+                batch[used + 1..used + 5].copy_from_slice(&e.a.to_le_bytes());
+                batch[used + 5..used + 9].copy_from_slice(&e.b.to_le_bytes());
+                batch[used + 9..used + 13].copy_from_slice(&e.c.to_le_bytes());
+                used += 13;
+            }
+            ExprTag::LitNat => {
+                if e.b == 0 && e.c == 0 {
+                    batch[used] = 10;
+                    batch[used + 1..used + 5].copy_from_slice(&e.a.to_le_bytes());
+                    used += 5;
+                } else {
+                    batch[used] = 11;
+                    batch[used + 1..used + 5].copy_from_slice(&e.a.to_le_bytes());
+                    batch[used + 5..used + 9].copy_from_slice(&e.b.to_le_bytes());
+                    batch[used + 9..used + 13].copy_from_slice(&e.c.to_le_bytes());
+                    used += 13;
+                }
+            }
+            ExprTag::LitStr => {
+                batch[used] = 12;
+                batch[used + 1..used + 5].copy_from_slice(&e.a.to_le_bytes());
+                used += 5;
+            }
+            ExprTag::Proj => {
+                batch[used] = 13;
+                batch[used + 1..used + 5].copy_from_slice(&e.a.to_le_bytes());
+                batch[used + 5..used + 9].copy_from_slice(&e.b.to_le_bytes());
+                batch[used + 9..used + 13].copy_from_slice(&e.c.to_le_bytes());
+                used += 13;
+            }
+            ExprTag::MData => {
+                batch[used] = 14;
+                batch[used + 1..used + 5].copy_from_slice(&e.a.to_le_bytes());
+                used += 5;
+            }
+            ExprTag::FVar => {
+                batch[used] = 15;
+                batch[used + 1..used + 5].copy_from_slice(&e.a.to_le_bytes());
+                used += 5;
+            }
+        }
+    }
+    if used > 0 {
+        payload.sink.write_bytes(&batch[..used])?;
+    }
+    Ok((SEC_EXPRS_V2, start, payload.pos() - start))
+}
+
+fn write_sec_cold<S: SnapSink>(
+    payload: &mut Writer<S>,
+    arena: &GlobalArena,
+    cached_bignats: &[Vec<u8>],
+) -> Result<(u32, u64, u64), KernelError> {
+    let start = payload.pos();
+    let nb =
+        u32::try_from(arena.cold_binders.len()).map_err(|_| corrupt("cold_binders exceed u32"))?;
+    payload.push_u32(nb)?;
+    let mut b_batch = [0u8; 512 * 5];
+    for chunk in arena.cold_binders.chunks(512) {
+        for (i, &b) in chunk.iter().enumerate() {
+            let off = i * 5;
+            b_batch[off..off + 4].copy_from_slice(&b.name.0.to_le_bytes());
+            b_batch[off + 4] = binder_info_to_u8(b.info);
+        }
+        payload.sink.write_bytes(&b_batch[..chunk.len() * 5])?;
+    }
+
+    let nl =
+        u32::try_from(arena.cold_levels.len()).map_err(|_| corrupt("cold_levels exceed u32"))?;
+    payload.push_u32(nl)?;
+    let mut l_batch = [0u8; 4096];
+    for chunk in arena.cold_levels.chunks(1024) {
+        for (i, &lv) in chunk.iter().enumerate() {
+            l_batch[i * 4..i * 4 + 4].copy_from_slice(&lv.0.to_le_bytes());
+        }
+        payload.sink.write_bytes(&l_batch[..chunk.len() * 4])?;
+    }
+
+    let nbig =
+        u32::try_from(cached_bignats.len()).map_err(|_| corrupt("cold_bignats exceed u32"))?;
+    payload.push_u32(nbig)?;
+    for bytes in cached_bignats {
+        payload.push_bytes(bytes)?;
+    }
+
+    let ns =
+        u32::try_from(arena.cold_strings.len()).map_err(|_| corrupt("cold_strings exceed u32"))?;
+    payload.push_u32(ns)?;
+    for s in &arena.cold_strings {
+        payload.push_str(s)?;
+    }
+    Ok((SEC_COLD, start, payload.pos() - start))
+}
+
+fn write_sec_ind_blocks<S: SnapSink>(
+    payload: &mut Writer<S>,
+    arena: &GlobalArena,
+) -> Result<(u32, u64, u64), KernelError> {
+    let start = payload.pos();
+    let nb = u32::try_from(arena.inductive_blocks.len())
+        .map_err(|_| corrupt("inductive_blocks exceed u32"))?;
+    payload.push_u32(nb)?;
+    let mut batch = [0u8; 128 * 24];
+    for chunk in arena.inductive_blocks.chunks(128) {
+        for (i, &span) in chunk.iter().enumerate() {
+            let off = i * 24;
+            batch[off..off + 4].copy_from_slice(&span.types_start.to_le_bytes());
+            batch[off + 4..off + 8].copy_from_slice(&span.types_end.to_le_bytes());
+            batch[off + 8..off + 12].copy_from_slice(&span.ctors_start.to_le_bytes());
+            batch[off + 12..off + 16].copy_from_slice(&span.ctors_end.to_le_bytes());
+            batch[off + 16..off + 20].copy_from_slice(&span.recs_start.to_le_bytes());
+            batch[off + 20..off + 24].copy_from_slice(&span.recs_end.to_le_bytes());
+        }
+        payload.sink.write_bytes(&batch[..chunk.len() * 24])?;
+    }
+    Ok((SEC_IND_BLOCKS, start, payload.pos() - start))
+}
+
+fn write_sec_extra_theorems<S: SnapSink>(
+    payload: &mut Writer<S>,
+    arena: &GlobalArena,
+) -> Result<(u32, u64, u64), KernelError> {
+    let start = payload.pos();
+    let ne = u32::try_from(arena.extra_theorems.len())
+        .map_err(|_| corrupt("extra_theorems exceed u32"))?;
+    payload.push_u32(ne)?;
+    for d in &arena.extra_theorems {
+        payload.push_decl(d)?;
+    }
+    Ok((SEC_EXTRA_THEOREMS, start, payload.pos() - start))
+}
+
+fn write_dep_table<S: SnapSink>(
+    payload: &mut Writer<S>,
+    entries: &[(u32, Vec<u32>)],
+) -> Result<(), KernelError> {
+    let n_entries = entries.len() as u32;
+    let total_deps: u32 = entries.iter().map(|(_, d)| d.len() as u32).sum();
+    payload.push_u32(n_entries)?;
+    payload.push_u32(total_deps)?;
+    let mut hdr_batch = [0u8; 4096];
+    for chunk in entries.chunks(512) {
+        for (i, (slot, deps)) in chunk.iter().enumerate() {
+            let off = i * 8;
+            hdr_batch[off..off + 4].copy_from_slice(&slot.to_le_bytes());
+            hdr_batch[off + 4..off + 8].copy_from_slice(&(deps.len() as u32).to_le_bytes());
+        }
+        payload.sink.write_bytes(&hdr_batch[..chunk.len() * 8])?;
+    }
+    let mut dep_batch = [0u8; 4096];
+    let mut used = 0usize;
+    for (_, deps) in entries {
+        for &d in deps {
+            if used == dep_batch.len() {
+                payload.sink.write_bytes(&dep_batch)?;
+                used = 0;
+            }
+            dep_batch[used..used + 4].copy_from_slice(&d.to_le_bytes());
+            used += 4;
+        }
+    }
+    if used > 0 {
+        payload.sink.write_bytes(&dep_batch[..used])?;
+    }
+    Ok(())
+}
+
+fn write_sec_lazy_meta<S: SnapSink>(
+    payload: &mut Writer<S>,
+    lazy: &SnapshotLazyMeta,
+) -> Result<(u32, u64, u64), KernelError> {
+    let start = payload.pos();
+    payload.push_u32(lazy.demoted_theorem_slots.len() as u32)?;
+    write_u32_slice_batched(payload, &lazy.demoted_theorem_slots)?;
+    write_dep_table(payload, &lazy.elided_proof_deps)?;
+    write_dep_table(payload, &lazy.stripped_val_deps)?;
+    Ok((SEC_LAZY_META, start, payload.pos() - start))
+}
+
+fn write_snapshot_sections_v1<S: SnapSink>(
     payload: &mut Writer<S>,
     arena: &GlobalArena,
     opts: &SnapshotSaveOptions<'_>,
+    cached_bignats: &[Vec<u8>],
 ) -> Result<Vec<(u32, u64, u64)>, KernelError> {
-    let mut toc: Vec<(u32, u64, u64)> = Vec::with_capacity(NUM_SECTIONS);
-
-    // Section 1: METADATA (modules + provenance)
-    {
-        let start = payload.pos();
-        let mod_len =
-            u32::try_from(opts.modules.len()).map_err(|_| corrupt("modules exceed u32"))?;
-        payload.push_u32(mod_len)?;
-        for m in opts.modules {
-            payload.push_str(m)?;
-        }
-        let prov_len =
-            u32::try_from(opts.provenance.len()).map_err(|_| corrupt("provenance exceeds u32"))?;
-        payload.push_u32(prov_len)?;
-        for p in opts.provenance {
-            payload.push_str(&p.module)?;
-            payload.push_str(&p.kind)?;
-            payload.push_str(&p.ext)?;
-            payload.push_u64(p.bytes)?;
-            payload.push_str(&p.sha256)?;
-        }
-        toc.push((SEC_METADATA, start, payload.pos() - start));
-    }
-
-    // Section 2: NAMES
-    {
-        let start = payload.pos();
-        let n = u32::try_from(arena.names.len()).map_err(|_| corrupt("names exceed u32"))?;
-        payload.push_u32(n)?;
-        for node in &arena.names {
-            match node {
-                NameNode::Anonymous => payload.push_u8(0)?,
-                NameNode::Str { parent, s } => {
-                    payload.push_u8(1)?;
-                    payload.push_u32(parent.0)?;
-                    payload.push_str(s)?;
-                }
-                NameNode::Num { parent, n } => {
-                    payload.push_u8(2)?;
-                    payload.push_u32(parent.0)?;
-                    payload.push_u64(*n)?;
-                }
-            }
-        }
-        toc.push((SEC_NAMES, start, payload.pos() - start));
-    }
-
-    // Section 3: LEVELS
-    {
-        let start = payload.pos();
-        let n = u32::try_from(arena.levels.len()).map_err(|_| corrupt("levels exceed u32"))?;
-        payload.push_u32(n)?;
-        for &lv in &arena.levels {
-            match lv {
-                LevelNode::Zero => payload.push_u8(0)?,
-                LevelNode::Succ(u) => {
-                    payload.push_u8(1)?;
-                    payload.push_u32(u.0)?;
-                }
-                LevelNode::Max(u, v) => {
-                    payload.push_u8(2)?;
-                    payload.push_u32(u.0)?;
-                    payload.push_u32(v.0)?;
-                }
-                LevelNode::IMax(u, v) => {
-                    payload.push_u8(3)?;
-                    payload.push_u32(u.0)?;
-                    payload.push_u32(v.0)?;
-                }
-                LevelNode::Param(p) => {
-                    payload.push_u8(4)?;
-                    payload.push_u32(p.0)?;
-                }
-            }
-        }
-        toc.push((SEC_LEVELS, start, payload.pos() - start));
-    }
-
-    // Section 4: EXPRS (`expr_hot` + `expr_uses`)
-    {
-        let start = payload.pos();
-        let n = u32::try_from(arena.expr_hot.len()).map_err(|_| corrupt("exprs exceed u32"))?;
-        payload.push_u32(n)?;
-        for &e in &arena.expr_hot {
-            payload.push_u8(tag_to_u8(e.tag))?;
-            payload.push_u8(e.flags)?;
-            payload.push_u16(e.loose_bvar_range)?;
-            payload.push_u32(e.a)?;
-            payload.push_u32(e.b)?;
-            payload.push_u32(e.c)?;
-        }
-        for &u in &arena.expr_uses {
-            payload.push_u16(u)?;
-        }
-        toc.push((SEC_EXPRS, start, payload.pos() - start));
-    }
-
-    // Section 5: COLD_TABLES
-    {
-        let start = payload.pos();
-        let nb = u32::try_from(arena.cold_binders.len())
-            .map_err(|_| corrupt("cold_binders exceed u32"))?;
-        payload.push_u32(nb)?;
-        for &b in &arena.cold_binders {
-            payload.push_u32(b.name.0)?;
-            payload.push_u8(binder_info_to_u8(b.info))?;
-        }
-
-        let nl = u32::try_from(arena.cold_levels.len())
-            .map_err(|_| corrupt("cold_levels exceed u32"))?;
-        payload.push_u32(nl)?;
-        for &lv in &arena.cold_levels {
-            payload.push_u32(lv.0)?;
-        }
-
-        let nbig = u32::try_from(arena.cold_bignats.len())
-            .map_err(|_| corrupt("cold_bignats exceed u32"))?;
-        payload.push_u32(nbig)?;
-        for big in &arena.cold_bignats {
-            let bytes = big.to_bytes_be();
-            payload.push_bytes(&bytes)?;
-        }
-
-        let ns = u32::try_from(arena.cold_strings.len())
-            .map_err(|_| corrupt("cold_strings exceed u32"))?;
-        payload.push_u32(ns)?;
-        for s in &arena.cold_strings {
-            payload.push_str(s)?;
-        }
-        toc.push((SEC_COLD, start, payload.pos() - start));
-    }
+    let mut toc: Vec<(u32, u64, u64)> = Vec::with_capacity(8);
+    toc.push(write_sec_metadata(payload, opts)?);
+    toc.push(write_sec_names(payload, arena)?);
+    toc.push(write_sec_levels(payload, arena)?);
+    toc.push(write_sec_exprs_v1(payload, arena)?);
+    toc.push(write_sec_cold(payload, arena, cached_bignats)?);
 
     // Section 6: DECLS + DECL_META
     {
@@ -1338,42 +2477,50 @@ fn write_snapshot_sections<S: SnapSink>(
         payload.push_u32(nd)?;
         for (d, m) in arena.decls.iter().zip(arena.decl_meta.iter()) {
             payload.push_decl(d)?;
-            payload.push_u16(m.lam_arity)?;
-            payload.push_u64(m.used_args)?;
-            payload.push_u32(m.body_head.0)?;
+            let mut meta_buf = [0u8; 14];
+            meta_buf[0..2].copy_from_slice(&m.lam_arity.to_le_bytes());
+            meta_buf[2..10].copy_from_slice(&m.used_args.to_le_bytes());
+            meta_buf[10..14].copy_from_slice(&m.body_head.0.to_le_bytes());
+            payload.sink.write_bytes(&meta_buf)?;
         }
         toc.push((SEC_DECLS, start, payload.pos() - start));
     }
 
-    // Section 7: IND_BLOCKS
-    {
-        let start = payload.pos();
-        let nb = u32::try_from(arena.inductive_blocks.len())
-            .map_err(|_| corrupt("inductive_blocks exceed u32"))?;
-        payload.push_u32(nb)?;
-        for &span in &arena.inductive_blocks {
-            payload.push_u32(span.types_start)?;
-            payload.push_u32(span.types_end)?;
-            payload.push_u32(span.ctors_start)?;
-            payload.push_u32(span.ctors_end)?;
-            payload.push_u32(span.recs_start)?;
-            payload.push_u32(span.recs_end)?;
-        }
-        toc.push((SEC_IND_BLOCKS, start, payload.pos() - start));
-    }
+    toc.push(write_sec_ind_blocks(payload, arena)?);
+    toc.push(write_sec_extra_theorems(payload, arena)?);
+    Ok(toc)
+}
 
-    // Section 8: EXTRA_THEOREMS
+fn write_snapshot_sections_v2<S: SnapSink>(
+    payload: &mut Writer<S>,
+    arena: &GlobalArena,
+    opts: &SnapshotSaveOptions<'_>,
+    cached_bignats: &[Vec<u8>],
+    lazy_meta: Option<&SnapshotLazyMeta>,
+) -> Result<Vec<(u32, u64, u64)>, KernelError> {
+    let mut toc: Vec<(u32, u64, u64)> = Vec::with_capacity(if lazy_meta.is_some() { 9 } else { 8 });
+    toc.push(write_sec_metadata(payload, opts)?);
+    toc.push(write_sec_names(payload, arena)?);
+    toc.push(write_sec_levels(payload, arena)?);
+    toc.push(write_sec_cold(payload, arena, cached_bignats)?);
+    toc.push(write_sec_exprs_v2(payload, arena)?);
+
+    // Section 10: DECLS_V2 (omits redundant zero DeclMeta)
     {
         let start = payload.pos();
-        let ne = u32::try_from(arena.extra_theorems.len())
-            .map_err(|_| corrupt("extra_theorems exceed u32"))?;
-        payload.push_u32(ne)?;
-        for d in &arena.extra_theorems {
+        let nd = u32::try_from(arena.decls.len()).map_err(|_| corrupt("decls exceed u32"))?;
+        payload.push_u32(nd)?;
+        for d in &arena.decls {
             payload.push_decl(d)?;
         }
-        toc.push((SEC_EXTRA_THEOREMS, start, payload.pos() - start));
+        toc.push((SEC_DECLS_V2, start, payload.pos() - start));
     }
 
+    toc.push(write_sec_ind_blocks(payload, arena)?);
+    toc.push(write_sec_extra_theorems(payload, arena)?);
+    if let Some(lazy) = lazy_meta {
+        toc.push(write_sec_lazy_meta(payload, lazy)?);
+    }
     Ok(toc)
 }
 
@@ -1381,6 +2528,8 @@ fn validate_encode_inputs(
     arena: &GlobalArena,
     opts: &SnapshotSaveOptions<'_>,
     stripe_size: usize,
+    version: u32,
+    lazy_meta: Option<&SnapshotLazyMeta>,
 ) -> Result<u32, KernelError> {
     if !(MIN_SNAPSHOT_STRIPE_SIZE..=MAX_SNAPSHOT_STRIPE_SIZE).contains(&stripe_size) {
         return Err(corrupt("invalid snapshot stripe size"));
@@ -1399,6 +2548,15 @@ fn validate_encode_inputs(
     if arena.is_uninterned_exprs() {
         flags |= SNAPSHOT_FLAG_UNINTERNED_EXPRS;
     }
+    if version == SNAPSHOT_FORMAT_VERSION_V2 {
+        if lazy_meta.is_some() {
+            flags |= SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS;
+        } else if (flags & SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS) != 0 {
+            return Err(corrupt(
+                "FLKSNAP v2 lazy snapshot requires SnapshotLazyMeta",
+            ));
+        }
+    }
     Ok(flags)
 }
 
@@ -1408,7 +2566,9 @@ struct EncodedHeader {
     merkle_root: [u8; 32],
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_toc_and_header(
+    version: u32,
     flags: u32,
     policy: CheckPolicy,
     stripe_size: usize,
@@ -1417,6 +2577,11 @@ fn build_toc_and_header(
     toc: &[(u32, u64, u64)],
     stripes: &[[u8; 32]],
 ) -> Result<EncodedHeader, KernelError> {
+    let magic = match version {
+        SNAPSHOT_FORMAT_VERSION => SNAPSHOT_MAGIC,
+        SNAPSHOT_FORMAT_VERSION_V2 => SNAPSHOT_MAGIC_V2,
+        _ => return Err(corrupt(format!("unsupported encode version {version}"))),
+    };
     let stripe_count =
         u32::try_from(stripes.len()).map_err(|_| corrupt("stripe count exceeds u32"))?;
     let mut toc_bytes = Vec::with_capacity(toc.len() * TOC_ENTRY_LEN);
@@ -1426,8 +2591,8 @@ fn build_toc_and_header(
         toc_bytes.extend_from_slice(&len.to_le_bytes());
     }
     let mut header_prefix = [0u8; 48];
-    header_prefix[0..8].copy_from_slice(SNAPSHOT_MAGIC);
-    header_prefix[8..12].copy_from_slice(&SNAPSHOT_FORMAT_VERSION.to_le_bytes());
+    header_prefix[0..8].copy_from_slice(magic);
+    header_prefix[8..12].copy_from_slice(&version.to_le_bytes());
     header_prefix[12..16].copy_from_slice(&flags.to_le_bytes());
     header_prefix[16..20].copy_from_slice(&policy_to_u32(policy).to_le_bytes());
     header_prefix[20..24].copy_from_slice(&(stripe_size as u32).to_le_bytes());
@@ -1436,7 +2601,7 @@ fn build_toc_and_header(
     header_prefix[40..44].copy_from_slice(&(toc.len() as u32).to_le_bytes());
     header_prefix[44..48].copy_from_slice(&stripe_count.to_le_bytes());
 
-    let merkle_root = compute_integrity_root(&header_prefix, &toc_bytes, stripes);
+    let merkle_root = compute_integrity_root(version, &header_prefix, &toc_bytes, stripes);
     Ok(EncodedHeader {
         toc_bytes,
         header_prefix,
@@ -1444,29 +2609,69 @@ fn build_toc_and_header(
     })
 }
 
-fn encode_snapshot_bytes_with_stripe_size(
+fn encode_snapshot_bytes_inner(
     arena: &GlobalArena,
     opts: &SnapshotSaveOptions<'_>,
     stripe_size: usize,
+    version: u32,
+    lazy_meta: Option<&SnapshotLazyMeta>,
 ) -> Result<(Vec<u8>, SnapshotMeta), KernelError> {
-    let flags = validate_encode_inputs(arena, opts, stripe_size)?;
-    let est_payload = arena
-        .expr_hot
-        .len()
-        .saturating_mul(18)
-        .saturating_add(arena.decls.len().saturating_mul(64))
-        .saturating_add(4096);
-    let mut payload = Writer::with_capacity(est_payload);
-    let toc = write_snapshot_sections(&mut payload, arena, opts)?;
+    let flags = validate_encode_inputs(arena, opts, stripe_size, version, lazy_meta)?;
+    let cached_bignats: Vec<Vec<u8>> = arena
+        .cold_bignats
+        .iter()
+        .map(BigUint::to_bytes_be)
+        .collect();
+    let (expected_toc, payload_len) = match version {
+        SNAPSHOT_FORMAT_VERSION => measure_snapshot_sections_v1(arena, opts, &cached_bignats)?,
+        SNAPSHOT_FORMAT_VERSION_V2 => {
+            measure_snapshot_sections_v2(arena, opts, &cached_bignats, lazy_meta)?
+        }
+        _ => unreachable!(),
+    };
+    let payload_len_usize =
+        usize::try_from(payload_len).map_err(|_| corrupt("snapshot payload length overflow"))?;
+    let expected_stripes = payload_len_usize.div_ceil(stripe_size).max(1);
+    let toc_bytes_len = expected_toc.len() * TOC_ENTRY_LEN;
+    let prefix_len = HEADER_LEN + toc_bytes_len + expected_stripes * 32;
+    let total_size = prefix_len
+        .checked_add(payload_len_usize)
+        .ok_or_else(|| corrupt("snapshot total size overflow"))?;
+    if (total_size as u64) > MAX_SNAPSHOT_BYTES {
+        return Err(corrupt("snapshot exceeds maximum allowed byte size"));
+    }
 
-    let payload_bytes = payload.sink.buf;
-    let payload_len = payload_bytes.len() as u64;
-    let stripes = compute_stripe_digests(&payload_bytes, stripe_size, opts.threads);
+    // Single exact-capacity allocation: reserve header/TOC/stripes prefix, write payload in-place.
+    let mut out = Vec::new();
+    out.try_reserve_exact(total_size)
+        .map_err(|_| corrupt("snapshot output allocation failed"))?;
+    out.resize(prefix_len, 0);
+    let mut payload = Writer::with_prefixed_vec(out);
+    let toc = match version {
+        SNAPSHOT_FORMAT_VERSION => {
+            write_snapshot_sections_v1(&mut payload, arena, opts, &cached_bignats)?
+        }
+        SNAPSHOT_FORMAT_VERSION_V2 => {
+            write_snapshot_sections_v2(&mut payload, arena, opts, &cached_bignats, lazy_meta)?
+        }
+        _ => unreachable!(),
+    };
+    let actual_payload_len = payload.pos();
+    let mut out = payload.sink.buf;
+    if actual_payload_len != payload_len || toc != expected_toc {
+        return Err(corrupt("snapshot encoded length mismatch"));
+    }
+
+    let stripes = compute_stripe_digests(&out[prefix_len..], stripe_size, opts.threads);
+    if stripes.len() != expected_stripes {
+        return Err(corrupt("snapshot stripe count mismatch"));
+    }
     let EncodedHeader {
         toc_bytes,
         header_prefix,
         merkle_root,
     } = build_toc_and_header(
+        version,
         flags,
         opts.policy,
         stripe_size,
@@ -1476,15 +2681,15 @@ fn encode_snapshot_bytes_with_stripe_size(
         &stripes,
     )?;
 
-    let total_size = HEADER_LEN + toc_bytes.len() + stripes.len() * 32 + payload_bytes.len();
-    let mut out = Vec::with_capacity(total_size);
-    out.extend_from_slice(&header_prefix);
-    out.extend_from_slice(&merkle_root);
-    out.extend_from_slice(&toc_bytes);
+    out[0..48].copy_from_slice(&header_prefix);
+    out[48..80].copy_from_slice(&merkle_root);
+    let toc_end = HEADER_LEN + toc_bytes.len();
+    out[HEADER_LEN..toc_end].copy_from_slice(&toc_bytes);
+    let mut soff = toc_end;
     for d in &stripes {
-        out.extend_from_slice(d);
+        out[soff..soff + 32].copy_from_slice(d);
+        soff += 32;
     }
-    out.extend_from_slice(&payload_bytes);
 
     let meta = SnapshotMeta {
         policy: opts.policy,
@@ -1499,7 +2704,31 @@ fn encode_snapshot_bytes_with_stripe_size(
     Ok((out, meta))
 }
 
+fn encode_snapshot_bytes_with_stripe_size(
+    arena: &GlobalArena,
+    opts: &SnapshotSaveOptions<'_>,
+    stripe_size: usize,
+) -> Result<(Vec<u8>, SnapshotMeta), KernelError> {
+    encode_snapshot_bytes_inner(arena, opts, stripe_size, SNAPSHOT_FORMAT_VERSION, None)
+}
+
+fn encode_snapshot_v2_bytes_with_stripe_size(
+    arena: &GlobalArena,
+    opts: &SnapshotSaveOptions<'_>,
+    lazy_meta: Option<&SnapshotLazyMeta>,
+    stripe_size: usize,
+) -> Result<(Vec<u8>, SnapshotMeta), KernelError> {
+    encode_snapshot_bytes_inner(
+        arena,
+        opts,
+        stripe_size,
+        SNAPSHOT_FORMAT_VERSION_V2,
+        lazy_meta,
+    )
+}
+
 struct ParsedHeader {
+    version: u32,
     flags: u32,
     policy: CheckPolicy,
     stripe_size: usize,
@@ -1523,13 +2752,19 @@ fn parse_snapshot_header(
     if total_len > MAX_SNAPSHOT_BYTES {
         return Err(corrupt("snapshot exceeds maximum allowed byte size"));
     }
-    if &hdr[0..8] != SNAPSHOT_MAGIC {
-        return Err(corrupt("invalid snapshot magic (expected FLKSNAP\\x01)"));
-    }
+    let expected_version = if &hdr[0..8] == SNAPSHOT_MAGIC {
+        SNAPSHOT_FORMAT_VERSION
+    } else if &hdr[0..8] == SNAPSHOT_MAGIC_V2 {
+        SNAPSHOT_FORMAT_VERSION_V2
+    } else {
+        return Err(corrupt(
+            "invalid snapshot magic (expected FLKSNAP\\x01 or FLKSNAP\\x02)",
+        ));
+    };
     let version = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
-    if version != SNAPSHOT_FORMAT_VERSION {
+    if version != expected_version {
         return Err(corrupt(format!(
-            "unsupported snapshot format version {version} (expected {SNAPSHOT_FORMAT_VERSION})"
+            "unsupported snapshot format version {version} (expected {expected_version})"
         )));
     }
     let flags = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
@@ -1595,6 +2830,7 @@ fn parse_snapshot_header(
     recorded_root.copy_from_slice(&hdr[48..80]);
 
     Ok(ParsedHeader {
+        version,
         flags,
         policy,
         stripe_size,
@@ -1614,17 +2850,48 @@ fn parse_snapshot_header(
 
 fn parse_toc_spans(
     toc_slice: &[u8],
-    toc_count: usize,
-    payload_len: usize,
-) -> Result<[Option<(usize, usize)>; NUM_SECTIONS + 1], KernelError> {
-    let mut sec_spans: [Option<(usize, usize)>; NUM_SECTIONS + 1] = [None; NUM_SECTIONS + 1];
+    hdr: &ParsedHeader,
+) -> Result<[Option<(usize, usize)>; MAX_SECTION_ID + 1], KernelError> {
+    let mut sec_spans: [Option<(usize, usize)>; MAX_SECTION_ID + 1] = [None; MAX_SECTION_ID + 1];
     let mut toc_reader = Reader::new(toc_slice);
-    for _ in 0..toc_count {
+    for _ in 0..hdr.toc_count {
         let sec_id = toc_reader.read_u32()? as usize;
         let off_u64 = toc_reader.read_u64()?;
         let len_u64 = toc_reader.read_u64()?;
-        if sec_id == 0 || sec_id > NUM_SECTIONS {
+        if sec_id == 0 || sec_id > MAX_SECTION_ID {
             return Err(corrupt(format!("unknown snapshot section id {sec_id}")));
+        }
+        let allowed_for_version = match hdr.version {
+            SNAPSHOT_FORMAT_VERSION => matches!(
+                sec_id as u32,
+                SEC_METADATA
+                    | SEC_NAMES
+                    | SEC_LEVELS
+                    | SEC_EXPRS
+                    | SEC_COLD
+                    | SEC_DECLS
+                    | SEC_IND_BLOCKS
+                    | SEC_EXTRA_THEOREMS
+            ),
+            SNAPSHOT_FORMAT_VERSION_V2 => matches!(
+                sec_id as u32,
+                SEC_METADATA
+                    | SEC_NAMES
+                    | SEC_LEVELS
+                    | SEC_COLD
+                    | SEC_EXPRS_V2
+                    | SEC_DECLS_V2
+                    | SEC_IND_BLOCKS
+                    | SEC_EXTRA_THEOREMS
+                    | SEC_LAZY_META
+            ),
+            _ => false,
+        };
+        if !allowed_for_version {
+            return Err(corrupt(format!(
+                "section id {sec_id} not valid for snapshot version {}",
+                hdr.version
+            )));
         }
         if sec_spans[sec_id].is_some() {
             return Err(corrupt(format!("duplicate snapshot section id {sec_id}")));
@@ -1634,12 +2901,77 @@ fn parse_toc_spans(
         let end = off
             .checked_add(len)
             .ok_or_else(|| corrupt("section end overflow"))?;
-        if end > payload_len {
+        if end > hdr.payload_len {
             return Err(corrupt(format!("snapshot section {sec_id} out of bounds")));
         }
         sec_spans[sec_id] = Some((off, len));
     }
+    if hdr.version == SNAPSHOT_FORMAT_VERSION_V2 {
+        let has_lazy_flag = (hdr.flags & SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS) != 0;
+        let has_lazy_sec = sec_spans[SEC_LAZY_META as usize].is_some();
+        if has_lazy_flag && !has_lazy_sec {
+            return Err(corrupt(
+                "FLKSNAP v2 lazy snapshot missing required SEC_LAZY_META section",
+            ));
+        }
+        if !has_lazy_flag && has_lazy_sec {
+            return Err(corrupt(
+                "unexpected SEC_LAZY_META section in non-lazy FLKSNAP v2 snapshot",
+            ));
+        }
+    }
+    // Enforce non-overlapping TOC spans uniformly across both in-memory (`decode_snapshot_bytes`)
+    // and single-pass streaming file (`load_snapshot_file_inner`) loaders.
+    let mut spans: Vec<(usize, usize, usize)> = Vec::with_capacity(MAX_SECTION_ID);
+    for (id, span) in sec_spans.iter().enumerate() {
+        if let Some((off, len)) = *span {
+            spans.push((off, len, id));
+        }
+    }
+    spans.sort_by_key(|&(off, _, id)| (off, id));
+    let mut prev_end = 0usize;
+    for &(off, len, id) in &spans {
+        if off < prev_end {
+            return Err(corrupt(format!(
+                "overlapping snapshot TOC span for section {id}"
+            )));
+        }
+        prev_end = off + len;
+    }
     Ok(sec_spans)
+}
+
+#[cfg(feature = "native-io")]
+fn required_sections_for_header(hdr: &ParsedHeader) -> Vec<u32> {
+    match hdr.version {
+        SNAPSHOT_FORMAT_VERSION => vec![
+            SEC_METADATA,
+            SEC_NAMES,
+            SEC_LEVELS,
+            SEC_EXPRS,
+            SEC_COLD,
+            SEC_DECLS,
+            SEC_IND_BLOCKS,
+            SEC_EXTRA_THEOREMS,
+        ],
+        SNAPSHOT_FORMAT_VERSION_V2 => {
+            let mut ids = vec![
+                SEC_METADATA,
+                SEC_NAMES,
+                SEC_LEVELS,
+                SEC_COLD,
+                SEC_EXPRS_V2,
+                SEC_DECLS_V2,
+                SEC_IND_BLOCKS,
+                SEC_EXTRA_THEOREMS,
+            ];
+            if (hdr.flags & SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS) != 0 {
+                ids.push(SEC_LAZY_META);
+            }
+            ids
+        }
+        _ => unreachable!(),
+    }
 }
 
 fn decode_sec_metadata<S: SnapSource>(
@@ -1696,7 +3028,74 @@ fn decode_sec_names<S: SnapSource>(r: &mut Reader<S>) -> Result<Vec<NameNode>, K
 fn decode_sec_levels<S: SnapSource>(r: &mut Reader<S>) -> Result<Vec<LevelNode>, KernelError> {
     let n = r.read_u32()? as usize;
     let mut out = r.alloc_vec(n, 1)?;
-    for _ in 0..n {
+    while out.len() < n {
+        let avail = r.src.peek_slice()?;
+        if avail.len() >= 9 {
+            let mut pos = 0usize;
+            while out.len() < n && pos + 9 <= avail.len() {
+                match avail[pos] {
+                    0 => {
+                        out.push(LevelNode::Zero);
+                        pos += 1;
+                    }
+                    1 => {
+                        let a = u32::from_le_bytes([
+                            avail[pos + 1],
+                            avail[pos + 2],
+                            avail[pos + 3],
+                            avail[pos + 4],
+                        ]);
+                        out.push(LevelNode::Succ(LevelId(a)));
+                        pos += 5;
+                    }
+                    2 => {
+                        let a = u32::from_le_bytes([
+                            avail[pos + 1],
+                            avail[pos + 2],
+                            avail[pos + 3],
+                            avail[pos + 4],
+                        ]);
+                        let b = u32::from_le_bytes([
+                            avail[pos + 5],
+                            avail[pos + 6],
+                            avail[pos + 7],
+                            avail[pos + 8],
+                        ]);
+                        out.push(LevelNode::Max(LevelId(a), LevelId(b)));
+                        pos += 9;
+                    }
+                    3 => {
+                        let a = u32::from_le_bytes([
+                            avail[pos + 1],
+                            avail[pos + 2],
+                            avail[pos + 3],
+                            avail[pos + 4],
+                        ]);
+                        let b = u32::from_le_bytes([
+                            avail[pos + 5],
+                            avail[pos + 6],
+                            avail[pos + 7],
+                            avail[pos + 8],
+                        ]);
+                        out.push(LevelNode::IMax(LevelId(a), LevelId(b)));
+                        pos += 9;
+                    }
+                    4 => {
+                        let a = u32::from_le_bytes([
+                            avail[pos + 1],
+                            avail[pos + 2],
+                            avail[pos + 3],
+                            avail[pos + 4],
+                        ]);
+                        out.push(LevelNode::Param(NameId(a)));
+                        pos += 5;
+                    }
+                    t => return Err(corrupt(format!("invalid LevelNode tag {t}"))),
+                }
+            }
+            r.src.consume(pos);
+            continue;
+        }
         match r.read_u8()? {
             0 => out.push(LevelNode::Zero),
             1 => out.push(LevelNode::Succ(LevelId(r.read_u32()?))),
@@ -1724,27 +3123,392 @@ fn decode_sec_exprs<S: SnapSource>(
     let n = r.read_u32()? as usize;
     let mut hot = r.alloc_vec(n, 18)?;
     let mut uses = r.alloc_vec(n, 18)?;
-    for _ in 0..n {
-        let tag = u8_to_tag(r.read_u8()?)?;
-        let eflags = r.read_u8()?;
-        let loose_bvar_range = r.read_u16()?;
-        let a = r.read_u32()?;
-        let b = r.read_u32()?;
-        let c = r.read_u32()?;
-        hot.push(ExprHot {
-            tag,
-            flags: eflags,
-            loose_bvar_range,
-            a,
-            b,
-            c,
-        });
+    while hot.len() < n {
+        let avail = r.src.peek_slice()?;
+        let take = (n - hot.len()).min(avail.len() / 16);
+        if take > 0 {
+            let bytes = take * 16;
+            for rec in avail[..bytes].as_chunks::<16>().0 {
+                let tag = u8_to_tag(rec[0])?;
+                hot.push(ExprHot {
+                    tag,
+                    flags: rec[1],
+                    loose_bvar_range: u16::from_le_bytes([rec[2], rec[3]]),
+                    a: u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]),
+                    b: u32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]),
+                    c: u32::from_le_bytes([rec[12], rec[13], rec[14], rec[15]]),
+                });
+            }
+            r.src.consume(bytes);
+        } else {
+            let mut rec = [0u8; 16];
+            r.src.read_exact_bytes(&mut rec)?;
+            let tag = u8_to_tag(rec[0])?;
+            hot.push(ExprHot {
+                tag,
+                flags: rec[1],
+                loose_bvar_range: u16::from_le_bytes([rec[2], rec[3]]),
+                a: u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]),
+                b: u32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]),
+                c: u32::from_le_bytes([rec[12], rec[13], rec[14], rec[15]]),
+            });
+        }
     }
-    for _ in 0..n {
-        uses.push(r.read_u16()?);
+    while uses.len() < n {
+        let avail = r.src.peek_slice()?;
+        let take = (n - uses.len()).min(avail.len() / 2);
+        if take > 0 {
+            let bytes = take * 2;
+            for rec in avail[..bytes].as_chunks::<2>().0 {
+                uses.push(u16::from_le_bytes(*rec));
+            }
+            r.src.consume(bytes);
+        } else {
+            uses.push(r.read_u16()?);
+        }
     }
     r.finish()?;
     Ok((hot, uses))
+}
+
+#[inline]
+fn u32_at(slice: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([slice[off], slice[off + 1], slice[off + 2], slice[off + 3]])
+}
+
+const MAX_GLOBAL_EXPR_ID: usize = 0x8000_0000;
+
+fn decode_sec_exprs_v2<S: SnapSource>(r: &mut Reader<S>) -> Result<Vec<ExprHot>, KernelError> {
+    let n = r.read_u32()? as usize;
+    if n >= MAX_GLOBAL_EXPR_ID {
+        return Err(corrupt(
+            "snapshot expr_hot count exceeds MAX_GLOBAL_EXPR_ID",
+        ));
+    }
+    let mut hot = r.alloc_vec(n, 2)?;
+    while hot.len() < n {
+        let avail = r.src.peek_slice()?;
+        if avail.len() >= 13 {
+            let mut pos = 0usize;
+            while hot.len() < n && pos + 13 <= avail.len() {
+                match avail[pos] {
+                    0 => {
+                        hot.push(ExprHot {
+                            tag: ExprTag::BVar,
+                            flags: 0,
+                            loose_bvar_range: 0,
+                            a: avail[pos + 1] as u32,
+                            b: 0,
+                            c: 0,
+                        });
+                        pos += 2;
+                    }
+                    1 => {
+                        hot.push(ExprHot {
+                            tag: ExprTag::BVar,
+                            flags: 0,
+                            loose_bvar_range: 0,
+                            a: u32_at(avail, pos + 1),
+                            b: 0,
+                            c: 0,
+                        });
+                        pos += 5;
+                    }
+                    2 => {
+                        hot.push(ExprHot {
+                            tag: ExprTag::Sort,
+                            flags: 0,
+                            loose_bvar_range: 0,
+                            a: u32_at(avail, pos + 1),
+                            b: 0,
+                            c: 0,
+                        });
+                        pos += 5;
+                    }
+                    3 => {
+                        hot.push(ExprHot {
+                            tag: ExprTag::Const,
+                            flags: 0,
+                            loose_bvar_range: 0,
+                            a: u32_at(avail, pos + 1),
+                            b: 0,
+                            c: 0,
+                        });
+                        pos += 5;
+                    }
+                    4 => {
+                        hot.push(ExprHot {
+                            tag: ExprTag::Const,
+                            flags: 0,
+                            loose_bvar_range: 0,
+                            a: u32_at(avail, pos + 1),
+                            b: u32_at(avail, pos + 5),
+                            c: u32_at(avail, pos + 9),
+                        });
+                        pos += 13;
+                    }
+                    5 => {
+                        hot.push(ExprHot {
+                            tag: ExprTag::App,
+                            flags: 0,
+                            loose_bvar_range: 0,
+                            a: u32_at(avail, pos + 1),
+                            b: u32_at(avail, pos + 5),
+                            c: 0,
+                        });
+                        pos += 9;
+                    }
+                    6 => {
+                        hot.push(ExprHot {
+                            tag: ExprTag::Lam,
+                            flags: 0,
+                            loose_bvar_range: 0,
+                            a: u32_at(avail, pos + 1),
+                            b: u32_at(avail, pos + 5),
+                            c: u32_at(avail, pos + 9),
+                        });
+                        pos += 13;
+                    }
+                    7 => {
+                        hot.push(ExprHot {
+                            tag: ExprTag::ForallE,
+                            flags: 0,
+                            loose_bvar_range: 0,
+                            a: u32_at(avail, pos + 1),
+                            b: u32_at(avail, pos + 5),
+                            c: u32_at(avail, pos + 9),
+                        });
+                        pos += 13;
+                    }
+                    8 => {
+                        hot.push(ExprHot {
+                            tag: ExprTag::LetE,
+                            flags: 0,
+                            loose_bvar_range: 0,
+                            a: u32_at(avail, pos + 1),
+                            b: u32_at(avail, pos + 5),
+                            c: u32_at(avail, pos + 9),
+                        });
+                        pos += 13;
+                    }
+                    9 => {
+                        hot.push(ExprHot {
+                            tag: ExprTag::LetE,
+                            flags: expr_flags::NON_DEP_LET,
+                            loose_bvar_range: 0,
+                            a: u32_at(avail, pos + 1),
+                            b: u32_at(avail, pos + 5),
+                            c: u32_at(avail, pos + 9),
+                        });
+                        pos += 13;
+                    }
+                    10 => {
+                        hot.push(ExprHot {
+                            tag: ExprTag::LitNat,
+                            flags: 0,
+                            loose_bvar_range: 0,
+                            a: u32_at(avail, pos + 1),
+                            b: 0,
+                            c: 0,
+                        });
+                        pos += 5;
+                    }
+                    11 => {
+                        hot.push(ExprHot {
+                            tag: ExprTag::LitNat,
+                            flags: 0,
+                            loose_bvar_range: 0,
+                            a: u32_at(avail, pos + 1),
+                            b: u32_at(avail, pos + 5),
+                            c: u32_at(avail, pos + 9),
+                        });
+                        pos += 13;
+                    }
+                    12 => {
+                        hot.push(ExprHot {
+                            tag: ExprTag::LitStr,
+                            flags: 0,
+                            loose_bvar_range: 0,
+                            a: u32_at(avail, pos + 1),
+                            b: 0,
+                            c: 0,
+                        });
+                        pos += 5;
+                    }
+                    13 => {
+                        hot.push(ExprHot {
+                            tag: ExprTag::Proj,
+                            flags: 0,
+                            loose_bvar_range: 0,
+                            a: u32_at(avail, pos + 1),
+                            b: u32_at(avail, pos + 5),
+                            c: u32_at(avail, pos + 9),
+                        });
+                        pos += 13;
+                    }
+                    14 => {
+                        hot.push(ExprHot {
+                            tag: ExprTag::MData,
+                            flags: 0,
+                            loose_bvar_range: 0,
+                            a: u32_at(avail, pos + 1),
+                            b: 0,
+                            c: 0,
+                        });
+                        pos += 5;
+                    }
+                    15 => {
+                        hot.push(ExprHot {
+                            tag: ExprTag::FVar,
+                            flags: 0,
+                            loose_bvar_range: 0,
+                            a: u32_at(avail, pos + 1),
+                            b: 0,
+                            c: 0,
+                        });
+                        pos += 5;
+                    }
+                    t => return Err(corrupt(format!("invalid v2 ExprTag byte {t} in snapshot"))),
+                }
+            }
+            r.src.consume(pos);
+            continue;
+        }
+        let expr = match r.read_u8()? {
+            0 => ExprHot {
+                tag: ExprTag::BVar,
+                flags: 0,
+                loose_bvar_range: 0,
+                a: r.read_u8()? as u32,
+                b: 0,
+                c: 0,
+            },
+            1 => ExprHot {
+                tag: ExprTag::BVar,
+                flags: 0,
+                loose_bvar_range: 0,
+                a: r.read_u32()?,
+                b: 0,
+                c: 0,
+            },
+            2 => ExprHot {
+                tag: ExprTag::Sort,
+                flags: 0,
+                loose_bvar_range: 0,
+                a: r.read_u32()?,
+                b: 0,
+                c: 0,
+            },
+            3 => ExprHot {
+                tag: ExprTag::Const,
+                flags: 0,
+                loose_bvar_range: 0,
+                a: r.read_u32()?,
+                b: 0,
+                c: 0,
+            },
+            4 => ExprHot {
+                tag: ExprTag::Const,
+                flags: 0,
+                loose_bvar_range: 0,
+                a: r.read_u32()?,
+                b: r.read_u32()?,
+                c: r.read_u32()?,
+            },
+            5 => ExprHot {
+                tag: ExprTag::App,
+                flags: 0,
+                loose_bvar_range: 0,
+                a: r.read_u32()?,
+                b: r.read_u32()?,
+                c: 0,
+            },
+            6 => ExprHot {
+                tag: ExprTag::Lam,
+                flags: 0,
+                loose_bvar_range: 0,
+                a: r.read_u32()?,
+                b: r.read_u32()?,
+                c: r.read_u32()?,
+            },
+            7 => ExprHot {
+                tag: ExprTag::ForallE,
+                flags: 0,
+                loose_bvar_range: 0,
+                a: r.read_u32()?,
+                b: r.read_u32()?,
+                c: r.read_u32()?,
+            },
+            8 => ExprHot {
+                tag: ExprTag::LetE,
+                flags: 0,
+                loose_bvar_range: 0,
+                a: r.read_u32()?,
+                b: r.read_u32()?,
+                c: r.read_u32()?,
+            },
+            9 => ExprHot {
+                tag: ExprTag::LetE,
+                flags: expr_flags::NON_DEP_LET,
+                loose_bvar_range: 0,
+                a: r.read_u32()?,
+                b: r.read_u32()?,
+                c: r.read_u32()?,
+            },
+            10 => ExprHot {
+                tag: ExprTag::LitNat,
+                flags: 0,
+                loose_bvar_range: 0,
+                a: r.read_u32()?,
+                b: 0,
+                c: 0,
+            },
+            11 => ExprHot {
+                tag: ExprTag::LitNat,
+                flags: 0,
+                loose_bvar_range: 0,
+                a: r.read_u32()?,
+                b: r.read_u32()?,
+                c: r.read_u32()?,
+            },
+            12 => ExprHot {
+                tag: ExprTag::LitStr,
+                flags: 0,
+                loose_bvar_range: 0,
+                a: r.read_u32()?,
+                b: 0,
+                c: 0,
+            },
+            13 => ExprHot {
+                tag: ExprTag::Proj,
+                flags: 0,
+                loose_bvar_range: 0,
+                a: r.read_u32()?,
+                b: r.read_u32()?,
+                c: r.read_u32()?,
+            },
+            14 => ExprHot {
+                tag: ExprTag::MData,
+                flags: 0,
+                loose_bvar_range: 0,
+                a: r.read_u32()?,
+                b: 0,
+                c: 0,
+            },
+            15 => ExprHot {
+                tag: ExprTag::FVar,
+                flags: 0,
+                loose_bvar_range: 0,
+                a: r.read_u32()?,
+                b: 0,
+                c: 0,
+            },
+            t => return Err(corrupt(format!("invalid v2 ExprTag byte {t} in snapshot"))),
+        };
+        hot.push(expr);
+    }
+    r.finish()?;
+    Ok(hot)
 }
 
 struct DecodedColdTables {
@@ -1757,16 +3521,38 @@ struct DecodedColdTables {
 fn decode_sec_cold<S: SnapSource>(r: &mut Reader<S>) -> Result<DecodedColdTables, KernelError> {
     let nb = r.read_u32()? as usize;
     let mut binders = r.alloc_vec(nb, 5)?;
-    for _ in 0..nb {
-        let name = NameId(r.read_u32()?);
-        let info = u8_to_binder_info(r.read_u8()?)?;
-        binders.push(ColdBinder { name, info });
+    while binders.len() < nb {
+        let avail = r.src.peek_slice()?;
+        let take = (nb - binders.len()).min(avail.len() / 5);
+        if take > 0 {
+            let bytes = take * 5;
+            for rec in avail[..bytes].as_chunks::<5>().0 {
+                let name = NameId(u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]));
+                let info = u8_to_binder_info(rec[4])?;
+                binders.push(ColdBinder { name, info });
+            }
+            r.src.consume(bytes);
+        } else {
+            let name = NameId(r.read_u32()?);
+            let info = u8_to_binder_info(r.read_u8()?)?;
+            binders.push(ColdBinder { name, info });
+        }
     }
 
     let nl = r.read_u32()? as usize;
     let mut clevels = r.alloc_vec(nl, 4)?;
-    for _ in 0..nl {
-        clevels.push(LevelId(r.read_u32()?));
+    while clevels.len() < nl {
+        let avail = r.src.peek_slice()?;
+        let take = (nl - clevels.len()).min(avail.len() / 4);
+        if take > 0 {
+            let bytes = take * 4;
+            for rec in avail[..bytes].as_chunks::<4>().0 {
+                clevels.push(LevelId(u32::from_le_bytes(*rec)));
+            }
+            r.src.consume(bytes);
+        } else {
+            clevels.push(LevelId(r.read_u32()?));
+        }
     }
 
     let nbig = r.read_u32()? as usize;
@@ -1819,20 +3605,56 @@ fn decode_sec_decls<S: SnapSource>(
     Ok((ds, ms))
 }
 
+fn decode_sec_decls_v2<S: SnapSource>(
+    r: &mut Reader<S>,
+    verified_decl_len: u64,
+) -> Result<Vec<Decl>, KernelError> {
+    let nd = r.read_u32()? as usize;
+    let mut ds = r.alloc_vec(nd, 14)?;
+    for _ in 0..nd {
+        ds.push(r.read_decl()?);
+    }
+    r.finish()?;
+    if ds.len() as u64 != verified_decl_len {
+        return Err(corrupt(format!(
+            "snapshot decl count {} does not match header verified_decl_len {verified_decl_len}",
+            ds.len()
+        )));
+    }
+    Ok(ds)
+}
+
 fn decode_sec_ind_blocks<S: SnapSource>(
     r: &mut Reader<S>,
 ) -> Result<Vec<InductiveBlockSpan>, KernelError> {
     let nb = r.read_u32()? as usize;
     let mut out = r.alloc_vec(nb, 24)?;
-    for _ in 0..nb {
-        out.push(InductiveBlockSpan {
-            types_start: r.read_u32()?,
-            types_end: r.read_u32()?,
-            ctors_start: r.read_u32()?,
-            ctors_end: r.read_u32()?,
-            recs_start: r.read_u32()?,
-            recs_end: r.read_u32()?,
-        });
+    while out.len() < nb {
+        let avail = r.src.peek_slice()?;
+        let take = (nb - out.len()).min(avail.len() / 24);
+        if take > 0 {
+            let bytes = take * 24;
+            for rec in avail[..bytes].as_chunks::<24>().0 {
+                out.push(InductiveBlockSpan {
+                    types_start: u32_at(rec, 0),
+                    types_end: u32_at(rec, 4),
+                    ctors_start: u32_at(rec, 8),
+                    ctors_end: u32_at(rec, 12),
+                    recs_start: u32_at(rec, 16),
+                    recs_end: u32_at(rec, 20),
+                });
+            }
+            r.src.consume(bytes);
+        } else {
+            out.push(InductiveBlockSpan {
+                types_start: r.read_u32()?,
+                types_end: r.read_u32()?,
+                ctors_start: r.read_u32()?,
+                ctors_end: r.read_u32()?,
+                recs_start: r.read_u32()?,
+                recs_end: r.read_u32()?,
+            });
+        }
     }
     r.finish()?;
     Ok(out)
@@ -1846,6 +3668,142 @@ fn decode_sec_extra_theorems<S: SnapSource>(r: &mut Reader<S>) -> Result<Vec<Dec
     }
     r.finish()?;
     Ok(out)
+}
+
+fn read_u32_vec_bulk<S: SnapSource>(
+    r: &mut Reader<S>,
+    count: usize,
+) -> Result<Vec<u32>, KernelError> {
+    let mut out = r.alloc_vec(count, 4)?;
+    while out.len() < count {
+        let avail = r.src.peek_slice()?;
+        let take = (count - out.len()).min(avail.len() / 4);
+        if take > 0 {
+            let bytes = take * 4;
+            for rec in avail[..bytes].as_chunks::<4>().0 {
+                out.push(u32::from_le_bytes(*rec));
+            }
+            r.src.consume(bytes);
+        } else {
+            out.push(r.read_u32()?);
+        }
+    }
+    Ok(out)
+}
+
+fn decode_dep_table<S: SnapSource>(
+    r: &mut Reader<S>,
+    decl_count: usize,
+    label: &str,
+) -> Result<Vec<(u32, Vec<u32>)>, KernelError> {
+    let n_entries = r.read_u32()? as usize;
+    let total_deps = r.read_u32()? as usize;
+    let hdr_bytes = n_entries
+        .checked_mul(8)
+        .ok_or_else(|| corrupt(format!("{label} header size overflow")))?;
+    let dep_bytes = total_deps
+        .checked_mul(4)
+        .ok_or_else(|| corrupt(format!("{label} dep size overflow")))?;
+    let total_needed = hdr_bytes
+        .checked_add(dep_bytes)
+        .ok_or_else(|| corrupt(format!("{label} section size overflow")))?;
+    if total_needed > r.remaining() {
+        return Err(corrupt(format!(
+            "snapshot {label} section truncated relative to declared count"
+        )));
+    }
+
+    let mut headers: Vec<(u32, u32)> = Vec::new();
+    headers
+        .try_reserve_exact(n_entries)
+        .map_err(|_| corrupt("snapshot allocation failed"))?;
+    let mut prev_slot: Option<u32> = None;
+    let mut sum_deps = 0usize;
+    for _ in 0..n_entries {
+        let slot = r.read_u32()?;
+        let len = r.read_u32()?;
+        if (slot as usize) >= decl_count {
+            return Err(corrupt(format!("{label} slot {slot} out of bounds")));
+        }
+        if let Some(prev) = prev_slot {
+            if slot <= prev {
+                return Err(corrupt(format!("{label} slots must be strictly ascending")));
+            }
+        }
+        prev_slot = Some(slot);
+        sum_deps = sum_deps
+            .checked_add(len as usize)
+            .ok_or_else(|| corrupt(format!("{label} dep count overflow")))?;
+        headers.push((slot, len));
+    }
+    if sum_deps != total_deps {
+        return Err(corrupt(format!(
+            "{label} total_deps {total_deps} does not match sum of entry lengths {sum_deps}"
+        )));
+    }
+
+    let flat_deps = read_u32_vec_bulk(r, total_deps)?;
+    let mut out: Vec<(u32, Vec<u32>)> = Vec::new();
+    out.try_reserve_exact(n_entries)
+        .map_err(|_| corrupt("snapshot allocation failed"))?;
+    let mut off = 0usize;
+    for (slot, len) in headers {
+        let end = off + len as usize;
+        let slice = &flat_deps[off..end];
+        let mut prev_dep: Option<u32> = None;
+        for &dep in slice {
+            if (dep as usize) >= decl_count {
+                return Err(corrupt(format!("{label} dep {dep} out of bounds")));
+            }
+            if let Some(pd) = prev_dep {
+                if dep <= pd {
+                    return Err(corrupt(format!(
+                        "{label} deps for slot {slot} must be strictly ascending"
+                    )));
+                }
+            }
+            prev_dep = Some(dep);
+        }
+        let mut deps = Vec::new();
+        deps.try_reserve_exact(slice.len())
+            .map_err(|_| corrupt("snapshot allocation failed"))?;
+        deps.extend_from_slice(slice);
+        out.push((slot, deps));
+        off = end;
+    }
+    Ok(out)
+}
+
+fn decode_sec_lazy_meta<S: SnapSource>(
+    r: &mut Reader<S>,
+    verified_decl_len: u64,
+) -> Result<SnapshotLazyMeta, KernelError> {
+    let decl_count =
+        usize::try_from(verified_decl_len).map_err(|_| corrupt("snapshot decl count overflow"))?;
+    let n_demoted = r.read_u32()? as usize;
+    let demoted_theorem_slots = read_u32_vec_bulk(r, n_demoted)?;
+    let mut prev: Option<u32> = None;
+    for &slot in &demoted_theorem_slots {
+        if (slot as usize) >= decl_count {
+            return Err(corrupt(format!(
+                "demoted_theorem_slots entry {slot} out of bounds"
+            )));
+        }
+        if let Some(p) = prev {
+            if slot <= p {
+                return Err(corrupt("demoted_theorem_slots must be strictly ascending"));
+            }
+        }
+        prev = Some(slot);
+    }
+    let elided_proof_deps = decode_dep_table(r, decl_count, "elided_proof_deps")?;
+    let stripped_val_deps = decode_dep_table(r, decl_count, "stripped_val_deps")?;
+    r.finish()?;
+    Ok(SnapshotLazyMeta {
+        demoted_theorem_slots,
+        elided_proof_deps,
+        stripped_val_deps,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1865,8 +3823,9 @@ fn assemble_loaded_snapshot(
     decl_meta: Vec<DeclMeta>,
     inductive_blocks: Vec<InductiveBlockSpan>,
     extra_theorems: Vec<Decl>,
+    lazy_meta: Option<SnapshotLazyMeta>,
 ) -> Result<LoadedSnapshot, KernelError> {
-    let arena = GlobalArena::from_snapshot_parts(SnapshotArenaParts {
+    let parts = SnapshotArenaParts {
         names,
         levels,
         expr_hot,
@@ -1880,7 +3839,15 @@ fn assemble_loaded_snapshot(
         inductive_blocks,
         extra_theorems,
         uninterned_exprs: (hdr.flags & SNAPSHOT_FLAG_UNINTERNED_EXPRS) != 0,
-    })?;
+    };
+    let arena = match hdr.version {
+        SNAPSHOT_FORMAT_VERSION => GlobalArena::from_snapshot_parts(parts)?,
+        SNAPSHOT_FORMAT_VERSION_V2 => GlobalArena::from_snapshot_parts_recomputed(parts)?,
+        _ => unreachable!(),
+    };
+    if let Some(lazy) = lazy_meta.as_ref() {
+        validate_lazy_meta_against_arena(lazy, &arena)?;
+    }
     let meta = SnapshotMeta {
         policy: hdr.policy,
         flags: hdr.flags,
@@ -1891,11 +3858,15 @@ fn assemble_loaded_snapshot(
         stripe_count: hdr.stripe_count,
         payload_bytes: hdr.payload_len_u64,
     };
-    Ok(LoadedSnapshot { arena, meta })
+    Ok(LoadedSnapshot {
+        arena,
+        meta,
+        lazy_meta,
+    })
 }
 
 /// Verify the unkeyed SHA-256 integrity root and all striped SHA-256 digests, then
-/// bounds-check and reconstruct a `GlobalArena` from a `FLKSNAP\x01` buffer.
+/// bounds-check and reconstruct a `GlobalArena` from a `FLKSNAP\x01` or `FLKSNAP\x02` buffer.
 ///
 /// Note: `.flksnap` provides unkeyed integrity against corruption/truncation, not cryptographic
 /// authentication against a maliciously re-hashed snapshot.
@@ -1918,7 +3889,12 @@ pub fn decode_snapshot_bytes(bytes: &[u8], threads: usize) -> Result<LoadedSnaps
         recorded_stripes.push(d);
     }
 
-    let actual_root = compute_integrity_root(&hdr.header_prefix, toc_slice, &recorded_stripes);
+    let actual_root = compute_integrity_root(
+        hdr.version,
+        &hdr.header_prefix,
+        toc_slice,
+        &recorded_stripes,
+    );
     if actual_root != hdr.recorded_root {
         return Err(corrupt(
             "snapshot integrity root verification failed (corrupted or modified header/TOC/stripes)",
@@ -1935,29 +3911,44 @@ pub fn decode_snapshot_bytes(bytes: &[u8], threads: usize) -> Result<LoadedSnaps
     }
 
     // 3. Parse and validate TOC section spans.
-    let sec_spans = parse_toc_spans(toc_slice, hdr.toc_count, hdr.payload_len)?;
-    let section = |id: usize| -> Result<&[u8], KernelError> {
-        let (off, len) = sec_spans[id]
+    let sec_spans = parse_toc_spans(toc_slice, &hdr)?;
+    let section = |id: u32| -> Result<&[u8], KernelError> {
+        let (off, len) = sec_spans[id as usize]
             .ok_or_else(|| corrupt(format!("missing required snapshot section {id}")))?;
         Ok(&payload_slice[off..off + len])
     };
 
-    let (modules, provenance) =
-        decode_sec_metadata(&mut Reader::new(section(SEC_METADATA as usize)?))?;
-    let names = decode_sec_names(&mut Reader::new(section(SEC_NAMES as usize)?))?;
-    let levels = decode_sec_levels(&mut Reader::new(section(SEC_LEVELS as usize)?))?;
-    let (expr_hot, expr_uses) = decode_sec_exprs(&mut Reader::new(section(SEC_EXPRS as usize)?))?;
-    let cold = decode_sec_cold(&mut Reader::new(section(SEC_COLD as usize)?))?;
-    let (cold_binders, cold_levels, cold_bignats, cold_strings) =
-        (cold.binders, cold.levels, cold.bignats, cold.strings);
-    let (decls, decl_meta) = decode_sec_decls(
-        &mut Reader::new(section(SEC_DECLS as usize)?),
-        hdr.verified_decl_len,
-    )?;
-    let inductive_blocks =
-        decode_sec_ind_blocks(&mut Reader::new(section(SEC_IND_BLOCKS as usize)?))?;
-    let extra_theorems =
-        decode_sec_extra_theorems(&mut Reader::new(section(SEC_EXTRA_THEOREMS as usize)?))?;
+    let (modules, provenance) = decode_sec_metadata(&mut Reader::new(section(SEC_METADATA)?))?;
+    let names = decode_sec_names(&mut Reader::new(section(SEC_NAMES)?))?;
+    let levels = decode_sec_levels(&mut Reader::new(section(SEC_LEVELS)?))?;
+    let cold = decode_sec_cold(&mut Reader::new(section(SEC_COLD)?))?;
+    let (expr_hot, expr_uses, decls, decl_meta, lazy_meta) = match hdr.version {
+        SNAPSHOT_FORMAT_VERSION => {
+            let (eh, eu) = decode_sec_exprs(&mut Reader::new(section(SEC_EXPRS)?))?;
+            let (ds, ms) =
+                decode_sec_decls(&mut Reader::new(section(SEC_DECLS)?), hdr.verified_decl_len)?;
+            (eh, eu, ds, ms, None)
+        }
+        SNAPSHOT_FORMAT_VERSION_V2 => {
+            let eh = decode_sec_exprs_v2(&mut Reader::new(section(SEC_EXPRS_V2)?))?;
+            let ds = decode_sec_decls_v2(
+                &mut Reader::new(section(SEC_DECLS_V2)?),
+                hdr.verified_decl_len,
+            )?;
+            let lm = if (hdr.flags & SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS) != 0 {
+                Some(decode_sec_lazy_meta(
+                    &mut Reader::new(section(SEC_LAZY_META)?),
+                    hdr.verified_decl_len,
+                )?)
+            } else {
+                None
+            };
+            (eh, Vec::new(), ds, Vec::new(), lm)
+        }
+        _ => unreachable!(),
+    };
+    let inductive_blocks = decode_sec_ind_blocks(&mut Reader::new(section(SEC_IND_BLOCKS)?))?;
+    let extra_theorems = decode_sec_extra_theorems(&mut Reader::new(section(SEC_EXTRA_THEOREMS)?))?;
 
     assemble_loaded_snapshot(
         &hdr,
@@ -1967,14 +3958,15 @@ pub fn decode_snapshot_bytes(bytes: &[u8], threads: usize) -> Result<LoadedSnaps
         levels,
         expr_hot,
         expr_uses,
-        cold_binders,
-        cold_levels,
-        cold_bignats,
-        cold_strings,
+        cold.binders,
+        cold.levels,
+        cold.bignats,
+        cold.strings,
         decls,
         decl_meta,
         inductive_blocks,
         extra_theorems,
+        lazy_meta,
     )
 }
 
@@ -2031,8 +4023,8 @@ fn create_atomic_temp_file(path: &Path) -> Result<(PathBuf, File), KernelError> 
     }
 }
 
-/// Atomically save a verified `GlobalArena` to a `.flksnap` file on disk using bounded
-/// streaming I/O (<= 64 MiB temporary stripe buffer, avoiding the 3x full-payload RAM spike).
+/// Atomically save a verified `GlobalArena` to a `FLKSNAP\x01` file on disk using bounded
+/// streaming I/O and pipelined parallel SHA-256 hashing.
 #[cfg(feature = "native-io")]
 pub fn save_snapshot_file(
     path: &Path,
@@ -2042,6 +4034,26 @@ pub fn save_snapshot_file(
     save_snapshot_file_with_stripe_size(path, arena, opts, SNAPSHOT_STRIPE_SIZE)
 }
 
+/// Atomically save a verified `GlobalArena` (and optional `--lazy-proofs` soundness metadata)
+/// to a compact `FLKSNAP\x02` file on disk using bounded streaming I/O and pipelined parallel
+/// SHA-256 hashing.
+#[cfg(feature = "native-io")]
+pub fn save_snapshot_v2_file(
+    path: &Path,
+    arena: &GlobalArena,
+    opts: &SnapshotSaveOptions<'_>,
+    lazy_meta: Option<&SnapshotLazyMeta>,
+) -> Result<SnapshotMeta, KernelError> {
+    save_snapshot_file_inner(
+        path,
+        arena,
+        opts,
+        SNAPSHOT_STRIPE_SIZE,
+        SNAPSHOT_FORMAT_VERSION_V2,
+        lazy_meta,
+    )
+}
+
 #[cfg(feature = "native-io")]
 fn save_snapshot_file_with_stripe_size(
     path: &Path,
@@ -2049,12 +4061,229 @@ fn save_snapshot_file_with_stripe_size(
     opts: &SnapshotSaveOptions<'_>,
     stripe_size: usize,
 ) -> Result<SnapshotMeta, KernelError> {
-    let flags = validate_encode_inputs(arena, opts, stripe_size)?;
+    save_snapshot_file_inner(
+        path,
+        arena,
+        opts,
+        stripe_size,
+        SNAPSHOT_FORMAT_VERSION,
+        None,
+    )
+}
 
-    // Pass 1: Zero-allocation exact size & TOC measurement.
-    let mut counter = Writer::new(CountingSink { written: 0 });
-    let expected_toc = write_snapshot_sections(&mut counter, arena, opts)?;
-    let payload_len = counter.pos();
+#[cfg(feature = "native-io")]
+#[allow(clippy::too_many_arguments)]
+fn stream_write_payload_pipelined(
+    file: &mut File,
+    arena: &GlobalArena,
+    opts: &SnapshotSaveOptions<'_>,
+    cached_bignats: &[Vec<u8>],
+    version: u32,
+    lazy_meta: Option<&SnapshotLazyMeta>,
+    stripe_size: usize,
+    expected_stripes: usize,
+) -> Result<(TocList, u64, Vec<[u8; 32]>), KernelError> {
+    let num_workers = opts.threads.clamp(1, 4).min(expected_stripes);
+    let num_bufs = (num_workers + 1).min(expected_stripes).max(2);
+    let (recycle_tx, recycle_rx) = mpsc::channel::<Vec<u8>>();
+    let (raw_tx, raw_rx) = mpsc::channel::<(usize, Vec<u8>)>();
+    let (hashed_tx, hashed_rx) = mpsc::channel::<(usize, Vec<u8>, [u8; 32])>();
+    let raw_rx = Mutex::new(raw_rx);
+    let abort = AtomicBool::new(false);
+
+    let mut first_buf = Vec::new();
+    first_buf
+        .try_reserve_exact(stripe_size)
+        .map_err(|_| corrupt("snapshot pipeline stripe buffer allocation failed"))?;
+    for _ in 1..num_bufs {
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(stripe_size)
+            .map_err(|_| corrupt("snapshot pipeline stripe buffer allocation failed"))?;
+        let _ = recycle_tx.send(buf);
+    }
+
+    let mut enc_res: Result<(TocList, u64), KernelError> =
+        Err(corrupt("snapshot encoder did not run"));
+    let mut writer_res: Result<Vec<[u8; 32]>, KernelError> =
+        Err(corrupt("snapshot writer did not run"));
+
+    std::thread::scope(|scope| {
+        let raw_rx_ref = &raw_rx;
+        let abort_ref = &abort;
+
+        // Spawn parallel SHA-256 hash workers.
+        let mut worker_joins = Vec::with_capacity(num_workers);
+        for _ in 0..num_workers {
+            let htx = hashed_tx.clone();
+            worker_joins.push(scope.spawn(move || loop {
+                let item = {
+                    let guard = raw_rx_ref.lock().expect("snapshot hash queue lock");
+                    guard.recv()
+                };
+                let Ok((idx, buf)) = item else {
+                    break;
+                };
+                if abort_ref.load(Ordering::Acquire) {
+                    continue;
+                }
+                let dig = sha256_bytes(&buf);
+                if htx.send((idx, buf, dig)).is_err() {
+                    break;
+                }
+            }));
+        }
+        drop(hashed_tx);
+
+        // Spawn single sequential writer thread that orders stripes, writes to disk, and recycles buffers.
+        let writer_handle = scope.spawn(move || -> Result<Vec<[u8; 32]>, KernelError> {
+            let mut out = BufWriter::with_capacity(1024 * 1024, file);
+            let mut stripes = Vec::new();
+            stripes
+                .try_reserve_exact(expected_stripes)
+                .map_err(|_| corrupt("snapshot stripe digest table allocation failed"))?;
+            let cap = num_bufs + 2;
+            let mut pending: Vec<Option<(Vec<u8>, [u8; 32])>> = vec![None; cap];
+            let mut next_idx = 0usize;
+            while let Ok((idx, buf, dig)) = hashed_rx.recv() {
+                if abort_ref.load(Ordering::Acquire) {
+                    continue;
+                }
+                if idx == next_idx {
+                    let write_one = |out: &mut BufWriter<&mut File>,
+                                     stripes: &mut Vec<[u8; 32]>,
+                                     mut b: Vec<u8>,
+                                     d: [u8; 32]|
+                     -> Result<(), KernelError> {
+                        out.write_all(&b).map_err(|e| {
+                            KernelError::new(
+                                "SNAPSHOT_IO",
+                                format!("failed to write snapshot payload: {e}"),
+                            )
+                        })?;
+                        stripes.push(d);
+                        b.clear();
+                        let _ = recycle_tx.send(b);
+                        Ok(())
+                    };
+                    if let Err(err) = write_one(&mut out, &mut stripes, buf, dig) {
+                        abort_ref.store(true, Ordering::Release);
+                        return Err(err);
+                    }
+                    next_idx += 1;
+                    while let Some((pb, pd)) = pending[next_idx % cap].take() {
+                        if let Err(err) = write_one(&mut out, &mut stripes, pb, pd) {
+                            abort_ref.store(true, Ordering::Release);
+                            return Err(err);
+                        }
+                        next_idx += 1;
+                    }
+                } else {
+                    pending[idx % cap] = Some((buf, dig));
+                }
+            }
+            if abort_ref.load(Ordering::Acquire) {
+                return Err(KernelError::new(
+                    "SNAPSHOT_IO",
+                    "snapshot background writer aborted",
+                ));
+            }
+            if stripes.is_empty() {
+                stripes.push(Sha256::new().finalize());
+            }
+            out.flush().map_err(|e| {
+                KernelError::new(
+                    "SNAPSHOT_IO",
+                    format!("failed to flush snapshot payload: {e}"),
+                )
+            })?;
+            Ok(stripes)
+        });
+
+        // Encode payload on caller thread into bounded 16 MiB stripes.
+        enc_res = (|| {
+            let mut writer = Writer::new(PipelinedStripeSink::new(
+                first_buf,
+                stripe_size,
+                raw_tx,
+                recycle_rx,
+                abort_ref,
+            ));
+            let toc_res = match version {
+                SNAPSHOT_FORMAT_VERSION => {
+                    write_snapshot_sections_v1(&mut writer, arena, opts, cached_bignats)
+                }
+                SNAPSHOT_FORMAT_VERSION_V2 => {
+                    write_snapshot_sections_v2(&mut writer, arena, opts, cached_bignats, lazy_meta)
+                }
+                _ => unreachable!(),
+            };
+            let toc = match toc_res {
+                Ok(t) => t,
+                Err(err) => {
+                    abort_ref.store(true, Ordering::Release);
+                    return Err(err);
+                }
+            };
+            let actual_payload_len = writer.pos();
+            writer.sink.finish()?;
+            Ok((toc, actual_payload_len))
+        })();
+
+        let mut panic_payload = None;
+        for w in worker_joins {
+            if let Err(p) = w.join() {
+                if panic_payload.is_none() {
+                    panic_payload = Some(p);
+                }
+            }
+        }
+        match writer_handle.join() {
+            Ok(res) => writer_res = res,
+            Err(p) => {
+                if panic_payload.is_none() {
+                    panic_payload = Some(p);
+                }
+            }
+        }
+        if let Some(p) = panic_payload {
+            std::panic::resume_unwind(p);
+        }
+    });
+
+    match (enc_res, writer_res) {
+        (Ok((toc, len)), Ok(stripes)) => Ok((toc, len, stripes)),
+        (_, Err(w_err)) if w_err.code == "SNAPSHOT_IO" && !w_err.detail.contains("aborted") => {
+            Err(w_err)
+        }
+        (Err(e_err), _) => Err(e_err),
+        (_, Err(w_err)) => Err(w_err),
+    }
+}
+
+#[cfg(feature = "native-io")]
+fn save_snapshot_file_inner(
+    path: &Path,
+    arena: &GlobalArena,
+    opts: &SnapshotSaveOptions<'_>,
+    stripe_size: usize,
+    version: u32,
+    lazy_meta: Option<&SnapshotLazyMeta>,
+) -> Result<SnapshotMeta, KernelError> {
+    let flags = validate_encode_inputs(arena, opts, stripe_size, version, lazy_meta)?;
+
+    // Pass 1: Fast arithmetic section sizing & single BigUint byte conversion.
+    let cached_bignats: Vec<Vec<u8>> = arena
+        .cold_bignats
+        .iter()
+        .map(BigUint::to_bytes_be)
+        .collect();
+    let (expected_toc, payload_len) = match version {
+        SNAPSHOT_FORMAT_VERSION => measure_snapshot_sections_v1(arena, opts, &cached_bignats)?,
+        SNAPSHOT_FORMAT_VERSION_V2 => {
+            measure_snapshot_sections_v2(arena, opts, &cached_bignats, lazy_meta)?
+        }
+        _ => unreachable!(),
+    };
     let payload_len_usize =
         usize::try_from(payload_len).map_err(|_| corrupt("snapshot payload length overflow"))?;
     let expected_stripes = payload_len_usize.div_ceil(stripe_size).max(1);
@@ -2073,13 +4302,36 @@ fn save_snapshot_file_with_stripe_size(
         file.seek(SeekFrom::Start(prefix_len as u64)).map_err(|e| {
             KernelError::new("SNAPSHOT_IO", format!("failed to seek snapshot file: {e}"))
         })?;
-        let (toc, actual_payload_len, stripes) = {
-            let mut streaming = Writer::new(StreamingStripeSink::new(
+        let (toc, actual_payload_len, stripes) = if opts.threads > 1 && expected_stripes > 1 {
+            stream_write_payload_pipelined(
+                &mut file,
+                arena,
+                opts,
+                &cached_bignats,
+                version,
+                lazy_meta,
+                stripe_size,
+                expected_stripes,
+            )?
+        } else {
+            let mut streaming = Writer::new(SerialStripeSink::new(
                 &mut file,
                 stripe_size,
-                opts.threads,
-            ));
-            let toc = write_snapshot_sections(&mut streaming, arena, opts)?;
+                payload_len_usize,
+            )?);
+            let toc = match version {
+                SNAPSHOT_FORMAT_VERSION => {
+                    write_snapshot_sections_v1(&mut streaming, arena, opts, &cached_bignats)?
+                }
+                SNAPSHOT_FORMAT_VERSION_V2 => write_snapshot_sections_v2(
+                    &mut streaming,
+                    arena,
+                    opts,
+                    &cached_bignats,
+                    lazy_meta,
+                )?,
+                _ => unreachable!(),
+            };
             let actual_payload_len = streaming.pos();
             let stripes = streaming.sink.finish()?;
             (toc, actual_payload_len, stripes)
@@ -2096,6 +4348,7 @@ fn save_snapshot_file_with_stripe_size(
             header_prefix,
             merkle_root,
         } = build_toc_and_header(
+            version,
             flags,
             opts.policy,
             stripe_size,
@@ -2176,15 +4429,153 @@ fn save_snapshot_file_with_stripe_size(
     Ok(meta)
 }
 
-/// Safely open and single-pass stream-verify/reconstruct a `.flksnap` snapshot file on disk.
+#[cfg(feature = "native-io")]
+struct DecodedSnapshotSections {
+    modules: Vec<String>,
+    provenance: Vec<SnapshotInputProvenance>,
+    names: Vec<NameNode>,
+    levels: Vec<LevelNode>,
+    expr_hot: Vec<ExprHot>,
+    expr_uses: Vec<u16>,
+    cold: DecodedColdTables,
+    decls: Vec<Decl>,
+    decl_meta: Vec<DeclMeta>,
+    inductive_blocks: Vec<InductiveBlockSpan>,
+    extra_theorems: Vec<Decl>,
+    lazy_meta: Option<SnapshotLazyMeta>,
+}
+
+#[cfg(feature = "native-io")]
+fn decode_sections_from_stream<P: StripePuller>(
+    stream: &mut BufferedStripeStream<P>,
+    ordered: &[(usize, usize, u32)],
+    hdr: &ParsedHeader,
+) -> Result<DecodedSnapshotSections, KernelError> {
+    let mut modules_and_prov: Option<(Vec<String>, Vec<SnapshotInputProvenance>)> = None;
+    let mut names: Option<Vec<NameNode>> = None;
+    let mut levels: Option<Vec<LevelNode>> = None;
+    let mut exprs_v1: Option<(Vec<ExprHot>, Vec<u16>)> = None;
+    let mut exprs_v2: Option<Vec<ExprHot>> = None;
+    let mut cold_opt: Option<DecodedColdTables> = None;
+    let mut decls_v1: Option<(Vec<Decl>, Vec<DeclMeta>)> = None;
+    let mut decls_v2: Option<Vec<Decl>> = None;
+    let mut inductive_blocks: Option<Vec<InductiveBlockSpan>> = None;
+    let mut extra_theorems: Option<Vec<Decl>> = None;
+    let mut lazy_meta: Option<SnapshotLazyMeta> = None;
+
+    for &(off, len, sec_id) in ordered {
+        if off > stream.bytes_consumed {
+            let gap = off - stream.bytes_consumed;
+            stream.skip_and_verify(gap)?;
+        }
+        match sec_id {
+            SEC_METADATA => {
+                modules_and_prov = Some(decode_sec_metadata(&mut Reader::from_source(
+                    BufferedSectionSource::new(stream, len),
+                ))?);
+            }
+            SEC_NAMES => {
+                names = Some(decode_sec_names(&mut Reader::from_source(
+                    BufferedSectionSource::new(stream, len),
+                ))?);
+            }
+            SEC_LEVELS => {
+                levels = Some(decode_sec_levels(&mut Reader::from_source(
+                    BufferedSectionSource::new(stream, len),
+                ))?);
+            }
+            SEC_EXPRS => {
+                exprs_v1 = Some(decode_sec_exprs(&mut Reader::from_source(
+                    BufferedSectionSource::new(stream, len),
+                ))?);
+            }
+            SEC_EXPRS_V2 => {
+                exprs_v2 = Some(decode_sec_exprs_v2(&mut Reader::from_source(
+                    BufferedSectionSource::new(stream, len),
+                ))?);
+            }
+            SEC_COLD => {
+                cold_opt = Some(decode_sec_cold(&mut Reader::from_source(
+                    BufferedSectionSource::new(stream, len),
+                ))?);
+            }
+            SEC_DECLS => {
+                decls_v1 = Some(decode_sec_decls(
+                    &mut Reader::from_source(BufferedSectionSource::new(stream, len)),
+                    hdr.verified_decl_len,
+                )?);
+            }
+            SEC_DECLS_V2 => {
+                decls_v2 = Some(decode_sec_decls_v2(
+                    &mut Reader::from_source(BufferedSectionSource::new(stream, len)),
+                    hdr.verified_decl_len,
+                )?);
+            }
+            SEC_IND_BLOCKS => {
+                inductive_blocks = Some(decode_sec_ind_blocks(&mut Reader::from_source(
+                    BufferedSectionSource::new(stream, len),
+                ))?);
+            }
+            SEC_EXTRA_THEOREMS => {
+                extra_theorems = Some(decode_sec_extra_theorems(&mut Reader::from_source(
+                    BufferedSectionSource::new(stream, len),
+                ))?);
+            }
+            SEC_LAZY_META => {
+                lazy_meta = Some(decode_sec_lazy_meta(
+                    &mut Reader::from_source(BufferedSectionSource::new(stream, len)),
+                    hdr.verified_decl_len,
+                )?);
+            }
+            _ => unreachable!("validated section id"),
+        }
+    }
+
+    let (modules, provenance) = modules_and_prov.expect("SEC_METADATA decoded");
+    let names = names.expect("SEC_NAMES decoded");
+    let levels = levels.expect("SEC_LEVELS decoded");
+    let cold = cold_opt.expect("SEC_COLD decoded");
+    let (expr_hot, expr_uses, decls, decl_meta) = match hdr.version {
+        SNAPSHOT_FORMAT_VERSION => {
+            let (eh, eu) = exprs_v1.expect("SEC_EXPRS decoded");
+            let (ds, ms) = decls_v1.expect("SEC_DECLS decoded");
+            (eh, eu, ds, ms)
+        }
+        SNAPSHOT_FORMAT_VERSION_V2 => {
+            let eh = exprs_v2.expect("SEC_EXPRS_V2 decoded");
+            let ds = decls_v2.expect("SEC_DECLS_V2 decoded");
+            (eh, Vec::new(), ds, Vec::new())
+        }
+        _ => unreachable!(),
+    };
+    let inductive_blocks = inductive_blocks.expect("SEC_IND_BLOCKS decoded");
+    let extra_theorems = extra_theorems.expect("SEC_EXTRA_THEOREMS decoded");
+
+    Ok(DecodedSnapshotSections {
+        modules,
+        provenance,
+        names,
+        levels,
+        expr_hot,
+        expr_uses,
+        cold,
+        decls,
+        decl_meta,
+        inductive_blocks,
+        extra_theorems,
+        lazy_meta,
+    })
+}
+
+/// Safely open and single-pass stream-verify/reconstruct a `FLKSNAP\x01` or `FLKSNAP\x02`
+/// snapshot file on disk.
 ///
-/// Every payload byte is read once through `VerifyingStripeReader`, hashing inline against the
-/// recorded per-stripe SHA-256 digests to eliminate verify-then-read TOCTOU overwrite windows
-/// without buffering a redundant full-file copy in RAM.
+/// Every payload byte is read once in a single forward pass (zero seeks, zero TOCTOU), verifying
+/// per-stripe SHA-256 digests in parallel across up to `threads` workers before decoding bounded
+/// 16 MiB stripes directly from memory slices.
 #[cfg(feature = "native-io")]
 pub fn load_snapshot_file(path: &Path, threads: usize) -> Result<LoadedSnapshot, KernelError> {
-    let _ = threads;
-    let (loaded, _bytes, _sha) = load_snapshot_file_inner(path, false)?;
+    let (loaded, _bytes, _sha) = load_snapshot_file_inner(path, threads, false)?;
     Ok(loaded)
 }
 
@@ -2195,8 +4586,7 @@ pub fn load_snapshot_file_with_digest(
     path: &Path,
     threads: usize,
 ) -> Result<(LoadedSnapshot, u64, String), KernelError> {
-    let _ = threads;
-    let (loaded, bytes, sha_opt) = load_snapshot_file_inner(path, true)?;
+    let (loaded, bytes, sha_opt) = load_snapshot_file_inner(path, threads, true)?;
     let sha = sha_opt.expect("full digest requested");
     Ok((loaded, bytes, sha))
 }
@@ -2204,6 +4594,7 @@ pub fn load_snapshot_file_with_digest(
 #[cfg(feature = "native-io")]
 fn load_snapshot_file_inner(
     path: &Path,
+    threads: usize,
     compute_full_digest: bool,
 ) -> Result<(LoadedSnapshot, u64, Option<String>), KernelError> {
     let (mut file, file_meta) = open_regular_file_nofollow(path, "SNAPSHOT_IO")?;
@@ -2252,7 +4643,12 @@ fn load_snapshot_file_inner(
     }
 
     // 1. Verify header + TOC + stripe digest table against unkeyed integrity root FIRST.
-    let actual_root = compute_integrity_root(&hdr.header_prefix, toc_slice, &recorded_stripes);
+    let actual_root = compute_integrity_root(
+        hdr.version,
+        &hdr.header_prefix,
+        toc_slice,
+        &recorded_stripes,
+    );
     if actual_root != hdr.recorded_root {
         return Err(corrupt(
             "snapshot integrity root verification failed (corrupted or modified header/TOC/stripes)",
@@ -2261,12 +4657,13 @@ fn load_snapshot_file_inner(
 
     // 2. Parse TOC spans and enforce non-overlapping ascending order so every payload byte can be
     //    decoded and stripe-hashed in a single forward pass with zero seeks and zero TOCTOU.
-    let sec_spans = parse_toc_spans(toc_slice, hdr.toc_count, hdr.payload_len)?;
-    let mut ordered: [(usize, usize, u32); NUM_SECTIONS] = [(0, 0, 0); NUM_SECTIONS];
-    for id in 1..=NUM_SECTIONS {
-        let (off, len) = sec_spans[id]
+    let sec_spans = parse_toc_spans(toc_slice, &hdr)?;
+    let req_ids = required_sections_for_header(&hdr);
+    let mut ordered: Vec<(usize, usize, u32)> = Vec::with_capacity(req_ids.len());
+    for id in req_ids {
+        let (off, len) = sec_spans[id as usize]
             .ok_or_else(|| corrupt(format!("missing required snapshot section {id}")))?;
-        ordered[id - 1] = (off, len, id as u32);
+        ordered.push((off, len, id));
     }
     ordered.sort_by_key(|&(off, _, id)| (off, id));
     let mut prev_end = 0usize;
@@ -2286,104 +4683,189 @@ fn load_snapshot_file_inner(
         h
     });
 
-    // 3. Single-pass streaming decode + inline per-stripe SHA-256 verification.
-    let br = BufReader::with_capacity(8 * 1024 * 1024, file);
-    let mut verifier = VerifyingStripeReader::new(
-        br,
-        recorded_stripes,
-        hdr.stripe_size,
-        hdr.payload_len,
-        full_hasher,
-    );
-
-    let mut modules_and_prov: Option<(Vec<String>, Vec<SnapshotInputProvenance>)> = None;
-    let mut names: Option<Vec<NameNode>> = None;
-    let mut levels: Option<Vec<LevelNode>> = None;
-    let mut exprs: Option<(Vec<ExprHot>, Vec<u16>)> = None;
-    let mut cold_opt: Option<DecodedColdTables> = None;
-    let mut decls_opt: Option<(Vec<Decl>, Vec<DeclMeta>)> = None;
-    let mut inductive_blocks: Option<Vec<InductiveBlockSpan>> = None;
-    let mut extra_theorems: Option<Vec<Decl>> = None;
-
-    for &(off, len, sec_id) in &ordered {
-        if off > verifier.bytes_read {
-            let gap = off - verifier.bytes_read;
-            verifier.skip_and_hash(gap)?;
+    // 3. Single-pass streaming decode + stripe SHA-256 verification (serial or parallel pipeline).
+    let eff = threads.clamp(1, 4);
+    let (decoded, full_dig) = if eff <= 1 || hdr.stripe_count <= 1 || hdr.payload_len == 0 {
+        let puller = SerialStripePuller::new(
+            file,
+            recorded_stripes,
+            hdr.stripe_size,
+            hdr.payload_len,
+            full_hasher,
+        );
+        let mut stream = BufferedStripeStream::new(puller, hdr.payload_len);
+        let decoded = decode_sections_from_stream(&mut stream, &ordered, &hdr)?;
+        let puller = stream.drain_remaining()?;
+        let dig = puller.finish()?;
+        (decoded, dig)
+    } else {
+        let num_workers = eff.min(hdr.stripe_count);
+        let num_bufs = (num_workers + 1).min(hdr.stripe_count).max(2);
+        let (recycle_tx, recycle_rx) = mpsc::channel::<Vec<u8>>();
+        let (raw_tx, raw_rx) = mpsc::channel::<(usize, Vec<u8>)>();
+        let (verified_tx, verified_rx) = mpsc::channel::<Result<(usize, Vec<u8>), KernelError>>();
+        let raw_rx = Mutex::new(raw_rx);
+        let abort = AtomicBool::new(false);
+        for _ in 0..num_bufs {
+            let mut b = Vec::new();
+            b.try_reserve_exact(hdr.stripe_size)
+                .map_err(|_| corrupt("snapshot stripe buffer allocation failed"))?;
+            let _ = recycle_tx.send(b);
         }
-        match sec_id {
-            SEC_METADATA => {
-                modules_and_prov = Some(decode_sec_metadata(&mut Reader::from_source(
-                    VerifyingSectionSource::new(&mut verifier, len),
-                ))?);
-            }
-            SEC_NAMES => {
-                names = Some(decode_sec_names(&mut Reader::from_source(
-                    VerifyingSectionSource::new(&mut verifier, len),
-                ))?);
-            }
-            SEC_LEVELS => {
-                levels = Some(decode_sec_levels(&mut Reader::from_source(
-                    VerifyingSectionSource::new(&mut verifier, len),
-                ))?);
-            }
-            SEC_EXPRS => {
-                exprs = Some(decode_sec_exprs(&mut Reader::from_source(
-                    VerifyingSectionSource::new(&mut verifier, len),
-                ))?);
-            }
-            SEC_COLD => {
-                cold_opt = Some(decode_sec_cold(&mut Reader::from_source(
-                    VerifyingSectionSource::new(&mut verifier, len),
-                ))?);
-            }
-            SEC_DECLS => {
-                decls_opt = Some(decode_sec_decls(
-                    &mut Reader::from_source(VerifyingSectionSource::new(&mut verifier, len)),
-                    hdr.verified_decl_len,
-                )?);
-            }
-            SEC_IND_BLOCKS => {
-                inductive_blocks = Some(decode_sec_ind_blocks(&mut Reader::from_source(
-                    VerifyingSectionSource::new(&mut verifier, len),
-                ))?);
-            }
-            SEC_EXTRA_THEOREMS => {
-                extra_theorems = Some(decode_sec_extra_theorems(&mut Reader::from_source(
-                    VerifyingSectionSource::new(&mut verifier, len),
-                ))?);
-            }
-            _ => unreachable!("validated section id 1..=NUM_SECTIONS"),
-        }
-    }
 
-    // Complete stripe hashing through payload end and reject any concurrent trailing bytes.
-    let full_sha = verifier.finish()?.map(|dig| digest_to_hex(&dig));
+        let mut decode_res: Result<DecodedSnapshotSections, KernelError> =
+            Err(corrupt("snapshot decoder did not run"));
+        let mut reader_res: Result<Option<[u8; 32]>, KernelError> = Ok(None);
 
-    let (modules, provenance) = modules_and_prov.expect("SEC_METADATA decoded");
-    let names = names.expect("SEC_NAMES decoded");
-    let levels = levels.expect("SEC_LEVELS decoded");
-    let (expr_hot, expr_uses) = exprs.expect("SEC_EXPRS decoded");
-    let cold = cold_opt.expect("SEC_COLD decoded");
-    let (decls, decl_meta) = decls_opt.expect("SEC_DECLS decoded");
-    let inductive_blocks = inductive_blocks.expect("SEC_IND_BLOCKS decoded");
-    let extra_theorems = extra_theorems.expect("SEC_EXTRA_THEOREMS decoded");
+        std::thread::scope(|scope| {
+            let raw_rx_ref = &raw_rx;
+            let abort_ref = &abort;
+            let stripes_ref = &recorded_stripes;
+            let payload_len = hdr.payload_len;
+            let stripe_size = hdr.stripe_size;
+            let stripe_count = hdr.stripe_count;
 
+            // Single sequential reader thread (zero seeks, zero TOCTOU, trailing-byte EOF check).
+            let reader_err_tx = verified_tx.clone();
+            let reader_handle = scope.spawn(move || -> Result<Option<[u8; 32]>, KernelError> {
+                let mut file = file;
+                let mut full_hasher = full_hasher;
+                let mut bytes_read = 0usize;
+                for stripe_idx in 0..stripe_count {
+                    if abort_ref.load(Ordering::Acquire) {
+                        return Ok(None);
+                    }
+                    let Ok(mut buf) = recycle_rx.recv() else {
+                        return Ok(None);
+                    };
+                    if abort_ref.load(Ordering::Acquire) {
+                        return Ok(None);
+                    }
+                    let take = stripe_size.min(payload_len - bytes_read);
+                    buf.resize(take, 0);
+                    if let Err(e) = file.read_exact(&mut buf) {
+                        let err = if e.kind() == io::ErrorKind::UnexpectedEof {
+                            corrupt("snapshot truncated during streaming verification")
+                        } else {
+                            KernelError::new(
+                                "SNAPSHOT_IO",
+                                format!("failed reading snapshot section: {e}"),
+                            )
+                        };
+                        abort_ref.store(true, Ordering::Release);
+                        let _ = reader_err_tx.send(Err(err.clone()));
+                        return Err(err);
+                    }
+                    if let Some(fh) = &mut full_hasher {
+                        fh.update(&buf);
+                    }
+                    bytes_read += take;
+                    if raw_tx.send((stripe_idx, buf)).is_err() {
+                        return Ok(None);
+                    }
+                }
+                drop(raw_tx);
+                if abort_ref.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                verify_no_trailing_bytes(&mut file)?;
+                Ok(full_hasher.map(|h| h.finalize()))
+            });
+
+            // Parallel SHA-256 verification workers.
+            let mut worker_joins = Vec::with_capacity(num_workers);
+            for _ in 0..num_workers {
+                let vtx = verified_tx.clone();
+                worker_joins.push(scope.spawn(move || loop {
+                    let item = {
+                        let guard = raw_rx_ref.lock().expect("snapshot verify queue lock");
+                        guard.recv()
+                    };
+                    let Ok((idx, buf)) = item else {
+                        break;
+                    };
+                    if abort_ref.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let actual = sha256_bytes(&buf);
+                    if actual != stripes_ref[idx] {
+                        abort_ref.store(true, Ordering::Release);
+                        let _ = vtx.send(Err(corrupt(
+                            "snapshot payload stripe SHA-256 verification failed (corrupted or tampered payload)",
+                        )));
+                        continue;
+                    }
+                    if vtx.send(Ok((idx, buf))).is_err() {
+                        break;
+                    }
+                }));
+            }
+            drop(verified_tx);
+
+            // Caller thread decodes ordered verified stripes via slice-backed bulk loops.
+            let puller = ParallelStripePuller::new(
+                verified_rx,
+                recycle_tx,
+                abort_ref,
+                stripe_count,
+                num_bufs,
+            );
+            let mut stream = BufferedStripeStream::new(puller, payload_len);
+            decode_res = match decode_sections_from_stream(&mut stream, &ordered, &hdr) {
+                Ok(dec) => match stream.drain_remaining().and_then(|p| p.finish()) {
+                    Ok(()) => Ok(dec),
+                    Err(err) => Err(err),
+                },
+                Err(err) => {
+                    stream.abort();
+                    Err(err)
+                }
+            };
+
+            let mut panic_payload = None;
+            for w in worker_joins {
+                if let Err(p) = w.join() {
+                    if panic_payload.is_none() {
+                        panic_payload = Some(p);
+                    }
+                }
+            }
+            match reader_handle.join() {
+                Ok(res) => reader_res = res,
+                Err(p) => {
+                    if panic_payload.is_none() {
+                        panic_payload = Some(p);
+                    }
+                }
+            }
+            if let Some(p) = panic_payload {
+                std::panic::resume_unwind(p);
+            }
+        });
+
+        let decoded = decode_res?;
+        let dig = reader_res?;
+        (decoded, dig)
+    };
+
+    let full_sha = full_dig.map(|dig| digest_to_hex(&dig));
     let loaded = assemble_loaded_snapshot(
         &hdr,
-        modules,
-        provenance,
-        names,
-        levels,
-        expr_hot,
-        expr_uses,
-        cold.binders,
-        cold.levels,
-        cold.bignats,
-        cold.strings,
-        decls,
-        decl_meta,
-        inductive_blocks,
-        extra_theorems,
+        decoded.modules,
+        decoded.provenance,
+        decoded.names,
+        decoded.levels,
+        decoded.expr_hot,
+        decoded.expr_uses,
+        decoded.cold.binders,
+        decoded.cold.levels,
+        decoded.cold.bignats,
+        decoded.cold.strings,
+        decoded.decls,
+        decoded.decl_meta,
+        decoded.inductive_blocks,
+        decoded.extra_theorems,
+        decoded.lazy_meta,
     )?;
     Ok((loaded, total_len, full_sha))
 }
@@ -3378,5 +5860,322 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn issue388_flksnap_v2_roundtrip_compact_size_and_lazy_meta_parity() {
+        let arena = sample_multi_stripe_arena();
+        let mods = vec!["V2.Test".to_string()];
+        let opts = SnapshotSaveOptions {
+            policy: CheckPolicy::StrictArena,
+            flags: SNAPSHOT_FLAG_UNINTERNED_EXPRS,
+            modules: &mods,
+            provenance: &[],
+            threads: 4,
+        };
+
+        // 1. Eager v2 bytes roundtrip & verify compact encoding vs v1.
+        let (v1_bytes, _) =
+            encode_snapshot_bytes_with_stripe_size(&arena, &opts, MIN_SNAPSHOT_STRIPE_SIZE)
+                .unwrap();
+        let (v2_bytes, v2_meta) = encode_snapshot_v2_bytes_with_stripe_size(
+            &arena,
+            &opts,
+            None,
+            MIN_SNAPSHOT_STRIPE_SIZE,
+        )
+        .unwrap();
+        assert_eq!(&v2_bytes[0..8], SNAPSHOT_MAGIC_V2);
+        assert!(
+            v2_bytes.len() < v1_bytes.len(),
+            "v2 ({}) should be smaller than v1 ({})",
+            v2_bytes.len(),
+            v1_bytes.len()
+        );
+        let decoded_v2 = decode_snapshot_bytes(&v2_bytes, 4).unwrap();
+        assert_eq!(decoded_v2.meta, v2_meta);
+        assert!(decoded_v2.lazy_meta.is_none());
+        assert_eq!(decoded_v2.arena.names, arena.names);
+        assert_eq!(decoded_v2.arena.levels, arena.levels);
+        assert_eq!(decoded_v2.arena.expr_hot, arena.expr_hot);
+        assert_eq!(decoded_v2.arena.expr_uses, arena.expr_uses);
+        assert_eq!(decoded_v2.arena.cold_binders, arena.cold_binders);
+        assert_eq!(decoded_v2.arena.cold_levels, arena.cold_levels);
+        assert_eq!(decoded_v2.arena.cold_bignats, arena.cold_bignats);
+        assert_eq!(decoded_v2.arena.cold_strings, arena.cold_strings);
+        assert_eq!(decoded_v2.arena.decl_meta, arena.decl_meta);
+        assert_eq!(decoded_v2.arena.decl_by_name, arena.decl_by_name);
+
+        // 2. Lazy v2 roundtrip with `SnapshotLazyMeta` (elided_proof_deps + demoted_theorem_slots + stripped_val_deps).
+        //    Add a safe `Decl::Axiom` stub representing a demoted theorem plus an `unsafe axiom`
+        //    so we can verify both valid roundtrip and strict structural rejection of forged slots.
+        let mut lazy_arena = sample_multi_stripe_arena();
+        let prop = lazy_arena.intern_sort(LevelId::ZERO);
+        let n_demoted = lazy_arena.intern_name_str(NameId::ANONYMOUS, "DemotedThmStub");
+        let demoted_slot = lazy_arena.decls.len() as u32;
+        lazy_arena.push_decl(Decl::Axiom {
+            name: n_demoted,
+            level_params: Box::default(),
+            ty: prop,
+            is_unsafe: false,
+        });
+        let n_unsafe_ax = lazy_arena.intern_name_str(NameId::ANONYMOUS, "UnsafeAx");
+        let unsafe_slot = lazy_arena.decls.len() as u32;
+        lazy_arena.push_decl(Decl::Axiom {
+            name: n_unsafe_ax,
+            level_params: Box::default(),
+            ty: prop,
+            is_unsafe: true,
+        });
+        let lazy_meta = SnapshotLazyMeta {
+            demoted_theorem_slots: vec![demoted_slot],
+            elided_proof_deps: vec![(demoted_slot, vec![0, 1])],
+            stripped_val_deps: vec![(demoted_slot, vec![0, 1])],
+        };
+        let lazy_opts = SnapshotSaveOptions {
+            flags: SNAPSHOT_FLAG_UNINTERNED_EXPRS | SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS,
+            ..opts.clone()
+        };
+        let (lazy_bytes, lazy_save_meta) = encode_snapshot_v2_bytes_with_stripe_size(
+            &lazy_arena,
+            &lazy_opts,
+            Some(&lazy_meta),
+            MIN_SNAPSHOT_STRIPE_SIZE,
+        )
+        .unwrap();
+        assert!(lazy_save_meta.stripe_count >= 4);
+        let lazy_decoded = decode_snapshot_bytes(&lazy_bytes, 4).unwrap();
+        assert_eq!(lazy_decoded.meta, lazy_save_meta);
+        assert_eq!(lazy_decoded.lazy_meta.as_ref(), Some(&lazy_meta));
+
+        // 2b. Forged `SEC_LAZY_META` invariants must fail closed:
+        //   - `Decl::Theorem` (slot 2) or `unsafe axiom` (`unsafe_slot`) in `demoted_theorem_slots`
+        //   - non-demoted key in `stripped_val_deps`
+        //   - self-loop `(demoted_slot, [demoted_slot])` in `elided_proof_deps`
+        //   - non-canonical inductive-member dep in `elided_proof_deps`
+        let bad_metas = [
+            SnapshotLazyMeta {
+                demoted_theorem_slots: vec![2], // Decl::Theorem, not safe Axiom stub
+                elided_proof_deps: vec![],
+                stripped_val_deps: vec![],
+            },
+            SnapshotLazyMeta {
+                demoted_theorem_slots: vec![unsafe_slot], // unsafe axiom forbidden
+                elided_proof_deps: vec![],
+                stripped_val_deps: vec![],
+            },
+            SnapshotLazyMeta {
+                demoted_theorem_slots: vec![demoted_slot],
+                elided_proof_deps: vec![],
+                stripped_val_deps: vec![(0, vec![1])], // key 0 not in demoted_theorem_slots
+            },
+            SnapshotLazyMeta {
+                demoted_theorem_slots: vec![demoted_slot],
+                elided_proof_deps: vec![(demoted_slot, vec![demoted_slot])], // self-loop
+                stripped_val_deps: vec![],
+            },
+        ];
+        for bad in &bad_metas {
+            let err = encode_snapshot_v2_bytes_with_stripe_size(
+                &lazy_arena,
+                &lazy_opts,
+                Some(bad),
+                MIN_SNAPSHOT_STRIPE_SIZE,
+            )
+            .expect_err("forged SEC_LAZY_META must be rejected");
+            assert_eq!(err.code, "SNAPSHOT_CORRUPT");
+        }
+        // Also verify direct `V2Session::from_verified_snapshot_with_elided_deps` rejects self-loops
+        // and inductive-block slots/non-canonical inductive member deps!
+        let (self_loop_res, _) = V2Session::from_verified_snapshot_with_elided_deps(
+            &lazy_decoded.arena,
+            CheckConfig {
+                num_threads: 1,
+                policy: CheckPolicy::OleanLibrary,
+                ..CheckConfig::default()
+            },
+            &[(demoted_slot, vec![demoted_slot])],
+        );
+        assert!(
+            matches!(self_loop_res, Err(KernelOutcome::Rejected(ref e)) if e.code == "SNAPSHOT_CORRUPT"),
+            "self-loop elided dep must be rejected"
+        );
+        if let Some(span) = lazy_decoded.arena.inductive_blocks.first() {
+            let ind_start = span.types_start;
+            let (ind_key_res, _) = V2Session::from_verified_snapshot_with_elided_deps(
+                &lazy_decoded.arena,
+                CheckConfig {
+                    num_threads: 1,
+                    policy: CheckPolicy::OleanLibrary,
+                    ..CheckConfig::default()
+                },
+                &[(ind_start, vec![0])],
+            );
+            assert!(
+                matches!(ind_key_res, Err(KernelOutcome::Rejected(ref e)) if e.code == "SNAPSHOT_CORRUPT"),
+                "inductive block slot key must be rejected"
+            );
+            if span.ctors_start < span.ctors_end {
+                let ctor_slot = span.ctors_start;
+                let (non_canon_res, _) = V2Session::from_verified_snapshot_with_elided_deps(
+                    &lazy_decoded.arena,
+                    CheckConfig {
+                        num_threads: 1,
+                        policy: CheckPolicy::OleanLibrary,
+                        ..CheckConfig::default()
+                    },
+                    &[(demoted_slot, vec![ctor_slot])],
+                );
+                assert!(
+                    matches!(non_canon_res, Err(KernelOutcome::Rejected(ref e)) if e.code == "SNAPSHOT_CORRUPT"),
+                    "non-canonical inductive member dep must be rejected"
+                );
+            }
+        }
+
+        // 3. Restoring a V2Session with persisted elided proof deps succeeds cleanly.
+        let (sess_res, _) = V2Session::from_verified_snapshot_with_elided_deps(
+            &lazy_decoded.arena,
+            CheckConfig {
+                num_threads: 1,
+                policy: CheckPolicy::OleanLibrary,
+                ..CheckConfig::default()
+            },
+            &lazy_decoded.lazy_meta.as_ref().unwrap().elided_proof_deps,
+        );
+        let sess = sess_res.expect("v2 lazy session restores cleanly");
+        assert_eq!(sess.export_elided_proof_deps(), lazy_meta.elided_proof_deps);
+
+        // 4. Native file bit-for-bit parity + multi-thread parallel stripe load + tamper + trailing byte rejection.
+        #[cfg(feature = "native-io")]
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "flk_snap_v2_test_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("lazy_v2.flksnap");
+            let file_meta = save_snapshot_file_inner(
+                &path,
+                &lazy_arena,
+                &lazy_opts,
+                MIN_SNAPSHOT_STRIPE_SIZE,
+                SNAPSHOT_FORMAT_VERSION_V2,
+                Some(&lazy_meta),
+            )
+            .unwrap();
+            assert_eq!(file_meta, lazy_save_meta);
+            let disk = fs::read(&path).unwrap();
+            assert_eq!(
+                disk, lazy_bytes,
+                "pipelined v2 file save must match encode_snapshot_v2_bytes bit-for-bit"
+            );
+
+            for threads in [1usize, 4] {
+                let (loaded, fbytes, fsha) =
+                    load_snapshot_file_with_digest(&path, threads).unwrap();
+                assert_eq!(loaded.meta, lazy_save_meta);
+                assert_eq!(loaded.lazy_meta.as_ref(), Some(&lazy_meta));
+                assert_eq!(fbytes, disk.len() as u64);
+                assert_eq!(fsha, sha256_hex(&disk));
+                assert_eq!(loaded.arena.expr_hot, arena.expr_hot);
+                assert_eq!(loaded.arena.expr_uses, arena.expr_uses);
+            }
+
+            // Flip 1 bit in middle stripe & last stripe -> MUST reject with SHA-256 error on both 1t and 4t.
+            for flip_pos in [disk.len() / 2, disk.len() - 1] {
+                let mut tampered = disk.clone();
+                tampered[flip_pos] ^= 0x01;
+                let bad_path = dir.join(format!("tampered_{flip_pos}.flksnap"));
+                fs::write(&bad_path, &tampered).unwrap();
+                for threads in [1usize, 4] {
+                    let err = load_snapshot_file(&bad_path, threads).unwrap_err();
+                    assert_eq!(err.code, "SNAPSHOT_CORRUPT");
+                    assert!(err.detail.contains("SHA-256"), "{err}");
+                }
+            }
+
+            // Trailing byte rejected.
+            let mut extended = disk;
+            extended.push(0xAA);
+            let ext_path = dir.join("extended.flksnap");
+            fs::write(&ext_path, &extended).unwrap();
+            for threads in [1usize, 4] {
+                let err = load_snapshot_file(&ext_path, threads).unwrap_err();
+                assert_eq!(err.code, "SNAPSHOT_CORRUPT", "{err}");
+            }
+
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn issue388_flksnap_v2_rejects_bad_version_missing_lazy_meta_and_oob_lazy_indices() {
+        let arena = sample_rich_arena(true);
+        let opts = SnapshotSaveOptions {
+            policy: CheckPolicy::StrictArena,
+            flags: 0,
+            modules: &[],
+            provenance: &[],
+            threads: 1,
+        };
+
+        // 1. Lazy flag in v2 without SnapshotLazyMeta rejected at encode time.
+        let lazy_opts = SnapshotSaveOptions {
+            flags: SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS,
+            ..opts.clone()
+        };
+        let err_missing = encode_snapshot_v2_bytes(&arena, &lazy_opts, None).unwrap_err();
+        assert_eq!(err_missing.code, "SNAPSHOT_CORRUPT");
+
+        // 2. Out-of-bounds & unsorted demoted_theorem_slots / dep tables rejected.
+        let oob_lazy = SnapshotLazyMeta {
+            demoted_theorem_slots: vec![arena.decls.len() as u32],
+            ..SnapshotLazyMeta::default()
+        };
+        assert_eq!(
+            encode_snapshot_v2_bytes(&arena, &lazy_opts, Some(&oob_lazy))
+                .unwrap_err()
+                .code,
+            "SNAPSHOT_CORRUPT"
+        );
+        let dup_lazy = SnapshotLazyMeta {
+            demoted_theorem_slots: vec![1, 1],
+            ..SnapshotLazyMeta::default()
+        };
+        assert_eq!(
+            encode_snapshot_v2_bytes(&arena, &lazy_opts, Some(&dup_lazy))
+                .unwrap_err()
+                .code,
+            "SNAPSHOT_CORRUPT"
+        );
+        let oob_dep = SnapshotLazyMeta {
+            demoted_theorem_slots: vec![2],
+            elided_proof_deps: vec![(2, vec![9999])],
+            stripped_val_deps: vec![],
+        };
+        assert_eq!(
+            encode_snapshot_v2_bytes(&arena, &lazy_opts, Some(&oob_dep))
+                .unwrap_err()
+                .code,
+            "SNAPSHOT_CORRUPT"
+        );
+
+        // 3. Version mismatch with FLKSNAP\x02 magic rejected.
+        let (mut v2_bytes, _) = encode_snapshot_v2_bytes(&arena, &opts, None).unwrap();
+        v2_bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            decode_snapshot_bytes(&v2_bytes, 1).unwrap_err().code,
+            "SNAPSHOT_CORRUPT"
+        );
+        v2_bytes[8..12].copy_from_slice(&3u32.to_le_bytes());
+        assert_eq!(
+            decode_snapshot_bytes(&v2_bytes, 1).unwrap_err().code,
+            "SNAPSHOT_CORRUPT"
+        );
     }
 }
