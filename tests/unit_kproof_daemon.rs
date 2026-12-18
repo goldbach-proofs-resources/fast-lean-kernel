@@ -35,6 +35,7 @@ impl DaemonBackend for Backend {
             } else {
                 Vec::new()
             },
+            taint_reasons: Vec::new(),
             error: (outcome == CheckOutcome::Error).then(|| request.id.clone().unwrap_or_default()),
         }
     }

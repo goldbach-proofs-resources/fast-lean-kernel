@@ -70,6 +70,113 @@ fn ind202_ndjson_inflated_size_hint_uses_fallible_prealloc_and_shrinks() {
         "parse_ndjson_reader_with_summary must shrink over-reserved expr_hot capacity (got {})",
         arena.expr_hot.capacity()
     );
+    assert!(
+        arena.decl_by_name.capacity() <= 1024,
+        "parse_ndjson_reader_with_summary must shrink over-reserved decl_by_name capacity (got {})",
+        arena.decl_by_name.capacity()
+    );
+}
+
+struct PaddedSingleLineReader {
+    pad_remaining: usize,
+    tail: &'static [u8],
+    tail_pos: usize,
+}
+
+impl std::io::Read for PaddedSingleLineReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pad_remaining > 0 {
+            let n = buf.len().min(self.pad_remaining);
+            buf[..n].fill(b' ');
+            self.pad_remaining -= n;
+            return Ok(n);
+        }
+        if self.tail_pos < self.tail.len() {
+            let rem = &self.tail[self.tail_pos..];
+            let n = buf.len().min(rem.len());
+            buf[..n].copy_from_slice(&rem[..n]);
+            self.tail_pos += n;
+            return Ok(n);
+        }
+        Ok(0)
+    }
+}
+
+/// Regression for #367: exact `64 MiB` (`DEFAULT_MAX_NDJSON_LINE_BYTES`) single NDJSON line
+/// (plus trailing `\n`) MUST be accepted cleanly via `try_reserve_exact`, while a
+/// `64 MiB + 1` single line MUST be rejected with `NDJSON_LIMIT`.
+#[test]
+fn issue367_ndjson_exact_64mib_line_accepted_and_64mib_plus_one_rejected() {
+    const LINE_CAP: usize = 64 * 1024 * 1024;
+    const PAYLOAD: &[u8] = br#"{"in":1,"str":{"pre":0,"str":"A"}}"#;
+    const TAIL: &[u8] = br#"{"in":1,"str":{"pre":0,"str":"A"}}
+"#;
+    assert_eq!(TAIL.len(), PAYLOAD.len() + 1);
+
+    // 1. Exact 64 MiB line content + '\n' -> ACCEPTED
+    let mut exact = PaddedSingleLineReader {
+        pad_remaining: LINE_CAP - PAYLOAD.len(),
+        tail: TAIL,
+        tail_pos: 0,
+    };
+    let (res, summary) = parse_ndjson_reader_with_summary(
+        &mut exact,
+        0,
+        (LINE_CAP as u64) + 1024,
+        "<exact-64mib>",
+        false,
+    )
+    .expect("exact 64 MiB line must not hit transport/line limit");
+    assert_eq!(summary.bytes_read, (LINE_CAP + 1) as u64);
+    let arena = res.expect("exact 64 MiB valid NDJSON line must parse cleanly");
+    assert_eq!(arena.num_names(), 2);
+
+    // 2. 64 MiB + 1 line content + '\n' -> REJECTED with NDJSON_LIMIT
+    let mut over = PaddedSingleLineReader {
+        pad_remaining: (LINE_CAP + 1) - PAYLOAD.len(),
+        tail: TAIL,
+        tail_pos: 0,
+    };
+    let err = parse_ndjson_reader_with_summary(
+        &mut over,
+        0,
+        (LINE_CAP as u64) + 1024,
+        "<over-64mib>",
+        false,
+    )
+    .expect_err("64 MiB + 1 byte single line must fail with NDJSON_LIMIT");
+    assert_eq!(err.code, "NDJSON_LIMIT", "got {err:?}");
+}
+
+/// Regression for #367: `size_hint` larger than `max_bytes` (e.g. `usize::MAX`) MUST be
+/// clamped to `max_bytes` before heuristic preallocation, preventing wasted allocations.
+#[test]
+fn issue367_ndjson_size_hint_clamped_to_max_bytes() {
+    let tiny = br#"{"in":1,"str":{"pre":0,"str":"A"}}
+{"ie":0,"bvar":0}
+"#;
+    let mut cursor = std::io::Cursor::new(&tiny[..]);
+    let (res, summary) =
+        parse_ndjson_reader_with_summary(&mut cursor, usize::MAX, 4096, "<clamped-hint>", false)
+            .expect("clamped size_hint must succeed");
+    assert_eq!(summary.bytes_read, tiny.len() as u64);
+    let arena = res.expect("tiny NDJSON must parse");
+    assert_eq!(arena.num_exprs(), 1);
+    assert!(
+        arena.expr_hot.capacity() <= 1024,
+        "clamped size_hint must not over-reserve expr_hot (got {})",
+        arena.expr_hot.capacity()
+    );
+    assert!(
+        arena.names.capacity() <= 1024,
+        "clamped size_hint must not over-reserve names (got {})",
+        arena.names.capacity()
+    );
+    assert!(
+        arena.decl_by_name.capacity() <= 1024,
+        "clamped size_hint must not over-reserve decl_by_name (got {})",
+        arena.decl_by_name.capacity()
+    );
 }
 
 #[test]

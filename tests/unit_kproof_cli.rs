@@ -4780,10 +4780,10 @@ fn e2e_olean_and_kproof_subset_or_empty_root_names_cannot_bypass_audit() {
     assert!(empty_targets.contains(&"Delta.EmptyRootSorry"));
 }
 
-/// Red-Before-Fix regression for IND-202(c):
+/// Red-Before-Fix regression for IND-202(c) & #367:
 /// Standalone `--kproof --allow-unsafe` MUST STILL enforce `enforce_kproof_compiler_axiom_gate`
 /// and decline `Lean.trustCompiler`, `Lean.ofReduceBool`, and `Lean.ofReduceNat` with exit 2
-/// (in both consuming and non-consuming `--snapshot-out` paths).
+/// in both consuming and non-consuming (`--verify-builtins`) `RunMode::KProof` paths.
 #[test]
 fn ind202_standalone_kproof_allow_unsafe_declines_compiler_axioms() {
     let dir = TempDir::new("ind202-kproof-compiler-gate");
@@ -4800,7 +4800,7 @@ fn ind202_standalone_kproof_allow_unsafe_declines_compiler_axioms() {
         let kp = dir.write_file(&format!("{label}.kproof"), &b.finish(n_mod, &[n_ax]));
         let kp_s = kp.to_str().unwrap();
 
-        // Consuming path (`--kproof --allow-unsafe --json`)
+        // Consuming path (`can_consume == true`: `--kproof --allow-unsafe --json`)
         let out1 = run_bin(&["--kproof", kp_s, "--allow-unsafe", "--json"], None);
         assert_eq!(
             out1.status.code(),
@@ -4815,15 +4815,13 @@ fn ind202_standalone_kproof_allow_unsafe_declines_compiler_axioms() {
             Some("declined")
         );
 
-        // Non-consuming path (`--kproof --allow-unsafe --snapshot-out ... --json`)
-        let snap = dir.path().join(format!("{label}.flksnap"));
+        // Non-consuming path (`can_consume == false`: `--kproof --allow-unsafe --verify-builtins --json`)
         let out2 = run_bin(
             &[
                 "--kproof",
                 kp_s,
                 "--allow-unsafe",
-                "--snapshot-out",
-                snap.to_str().unwrap(),
+                "--verify-builtins",
                 "--json",
             ],
             None,
@@ -4831,11 +4829,14 @@ fn ind202_standalone_kproof_allow_unsafe_declines_compiler_axioms() {
         assert_eq!(
             out2.status.code(),
             Some(2),
-            "standalone --kproof --allow-unsafe --snapshot-out must decline {segs:?} (non-consuming)"
+            "standalone --kproof --allow-unsafe --verify-builtins must decline {segs:?} (non-consuming), stdout={} stderr={}",
+            String::from_utf8_lossy(&out2.stdout),
+            String::from_utf8_lossy(&out2.stderr),
         );
-        assert!(
-            !snap.exists(),
-            "declined standalone kproof must not write snapshot"
+        let (_r2, run2) = parse_first_run(&out2);
+        assert_eq!(
+            run2.get("outcome").and_then(JsonVal::as_str),
+            Some("declined")
         );
     }
 }

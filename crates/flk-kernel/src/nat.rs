@@ -15,14 +15,9 @@ use super::source::{
 use super::{Check, V2Error, Val, ABS, NATIVE_DEPTH_LIMIT, R, V};
 use crate::nat_fast::{self, NatVal};
 
-/// Matches Lean 4's `LEAN_NAT_MAX_SIZE` (128 MiB = 2^30 bits).
-pub(crate) const MAX_BYTES: u64 = 128 << 20;
-pub(crate) const MAX_BITS: u64 = 8 * MAX_BYTES;
-
-#[inline]
-fn size_bytes(bits: u64) -> u64 {
-    bits.div_ceil(64).max(1) * 8
-}
+/// Unified native `Nat` bit-width cap shared with `flk_ir::nat_fast::MAX_NAT_RESULT_BITS`
+/// (`16,777,216` bits = `2 MiB`), preventing OOM-abort DoS on adversarial huge shifts/powers/products.
+pub(crate) const MAX_BITS: u64 = nat_fast::MAX_NAT_RESULT_BITS;
 
 #[inline]
 pub(crate) fn shift_count(bits: u64, count: u64) -> Option<u32> {
@@ -30,12 +25,22 @@ pub(crate) fn shift_count(bits: u64, count: u64) -> Option<u32> {
         return Some(0);
     }
     let k = u32::try_from(count).ok()?;
-    (size_bytes(bits).saturating_add(count / 8) < MAX_BYTES).then_some(k)
+    bits.checked_add(count)
+        .is_some_and(|total| total <= MAX_BITS)
+        .then_some(k)
 }
 
 #[inline]
 pub(crate) fn power_count(bits: u64, count: u32) -> Option<u32> {
-    (bits <= 1 || count == 0 || size_bytes(bits) <= MAX_BYTES / u64::from(count)).then_some(count)
+    if bits <= 1 || count == 0 {
+        return Some(count);
+    }
+    // Lower bound: a >= 2^(bits - 1) => bits(a^count) >= (bits - 1) * count + 1.
+    // Exact bit cap is enforced by `nat_fast::checked_pow` / `pow_big_u32_ref`.
+    (bits - 1)
+        .checked_mul(u64::from(count))
+        .is_some_and(|lb| lb < MAX_BITS)
+        .then_some(count)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -894,9 +899,21 @@ impl Check<'_> {
         Ok(())
     }
 
+    /// Map native `Nat` bit-width resource caps to `BudgetExhausted` under speculative
+    /// equality trials or `Declined` (exit 2) at top level so mathematically valid
+    /// over-cap terms never trigger false `Rejected` (exit 1) outcomes.
+    #[cold]
+    fn nat_limit_error(&self, msg: &'static str) -> V2Error {
+        if self.in_speculate {
+            V2Error::BudgetExhausted
+        } else {
+            V2Error::declined(msg)
+        }
+    }
+
     pub(crate) fn intern_big(&mut self, n: BigUint) -> R<V> {
         if n.bits() > MAX_BITS {
-            return Err(V2Error::invalid("NAT_OVERFLOW", "numeral size limit"));
+            return Err(self.nat_limit_error("NAT_OVERFLOW: numeral size limit"));
         }
         if let Some(k) = n.to_u64() {
             return Ok(self.v(Val::Small(k)));
@@ -996,7 +1013,14 @@ impl Check<'_> {
             NatOp::Ble => self.boolean(x.ble(&y)),
             NatOp::Add => self.intern_nat_val(x.add(&y)),
             NatOp::Sub => self.intern_nat_val(x.sub(&y)),
-            NatOp::Mul => self.intern_nat_val(x.mul(&y)),
+            NatOp::Mul => {
+                let xb = x.bit_len();
+                let yb = y.bit_len();
+                if xb > 0 && yb > 0 && xb.saturating_add(yb).saturating_sub(1) > MAX_BITS {
+                    return Err(self.nat_limit_error("NAT_OVERFLOW: numeral size limit"));
+                }
+                self.intern_nat_val(x.mul(&y))
+            }
             NatOp::Div => self.intern_nat_val(x.div(&y)),
             NatOp::Mod => self.intern_nat_val(x.mod_(&y)),
             NatOp::Gcd => self.intern_nat_val(x.gcd(&y)),
@@ -1012,11 +1036,11 @@ impl Check<'_> {
                 let count = match &y {
                     NatVal::Small(k) => *k,
                     NatVal::Big(_) => {
-                        return Err(V2Error::invalid("NAT_SHIFT_LIMIT", "Nat.shiftLeft limit"));
+                        return Err(self.nat_limit_error("NAT_SHIFT_LIMIT: Nat.shiftLeft limit"));
                     }
                 };
                 let Some(bits) = shift_count(xb, count) else {
-                    return Err(V2Error::invalid("NAT_SHIFT_LIMIT", "Nat.shiftLeft limit"));
+                    return Err(self.nat_limit_error("NAT_SHIFT_LIMIT: Nat.shiftLeft limit"));
                 };
                 let shifted = match x {
                     NatVal::Small(k) => {
@@ -1029,7 +1053,9 @@ impl Check<'_> {
                     }
                     NatVal::Big(big) => {
                         let Some(res) = nat_fast::shift_left_big_u32_checked(&big, bits) else {
-                            return Err(V2Error::invalid("NAT_SHIFT_LIMIT", "Nat.shiftLeft limit"));
+                            return Err(
+                                self.nat_limit_error("NAT_SHIFT_LIMIT: Nat.shiftLeft limit")
+                            );
                         };
                         NatVal::from_biguint(res)
                     }
@@ -1048,10 +1074,10 @@ impl Check<'_> {
                     NatVal::Small(k) => u32::try_from(*k).ok().and_then(|e| power_count(xb, e)),
                     NatVal::Big(_) => None,
                 }
-                .ok_or_else(|| V2Error::invalid("NAT_POW_LIMIT", "Nat.pow limit"))?;
+                .ok_or_else(|| self.nat_limit_error("NAT_POW_LIMIT: Nat.pow limit"))?;
                 let res = x
                     .checked_pow(&NatVal::Small(u64::from(exp)))
-                    .ok_or_else(|| V2Error::invalid("NAT_POW_LIMIT", "Nat.pow limit"))?;
+                    .ok_or_else(|| self.nat_limit_error("NAT_POW_LIMIT: Nat.pow limit"))?;
                 self.intern_nat_val(res)
             }
         }
@@ -2391,5 +2417,74 @@ mod tests {
             c.reduce_nat(acc).unwrap(),
             NatStep::Reduced(c.v(Val::Small(20_000)))
         );
+    }
+
+    #[test]
+    fn ind205_unified_max_bits_and_declined_overflow() {
+        use crate::arena::intern::GlobalArena;
+        use crate::compute::SharedNaturals;
+        use crate::source::OwnedProgram;
+        use crate::types::KernelOutcome;
+        use crate::CheckPolicy;
+
+        assert_eq!(MAX_BITS, nat_fast::MAX_NAT_RESULT_BITS);
+
+        // Exact boundary parity with `nat_fast::MAX_NAT_RESULT_BITS` (`1 << 24`).
+        assert_eq!(shift_count(0, u64::MAX), Some(0));
+        assert_eq!(shift_count(1, MAX_BITS - 1), Some((MAX_BITS - 1) as u32));
+        assert_eq!(shift_count(1, MAX_BITS), None);
+        assert_eq!(shift_count(65, MAX_BITS - 65), Some((MAX_BITS - 65) as u32));
+        assert_eq!(shift_count(65, MAX_BITS - 64), None);
+
+        assert_eq!(
+            power_count(2, (MAX_BITS - 1) as u32),
+            Some((MAX_BITS - 1) as u32)
+        );
+        assert_eq!(power_count(2, MAX_BITS as u32), None);
+
+        let mut a = GlobalArena::new();
+        a.finalize_readonly();
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut c = Check::new(&view, prim, &nats);
+
+        // Over-cap BigUint returns `Declined` (exit 2), never `Rejected` (exit 1).
+        let over = BigUint::from(1u64) << (MAX_BITS as usize);
+        let err = c.intern_big(over.clone()).unwrap_err();
+        assert!(
+            matches!(err.into_outcome(), KernelOutcome::Declined(ref msg) if msg.contains("NAT_OVERFLOW")),
+            "intern_big overflow must return Declined"
+        );
+
+        // Under speculative equality trial, over-cap aborts speculation via BudgetExhausted.
+        c.in_speculate = true;
+        assert!(matches!(c.intern_big(over), Err(V2Error::BudgetExhausted)));
+        c.in_speculate = false;
+
+        // Small and Big bases enforce the exact same `MAX_BITS` cap on `Nat.shiftLeft` and `Nat.pow`.
+        let v1 = c.v(Val::Small(1));
+        let v2 = c.v(Val::Small(2));
+        let cap_v = c.v(Val::Small(MAX_BITS));
+        let big_base = c.intern_big(BigUint::from(1u64) << 64).unwrap();
+        let big_over_shift = c.v(Val::Small(MAX_BITS - 64));
+
+        for (op, lhs, rhs, tag) in [
+            (NatOp::Shl, v1, cap_v, "NAT_SHIFT_LIMIT"),
+            (NatOp::Shl, big_base, big_over_shift, "NAT_SHIFT_LIMIT"),
+            (NatOp::Pow, v2, cap_v, "NAT_POW_LIMIT"),
+        ] {
+            let err = c.binary_nat(op, lhs, rhs).unwrap_err();
+            assert!(
+                matches!(err.into_outcome(), KernelOutcome::Declined(ref msg) if msg.contains(tag)),
+                "{op:?} overflow must return Declined({tag})"
+            );
+        }
+
+        // Exact in-cap shift succeeds for Small base too.
+        let ok_shift = c.v(Val::Small(MAX_BITS - 1));
+        let ok_val = c.binary_nat(NatOp::Shl, v1, ok_shift).unwrap();
+        assert!(matches!(c.node(ok_val), Val::Big(_)));
     }
 }

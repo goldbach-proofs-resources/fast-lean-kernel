@@ -58,6 +58,7 @@ pub struct CheckResponse {
     pub parse_ms: u64,
     pub used_axioms: Vec<String>,
     pub disallowed_axioms: Vec<String>,
+    pub taint_reasons: Vec<String>,
     pub error: Option<String>,
 }
 
@@ -70,6 +71,7 @@ impl CheckResponse {
             parse_ms: 0,
             used_axioms: Vec::new(),
             disallowed_axioms: Vec::new(),
+            taint_reasons: Vec::new(),
             error: Some(message.into()),
         }
     }
@@ -90,6 +92,10 @@ impl CheckResponse {
         write_json_strings(output, &self.used_axioms);
         output.push_str(",\"disallowed_axioms\":");
         write_json_strings(output, &self.disallowed_axioms);
+        if !self.taint_reasons.is_empty() {
+            output.push_str(",\"tainted\":true,\"taint_reasons\":");
+            write_json_strings(output, &self.taint_reasons);
+        }
         output.push_str(",\"error\":");
         match self.error.as_deref() {
             Some(err) => write_json_string(output, err),
@@ -564,6 +570,7 @@ mod tests {
                 parse_ms: 0,
                 used_axioms: Vec::new(),
                 disallowed_axioms: Vec::new(),
+                taint_reasons: Vec::new(),
                 error: None,
             }
         }
@@ -673,6 +680,7 @@ mod tests {
                     parse_ms: 0,
                     used_axioms: vec!["propext".into(), "bad\"ax\\n".into()],
                     disallowed_axioms: vec!["ax\u{08}\u{0c}\u{01}".into()],
+                    taint_reasons: Vec::new(),
                     error: Some("line1\n\"quoted\"\t\\end".into()),
                 }
             }
