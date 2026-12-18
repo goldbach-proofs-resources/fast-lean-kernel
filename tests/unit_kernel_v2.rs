@@ -3783,3 +3783,173 @@ fn direct_ndjson_adversarial_dedup_bvar_level_policy_parity() {
     let (out, _) = assert_direct_vs_arena_parity(syntax_after_dup, strict);
     assert!(matches!(out, KernelOutcome::Rejected(ref e) if e.code == "PARSE_ERROR"));
 }
+
+/// Regression for PR #382 (Issue #380): `NATIVE_DEPTH_LIMIT = 256` combined with
+/// iterative `free_mask_iter()` MUST stay safely within a 1 MiB stack when deep
+/// mutual recursion (`eval_app` / `evaluate` / `infer` / `check`) enters `HIGH_USE`
+/// `capture()` right at depth 255+.
+#[test]
+fn issue380_native_depth_256_and_high_use_capture_on_1mib_stack() {
+    let mut arena = GlobalArena::new();
+    let prop = arena.intern_expr(ExprInput::Sort(LevelId::ZERO));
+    let lvl1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = arena.intern_expr(ExprInput::Sort(lvl1));
+    let a_n = arena.intern_name_str(NameId::ANONYMOUS, "A");
+    let f_n = arena.intern_name_str(NameId::ANONYMOUS, "f");
+    let x_n = arena.intern_name_str(NameId::ANONYMOUS, "x");
+    let b_n = arena.intern_name_str(NameId::ANONYMOUS, "v");
+
+    let a_c = arena.intern_expr(ExprInput::Const {
+        name: a_n,
+        levels: &[],
+    });
+    let f_c = arena.intern_expr(ExprInput::Const {
+        name: f_n,
+        levels: &[],
+    });
+    let x_c = arena.intern_expr(ExprInput::Const {
+        name: x_n,
+        levels: &[],
+    });
+    let a_to_a = arena.intern_expr(ExprInput::ForallE {
+        binder_name: b_n,
+        domain_ty: a_c,
+        body: a_c,
+        binder_info: BinderInfo::Default,
+    });
+    arena.push_decl(Decl::Axiom {
+        name: a_n,
+        level_params: Box::new([]),
+        ty: type0,
+        is_unsafe: false,
+    });
+    arena.push_decl(Decl::Axiom {
+        name: f_n,
+        level_params: Box::new([]),
+        ty: a_to_a,
+        is_unsafe: false,
+    });
+    arena.push_decl(Decl::Axiom {
+        name: x_n,
+        level_params: Box::new([]),
+        ty: a_c,
+        is_unsafe: false,
+    });
+
+    // Build a 280-deep `App(f, ...)` spine (forcing `eval_app` past `NATIVE_DEPTH_LIMIT = 256`)
+    // wrapped under 260 lambdas whose innermost body is a 240-deep `HIGH_USE` expression
+    // referencing `BVar(20)` — exercising `capture()` + `free_mask_iter()` right at depth 255+.
+    let b20 = arena.intern_expr(ExprInput::BVar(20));
+    let mut high_body = b20;
+    for _ in 0..240 {
+        high_body = arena.intern_expr(ExprInput::App {
+            fn_id: f_c,
+            arg_id: high_body,
+        });
+    }
+    let inner_lam = arena.intern_expr(ExprInput::Lam {
+        binder_name: b_n,
+        domain_ty: a_c,
+        body: high_body,
+        binder_info: BinderInfo::Default,
+    });
+    let mut term = arena.intern_expr(ExprInput::App {
+        fn_id: inner_lam,
+        arg_id: x_c,
+    });
+    for _ in 0..280 {
+        term = arena.intern_expr(ExprInput::App {
+            fn_id: f_c,
+            arg_id: term,
+        });
+    }
+    let mut ty = a_c;
+    for _ in 0..260 {
+        term = arena.intern_expr(ExprInput::Lam {
+            binder_name: b_n,
+            domain_ty: a_c,
+            body: term,
+            binder_info: BinderInfo::Default,
+        });
+        ty = arena.intern_expr(ExprInput::ForallE {
+            binder_name: b_n,
+            domain_ty: a_c,
+            body: ty,
+            binder_info: BinderInfo::Default,
+        });
+    }
+    // Also exercise `MASK_WIDE_BVAR` (`BVar(150)`) at depth 260+.
+    let b150 = arena.intern_expr(ExprInput::BVar(150));
+    let wide_lam = arena.intern_expr(ExprInput::Lam {
+        binder_name: b_n,
+        domain_ty: a_c,
+        body: b150,
+        binder_info: BinderInfo::Default,
+    });
+    let mut wide_term = arena.intern_expr(ExprInput::App {
+        fn_id: wide_lam,
+        arg_id: x_c,
+    });
+    for _ in 0..280 {
+        wide_term = arena.intern_expr(ExprInput::App {
+            fn_id: f_c,
+            arg_id: wide_term,
+        });
+    }
+    let mut wide_ty = a_c;
+    for _ in 0..260 {
+        wide_term = arena.intern_expr(ExprInput::Lam {
+            binder_name: b_n,
+            domain_ty: a_c,
+            body: wide_term,
+            binder_info: BinderInfo::Default,
+        });
+        wide_ty = arena.intern_expr(ExprInput::ForallE {
+            binder_name: b_n,
+            domain_ty: a_c,
+            body: wide_ty,
+            binder_info: BinderInfo::Default,
+        });
+    }
+
+    let d1 = arena.intern_name_str(NameId::ANONYMOUS, "deepHighUseCapture");
+    arena.push_decl(Decl::Definition {
+        name: d1,
+        level_params: Box::new([]),
+        ty,
+        val: term,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([d1]),
+    });
+    let d2 = arena.intern_name_str(NameId::ANONYMOUS, "deepWideBvarCapture");
+    arena.push_decl(Decl::Definition {
+        name: d2,
+        level_params: Box::new([]),
+        ty: wide_ty,
+        val: wide_term,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([d2]),
+    });
+    let _ = prop;
+    arena.finalize_readonly();
+
+    let handle = std::thread::Builder::new()
+        .name("small-stack-issue380".to_string())
+        .stack_size(1024 * 1024)
+        .spawn(move || {
+            let cfg = CheckConfig {
+                num_threads: 1,
+                policy: CheckPolicy::StrictArena,
+                cache_shard_limit: 0,
+            };
+            let (out, _) = check_arena_v2(&arena, cfg);
+            assert!(
+                matches!(out, KernelOutcome::Accepted),
+                "deep depth-256 + HIGH_USE capture must succeed on 1 MiB stack, got {out:?}"
+            );
+        })
+        .expect("spawn 1 MiB thread");
+    handle.join().expect("1 MiB thread panicked or overflowed");
+}

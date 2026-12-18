@@ -115,7 +115,7 @@ use crate::types::{
 
 use self::capture::Captures;
 use self::compute::{ComputeScratch, SharedNaturals};
-use self::index::{fold, mix, Index, ValueCache};
+use self::index::{fold, mix, DenseIndex, Index, ValueCache};
 use self::level::{Levels, U};
 use self::locals::{absent, mark, merge};
 use self::nat::Primitives;
@@ -146,14 +146,24 @@ pub(crate) const ABS: u32 = 1 << 31;
 pub(crate) const NATIVE_DEPTH_LIMIT: u32 = 0;
 #[cfg(all(not(feature = "force-iter"), debug_assertions))]
 pub(crate) const NATIVE_DEPTH_LIMIT: u32 = 20;
-#[cfg(all(not(feature = "force-iter"), not(debug_assertions)))]
+#[cfg(all(
+    not(feature = "force-iter"),
+    not(debug_assertions),
+    target_arch = "wasm32"
+))]
 pub(crate) const NATIVE_DEPTH_LIMIT: u32 = 96;
+#[cfg(all(
+    not(feature = "force-iter"),
+    not(debug_assertions),
+    not(target_arch = "wasm32")
+))]
+pub(crate) const NATIVE_DEPTH_LIMIT: u32 = 256;
 
 /// Soft capacity thresholds leaving 1 Mi-entry headroom before 31/32-bit index limits
 /// so untrusted huge inputs decline cleanly instead of aborting on table overflow.
 const MAX_HEAP_VALS: usize = (ABS as usize) - (1 << 20);
 const MAX_HEAP_ARGS: usize = (u32::MAX as usize) - (1 << 20);
-const MAX_HEAP_ENVS: usize = (u32::MAX as usize) - (1 << 20);
+pub(crate) const MAX_HEAP_ENVS: usize = (ABS as usize) - (1 << 20);
 const MAX_CALL_ARITY: usize = 1 << 24;
 
 /// Hard cap on native OS-stack recursion (`self.depth`) to prevent `SIGABRT` stack
@@ -382,14 +392,13 @@ pub(crate) enum Val {
     Str(u32),
 }
 
-/// Persistent lexical environment node with 4-way inline jump table (`jump[0] = parent`,
-/// `jump[1] = 2nd ancestor`, ..., `jump[3] = 4th ancestor`) for O(1) near `BVar` lookup
-/// in an exact 32-byte half-cache-line layout.
+/// Lexical environment binding with 8-step ancestor skip pointers (`jump[0] = self`,
+/// `jump[1] = parent`, ..., `jump[8] = 8th ancestor`) for branchless O(1) near `BVar` lookup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Binding {
     pub(crate) slot: V,
     pub(crate) sub: u32,
-    pub(crate) jump: [Env; 4],
+    pub(crate) jump: [Env; 9],
     pub(crate) pad: Env,
     pub(crate) top: u32,
 }
@@ -397,24 +406,21 @@ pub(crate) struct Binding {
 impl Binding {
     #[inline(always)]
     pub(crate) fn parent(self) -> Env {
-        self.jump[0]
+        self.jump[1]
     }
 }
 
-const _: () = assert!(std::mem::size_of::<Binding>() == 32);
-
-/// 16-byte cache-line-aligned zero-hash flat per-value memoization slot indexed directly by `V`
-/// (4 slots per 64B cache line, zero cache-line splits).
-#[repr(C, align(16))]
+/// Zero-hash flat per-value memoization slot indexed directly by `V`,
+/// co-locating `top` with `ty`/`core`/`wh`/`delta` in one Vec (eliminates a
+/// separate `top` Vec push/bounds check and cache line on every `v()`/`reg()`).
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Memo {
     pub(crate) ty: V,
     pub(crate) core: V,
     pub(crate) wh: V,
     pub(crate) delta: V,
+    pub(crate) top: u32,
 }
-
-const _: () = assert!(std::mem::size_of::<Memo>() == 16);
 
 pub(crate) const MAX_EQUAL_CACHE: usize = 262_144;
 pub(crate) const MAX_CHECKED_BINDERS: usize = 65_536;
@@ -480,15 +486,10 @@ struct EvalScratch {
 }
 
 pub(crate) struct Heap {
-    deep_eval: EvalScratch,
     pub(crate) val: Vec<Val>,
     pub(crate) args: Vec<V>,
     pub(crate) memo: Vec<Memo>,
-    pub(crate) top: Vec<u32>,
-    /// Cold lazy binder source map (`Val` -> enclosing `Lam`/`Pi` `ExprId`, `u32::MAX` if absent),
-    /// kept out of hot `Memo` cache lines and only grown on `Lam`/`Pi` evaluation.
-    pub(crate) memo_src: Vec<E>,
-    pub(crate) ids: Index,
+    pub(crate) ids: DenseIndex,
     pub(crate) env: Vec<Binding>,
     pub(crate) roots: Vec<Env>,
     pub(crate) captures: Captures,
@@ -501,6 +502,10 @@ pub(crate) struct Heap {
     pub(crate) checked_binders: Map<V, V>,
     pub(crate) levels: Levels,
     pub(crate) unique: u32,
+    /// Cold lazy binder source map (`Val` -> enclosing `Lam`/`Pi` `ExprId`, `u32::MAX` if absent),
+    /// kept out of hot `Memo` cache lines and only grown on `Lam`/`Pi` evaluation.
+    pub(crate) memo_src: Vec<E>,
+    deep_eval: EvalScratch,
 }
 
 impl Default for Heap {
@@ -512,13 +517,10 @@ impl Default for Heap {
 impl Heap {
     pub(crate) fn new() -> Self {
         let mut s = Self {
-            deep_eval: EvalScratch::default(),
             val: Vec::with_capacity(4096),
             args: Vec::with_capacity(8192),
             memo: Vec::with_capacity(4096),
-            top: Vec::with_capacity(4096),
-            memo_src: Vec::new(),
-            ids: Index::default(),
+            ids: DenseIndex::default(),
             env: Vec::with_capacity(2048),
             roots: Vec::with_capacity(64),
             captures: Captures::default(),
@@ -531,6 +533,8 @@ impl Heap {
             checked_binders: Map::default(),
             levels: Levels::new(),
             unique: 0,
+            memo_src: Vec::new(),
+            deep_eval: EvalScratch::default(),
         };
         s.init();
         s
@@ -540,17 +544,15 @@ impl Heap {
         // ID 0: reserved empty sentinel (`Sort(0)` never returned by `v()`).
         self.val.push(Val::Sort(0));
         self.memo.push(Memo::default());
-        self.top.push(0);
         // ID 1: canonical `Sort(0)` (`Prop`), also used as the closed unused-slot pad.
         let _ = self.ids.insert(&self.val, Val::Sort(0));
         self.val.push(Val::Sort(0));
         self.memo.push(Memo::default());
-        self.top.push(0);
         // Env 0: empty root environment with empty universe substitution `sub = 0`.
         self.roots.push(0);
         self.env.push(Binding {
             slot: 0,
-            jump: [0; 4],
+            jump: [0; 9],
             sub: 0,
             pad: 0,
             top: 0,
@@ -558,43 +560,39 @@ impl Heap {
     }
 
     pub(crate) fn clear(&mut self) {
-        if self.val.len() > 1_048_576 || self.env.len() > 1_048_576 {
+        if self.val.len() > 700_000 || self.env.len() > 1_048_576 {
             *self = Self::new();
             return;
         }
         self.env.clear();
-        if self.env.capacity() > 524_288 {
-            self.env.shrink_to(32_768);
+        if self.env.capacity() > 1_048_576 {
+            self.env.shrink_to(131_072);
         }
         self.val.clear();
         if self.val.capacity() > 524_288 {
-            self.val.shrink_to(65_536);
+            self.val.shrink_to(131_072);
         }
         self.memo.clear();
         if self.memo.capacity() > 524_288 {
-            self.memo.shrink_to(65_536);
-        }
-        self.top.clear();
-        if self.top.capacity() > 524_288 {
-            self.top.shrink_to(65_536);
+            self.memo.shrink_to(131_072);
         }
         self.memo_src.clear();
         if self.memo_src.capacity() > 524_288 {
             self.memo_src = Vec::new();
         }
         self.args.clear();
-        if self.args.capacity() > 524_288 {
-            self.args.shrink_to(65_536);
+        if self.args.capacity() > 2_097_152 {
+            self.args.shrink_to(262_144);
         }
-        self.ids.clear_and_shrink(524_288);
-        self.eids.clear_and_shrink(524_288);
+        self.ids.clear_and_shrink(1_048_576);
+        self.eids.clear_and_shrink(1_048_576);
         self.eval.clear();
         self.roots.clear();
         if self.roots.capacity() > 1_024 {
             self.roots.shrink_to(64);
         }
-        self.captures.clear();
-        if self.replaced.capacity() > 4_096 {
+        self.captures.clear_sparse();
+        if self.replaced.capacity() > 32_768 {
             self.replaced = Map::default();
         } else {
             self.replaced.clear();
@@ -604,12 +602,12 @@ impl Heap {
         if self.big.capacity() > 1_024 {
             self.big.shrink_to(64);
         }
-        if self.equal.capacity() > 8_192 {
+        if self.equal.capacity() > MAX_EQUAL_CACHE {
             self.equal = Map::default();
         } else {
             self.equal.clear();
         }
-        if self.checked_binders.capacity() > 8_192 {
+        if self.checked_binders.capacity() > MAX_CHECKED_BINDERS {
             self.checked_binders = Map::default();
         } else {
             self.checked_binders.clear();
@@ -619,9 +617,23 @@ impl Heap {
         self.init();
     }
 
+    /// Clear all worker state including `SrcExpr`-keyed capture masks when a `Heap`
+    /// may be reused against a mutated or rolled-back arena (`V2Transaction`).
+    pub(crate) fn clear_for_new_program(&mut self) {
+        self.clear();
+        if self.env.capacity() > 131_072 {
+            self.env.shrink_to(65_536);
+        }
+        self.captures.clear_all();
+    }
+
     #[inline]
     pub(crate) fn maybe_clear(&mut self) {
-        if self.val.len() > 262_144 || self.env.len() > 262_144 || self.big_bytes > (16 << 20) {
+        if self.val.len() > 350_000
+            || self.env.len() > 700_000
+            || self.eval.len() > 700_000
+            || self.big_bytes > (24 << 20)
+        {
             self.clear();
         }
     }
@@ -646,6 +658,8 @@ pub(crate) struct Check<'a> {
     /// Cold free-variable environment bound ONLY during `V2Transaction` elaborator/LSP queries.
     /// Always `None` during declaration/module checking so `TAG_FVAR` strictly fails with `LOOSE_FVAR`.
     pub(crate) fvar_vals: Option<Map<u32, V>>,
+    #[cfg(test)]
+    heap_cap_override: Option<usize>,
 }
 
 impl<'a> Check<'a> {
@@ -681,6 +695,8 @@ impl<'a> Check<'a> {
             in_speculate: false,
             transparency: TransparencyMode::All,
             fvar_vals: None,
+            #[cfg(test)]
+            heap_cap_override: None,
         }
     }
 
@@ -720,7 +736,7 @@ impl<'a> Check<'a> {
 
     #[inline(always)]
     pub(crate) fn top(&self, v: V) -> u32 {
-        self.h.top[v as usize]
+        self.h.memo[v as usize].top
     }
 
     #[inline(always)]
@@ -751,7 +767,7 @@ impl<'a> Check<'a> {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn v(&mut self, t: Val) -> V {
         if let Some(existing) = self.h.ids.insert(&self.h.val, t) {
             return existing;
@@ -766,18 +782,20 @@ impl<'a> Check<'a> {
             Val::Let(d, x, b) => merge(merge(self.top(d), self.top(x)), self.top(b)),
             Val::Sort(_) | Val::Const(..) | Val::Small(_) | Val::Big(_) | Val::Str(_) => 0,
         };
-        self.h.memo.push(Memo::default());
-        self.h.top.push(top);
+        self.h.memo.push(Memo {
+            top,
+            ..Default::default()
+        });
         self.h.val.push(t);
         id as V
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn app(&mut self, f: V, arg: V) -> V {
         self.apps(f, &[arg])
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn apps(&mut self, f: V, xs: &[V]) -> V {
         if xs.is_empty() {
             return f;
@@ -822,8 +840,10 @@ impl<'a> Check<'a> {
         let start = u32::try_from(self.h.args.len()).expect("argument slice offset overflow");
         self.h.args.extend_from_slice(xs);
         self.h.val.push(Val::App(f, start, n));
-        self.h.memo.push(Memo::default());
-        self.h.top.push(top);
+        self.h.memo.push(Memo {
+            top,
+            ..Default::default()
+        });
         id as V
     }
 
@@ -854,8 +874,10 @@ impl<'a> Check<'a> {
             .args
             .extend_from_within(span_start..span_start + span_len);
         self.h.val.push(Val::App(f, start, n));
-        self.h.memo.push(Memo::default());
-        self.h.top.push(top);
+        self.h.memo.push(Memo {
+            top,
+            ..Default::default()
+        });
         id as V
     }
 
@@ -901,8 +923,10 @@ impl<'a> Check<'a> {
                 .args
                 .extend_from_within(span_start..span_start + span_len);
             self.h.val.push(Val::App(g, start, n));
-            self.h.memo.push(Memo::default());
-            self.h.top.push(top);
+            self.h.memo.push(Memo {
+                top,
+                ..Default::default()
+            });
             return id as V;
         }
         self.reg_from_span(f, span_start, span_len)
@@ -1011,9 +1035,28 @@ impl<'a> Check<'a> {
 
     #[inline(always)]
     fn binding(&mut self, b: Binding) -> Env {
-        let id = Env::try_from(self.h.env.len()).expect("environment table overflow");
+        let id = self.h.env.len();
+        assert!(
+            id < ABS as usize,
+            "environment ID overlaps ValueCache key bits"
+        );
         self.h.env.push(b);
-        id
+        id as Env
+    }
+
+    #[inline]
+    pub(crate) fn check_env_room(&self, extra: usize) -> R<()> {
+        let projected = self.h.env.len().saturating_add(extra);
+        #[cfg(test)]
+        if let Some(cap) = self.heap_cap_override {
+            if projected >= cap {
+                return Err(V2Error::declined("checker heap capacity limit"));
+            }
+        }
+        if projected >= MAX_HEAP_ENVS {
+            return Err(V2Error::declined("checker heap capacity limit"));
+        }
+        Ok(())
     }
 
     pub(crate) fn root(&mut self, params: List, us: List) -> Env {
@@ -1025,7 +1068,7 @@ impl<'a> Check<'a> {
             let id = self.h.env.len() as Env;
             let env = self.binding(Binding {
                 slot: 0,
-                jump: [id; 4],
+                jump: [id; 9],
                 sub,
                 pad: 0,
                 top: 0,
@@ -1042,7 +1085,7 @@ impl<'a> Check<'a> {
         (args, self.root(d.params, args))
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn push(&mut self, env: Env, x: V) -> Env {
         if x == 1 {
             let v = self.h.env[env as usize].pad;
@@ -1054,14 +1097,24 @@ impl<'a> Check<'a> {
             let hash = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as u32;
             let nodes = &self.h.env;
             if let Some(id) = self.h.eids.register(nodes.len(), hash, |i| {
-                nodes[i].jump[0] == env && nodes[i].slot == x
+                nodes[i].jump[1] == env && nodes[i].slot == x
             }) {
                 return id;
             }
         }
         let next_id = self.h.env.len() as Env;
         let parent = self.h.env[env as usize];
-        let jump = [env, parent.jump[0], parent.jump[1], parent.jump[2]];
+        let jump = [
+            next_id,
+            env,
+            parent.jump[1],
+            parent.jump[2],
+            parent.jump[3],
+            parent.jump[4],
+            parent.jump[5],
+            parent.jump[6],
+            parent.jump[7],
+        ];
         let b = Binding {
             slot: x,
             sub: parent.sub,
@@ -1104,6 +1157,12 @@ impl<'a> Check<'a> {
     #[cold]
     #[inline(never)]
     fn check_heap_capacity_slow(&self) -> R<()> {
+        #[cfg(test)]
+        if let Some(cap) = self.heap_cap_override {
+            if self.h.val.len() >= cap || self.h.args.len() >= cap || self.h.env.len() >= cap {
+                return Err(V2Error::declined("checker heap capacity limit"));
+            }
+        }
         if self.h.val.len() >= MAX_HEAP_VALS
             || self.h.args.len() >= MAX_HEAP_ARGS
             || self.h.env.len() >= MAX_HEAP_ENVS
@@ -1121,10 +1180,7 @@ impl<'a> Check<'a> {
         }
         self.check_heap_capacity()?;
         if self.depth >= MAX_NATIVE_OS_DEPTH {
-            if self.in_speculate {
-                return Err(V2Error::BudgetExhausted);
-            }
-            return Err(V2Error::declined("checker recursion depth limit"));
+            return Err(self.semantic_depth_exceeded());
         }
         self.depth += 1;
         Ok(())
@@ -1216,15 +1272,11 @@ impl<'a> Check<'a> {
 
     #[inline(always)]
     pub(crate) fn outer(&self, mut env: Env, mut n: u32) -> Env {
-        while n >= 4 {
-            env = self.h.env[env as usize].jump[3];
-            n -= 4;
+        while n >= 8 {
+            env = self.h.env[env as usize].jump[8];
+            n -= 8;
         }
-        if n == 0 {
-            env
-        } else {
-            self.h.env[env as usize].jump[(n - 1) as usize]
-        }
+        self.h.env[env as usize].jump[(n & 7) as usize]
     }
 
     #[inline(always)]
@@ -1283,9 +1335,6 @@ impl<'a> Check<'a> {
         if cached != 0 {
             return Ok(cached);
         }
-        if self.depth >= NATIVE_DEPTH_LIMIT {
-            return self.eval_iter(e, env);
-        }
         if node.tag() == TAG_APP {
             self.eval_app(e, env, key, node)
         } else {
@@ -1295,7 +1344,11 @@ impl<'a> Check<'a> {
 
     #[inline(never)]
     fn eval_app(&mut self, e: E, env: Env, key: Env, node: source::SrcExpr) -> R<V> {
-        self.start()?;
+        if self.depth >= NATIVE_DEPTH_LIMIT {
+            return self.eval_iter(e, env);
+        }
+        self.tick_step()?;
+        self.depth += 1;
         let res = self.eval_call(node, env);
         self.depth -= 1;
         let v = res?;
@@ -1366,8 +1419,11 @@ impl<'a> Check<'a> {
 
     #[inline(never)]
     fn evaluate(&mut self, e: E, env: Env, key: Env, node: source::SrcExpr) -> R<V> {
+        if self.depth >= NATIVE_DEPTH_LIMIT {
+            return self.eval_iter(e, env);
+        }
         let (a, b) = (node.a(), node.b());
-        if node.tag() == TAG_LET {
+        if node.tag() == TAG_LET && self.p.expr(b).tag() == TAG_LET {
             return self.eval_let_chain(e, env, key);
         }
         if node.tag() == TAG_FVAR {
@@ -1377,7 +1433,8 @@ impl<'a> Check<'a> {
             }
             return Err(V2Error::invalid("LOOSE_FVAR", "unexpected FVar in source"));
         }
-        self.start()?;
+        self.tick_step()?;
+        self.depth += 1;
         let res: R<Val> = (|| match node.tag() {
             TAG_CONST => {
                 let d = self.decl(a)?;
@@ -1408,6 +1465,13 @@ impl<'a> Check<'a> {
                 let scope = self.capture(b, env)?;
                 Ok(Val::Pi(dom, scope))
             }
+            TAG_LET => {
+                let (ty_e, val_e) = self.p.lets[a as usize];
+                let ty_v = self.eval(ty_e, env)?;
+                let val_v = self.eval(val_e, env)?;
+                let env2 = self.push(env, val_v);
+                Ok(Val::Let(ty_v, val_v, self.eval(b, env2)?))
+            }
             TAG_NAT => match a {
                 NAT_INLINE_U32 => Ok(Val::Small(u64::from(b))),
                 NAT_TABLE_U64 => Ok(Val::Small(self.p.nat64s[b as usize])),
@@ -1433,6 +1497,8 @@ impl<'a> Check<'a> {
     }
 
     /// Peel arbitrary-length `let x := v in body` chains iteratively in O(1) OS stack.
+    #[cold]
+    #[inline(never)]
     fn eval_let_chain(&mut self, first_e: E, first_env: Env, first_key: Env) -> R<V> {
         let mut inline: [(E, Env, V, V); 16] = [(0, 0, 0, 0); 16];
         let mut inline_len = 0usize;
@@ -1507,10 +1573,7 @@ impl<'a> Check<'a> {
             if stack.len() as u32 + self.depth >= MAX_SEMANTIC_DEPTH {
                 return Err(self.semantic_depth_exceeded());
             }
-            self.steps += 1;
-            if self.steps >= self.budget {
-                return Err(V2Error::BudgetExhausted);
-            }
+            self.tick_step()?;
             let node = self.p.expr(cur_e);
             if node.tag() == TAG_BVAR {
                 result = self.slot(cur_env, node.b())?;
@@ -1898,10 +1961,7 @@ impl<'a> Check<'a> {
             if stack.len() as u32 + self.depth >= MAX_SEMANTIC_DEPTH {
                 return Err(self.semantic_depth_exceeded());
             }
-            self.steps += 1;
-            if self.steps >= self.budget {
-                return Err(V2Error::BudgetExhausted);
-            }
+            self.tick_step()?;
             if cur == local {
                 result = arg;
             } else if cur < local
@@ -2977,12 +3037,15 @@ fn run_dual_queue_worker(
     }
 
     // Queue 2: Strictly ascending `g.first` with CAS-tapering chunk size down to 1.
+    // Larger contiguous chunks on huge libraries preserve module-local heap sharing.
     let max_chunk = if q2_len < 512 {
         16
     } else if q2_len < 16_384 {
         64
-    } else {
+    } else if q2_len < 80_000 {
         512
+    } else {
+        (q2_len / workers.saturating_mul(32).max(1)).clamp(512, 4096)
     };
     let denom = workers.saturating_mul(16).max(1);
     loop {
@@ -5075,7 +5138,7 @@ struct TxQueryCache {
 impl TxQueryCache {
     fn invalidate(&mut self) {
         if let Some(h) = self.heap.as_mut() {
-            h.clear();
+            h.clear_for_new_program();
         }
         self.compute = None;
         self.prim = None;
@@ -5084,7 +5147,7 @@ impl TxQueryCache {
 
     fn invalidate_heap_and_ctx(&mut self) {
         if let Some(h) = self.heap.as_mut() {
-            h.clear();
+            h.clear_for_new_program();
         }
         self.compute = None;
         self.local_ctx = None;
@@ -7476,5 +7539,190 @@ mod eval_workspace_tests {
         tx.arena_mut().expr_hot[lam_closed.0 as usize].loose_bvar_range = u16::MAX;
         let ctx = LocalCtx::new();
         assert!(tx.infer_expr(&ctx, lam_closed, &[]).is_ok());
+    }
+
+    #[test]
+    fn captures_free_cleared_on_program_invalidation() {
+        // Program 1: `e` is `App(Sort(0), BVar(20))` (HIGH_USE, free bit 20).
+        let mut a1 = GlobalArena::new();
+        let prop1 = a1.intern_expr(ExprInput::Sort(crate::types::LevelId::ZERO));
+        let b20 = a1.intern_expr(ExprInput::BVar(20));
+        let e1 = a1.intern_expr(ExprInput::App {
+            fn_id: prop1,
+            arg_id: b20,
+        });
+        let owned1 = OwnedProgram::from_arena(&a1, CheckPolicy::StrictArena, 1).unwrap();
+        let p1 = owned1.view(&a1);
+        let ns = SharedNaturals::default();
+        let mut c1 = Check::new(&p1, Primitives::new(&p1), &ns);
+        let mut env1 = 0;
+        for i in 0..25u64 {
+            let v = c1.v(Val::Small(100 + i));
+            env1 = c1.push(env1, v);
+        }
+        let s1 = c1.capture(e1.0, env1).unwrap();
+        assert_ne!(s1.1, 0);
+
+        // Reuse the same `Heap` on Program 2 where the SAME `ExprId` (`e1.0`) holds a
+        // DIFFERENT `HIGH_USE` expression (`App(Sort(0), BVar(22))`).
+        let mut heap = c1.h;
+        heap.clear_for_new_program();
+        let mut a2 = GlobalArena::new();
+        let prop2 = a2.intern_expr(ExprInput::Sort(crate::types::LevelId::ZERO));
+        let b22 = a2.intern_expr(ExprInput::BVar(22));
+        let e2 = a2.intern_expr(ExprInput::App {
+            fn_id: prop2,
+            arg_id: b22,
+        });
+        assert_eq!(e1.0, e2.0);
+        let owned2 = OwnedProgram::from_arena(&a2, CheckPolicy::StrictArena, 1).unwrap();
+        let p2 = owned2.view(&a2);
+        let mut c2 = Check::with_heap(&p2, Primitives::new(&p2), &ns, heap, None);
+        let mut env2 = 0;
+        for i in 0..25u64 {
+            let v = c2.v(Val::Small(200 + i));
+            env2 = c2.push(env2, v);
+        }
+        // Only slot 21 (22 - 1) must be kept; slot 19 (20 - 1) must be padded to 1.
+        let s2 = c2.capture(e2.0, env2).unwrap();
+        assert_eq!(c2.slot(s2.1, 19).unwrap(), 1);
+        assert_eq!(c2.slot(s2.1, 21).unwrap(), c2.slot(env2, 21).unwrap());
+    }
+
+    #[test]
+    fn heap_lazy_captures_maybe_clear_env_bound_and_spike_shrink() {
+        // 1. Fresh Heap must not eagerly allocate the direct-mapped capture table.
+        let mut h = Heap::new();
+        assert_eq!(h.captures.free.capacity(), 0);
+
+        // 2. `Heap::maybe_clear()` must bound cross-declaration `env` growth even when
+        //    `val.len() <= 350_000` and `eval.len() <= 700_000`.
+        let dummy = Binding {
+            slot: 1,
+            sub: 0,
+            jump: [0; 9],
+            pad: 0,
+            top: 0,
+        };
+        h.env.resize(700_001, dummy);
+        assert!(h.val.len() <= 350_000);
+        assert!(h.eval.len() <= 700_000);
+        h.maybe_clear();
+        assert!(
+            h.env.len() <= 4,
+            "Heap::maybe_clear must reset env when env.len() > 700_000 (got {})",
+            h.env.len()
+        );
+        // Oversized `env` spike (> 1_048_576) must shrink in `Heap::clear()`.
+        h.env.reserve(1_200_000);
+        h.clear();
+        assert!(
+            h.env.capacity() <= 262_144,
+            "Heap::clear must shrink env spike capacity (got {})",
+            h.env.capacity()
+        );
+
+        // 3. `Heap::clear()` must shrink peak capacities across `val`, `memo`, `roots`, `big`,
+        //    `replaced`, `equal`, and `checked_binders` even when `val.len() <= 700_000`.
+        h.val.reserve(650_000);
+        h.memo.reserve(650_000);
+        h.roots.reserve(4_096);
+        h.big.reserve(4_096);
+        h.replaced.reserve(65_536);
+        h.equal.reserve(MAX_EQUAL_CACHE + 16_384);
+        h.checked_binders.reserve(MAX_CHECKED_BINDERS + 8_192);
+        h.clear();
+        assert!(h.val.capacity() <= 262_144);
+        assert!(h.memo.capacity() <= 262_144);
+        assert!(h.roots.capacity() <= 256);
+        assert!(h.big.capacity() <= 256);
+        assert_eq!(h.replaced.capacity(), 0);
+        assert_eq!(h.equal.capacity(), 0);
+        assert_eq!(h.checked_binders.capacity(), 0);
+    }
+
+    #[test]
+    fn iterative_free_mask_handles_deep_and_wide_bvars_without_recursion() {
+        let mut a = GlobalArena::new();
+        let prop = a.intern_expr(ExprInput::Sort(crate::types::LevelId::ZERO));
+        // 1. Deep chain (> 192 layers) wrapping `BVar(20)` (HIGH_USE) must hit depth cap
+        //    conservatively (`MASK_RETAIN_ENV` -> retains original `env`) without native recursion.
+        let mut deep = a.intern_expr(ExprInput::BVar(20));
+        for _ in 0..250 {
+            deep = a.intern_expr(ExprInput::App {
+                fn_id: prop,
+                arg_id: deep,
+            });
+        }
+        // 2. Wide `BVar(130)` (`>= 126`) must take `MASK_WIDE_BVAR` -> sparse fallback and
+        //    keep exact slot 129 while padding slot 19.
+        let b130 = a.intern_expr(ExprInput::BVar(130));
+        let wide = a.intern_expr(ExprInput::App {
+            fn_id: prop,
+            arg_id: b130,
+        });
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let p = owned.view(&a);
+        let ns = SharedNaturals::default();
+        let mut c = Check::new(&p, Primitives::new(&p), &ns);
+        let mut env = 0;
+        for i in 0..135u64 {
+            let v = c.v(Val::Small(1000 + i));
+            env = c.push(env, v);
+        }
+        let s_deep = c.capture(deep.0, env).unwrap();
+        assert_eq!(
+            s_deep.1, env,
+            "depth > 192 HIGH_USE body must retain env conservatively"
+        );
+        let s_wide = c.capture(wide.0, env).unwrap();
+        assert_eq!(c.slot(s_wide.1, 19).unwrap(), 1);
+        assert_eq!(c.slot(s_wide.1, 129).unwrap(), c.slot(env, 129).unwrap());
+    }
+
+    #[test]
+    fn start_eval_app_and_evaluate_enforce_heap_capacity() {
+        let mut a = GlobalArena::new();
+        let prop = a.intern_expr(ExprInput::Sort(crate::types::LevelId::ZERO));
+        let app = a.intern_expr(ExprInput::App {
+            fn_id: prop,
+            arg_id: prop,
+        });
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let p = owned.view(&a);
+        let ns = SharedNaturals::default();
+        let mut c = Check::new(&p, Primitives::new(&p), &ns);
+        // Push values beyond our test override cap.
+        for i in 0..8u64 {
+            let _ = c.v(Val::Small(i));
+        }
+        c.heap_cap_override = Some(4);
+
+        // 1. `start()` must enforce heap capacity when `(steps & 0x3fff) == 0`.
+        c.steps = 0x3fff;
+        let err = c.start().expect_err("start() must decline on heap cap");
+        assert!(
+            matches!(err.into_outcome(), KernelOutcome::Declined(ref msg) if msg.contains("heap capacity"))
+        );
+
+        // 2. Native `eval_app()` (depth = 0 < NATIVE_DEPTH_LIMIT) must enforce heap capacity.
+        c.depth = 0;
+        c.steps = 0x3fff;
+        let err = c
+            .eval_app(app.0, 0, 0, p.expr(app.0))
+            .expect_err("eval_app() must decline on heap cap");
+        assert!(
+            matches!(err.into_outcome(), KernelOutcome::Declined(ref msg) if msg.contains("heap capacity"))
+        );
+
+        // 3. Native `evaluate()` (depth = 0 < NATIVE_DEPTH_LIMIT) must enforce heap capacity.
+        c.depth = 0;
+        c.steps = 0x3fff;
+        let err = c
+            .evaluate(prop.0, 0, 0, p.expr(prop.0))
+            .expect_err("evaluate() must decline on heap cap");
+        assert!(
+            matches!(err.into_outcome(), KernelOutcome::Declined(ref msg) if msg.contains("heap capacity"))
+        );
     }
 }

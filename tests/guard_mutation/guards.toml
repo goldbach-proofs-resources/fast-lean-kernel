@@ -1514,3 +1514,93 @@ replacement = '''    let _ = first_panic;'''
 target = "lib"
 positive_test = "direct::tests::direct_builder_inflated_hint_and_partial_prealloc_shrink_all_tables"
 negative_test = "direct::tests::direct_high_root_worker_panic_propagates_via_resume_unwind"
+
+[[guards]]
+id = "v2_index_sparse_register_uses_len"
+category = "mod"
+file = "crates/flk-kernel/src/index.rs"
+description = "Index::register must use live self.len (not sparse next_id) for load-factor growth so Heap::eids does not bloat on pad bindings"
+anchor = '''        if (self.len + 1) * 4 >= self.entries.len() * 3 {
+            self.grow();
+        }'''
+replacement = '''        if next_id * 4 >= self.entries.len() * 3 {
+            self.grow();
+        }'''
+target = "lib"
+positive_test = "index::tests::value_cache_o1_clear_and_generation_wraparound"
+negative_test = "index::tests::index_sparse_next_id_does_not_bloat_table_and_tracks_len"
+
+[[guards]]
+id = "v2_heap_maybe_clear_bounds_env"
+category = "mod"
+file = "crates/flk-kernel/src/lib.rs"
+description = "Heap::maybe_clear must bound cross-declaration env growth when val.len() stays below 350_000"
+anchor = '''        if self.val.len() > 350_000
+            || self.env.len() > 700_000
+            || self.eval.len() > 700_000
+            || self.big_bytes > (24 << 20)
+        {'''
+replacement = '''        if self.val.len() > 350_000
+            || self.eval.len() > 700_000
+            || self.big_bytes > (24 << 20)
+        {'''
+target = "lib"
+positive_test = "eval_workspace_tests::captures_free_cleared_on_program_invalidation"
+negative_test = "eval_workspace_tests::heap_lazy_captures_maybe_clear_env_bound_and_spike_shrink"
+
+[[guards]]
+id = "v2_start_checks_heap_capacity"
+category = "mod"
+file = "crates/flk-kernel/src/lib.rs"
+description = "Check::start must enforce check_heap_capacity() so recursive eval/infer/replace decline cleanly on heap cap"
+anchor = '''        self.check_heap_capacity()?;
+        if self.depth >= MAX_NATIVE_OS_DEPTH {'''
+replacement = '''        if self.depth >= MAX_NATIVE_OS_DEPTH {'''
+target = "lib"
+positive_test = "eval_workspace_tests::captures_free_cleared_on_program_invalidation"
+negative_test = "eval_workspace_tests::start_eval_app_and_evaluate_enforce_heap_capacity"
+
+[[guards]]
+id = "v2_eval_app_checks_heap_capacity"
+category = "mod"
+file = "crates/flk-kernel/src/lib.rs"
+description = "Check::eval_app must call tick_step() (including check_heap_capacity) so native shallow App trees cannot bypass heap soft limits"
+anchor = '''    fn eval_app(&mut self, e: E, env: Env, key: Env, node: source::SrcExpr) -> R<V> {
+        if self.depth >= NATIVE_DEPTH_LIMIT {
+            return self.eval_iter(e, env);
+        }
+        self.tick_step()?;'''
+replacement = '''    fn eval_app(&mut self, e: E, env: Env, key: Env, node: source::SrcExpr) -> R<V> {
+        if self.depth >= NATIVE_DEPTH_LIMIT {
+            return self.eval_iter(e, env);
+        }
+        self.steps += 1;
+        if self.steps >= self.budget {
+            return Err(V2Error::BudgetExhausted);
+        }'''
+target = "lib"
+positive_test = "eval_workspace_tests::captures_free_cleared_on_program_invalidation"
+negative_test = "eval_workspace_tests::start_eval_app_and_evaluate_enforce_heap_capacity"
+
+[[guards]]
+id = "v2_capture_sparse_env_room_gate"
+category = "mod"
+file = "crates/flk-kernel/src/capture.rs"
+description = "capture_sparse must check check_env_room(last) before pushing pad bindings so extreme sparse captures decline cleanly instead of crossing MAX_HEAP_ENVS"
+anchor = '''        self.check_env_room(last)?;
+        for i in (0..last).rev() {'''
+replacement = '''        for i in (0..last).rev() {'''
+target = "lib"
+positive_test = "capture::tests::projected_scopes_match_explicit_slots_across_word_boundaries"
+negative_test = "capture::tests::capture_sparse_declines_cleanly_when_env_room_exceeded"
+
+[[guards]]
+id = "v2_value_cache_writes_saturating_add"
+category = "mod"
+file = "crates/flk-kernel/src/index.rs"
+description = "ValueCache::put must increment writes with saturating_add(1) so 32-bit wasm32 cannot wrap writes back to 0 and skip clear()"
+anchor = '''        self.writes = self.writes.saturating_add(1);'''
+replacement = '''        self.writes = self.writes.wrapping_add(1);'''
+target = "lib"
+positive_test = "index::tests::index_sparse_next_id_does_not_bloat_table_and_tracks_len"
+negative_test = "index::tests::value_cache_o1_clear_and_generation_wraparound"

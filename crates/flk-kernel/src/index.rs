@@ -138,12 +138,7 @@ impl Index {
         }
     }
 
-    #[inline(always)]
-    pub(crate) fn insert<T: Fingerprint + Copy>(&mut self, keys: &[T], k: T) -> Option<u32> {
-        self.register(keys.len(), k.fingerprint(), |id| keys[id] == k)
-    }
-
-    #[inline(always)]
+    #[inline]
     pub(crate) fn register(
         &mut self,
         next_id: usize,
@@ -234,52 +229,120 @@ impl Index {
     }
 }
 
-/// 16-byte cache-line-aligned direct-mapped evaluation cache entry (`4` entries per 64B line,
-/// zero cache-line straddling, O(1) generation-stamped invalidation).
-#[repr(C, align(16))]
-#[derive(Clone, Copy, Debug, Default)]
-struct ValueCacheEntry {
-    a: u32,
-    b: u32,
-    v: V,
-    gen: u32,
+/// Dense open-addressing index for append-only tables without deletion or skipped IDs
+/// (used exclusively by `Heap::ids`, where `val` IDs are strictly dense `1..val.len()`).
+/// Keeps `Index` (with `len` tracking and `remove()`) strictly separated for sparse callers
+/// like `Heap::eids`.
+#[derive(Default)]
+pub(crate) struct DenseIndex {
+    entries: Vec<u64>,
+    shift: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<ValueCacheEntry>() == 16);
+impl DenseIndex {
+    #[cold]
+    fn grow(&mut self) {
+        let n = (self.entries.len() * 2).max(16_384);
+        let mut dest = vec![0u64; n];
+        let shift = n.leading_zeros() + 1 - (usize::BITS - 32);
+        let mask = n - 1;
+        for &slot in &self.entries {
+            if slot == 0 {
+                continue;
+            }
+            let mut j = ((slot as u32) >> shift) as usize;
+            while dest[j] != 0 {
+                j = (j + 1) & mask;
+            }
+            dest[j] = slot;
+        }
+        self.entries = dest;
+        self.shift = shift;
+    }
+
+    pub(crate) fn clear_and_shrink(&mut self, max_len: usize) {
+        if self.entries.len() > max_len {
+            self.entries = Vec::new();
+            self.shift = 0;
+        } else {
+            self.entries.fill(0);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn insert<T: Fingerprint + Copy>(&mut self, keys: &[T], k: T) -> Option<u32> {
+        self.register(keys.len(), k.fingerprint(), |id| keys[id] == k)
+    }
+
+    #[inline]
+    pub(crate) fn register(
+        &mut self,
+        next_id: usize,
+        hash: u32,
+        same: impl Fn(usize) -> bool,
+    ) -> Option<u32> {
+        if next_id * 4 >= self.entries.len() * 3 {
+            self.grow();
+        }
+        let mask = self.entries.len() - 1;
+        let mut pos = (hash >> self.shift) as usize;
+        loop {
+            let slot = self.entries[pos];
+            if slot == 0 {
+                self.entries[pos] = u64::from(hash) | ((next_id as u64) << 32);
+                return None;
+            }
+            if (slot as u32) == hash && same((slot >> 32) as usize) {
+                return Some((slot >> 32) as u32);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+}
 
 /// Fixed-size direct-mapped evaluation cache `(src_expr, env_key) -> V`.
-/// Uses a generation stamp so `Heap::clear()` invalidates in O(1) without a 4 MiB `memset`.
+/// Packs a 5-bit non-zero generation (`1..=31`, bits 59..64), 28-bit `src_expr`
+/// (`< MAX_28BIT`, bits 31..59), and 31-bit `env_key` (`< ABS`, bits 0..31) into
+/// a single `u64` key. Gives single-compare `get()` (zero second branch) while
+/// making 31 consecutive `clear()` calls O(1) before zeroing the backing array.
 pub(crate) struct ValueCache {
-    slots: Box<[ValueCacheEntry; 1 << Self::BITS]>,
-    gen: u32,
+    slots: Box<[(u64, V); 1 << Self::BITS]>,
+    gen_tag: u64,
+    writes: usize,
 }
 
 impl Default for ValueCache {
     fn default() -> Self {
         Self {
-            slots: vec![ValueCacheEntry::default(); 1 << Self::BITS]
+            slots: vec![(0u64, 0u32); 1 << Self::BITS]
                 .into_boxed_slice()
                 .try_into()
                 .expect("fixed ValueCache slot count"),
-            gen: 1,
+            gen_tag: Self::GEN_STEP,
+            writes: 0,
         }
     }
 }
 
 impl ValueCache {
     const BITS: u32 = 18;
+    const GEN_SHIFT: u32 = 59;
+    const GEN_STEP: u64 = 1u64 << Self::GEN_SHIFT;
+    const MAX_A: u32 = 1 << 28;
+    const MAX_B: u32 = 1 << 31;
 
     #[inline(always)]
-    fn pos(a: u32, b: u32) -> usize {
-        ((((a as u64) << 32) | (b as u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - Self::BITS))
-            as usize
+    fn pos(key: u64) -> usize {
+        (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - Self::BITS)) as usize
     }
 
     #[inline(always)]
     pub(crate) fn get(&self, a: u32, b: u32) -> V {
-        let e = self.slots[Self::pos(a, b)];
-        if e.gen == self.gen && e.a == a && e.b == b {
-            e.v
+        debug_assert!(a < Self::MAX_A && b < Self::MAX_B);
+        let key = self.gen_tag | ((a as u64) << 31) | (b as u64);
+        let (k, v) = self.slots[Self::pos(key)];
+        if k == key {
+            v
         } else {
             0
         }
@@ -287,20 +350,94 @@ impl ValueCache {
 
     #[inline(always)]
     pub(crate) fn put(&mut self, a: u32, b: u32, v: V) {
-        self.slots[Self::pos(a, b)] = ValueCacheEntry {
-            a,
-            b,
-            v,
-            gen: self.gen,
-        };
+        debug_assert!(a < Self::MAX_A && b < Self::MAX_B);
+        self.writes = self.writes.saturating_add(1);
+        let key = self.gen_tag | ((a as u64) << 31) | (b as u64);
+        self.slots[Self::pos(key)] = (key, v);
+    }
+
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        self.writes
     }
 
     #[inline]
     pub(crate) fn clear(&mut self) {
-        self.gen = self.gen.wrapping_add(1);
-        if self.gen == 0 {
-            self.slots.fill(ValueCacheEntry::default());
-            self.gen = 1;
+        if self.writes == 0 {
+            return;
         }
+        self.writes = 0;
+        self.gen_tag = self.gen_tag.wrapping_add(Self::GEN_STEP);
+        if self.gen_tag == 0 {
+            self.slots.fill((0, 0));
+            self.gen_tag = Self::GEN_STEP;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn index_sparse_next_id_does_not_bloat_table_and_tracks_len() {
+        let mut idx = Index::default();
+        // Simulate `Heap::eids` where `env.len()` jumps due to skipped root/pad bindings.
+        for k in 0..32usize {
+            let sparse_id = (k + 1) * 100_000;
+            let hash = fold(sparse_id as u32, 7);
+            assert_eq!(idx.register(sparse_id, hash, |_| false), None);
+        }
+        assert_eq!(idx.len, 32);
+        assert_eq!(
+            idx.entries.len(),
+            16_384,
+            "sparse next_id must not trigger spurious grow() rehashes (got {})",
+            idx.entries.len()
+        );
+        // Removing an entry keeps `len` accurate.
+        let id0 = 100_000usize;
+        idx.remove(id0, fold(id0 as u32, 7));
+        assert_eq!(idx.len, 31);
+    }
+
+    #[test]
+    fn value_cache_o1_clear_and_generation_wraparound() {
+        let mut cache = ValueCache::default();
+        assert_eq!(cache.get(0, 0), 0);
+        // Empty clear is a no-op and preserves generation.
+        let gen0 = cache.gen_tag;
+        cache.clear();
+        assert_eq!(cache.gen_tag, gen0);
+
+        cache.put(0, 0, 42);
+        cache.put(7, 9, 123);
+        assert_eq!(cache.get(0, 0), 42);
+        assert_eq!(cache.get(7, 9), 123);
+        assert_eq!(cache.len(), 2);
+
+        // O(1) generation-bumped clear invalidates prior entries without touching slots.
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.get(0, 0), 0);
+        assert_eq!(cache.get(7, 9), 0);
+
+        // Cycle through all remaining 30 non-zero generations to verify wraparound zeroing.
+        for i in 1..=31u32 {
+            cache.put(5, 6, 70 + i);
+            assert_eq!(cache.get(5, 6), 70 + i);
+            cache.clear();
+            assert_eq!(cache.get(5, 6), 0);
+        }
+        assert_eq!(cache.gen_tag, ValueCache::GEN_STEP * 2);
+
+        // `writes` must saturate instead of wrapping back to 0 (critical on 32-bit wasm32).
+        cache.writes = usize::MAX;
+        cache.put(9, 10, 55);
+        assert_eq!(cache.len(), usize::MAX);
+        assert_eq!(cache.get(9, 10), 55);
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.get(9, 10), 0);
     }
 }
