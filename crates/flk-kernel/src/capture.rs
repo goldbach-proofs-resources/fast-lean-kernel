@@ -107,38 +107,67 @@ impl WordMask {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct Captures {
-    // One word is sufficient for most masks even after HIGH_USE has
-    // propagated through many binders. The top bit selects a sparse mask.
+    // Persistent direct-mapped free-bvar bitset table for depths < 126.
+    // Free slots depend solely on immutable `SrcExpr`, so this survives `Heap::clear()`
+    // within one immutable `ProgramView` and is explicitly wiped by `clear_all()` when
+    // a `V2Transaction` invalidates or rolls back the underlying arena.
+    // Tag `0` means empty; occupied slots store `e + 1`.
+    free: Vec<(E, u128)>,
+    free_budget: u32,
+    // Sparse-word fallback for rare terms with binder depth >= 126.
     masks: Map<E, u32>,
     wide: Vec<WordMask>,
     pending: Vec<E>,
     slots: Vec<V>,
 }
 
+impl Default for Captures {
+    fn default() -> Self {
+        Self {
+            free: vec![(0, 0); 1 << 15],
+            free_budget: 0,
+            masks: Map::default(),
+            wide: Vec::new(),
+            pending: Vec::new(),
+            slots: Vec::new(),
+        }
+    }
+}
+
 const SPARSE: u32 = 1 << 31;
+/// Budget/depth exhausted in `free_mask`: retain `env` conservatively.
+const MASK_RETAIN_ENV: u128 = 1u128 << 127;
+/// Term references `BVar(k)` with `k >= 126`: fall back to exact sparse-word resolution.
+const MASK_WIDE_BVAR: u128 = 1u128 << 126;
+const MASK_FLAGS: u128 = MASK_RETAIN_ENV | MASK_WIDE_BVAR;
 
 impl Captures {
-    pub(crate) fn clear(&mut self) {
-        // A transaction may reuse this heap with a different program.
-        // Keep bounded storage but never retain expression IDs or spill indices.
-        if self.masks.capacity() > 131_072 {
+    /// Bounds the rare `>= 126`-depth sparse fallback tables across `Heap::clear()` while
+    /// keeping the direct-mapped `free` table and moderate-sized `masks`/`wide` warm
+    /// within one immutable `ProgramView`.
+    pub(crate) fn clear_sparse(&mut self) {
+        if self.masks.len() > 4_096 || self.wide.len() > 1_024 {
             self.masks = Map::default();
-        } else {
-            self.masks.clear();
-        }
-        if self.pending.capacity() > 4096 {
-            self.pending = Vec::new();
-        }
-        self.wide.clear();
-        if self.wide.capacity() > 4096 {
             self.wide = Vec::new();
         }
-        self.slots.clear();
-        if self.slots.capacity() > 4_096 {
-            self.slots.shrink_to(256);
+        if self.pending.capacity() > 4_096 {
+            self.pending = Vec::new();
         }
+        if self.slots.capacity() > 4_096 {
+            self.slots = Vec::new();
+        }
+    }
+
+    /// Full invalidation used when a `Heap` may be reused against a mutated/rolled-back
+    /// `GlobalArena` (e.g., `V2Transaction` invalidation) so stale `ExprId` masks never leak.
+    pub(crate) fn clear_all(&mut self) {
+        self.free.fill((0, 0));
+        self.free_budget = 0;
+        self.masks = Map::default();
+        self.wide = Vec::new();
+        self.pending = Vec::new();
+        self.slots = Vec::new();
     }
 
     fn resolve(&mut self, p: &ProgramView<'_>, root: E) {
@@ -261,6 +290,48 @@ impl Captures {
 }
 
 impl Check<'_> {
+    #[inline(never)]
+    fn free_mask(&mut self, e: E, depth: u16) -> u128 {
+        let small = self.p.uses[e as usize] & BVAR_MASK;
+        if (small & HIGH_USE) == 0 {
+            return u128::from(small);
+        }
+        if depth == 0 || self.h.captures.free_budget == 0 {
+            return MASK_RETAIN_ENV;
+        }
+        self.h.captures.free_budget -= 1;
+        let bucket = (e & 32_767) as usize;
+        let (prior, m) = self.h.captures.free[bucket];
+        if prior == e + 1 {
+            return m;
+        }
+        let node = self.p.expr(e);
+        let (a, b) = (node.a(), node.b());
+        let outer = |m: u128| (m & MASK_FLAGS) | ((m & !MASK_FLAGS) >> 1);
+        let mask = match node.tag() {
+            TAG_BVAR => {
+                if b < 126 {
+                    1u128 << b
+                } else {
+                    MASK_WIDE_BVAR
+                }
+            }
+            TAG_APP => self.free_mask(a, depth - 1) | self.free_mask(b, depth - 1),
+            TAG_PI | TAG_LAM => self.free_mask(a, depth - 1) | outer(self.free_mask(b, depth - 1)),
+            TAG_PROJ => self.free_mask(b, depth - 1),
+            TAG_LET => {
+                let (t, x) = self.p.lets[a as usize];
+                self.free_mask(t, depth - 1)
+                    | self.free_mask(x, depth - 1)
+                    | outer(self.free_mask(b, depth - 1))
+            }
+            _ => 0,
+        };
+        self.h.captures.free[bucket] = (e + 1, mask);
+        mask
+    }
+
+    #[inline]
     pub(crate) fn capture(&mut self, e: E, env: Env) -> R<Scope> {
         if env == 0 {
             return Ok(Scope(e, 0));
@@ -276,46 +347,70 @@ impl Check<'_> {
         if top.slot == 0 || (needs & BVAR_MASK) < 2 {
             return Ok(Scope(e, root));
         }
-        let mut bits = u32::from(needs & BVAR_MASK) >> 1;
-        if needs & HIGH_USE != 0 {
-            let captures = &mut self.h.captures;
-            let code = match captures.masks.get(&e) {
-                Some(&code) => code,
-                None => {
-                    captures.resolve(self.p, e);
-                    captures.masks[&e]
-                }
-            };
-            if code & SPARSE != 0 {
-                return self.capture_sparse(e, env, root, code);
-            }
-            bits = code >> 1;
+        if (needs & HIGH_USE) == 0 {
+            return self.capture_mask::<13>(e, env, root, u128::from((needs & BVAR_MASK) >> 1));
         }
-        // Bit zero of the original mask is bound here. Retain the oldest
-        // unchanged suffix of the surrounding environment when possible.
-        let mut xs = [1; u32::BITS as usize - 1];
-        let mut old = env;
+        self.h.captures.free_budget = 4096;
+        let mask = self.free_mask(e, 192);
+        if (mask & MASK_RETAIN_ENV) != 0 {
+            return Ok(Scope(e, env));
+        }
+        if (mask & MASK_WIDE_BVAR) == 0 {
+            if mask < u128::from(HIGH_USE) {
+                return self.capture_mask::<13>(e, env, root, mask >> 1);
+            }
+            return self.capture_mask::<126>(e, env, root, mask >> 1);
+        }
+        self.capture_wide_fallback(e, env, root)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn capture_wide_fallback(&mut self, e: E, env: Env, root: Env) -> R<Scope> {
+        let captures = &mut self.h.captures;
+        let code = match captures.masks.get(&e) {
+            Some(&code) => code,
+            None => {
+                captures.resolve(self.p, e);
+                captures.masks[&e]
+            }
+        };
+        if (code & SPARSE) != 0 {
+            return self.capture_sparse(e, env, root, code);
+        }
+        self.capture_mask::<31>(e, env, root, u128::from(code >> 1))
+    }
+
+    fn capture_mask<const N: usize>(
+        &mut self,
+        e: E,
+        env: Env,
+        root: Env,
+        mut fields: u128,
+    ) -> R<Scope> {
         let mut scope = root;
-        let mut last = 0;
-        let mut len = 0;
-        while bits != 0 {
-            let row = &self.h.env[old as usize];
+        let mut old = env;
+        let mut xs = [0u32; N];
+        let mut len = 0usize;
+        let mut last = 0usize;
+        while fields != 0 {
+            let row = self.h.env[old as usize];
             if row.slot == 0 {
                 return Err(V2Error::invalid("LOOSE_BVAR", "escaping bound variable"));
             }
-            old = row.parent();
-            if bits & 1 != 0 {
-                xs[len] = row.slot;
-            } else if row.slot != 1 {
-                last = len + 1;
-                scope = old;
-            }
-            bits >>= 1;
+            let slot = if (fields & 1) == 0 { 1 } else { row.slot };
+            xs[len] = slot;
             len += 1;
+            if slot != row.slot {
+                last = len;
+                scope = row.parent();
+            }
+            old = row.parent();
+            fields >>= 1;
         }
         if old != root {
-            scope = root;
             last = len;
+            scope = root;
         } else if last == 0 {
             return Ok(Scope(e, env));
         }

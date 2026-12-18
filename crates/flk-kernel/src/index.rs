@@ -138,12 +138,12 @@ impl Index {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn insert<T: Fingerprint + Copy>(&mut self, keys: &[T], k: T) -> Option<u32> {
         self.register(keys.len(), k.fingerprint(), |id| keys[id] == k)
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn register(
         &mut self,
         next_id: usize,
@@ -234,34 +234,23 @@ impl Index {
     }
 }
 
-/// 16-byte cache-line-aligned direct-mapped evaluation cache entry (`4` entries per 64B line,
-/// zero cache-line straddling, O(1) generation-stamped invalidation).
-#[repr(C, align(16))]
-#[derive(Clone, Copy, Debug, Default)]
-struct ValueCacheEntry {
-    a: u32,
-    b: u32,
-    v: V,
-    gen: u32,
-}
-
-const _: () = assert!(std::mem::size_of::<ValueCacheEntry>() == 16);
-
 /// Fixed-size direct-mapped evaluation cache `(src_expr, env_key) -> V`.
-/// Uses a generation stamp so `Heap::clear()` invalidates in O(1) without a 4 MiB `memset`.
+/// Packs `(a, b)` into one `u64` key so `get()` uses a single 64-bit compare
+/// (2 branches total, zero generation reload). `V = 0` is reserved sentinel,
+/// so cleared `(0, 0)` slots return `0` even for `(a = 0, b = 0)`.
 pub(crate) struct ValueCache {
-    slots: Box<[ValueCacheEntry; 1 << Self::BITS]>,
-    gen: u32,
+    slots: Box<[(u64, V); 1 << Self::BITS]>,
+    writes: usize,
 }
 
 impl Default for ValueCache {
     fn default() -> Self {
         Self {
-            slots: vec![ValueCacheEntry::default(); 1 << Self::BITS]
+            slots: vec![(0u64, 0u32); 1 << Self::BITS]
                 .into_boxed_slice()
                 .try_into()
                 .expect("fixed ValueCache slot count"),
-            gen: 1,
+            writes: 0,
         }
     }
 }
@@ -270,16 +259,16 @@ impl ValueCache {
     const BITS: u32 = 18;
 
     #[inline(always)]
-    fn pos(a: u32, b: u32) -> usize {
-        ((((a as u64) << 32) | (b as u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - Self::BITS))
-            as usize
+    fn pos(key: u64) -> usize {
+        (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - Self::BITS)) as usize
     }
 
     #[inline(always)]
     pub(crate) fn get(&self, a: u32, b: u32) -> V {
-        let e = self.slots[Self::pos(a, b)];
-        if e.gen == self.gen && e.a == a && e.b == b {
-            e.v
+        let key = ((a as u64) << 32) | (b as u64);
+        let (k, v) = self.slots[Self::pos(key)];
+        if k == key {
+            v
         } else {
             0
         }
@@ -287,20 +276,19 @@ impl ValueCache {
 
     #[inline(always)]
     pub(crate) fn put(&mut self, a: u32, b: u32, v: V) {
-        self.slots[Self::pos(a, b)] = ValueCacheEntry {
-            a,
-            b,
-            v,
-            gen: self.gen,
-        };
+        self.writes += 1;
+        let key = ((a as u64) << 32) | (b as u64);
+        self.slots[Self::pos(key)] = (key, v);
+    }
+
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        self.writes
     }
 
     #[inline]
     pub(crate) fn clear(&mut self) {
-        self.gen = self.gen.wrapping_add(1);
-        if self.gen == 0 {
-            self.slots.fill(ValueCacheEntry::default());
-            self.gen = 1;
-        }
+        self.slots.fill((0, 0));
+        self.writes = 0;
     }
 }
