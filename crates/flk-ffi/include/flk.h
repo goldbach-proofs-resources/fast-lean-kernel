@@ -13,9 +13,12 @@ extern "C" {
  * Experimental C ABI bindings for embedding fast-lean-kernel.
  *
  * Common preconditions across all verification entrypoints:
- * - data / len: when len > 0, data must be non-NULL, point to len initialized readable
- *   bytes within a single allocated object, not be concurrently mutated during the call,
- *   and len <= PTRDIFF_MAX (isize::MAX). When len == 0, data may be NULL.
+ * - data / len: when err_buf_len is valid and len > 0, if data == NULL or
+ *   len > PTRDIFF_MAX (isize::MAX), the call returns FLK_STATUS_INVALID_ARG and
+ *   writes a diagnostic into err_buf (err_buf_len > PTRDIFF_MAX is checked first
+ *   and leaves err_buf untouched). Otherwise, when len > 0, data must point to len
+ *   initialized readable bytes within a single allocated object and not be
+ *   concurrently mutated during the call. When len == 0, data may be NULL.
  * - err_buf / err_buf_len: optional caller output buffer (may be uninitialized,
  *   NULL, or len 0). When non-NULL and err_buf_len > PTRDIFF_MAX, the call returns
  *   FLK_STATUS_INVALID_ARG and leaves err_buf untouched. Otherwise, when non-NULL and
@@ -65,7 +68,7 @@ int32_t flk_verify_kproof(
 );
 
 /*
- * Verify keyless SHA-256 Merkle/stripe integrity and structural arena bounds of an
+ * Verify keyless striped SHA-256 integrity root and structural arena bounds of an
  * in-memory FLKSNAP\x01 snapshot buffer (does NOT re-typecheck declarations).
  * - threads: worker thread count (0 = auto-detect cores, 1 = single-threaded).
  */

@@ -3505,20 +3505,68 @@ fn m4_nat_dos_guard_huge_pow_and_shift_left_no_oom_or_panic() {
             val: b.app(refl1, &[nat_c, n0]),
             all: Box::new([thm_n]),
         });
-        assert_rejected_all_threads(
-            &b.finish(),
-            CheckPolicy::StrictArena,
-            Some(if is_pow {
-                "NAT_POW_LIMIT"
-            } else {
-                "NAT_SHIFT_LIMIT"
-            }),
-            if is_pow {
-                "huge pow != 0"
-            } else {
-                "huge shiftLeft != 0"
-            },
-        );
+        let arena = b.finish();
+        let expected_tag = if is_pow {
+            "NAT_POW_LIMIT"
+        } else {
+            "NAT_SHIFT_LIMIT"
+        };
+        for threads in THREAD_MATRIX {
+            let (out, _) = check_arena_v2(
+                &arena,
+                CheckConfig {
+                    num_threads: threads,
+                    policy: CheckPolicy::StrictArena,
+                    ..CheckConfig::default()
+                },
+            );
+            assert!(
+                matches!(out, KernelOutcome::Declined(ref msg) if msg.contains(expected_tag)),
+                "over-cap {expected_tag} must return Declined (exit 2) rather than Rejected (exit 1) on {threads}T, got {out:?}"
+            );
+        }
+    }
+
+    // Mathematically valid over-cap equality `2^(MAX_NAT_RESULT_BITS + 1) = 1 <<< (MAX_NAT_RESULT_BITS + 1)`
+    // must return `Declined` (exit 2), never a false `Rejected` (exit 1).
+    {
+        let b = Builder::new();
+        let (eq_n, eq_refl, _) = b.add_eq();
+        let (bool_n, _, _, _) = b.add_bool();
+        let (nat_n, _, _, _) = b.add_nat();
+        let ops = b.add_nat_14_ops(nat_n, bool_n);
+        let l1 = b.l_succ(LevelId::ZERO);
+        let nat_c = b.cnst(nat_n, &[]);
+        let eq1 = b.cnst(eq_n, &[l1]);
+        let refl1 = b.cnst(eq_refl, &[l1]);
+        let n1 = b.nat_u64(1);
+        let n2 = b.nat_u64(2);
+        let over_cap = b.nat_u64(fast_lean_kernel::kernel::nat_fast::MAX_NAT_RESULT_BITS + 1);
+        let lhs = b.app(b.cnst(ops.pow, &[]), &[n2, over_cap]);
+        let rhs = b.app(b.cnst(ops.shift_left, &[]), &[n1, over_cap]);
+        let thm_n = b.name(&["validOverCap"]);
+        b.push_decl(Decl::Theorem {
+            name: thm_n,
+            level_params: Box::new([]),
+            ty: b.app(eq1, &[nat_c, lhs, rhs]),
+            val: b.app(refl1, &[nat_c, rhs]),
+            all: Box::new([thm_n]),
+        });
+        let arena = b.finish();
+        for threads in THREAD_MATRIX {
+            let (out, _) = check_arena_v2(
+                &arena,
+                CheckConfig {
+                    num_threads: threads,
+                    policy: CheckPolicy::StrictArena,
+                    ..CheckConfig::default()
+                },
+            );
+            assert!(
+                matches!(out, KernelOutcome::Declined(_)),
+                "valid over-cap Nat identity must return Declined (exit 2) on {threads}T, got {out:?}"
+            );
+        }
     }
 }
 

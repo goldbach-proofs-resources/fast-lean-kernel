@@ -118,27 +118,13 @@ impl Check<'_> {
     /// Conversion-only type synthesis for terms already known to be well typed.
     /// Result is tagged with `ABS` in `memo[v].ty` so it can NEVER bypass
     /// full verification in `infer()` or `check()`.
-    pub(crate) fn known_type(&mut self, root: V) -> R<V> {
-        let ty = self.h.memo[root as usize].ty;
+    pub(crate) fn known_type(&mut self, v: V) -> R<V> {
+        let ty = self.h.memo[v as usize].ty;
         if ty != 0 {
             return Ok(ty & !ABS);
         }
-        // Iteratively peel `Let` chains before recursing.
-        let mut v = root;
-        while let Val::Let(_, _, b) = self.node(v) {
-            let m = self.h.memo[b as usize].ty;
-            if m != 0 {
-                let t = m & !ABS;
-                self.h.memo[root as usize].ty = t | ABS;
-                return Ok(t);
-            }
-            v = b;
-        }
-        let ty = self.h.memo[v as usize].ty;
-        if ty != 0 {
-            let t = ty & !ABS;
-            self.h.memo[root as usize].ty = t | ABS;
-            return Ok(t);
+        if self.depth >= NATIVE_DEPTH_LIMIT {
+            return self.known_type_iter(v);
         }
         let t = match self.node(v) {
             Val::Local(_, ty) => ty,
@@ -149,105 +135,50 @@ impl Check<'_> {
             Val::Const(n, us) => self.const_type(n, us)?,
             Val::Small(_) | Val::Big(_) => self.v(Val::Const(self.prim.nat, 0)),
             Val::Str(_) => self.v(Val::Const(self.prim.string, 0)),
-            Val::Let(..) => unreachable!("Let chain already peeled"),
-            Val::App(..) | Val::Pi(..) | Val::Lam(..) | Val::Proj(..) => {
-                if self.depth >= NATIVE_DEPTH_LIMIT {
-                    let t = self.known_type_iter(v)?;
-                    if root != v && self.h.memo[root as usize].ty == 0 {
-                        self.h.memo[root as usize].ty = t | ABS;
-                    }
-                    return Ok(t);
-                }
+            Val::App(..) | Val::Pi(..) | Val::Lam(..) | Val::Let(..) | Val::Proj(..) => {
                 self.with_depth_guard(|this| this.known_type_inner(v))?
             }
         };
         self.h.memo[v as usize].ty = t | ABS;
-        if root != v && self.h.memo[root as usize].ty == 0 {
-            self.h.memo[root as usize].ty = t | ABS;
-        }
         Ok(t)
     }
 
-    #[inline]
+    #[inline(always)]
     fn known_type_inner(&mut self, v: V) -> R<V> {
-        let t = match self.node(v) {
-            Val::App(..) => self.infer_app::<false>(v)?,
+        match self.node(v) {
+            Val::App(..) => self.infer_app::<false>(v),
             Val::Pi(d, s) => {
-                let mut inline: [U; 16] = [0; 16];
-                let mut inline_len = 0usize;
-                let mut spill: Vec<U> = Vec::new();
-                let mut cur_v = v;
-                let mut cur_d = d;
-                let mut cur_s = s;
-                let end_u = loop {
-                    let x = self.eigen(cur_d, self.top(cur_v));
-                    let b = self.inst(cur_s, x)?;
-                    let u = self.known_sort(cur_d)?;
-                    if inline_len < inline.len() {
-                        inline[inline_len] = u;
-                        inline_len += 1;
-                    } else {
-                        spill.push(u);
-                    }
-                    if let Val::Pi(nd, ns) = self.node(b) {
-                        cur_v = b;
-                        cur_d = nd;
-                        cur_s = ns;
-                        continue;
-                    }
-                    break self.known_sort(b)?;
-                };
-                let mut level = end_u;
-                for u in spill.into_iter().rev() {
-                    level = self.h.levels.imax(u, level);
-                }
-                for &u in inline[..inline_len].iter().rev() {
-                    level = self.h.levels.imax(u, level);
-                }
-                self.v(Val::Sort(level))
+                let x = self.eigen(d, self.top(v));
+                let b = self.inst(s, x)?;
+                let u = self.known_sort(d)?;
+                let w = self.known_sort(b)?;
+                let level = self.h.levels.imax(u, w);
+                Ok(self.v(Val::Sort(level)))
             }
             Val::Lam(d, s) => {
-                let mut inline: [V; 16] = [0; 16];
-                let mut inline_len = 0usize;
-                let mut spill: Vec<V> = Vec::new();
-                let mut cur_v = v;
-                let mut cur_d = d;
-                let mut cur_s = s;
-                let mut body_ty = loop {
-                    let x = self.eigen(cur_d, self.top(cur_v));
-                    let b = self.inst(cur_s, x)?;
-                    if inline_len < inline.len() {
-                        inline[inline_len] = x;
-                        inline_len += 1;
-                    } else {
-                        spill.push(x);
-                    }
-                    if let Val::Lam(nd, ns) = self.node(b) {
-                        cur_v = b;
-                        cur_d = nd;
-                        cur_s = ns;
-                        continue;
-                    }
-                    break self.known_type(b)?;
-                };
-                for x in spill.into_iter().rev() {
-                    body_ty = self.abstract_pi(x, body_ty);
-                }
-                for &x in inline[..inline_len].iter().rev() {
-                    body_ty = self.abstract_pi(x, body_ty);
-                }
-                body_ty
+                let x = self.eigen(d, self.top(v));
+                let b = self.inst(s, x)?;
+                let ty = self.known_type(b)?;
+                Ok(self.abstract_pi(x, ty))
             }
-            Val::Proj(n, i, x) => self.project_type(n, i, x, true)?,
+            Val::Let(_, _, mut b) => {
+                while let Val::Let(_, _, next) = self.node(b) {
+                    let m = self.h.memo[b as usize].ty;
+                    if m != 0 {
+                        return Ok(m & !ABS);
+                    }
+                    b = next;
+                }
+                self.known_type(b)
+            }
+            Val::Proj(n, i, x) => self.project_type(n, i, x, true),
             Val::Local(..)
             | Val::Sort(_)
             | Val::Const(..)
-            | Val::Let(..)
             | Val::Small(_)
             | Val::Big(_)
             | Val::Str(_) => unreachable!("leaf cases handled in known_type"),
-        };
-        Ok(t)
+        }
     }
 
     fn known_sort(&mut self, v: V) -> R<U> {
@@ -279,19 +210,43 @@ impl Check<'_> {
         Ok(self.known_sort(t)? == 0)
     }
 
-    /// Bidirectional checking `v : t` with iterative peeling for `Lam` and `Let` chains.
+    /// Bidirectional checking `v : t` with fast non-binder path and iterative peeling for `Lam`/`Let`.
     pub(crate) fn check(&mut self, v: V, t: V) -> R<()> {
-        if t == self.h.memo[v as usize].ty {
+        let known = self.h.memo[v as usize].ty;
+        if t == known {
             return Ok(());
         }
         if self.depth >= NATIVE_DEPTH_LIMIT {
             return self.check_iter(v, t);
         }
-        self.check_inner(v, t)
+        if (known == 0 || (known & ABS) != 0) && matches!(self.node(v), Val::Lam(..) | Val::Let(..))
+        {
+            return self.check_binders(v, t);
+        }
+        self.check_inferred(v, t)
     }
 
-    #[inline]
-    fn check_inner(&mut self, mut v: V, mut t: V) -> R<()> {
+    #[inline(always)]
+    fn check_inferred(&mut self, v: V, t: V) -> R<()> {
+        {
+            let ty = self.infer(v)?;
+            if !self.eq(ty, t)? {
+                return Err(V2Error::invalid(
+                    "TYPE_MISMATCH",
+                    format!(
+                        "type mismatch: {} has type {} but expected {}",
+                        self.describe(v, 4),
+                        self.describe(ty, 5),
+                        self.describe(t, 5)
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn check_binders(&mut self, mut v: V, mut t: V) -> R<()> {
         let mut peeled_first: Option<(V, V)> = None;
         let mut peeled_rest: Vec<(V, V)> = Vec::new();
         loop {
@@ -359,18 +314,7 @@ impl Check<'_> {
                     | Val::Str(_) => {}
                 }
             }
-            let ty = self.infer(v)?;
-            if !self.eq(ty, t)? {
-                return Err(V2Error::invalid(
-                    "TYPE_MISMATCH",
-                    format!(
-                        "type mismatch: {} has type {} but expected {}",
-                        self.describe(v, 4),
-                        self.describe(ty, 5),
-                        self.describe(t, 5)
-                    ),
-                ));
-            }
+            self.check_inferred(v, t)?;
             break;
         }
         if peeled_first.is_some()
@@ -476,43 +420,15 @@ impl Check<'_> {
         if self.depth >= NATIVE_DEPTH_LIMIT {
             return self.infer_iter(root);
         }
-
-        // Iteratively peel `Let` chains so deep `let` nests use O(1) OS stack.
-        let mut v = root;
-        let mut peeled_lets: Vec<V> = Vec::new();
-        while let Val::Let(d, x, b) = self.node(v) {
-            let bm = self.h.memo[v as usize].ty;
-            if bm != 0 && (bm & ABS) == 0 {
-                for lv in peeled_lets {
-                    self.h.memo[lv as usize].ty = bm;
-                }
-                return Ok(bm);
-            }
-            self.with_native_frame(|this| {
-                this.sort(d)?;
-                this.check(x, d)
-            })?;
-            peeled_lets.push(v);
-            v = b;
-        }
-
-        let m = self.h.memo[v as usize].ty;
-        if m != 0 && (m & ABS) == 0 {
-            for lv in peeled_lets {
-                self.h.memo[lv as usize].ty = m;
-            }
-            return Ok(m);
-        }
-
-        let ty = self.with_native_frame(|this| this.infer_inner(v))?;
-        self.h.memo[v as usize].ty = ty;
-        for lv in peeled_lets {
-            self.h.memo[lv as usize].ty = ty;
-        }
+        self.start()?;
+        let res = self.infer_inner(root);
+        self.depth -= 1;
+        let ty = res?;
+        self.h.memo[root as usize].ty = ty;
         Ok(ty)
     }
 
-    #[inline]
+    #[inline(always)]
     fn infer_inner(&mut self, v: V) -> R<V> {
         let ty = match self.node(v) {
             Val::Local(_, ty) => ty,
@@ -523,89 +439,25 @@ impl Check<'_> {
             Val::Const(n, us) => self.const_type(n, us)?,
             Val::App(..) => self.infer_app::<true>(v)?,
             Val::Pi(domain, s) => {
-                let mut inline: [(V, U); 16] = [(0, 0); 16];
-                let mut inline_len = 0usize;
-                let mut spill: Vec<(V, U)> = Vec::new();
-                let mut cur_v = v;
-                let mut cur_d = domain;
-                let mut cur_s = s;
-                let end_w = loop {
-                    let u = self.sort(cur_d)?;
-                    let x = self.eigen(cur_d, self.top(cur_v));
-                    let body = self.inst(cur_s, x)?;
-                    if inline_len < inline.len() {
-                        inline[inline_len] = (cur_v, u);
-                        inline_len += 1;
-                    } else {
-                        spill.push((cur_v, u));
-                    }
-                    if let Val::Pi(nd, ns) = self.node(body) {
-                        let bm = self.h.memo[body as usize].ty;
-                        if bm != 0 && (bm & ABS) == 0 {
-                            if let Val::Sort(w) = self.node(bm) {
-                                break w;
-                            }
-                        }
-                        cur_v = body;
-                        cur_d = nd;
-                        cur_s = ns;
-                        continue;
-                    }
-                    break self.sort(body)?;
-                };
-                let mut level = end_w;
-                for (pv, u) in spill.into_iter().rev() {
-                    level = self.h.levels.imax(u, level);
-                    let sort_v = self.v(Val::Sort(level));
-                    self.h.memo[pv as usize].ty = sort_v;
-                }
-                for &(pv, u) in inline[..inline_len].iter().rev() {
-                    level = self.h.levels.imax(u, level);
-                    let sort_v = self.v(Val::Sort(level));
-                    self.h.memo[pv as usize].ty = sort_v;
-                }
-                self.h.memo[v as usize].ty
+                let u = self.sort(domain)?;
+                let x = self.eigen(domain, self.top(v));
+                let body = self.inst(s, x)?;
+                let w = self.sort(body)?;
+                let level = self.h.levels.imax(u, w);
+                self.v(Val::Sort(level))
             }
             Val::Lam(domain, s) => {
-                let mut inline: [(V, V); 16] = [(0, 0); 16];
-                let mut inline_len = 0usize;
-                let mut spill: Vec<(V, V)> = Vec::new();
-                let mut cur_v = v;
-                let mut cur_d = domain;
-                let mut cur_s = s;
-                let mut acc_ty = loop {
-                    self.sort(cur_d)?;
-                    let x = self.eigen(cur_d, self.top(cur_v));
-                    let body = self.inst(cur_s, x)?;
-                    if inline_len < inline.len() {
-                        inline[inline_len] = (cur_v, x);
-                        inline_len += 1;
-                    } else {
-                        spill.push((cur_v, x));
-                    }
-                    if let Val::Lam(nd, ns) = self.node(body) {
-                        let bm = self.h.memo[body as usize].ty;
-                        if bm != 0 && (bm & ABS) == 0 {
-                            break bm;
-                        }
-                        cur_v = body;
-                        cur_d = nd;
-                        cur_s = ns;
-                        continue;
-                    }
-                    break self.infer(body)?;
-                };
-                for (lv, x) in spill.into_iter().rev() {
-                    acc_ty = self.abstract_pi(x, acc_ty);
-                    self.h.memo[lv as usize].ty = acc_ty;
-                }
-                for &(lv, x) in inline[..inline_len].iter().rev() {
-                    acc_ty = self.abstract_pi(x, acc_ty);
-                    self.h.memo[lv as usize].ty = acc_ty;
-                }
-                acc_ty
+                self.sort(domain)?;
+                let x = self.eigen(domain, self.top(v));
+                let body = self.inst(s, x)?;
+                let ty = self.infer(body)?;
+                self.abstract_pi(x, ty)
             }
-            Val::Let(..) => unreachable!("Let chain already peeled"),
+            Val::Let(t, x, b) => {
+                self.sort(t)?;
+                self.check(x, t)?;
+                self.infer(b)?
+            }
             Val::Proj(n, i, x) => self.project_type(n, i, x, false)?,
             Val::Small(_) | Val::Big(_) => {
                 self.validate_nat()?;

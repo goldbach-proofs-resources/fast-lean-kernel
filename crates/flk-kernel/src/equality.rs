@@ -460,93 +460,33 @@ impl Check<'_> {
                 _ => return Ok(false),
             }
         }
-        if n <= 1 {
-            if n == 1 {
-                let x = self.slice(a)[0];
-                let y = self.slice(b)[0];
-                if x != y && !self.proof_argument(x)? && !self.eq(x, y)? {
-                    return Ok(false);
-                }
-            }
-            return Ok(true);
-        }
-        // Collect differing argument pairs in O(1) without calling `proof_argument` eagerly
-        // (avoids running `known_type`/`whnf` on trailing arguments when an earlier arg refutes).
-        let mut inline_pairs = [(0u32, 0u32); 8];
-        let mut inline_len = 0usize;
-        let mut heap_pairs: Vec<(V, V)> = Vec::new();
-        {
-            let sa = self.slice(a);
-            let sb = self.slice(b);
-            for i in 0..n {
-                let x = sa[i];
-                let y = sb[i];
-                if x == y {
-                    continue;
-                }
-                if heap_pairs.is_empty() && inline_len < inline_pairs.len() {
-                    inline_pairs[inline_len] = (x, y);
-                    inline_len += 1;
-                } else {
-                    if heap_pairs.is_empty() {
-                        heap_pairs.reserve(n);
-                        heap_pairs.extend_from_slice(&inline_pairs[..inline_len]);
-                    }
-                    heap_pairs.push((x, y));
-                }
+        // O(1) trailing cheap-refutation peek (handles `refute-cheap-last` without scanning
+        // or sorting all arguments on every multi-arg congruence check).
+        if n >= 2 {
+            let x = self.slice(a)[n - 1];
+            let y = self.slice(b)[n - 1];
+            if x != y
+                && matches!(
+                    (self.node(x), self.node(y)),
+                    (Val::Small(_), Val::Small(_))
+                        | (Val::Small(_), Val::Big(_))
+                        | (Val::Big(_), Val::Small(_))
+                        | (Val::Big(_), Val::Big(_))
+                )
+                && !self.proof_argument(x)?
+                && !self.eq(x, y)?
+            {
+                return Ok(false);
             }
         }
-        if heap_pairs.is_empty() {
-            if inline_len == 0 {
-                return Ok(true);
+        for i in 0..n {
+            let x = self.slice(a)[i];
+            let y = self.slice(b)[i];
+            if x == y || self.proof_argument(x)? {
+                continue;
             }
-            if inline_len == 1 {
-                let (x, y) = inline_pairs[0];
-                if !self.proof_argument(x)? && !self.eq(x, y)? {
-                    return Ok(false);
-                }
-                return Ok(true);
-            }
-            let numeric_head = self.numeric(a);
-            let mut scored = [(0u8, 0u32, 0u32); 8];
-            let mut needs_sort = false;
-            let mut prev_cost = 0u8;
-            for i in 0..inline_len {
-                let (x, y) = inline_pairs[i];
-                let cost = self.arg_pair_cost(x, y, numeric_head);
-                if i > 0 && cost < prev_cost {
-                    needs_sort = true;
-                }
-                prev_cost = cost;
-                scored[i] = (cost, x, y);
-            }
-            if needs_sort {
-                for i in 1..inline_len {
-                    let key = scored[i];
-                    let mut j = i;
-                    while j > 0 && scored[j - 1].0 > key.0 {
-                        scored[j] = scored[j - 1];
-                        j -= 1;
-                    }
-                    scored[j] = key;
-                }
-            }
-            for &(_, x, y) in &scored[..inline_len] {
-                if !self.proof_argument(x)? && !self.eq(x, y)? {
-                    return Ok(false);
-                }
-            }
-        } else {
-            let numeric_head = self.numeric(a);
-            let mut scored: Vec<(u8, V, V)> = heap_pairs
-                .into_iter()
-                .map(|(x, y)| (self.arg_pair_cost(x, y, numeric_head), x, y))
-                .collect();
-            scored.sort_by_key(|&(cost, _, _)| cost);
-            for (_, x, y) in scored {
-                if !self.proof_argument(x)? && !self.eq(x, y)? {
-                    return Ok(false);
-                }
+            if !self.eq(x, y)? {
+                return Ok(false);
             }
         }
         Ok(true)
@@ -680,7 +620,10 @@ impl Check<'_> {
                 path_len += 1;
             }
 
-            if !observed && !self.in_speculate && self.has_compute_budget() {
+            if !observed
+                && !self.in_speculate
+                && (self.budget == u64::MAX || self.has_compute_budget())
+            {
                 let candidate = |c: &Self, term: V, other: V| match c.node(term) {
                     Val::App(..) | Val::Let(..) | Val::Proj(..) => {
                         c.top(term) == 0
@@ -732,14 +675,7 @@ impl Check<'_> {
                 let t = self.known_type(a)?;
                 if self.prop(t)? {
                     let s = self.known_type(b)?;
-                    a = t;
-                    b = s;
-                    proof_tested = false;
-                    observed = false;
-                    path_len = 0;
-                    prev_a = 0;
-                    prev_b = 0;
-                    continue;
+                    return self.eq(t, s);
                 }
             }
 
@@ -777,7 +713,15 @@ impl Check<'_> {
 
             if !sep_tested
                 && !self.in_speculate
-                && self.has_compute_budget()
+                && (self.steps.saturating_sub(start_steps) >= 3072
+                    || spec_failed
+                    || (ha.is_some()
+                        && hb.is_some()
+                        && matches!(
+                            (self.node(a), self.node(b)),
+                            (Val::Const(_, 0), Val::Const(_, 0))
+                        )))
+                && (self.budget == u64::MAX || self.has_compute_budget())
                 && (ha.is_some() || hb.is_some())
             {
                 let closed_pair = self.top(a) == 0 && self.top(b) == 0;
@@ -1373,7 +1317,10 @@ impl Check<'_> {
                 path_buf[path_len] = (a, b);
                 path_len += 1;
             }
-            if !observed && !self.in_speculate && self.has_compute_budget() {
+            if !observed
+                && !self.in_speculate
+                && (self.budget == u64::MAX || self.has_compute_budget())
+            {
                 let candidate = |c: &Self, term: V, other: V| match c.node(term) {
                     Val::App(..) | Val::Let(..) | Val::Proj(..) => {
                         c.top(term) == 0

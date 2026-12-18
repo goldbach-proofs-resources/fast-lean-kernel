@@ -1304,3 +1304,118 @@ replacement = '''    let ident = FileIdentity::from_metadata(&meta);
 target = "unit_olean_lazy"
 positive_test = "phase2_lazy_one_wave_prefetch_and_uninterned_rollback_parity"
 negative_test = "issue367_lazy_sidecar_same_size_atomic_replace_rejected_by_file_identity"
+
+[[guards]]
+id = "v2_nat_overflow_returns_declined"
+category = "nat"
+file = "crates/flk-kernel/src/nat.rs"
+description = "Check::nat_limit_error must return Declined (exit 2) at top level instead of false Rejected (exit 1)"
+anchor = '''    fn nat_limit_error(&self, msg: &'static str) -> V2Error {
+        if self.in_speculate {
+            V2Error::BudgetExhausted
+        } else {
+            V2Error::declined(msg)
+        }
+    }'''
+replacement = '''    fn nat_limit_error(&self, msg: &'static str) -> V2Error {
+        if self.in_speculate {
+            V2Error::BudgetExhausted
+        } else {
+            V2Error::invalid("NAT_OVERFLOW", msg)
+        }
+    }'''
+target = "lib"
+positive_test = "nat::tests::oversized_stuck_nat_sub_defers_delta_and_deep_nat_iter_works"
+negative_test = "nat::tests::ind205_unified_max_bits_and_declined_overflow"
+
+[[guards]]
+id = "v2_ind_reflexive_after_whnf"
+category = "inductive"
+file = "crates/flk-kernel/src/inductive.rs"
+description = "recursive_field must detect reflexivity after telescope(whnf) so abbrev-wrapped Pi fields are not missed"
+anchor = "        b.reflexive |= !binders.is_empty();"
+replacement = "        b.reflexive |= matches!(self.node(t), Val::Pi(..));"
+target = "unit_quot_inductive"
+positive_test = "inductive_block_positivity_and_mdata_boundaries"
+negative_test = "ind205_reflexive_inductive_behind_abbrev_detected_after_whnf"
+
+[[guards]]
+id = "v2_src_const_name_bounds_parallel"
+category = "source"
+file = "crates/flk-kernel/src/source.rs"
+description = "translate_exprs_parallel must validate ExprTag::Const NameId bounds before 28-bit SrcExpr packing"
+anchor = '''                                if (hot.a as usize) >= num_names {
+                                    return Err(V2Error::invalid(
+                                        "INVALID_NAME",
+                                        format!(
+                                            "NameId({}) out of bounds in Const expr {idx}",
+                                            hot.a
+                                        ),
+                                    ));
+                                }'''
+replacement = '''                                if false && (hot.a as usize) >= num_names {
+                                    return Err(V2Error::invalid(
+                                        "INVALID_NAME",
+                                        format!(
+                                            "NameId({}) out of bounds in Const expr {idx}",
+                                            hot.a
+                                        ),
+                                    ));
+                                }'''
+target = "lib"
+positive_test = "eval_workspace_tests::ancestor_and_single_slot_keys_respect_free_variables"
+negative_test = "source::tests::ind205_const_name_out_of_bounds_28bit_alias_rejected"
+
+[[guards]]
+id = "v2_src_const_name_bounds_sync"
+category = "source"
+file = "crates/flk-kernel/src/source.rs"
+description = "sync_exprs_up_to must validate ExprTag::Const NameId bounds before 28-bit SrcExpr packing"
+anchor = '''                    if (hot.a as usize) >= arena.names.len() {
+                        return Err(V2Error::invalid(
+                            "INVALID_NAME",
+                            format!("NameId({}) out of bounds in Const expr {idx}", hot.a),
+                        ));
+                    }'''
+replacement = '''                    if false && (hot.a as usize) >= arena.names.len() {
+                        return Err(V2Error::invalid(
+                            "INVALID_NAME",
+                            format!("NameId({}) out of bounds in Const expr {idx}", hot.a),
+                        ));
+                    }'''
+target = "lib"
+positive_test = "eval_workspace_tests::ancestor_and_single_slot_keys_respect_free_variables"
+negative_test = "source::tests::ind205_const_name_out_of_bounds_28bit_alias_rejected"
+
+[[guards]]
+id = "v2_src_subset_cycle_detection"
+category = "source"
+file = "crates/flk-kernel/src/source.rs"
+description = "from_arena_subset must detect expression graph cycles via active DFS visiting set"
+anchor = '''                        ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                            if !visiting.insert(id.0) {
+                                return Err(V2Error::invalid(
+                                    "CYCLIC_EXPR",
+                                    format!("cyclic expression graph at ExprId({})", id.0),
+                                ));
+                            }'''
+replacement = '''                        ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                            if !visiting.insert(id.0) {
+                                return Ok(0);
+                            }'''
+target = "lib"
+positive_test = "eval_workspace_tests::ancestor_and_single_slot_keys_respect_free_variables"
+negative_test = "source::tests::ind205_from_arena_subset_rejects_cycles_and_accepts_diamonds"
+
+[[guards]]
+id = "v2_tx_validate_expr_u16_max_exact_fallback"
+category = "mod"
+file = "crates/flk-kernel/src/lib.rs"
+description = "validate_tx_expr must fall back to expr_has_loose_bvar_exact when loose_bvar_range saturates at u16::MAX"
+anchor = '''    if hot.loose_bvar_range > 0
+        && (hot.loose_bvar_range != u16::MAX || expr_has_loose_bvar_exact(arena, expr))
+    {'''
+replacement = '''    if hot.loose_bvar_range > 0 {'''
+target = "lib"
+positive_test = "eval_workspace_tests::ancestor_and_single_slot_keys_respect_free_variables"
+negative_test = "eval_workspace_tests::ind205_validate_tx_expr_saturated_u16_max_exact_fallback"

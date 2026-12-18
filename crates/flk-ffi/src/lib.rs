@@ -81,18 +81,21 @@ pub extern "C" fn flk_version() -> *const c_char {
 
 /// Verify a `lean4export` v3.1.0 NDJSON buffer in memory.
 ///
-/// Any panic across the `extern "C"` ABI boundary aborts the host process (Rust 1.81+ C-unwind
-/// boundary semantics, in addition to release `panic = "abort"`).
+/// Any panic across the `extern "C"` ABI boundary aborts the host process (Rust 1.81+ `extern "C"`
+/// ABI semantics, in addition to release `panic = "abort"`).
 ///
 /// # Safety
-/// - When `len > 0`, `data` must point to `len` initialized, readable bytes within a single
-///   allocated object, valid and not concurrently mutated for the duration of the call, and
-///   `len <= isize::MAX as usize`.
-/// - When `err_buf` is non-null and `err_buf_len > 0`: if `err_buf_len > isize::MAX as usize`,
-///   the function returns `FLK_STATUS_INVALID_ARG` without touching `err_buf`; otherwise
-///   `err_buf` must point to `err_buf_len` writable (possibly uninitialized) bytes within a
-///   single allocated object, valid and not concurrently read or written by other threads for
-///   the duration of the call, and must not overlap `data`.
+/// - `err_buf` / `err_buf_len` is checked first: when `err_buf` is non-null and
+///   `err_buf_len > isize::MAX as usize`, the function returns `FLK_STATUS_INVALID_ARG` without
+///   touching `err_buf`. Otherwise, when `err_buf` is non-null and `err_buf_len > 0`, `err_buf`
+///   must point to `err_buf_len` writable (possibly uninitialized) bytes within a single
+///   allocated object, valid and not concurrently read or written by other threads for the
+///   duration of the call, and must not overlap `data`.
+/// - When `len == 0`, `data` may be null. When `len > 0`: if `data` is null or
+///   `len > isize::MAX as usize`, the function returns `FLK_STATUS_INVALID_ARG` (and writes a
+///   diagnostic into `err_buf` when valid); otherwise `data` must point to `len` initialized,
+///   readable bytes within a single allocated object, valid and not concurrently mutated for the
+///   duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn flk_verify_ndjson(
     data: *const u8,
@@ -143,18 +146,21 @@ pub unsafe extern "C" fn flk_verify_ndjson(
 
 /// Verify a standalone `KPRF\x01` binary proof bundle in memory.
 ///
-/// Any panic across the `extern "C"` ABI boundary aborts the host process (Rust 1.81+ C-unwind
-/// boundary semantics, in addition to release `panic = "abort"`).
+/// Any panic across the `extern "C"` ABI boundary aborts the host process (Rust 1.81+ `extern "C"`
+/// ABI semantics, in addition to release `panic = "abort"`).
 ///
 /// # Safety
-/// - When `len > 0`, `data` must point to `len` initialized, readable bytes within a single
-///   allocated object, valid and not concurrently mutated for the duration of the call, and
-///   `len <= isize::MAX as usize`.
-/// - When `err_buf` is non-null and `err_buf_len > 0`: if `err_buf_len > isize::MAX as usize`,
-///   the function returns `FLK_STATUS_INVALID_ARG` without touching `err_buf`; otherwise
-///   `err_buf` must point to `err_buf_len` writable (possibly uninitialized) bytes within a
-///   single allocated object, valid and not concurrently read or written by other threads for
-///   the duration of the call, and must not overlap `data`.
+/// - `err_buf` / `err_buf_len` is checked first: when `err_buf` is non-null and
+///   `err_buf_len > isize::MAX as usize`, the function returns `FLK_STATUS_INVALID_ARG` without
+///   touching `err_buf`. Otherwise, when `err_buf` is non-null and `err_buf_len > 0`, `err_buf`
+///   must point to `err_buf_len` writable (possibly uninitialized) bytes within a single
+///   allocated object, valid and not concurrently read or written by other threads for the
+///   duration of the call, and must not overlap `data`.
+/// - When `len == 0`, `data` may be null. When `len > 0`: if `data` is null or
+///   `len > isize::MAX as usize`, the function returns `FLK_STATUS_INVALID_ARG` (and writes a
+///   diagnostic into `err_buf` when valid); otherwise `data` must point to `len` initialized,
+///   readable bytes within a single allocated object, valid and not concurrently mutated for the
+///   duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn flk_verify_kproof(
     data: *const u8,
@@ -214,18 +220,21 @@ pub unsafe extern "C" fn flk_verify_kproof(
 /// Verify keyless SHA-256 integrity and structural arena bounds of an in-memory
 /// `FLKSNAP\x01` snapshot payload (does NOT re-typecheck declarations).
 ///
-/// Any panic across the `extern "C"` ABI boundary aborts the host process (Rust 1.81+ C-unwind
-/// boundary semantics, in addition to release `panic = "abort"`).
+/// Any panic across the `extern "C"` ABI boundary aborts the host process (Rust 1.81+ `extern "C"`
+/// ABI semantics, in addition to release `panic = "abort"`).
 ///
 /// # Safety
-/// - When `len > 0`, `data` must point to `len` initialized, readable bytes within a single
-///   allocated object, valid and not concurrently mutated for the duration of the call, and
-///   `len <= isize::MAX as usize`.
-/// - When `err_buf` is non-null and `err_buf_len > 0`: if `err_buf_len > isize::MAX as usize`,
-///   the function returns `FLK_STATUS_INVALID_ARG` without touching `err_buf`; otherwise
-///   `err_buf` must point to `err_buf_len` writable (possibly uninitialized) bytes within a
-///   single allocated object, valid and not concurrently read or written by other threads for
-///   the duration of the call, and must not overlap `data`.
+/// - `err_buf` / `err_buf_len` is checked first: when `err_buf` is non-null and
+///   `err_buf_len > isize::MAX as usize`, the function returns `FLK_STATUS_INVALID_ARG` without
+///   touching `err_buf`. Otherwise, when `err_buf` is non-null and `err_buf_len > 0`, `err_buf`
+///   must point to `err_buf_len` writable (possibly uninitialized) bytes within a single
+///   allocated object, valid and not concurrently read or written by other threads for the
+///   duration of the call, and must not overlap `data`.
+/// - When `len == 0`, `data` may be null. When `len > 0`: if `data` is null or
+///   `len > isize::MAX as usize`, the function returns `FLK_STATUS_INVALID_ARG` (and writes a
+///   diagnostic into `err_buf` when valid); otherwise `data` must point to `len` initialized,
+///   readable bytes within a single allocated object, valid and not concurrently mutated for the
+///   duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn flk_verify_snapshot(
     data: *const u8,
@@ -386,36 +395,62 @@ mod tests {
         const ERR_CAP: usize = 128;
         let mut err = [MaybeUninit::<u8>::uninit(); ERR_CAP];
         let err_ptr = err.as_mut_ptr().cast::<u8>();
+        let read_non_empty_utf8 = |ptr: *const u8| -> String {
+            let s = unsafe { CStr::from_ptr(ptr.cast::<c_char>()) }
+                .to_str()
+                .expect("diagnostic must be valid UTF-8");
+            assert!(!s.is_empty(), "diagnostic must be non-empty");
+            s.to_string()
+        };
         assert_eq!(
             unsafe { flk_verify_ndjson(std::ptr::null(), 0, true, 1, err_ptr, ERR_CAP) },
             FLK_STATUS_REJECTED
         );
+        let _ = read_non_empty_utf8(err_ptr);
         assert_eq!(
             unsafe { flk_verify_kproof(std::ptr::null(), 0, true, 1, err_ptr, ERR_CAP) },
             FLK_STATUS_REJECTED
         );
+        let _ = read_non_empty_utf8(err_ptr);
         assert_eq!(
             unsafe { flk_verify_snapshot(std::ptr::null(), 0, 1, err_ptr, ERR_CAP) },
             FLK_STATUS_REJECTED
         );
+        let _ = read_non_empty_utf8(err_ptr);
+
+        // 3b. `data == null` with `len > 0` returns `FLK_STATUS_INVALID_ARG` across all 3 entrypoints.
+        assert_eq!(
+            unsafe { flk_verify_ndjson(std::ptr::null(), 10, true, 1, err_ptr, ERR_CAP) },
+            FLK_STATUS_INVALID_ARG
+        );
+        assert!(read_non_empty_utf8(err_ptr).starts_with("INVALID_ARG"));
+        assert_eq!(
+            unsafe { flk_verify_kproof(std::ptr::null(), 10, true, 1, err_ptr, ERR_CAP) },
+            FLK_STATUS_INVALID_ARG
+        );
+        assert!(read_non_empty_utf8(err_ptr).starts_with("INVALID_ARG"));
+        assert_eq!(
+            unsafe { flk_verify_snapshot(std::ptr::null(), 10, 1, err_ptr, ERR_CAP) },
+            FLK_STATUS_INVALID_ARG
+        );
+        assert!(read_non_empty_utf8(err_ptr).starts_with("INVALID_ARG"));
 
         // 4. `len > isize::MAX` returns `FLK_STATUS_INVALID_ARG` across all 3 entrypoints.
         assert_eq!(
             unsafe { flk_verify_ndjson(bad_bytes.as_ptr(), over_isize, true, 1, err_ptr, ERR_CAP) },
             FLK_STATUS_INVALID_ARG
         );
-        assert!(unsafe { CStr::from_ptr(err_ptr.cast::<c_char>()) }
-            .to_str()
-            .unwrap()
-            .contains("isize::MAX"));
+        assert!(read_non_empty_utf8(err_ptr).contains("isize::MAX"));
         assert_eq!(
             unsafe { flk_verify_kproof(bad_bytes.as_ptr(), over_isize, true, 1, err_ptr, ERR_CAP) },
             FLK_STATUS_INVALID_ARG
         );
+        assert!(read_non_empty_utf8(err_ptr).contains("isize::MAX"));
         assert_eq!(
             unsafe { flk_verify_snapshot(bad_bytes.as_ptr(), over_isize, 1, err_ptr, ERR_CAP) },
             FLK_STATUS_INVALID_ARG
         );
+        assert!(read_non_empty_utf8(err_ptr).contains("isize::MAX"));
 
         // 5. `err_buf_len > isize::MAX` returns `FLK_STATUS_INVALID_ARG` and leaves `err_buf` untouched.
         let mut untouched = [0x5Au8; 8];
@@ -489,6 +524,95 @@ mod tests {
                 .expect("truncated diagnostic must be valid UTF-8");
             assert_eq!(text, expected, "cap={cap}");
             assert!(text.len() < cap);
+        }
+    }
+
+    #[test]
+    fn ffi_verify_ndjson_e2e_err_buf_len_one_and_utf8_truncation() {
+        // Real ill-typed NDJSON whose declaration name embeds 2-, 3-, and 4-byte UTF-8 scalars
+        // ("α→ℕ😀"), producing a kernel diagnostic containing the multi-byte sequence.
+        let bad_utf8_ndjson = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"α→ℕ😀\"}}\n",
+            "{\"ie\":0,\"sort\":0}\n",
+            "{\"def\":{\"name\":1,\"levelParams\":[],\"type\":0,\"value\":0,\"hints\":\"opaque\",\"safety\":\"safe\",\"all\":[1]}}\n"
+        )
+        .as_bytes();
+
+        // 1. Capture full diagnostic across the `extern "C"` boundary and verify 4-byte UTF-8 is present.
+        let mut full_buf = [MaybeUninit::<u8>::uninit(); 512];
+        let full_ptr = full_buf.as_mut_ptr().cast::<u8>();
+        let rc = unsafe {
+            flk_verify_ndjson(
+                bad_utf8_ndjson.as_ptr(),
+                bad_utf8_ndjson.len(),
+                true,
+                1,
+                full_ptr,
+                512,
+            )
+        };
+        assert_eq!(rc, FLK_STATUS_REJECTED);
+        let full_msg = unsafe { CStr::from_ptr(full_ptr.cast::<c_char>()) }
+            .to_str()
+            .expect("full diagnostic must be valid UTF-8")
+            .to_string();
+        let needle = "α→ℕ😀";
+        let needle_start = full_msg
+            .find(needle)
+            .unwrap_or_else(|| panic!("expected {needle:?} in diagnostic, got {full_msg:?}"));
+
+        // 2. `err_buf_len == 1` across `flk_verify_ndjson` writes ONLY `'\0'` and leaves trailing bytes untouched.
+        let mut one_plus_guard = [0xA5u8; 2];
+        let one_rc = unsafe {
+            flk_verify_ndjson(
+                bad_utf8_ndjson.as_ptr(),
+                bad_utf8_ndjson.len(),
+                true,
+                1,
+                one_plus_guard.as_mut_ptr(),
+                1,
+            )
+        };
+        assert_eq!(one_rc, FLK_STATUS_REJECTED);
+        assert_eq!(one_plus_guard[0], 0, "err_buf_len == 1 must write NUL");
+        assert_eq!(
+            one_plus_guard[1], 0xA5,
+            "err_buf_len == 1 must not overwrite past capacity"
+        );
+
+        // 3. Sweep `err_buf_len` through every interior byte of "α→ℕ😀" (including the 4-byte '😀').
+        let sweep_start = needle_start.saturating_add(1);
+        let sweep_end = needle_start + needle.len() + 2;
+        for cap in sweep_start..=sweep_end {
+            let mut raw = vec![MaybeUninit::<u8>::uninit(); cap];
+            let ptr = raw.as_mut_ptr().cast::<u8>();
+            let tr_rc = unsafe {
+                flk_verify_ndjson(
+                    bad_utf8_ndjson.as_ptr(),
+                    bad_utf8_ndjson.len(),
+                    true,
+                    1,
+                    ptr,
+                    cap,
+                )
+            };
+            assert_eq!(tr_rc, FLK_STATUS_REJECTED);
+            let text = unsafe { CStr::from_ptr(ptr.cast::<c_char>()) }
+                .to_str()
+                .expect("truncated diagnostic across FFI must be valid UTF-8");
+            assert!(
+                full_msg.starts_with(text),
+                "cap={cap}: {text:?} is not a prefix of {full_msg:?}"
+            );
+            assert!(text.len() < cap, "cap={cap}: missing NUL slack");
+            // Ensure maximal valid scalar prefix was preserved (adding next char would not fit).
+            if let Some(next_ch) = full_msg[text.len()..].chars().next() {
+                assert!(
+                    text.len() + next_ch.len_utf8() > cap - 1,
+                    "cap={cap}: truncated too early before {next_ch:?}"
+                );
+            }
         }
     }
 }

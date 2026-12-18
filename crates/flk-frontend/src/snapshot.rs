@@ -3,14 +3,22 @@
 
 //! Persistent binary `.flksnap` verified environment snapshots (`FLKSNAP\x01`).
 //!
-//! Security & integrity guarantees:
+//! Integrity & trust-boundary guarantees:
 //! - 100% safe Rust (`#![forbid(unsafe_code)]`), zero external serialization crates.
-//! - 16 MiB parallel-striped pure-Rust FIPS 180-4 SHA-256 + TOC Merkle root verified
-//!   in full BEFORE deserializing a single table entry.
-//! - Bounds-checked, overflow-safe, OOM-capped decoding (`try_reserve_exact` against
-//!   remaining byte lengths) + full post-load table index verification in `GlobalArena`.
-//! - Optional input provenance re-hashing (`verify_snapshot_inputs`) detects any drift
-//!   or deletion of underlying `.olean` / `.olean.private` / `.olean.server` files.
+//! - **Unkeyed integrity only (not cryptographic authentication)**: the 16 MiB striped
+//!   FIPS 180-4 SHA-256 digests and single-level header/TOC root detect accidental corruption,
+//!   truncation, and mid-load mutation, but do **not** prevent an attacker with write access
+//!   from forging a new snapshot and recomputing its unkeyed SHA-256 root. Cross-host trust
+//!   requires external signing/HMAC or `--verify-snapshot-inputs` against trusted `.olean`/`.kproof`
+//!   files.
+//! - Single-pass streaming load + inline stripe SHA-256 verification eliminates same-length
+//!   verify-then-read TOCTOU windows on disk.
+//! - Bounds-checked, overflow-safe, OOM-capped decoding (`MIN_SNAPSHOT_STRIPE_SIZE` floor +
+//!   `try_reserve_exact` against remaining byte lengths) + full post-load table index
+//!   verification in `GlobalArena`.
+//! - Optional input provenance re-hashing (`verify_snapshot_inputs`) fails closed on empty
+//!   provenance and detects any drift or deletion of underlying `.olean` / `.olean.private` /
+//!   `.olean.server` / `.kproof` files.
 
 use crate::arena::intern::{DeclMeta, GlobalArena, InductiveBlockSpan, SnapshotArenaParts};
 use crate::kernel::CheckPolicy;
@@ -24,9 +32,11 @@ use num_bigint::BigUint;
 use std::fmt::Write as _;
 
 #[cfg(feature = "native-io")]
+use crate::parse::kproof::DEFAULT_MAX_KPROOF_FILE_BYTES;
+#[cfg(feature = "native-io")]
 use crate::parse::olean_loader::{
-    open_regular_file_nofollow, LoadedInputDigest, OleanSearchPath, ResolveCache,
-    DEFAULT_MAX_OLEAN_FILE_BYTES,
+    open_regular_file_nofollow, open_regular_file_within_roots, LoadedInputDigest, OleanSearchPath,
+    ResolveCache, DEFAULT_MAX_OLEAN_FILE_BYTES,
 };
 #[cfg(feature = "native-io")]
 use crate::parse::olean_private::open_sibling;
@@ -35,7 +45,7 @@ use std::fs::{self, File};
 #[cfg(feature = "native-io")]
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 #[cfg(feature = "native-io")]
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 #[cfg(feature = "native-io")]
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 #[cfg(feature = "native-io")]
@@ -43,9 +53,13 @@ use std::sync::Mutex;
 
 pub const SNAPSHOT_MAGIC: &[u8; 8] = b"FLKSNAP\x01";
 pub const SNAPSHOT_FORMAT_VERSION: u32 = 1;
+pub const MIN_SNAPSHOT_STRIPE_SIZE: usize = 64 * 1024; // 64 KiB floor prevents stripe-table OOM
 pub const SNAPSHOT_STRIPE_SIZE: usize = 16 * 1024 * 1024; // 16 MiB
 pub const MAX_SNAPSHOT_STRIPE_SIZE: usize = 64 * 1024 * 1024;
 pub const MAX_SNAPSHOT_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB
+pub const MAX_SNAPSHOT_STRIPES: usize =
+    (MAX_SNAPSHOT_BYTES / (MIN_SNAPSHOT_STRIPE_SIZE as u64)) as usize;
+const _: () = assert!(MAX_SNAPSHOT_STRIPES > 0);
 const HEADER_LEN: usize = 80;
 const TOC_ENTRY_LEN: usize = 20;
 const MERKLE_DOMAIN_TAG: &[u8] = b"FLKSNAP_V1_ROOT";
@@ -66,7 +80,7 @@ const SEC_IND_BLOCKS: u32 = 7;
 const SEC_EXTRA_THEOREMS: u32 = 8;
 const NUM_SECTIONS: usize = 8;
 
-/// Cryptographic provenance of one `.olean` or sidecar file verified to build a snapshot.
+/// SHA-256 integrity provenance of one `.olean`, sidecar, or `.kproof` file verified to build a snapshot.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SnapshotInputProvenance {
     pub module: String,
@@ -89,7 +103,7 @@ impl From<&LoadedInputDigest> for SnapshotInputProvenance {
     }
 }
 
-/// Verified snapshot metadata authenticated by the snapshot's Merkle root.
+/// Snapshot metadata covered by the snapshot's unkeyed SHA-256 integrity root digest.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SnapshotMeta {
     pub policy: CheckPolicy,
@@ -182,10 +196,19 @@ fn compute_stripe_digests(payload: &[u8], stripe_size: usize, threads: usize) ->
                         local
                     }));
                 }
+                let mut panic_payload = None;
                 for j in joins {
-                    if let Ok(part) = j.join() {
-                        results.push(part);
+                    match j.join() {
+                        Ok(part) => results.push(part),
+                        Err(payload) => {
+                            if panic_payload.is_none() {
+                                panic_payload = Some(payload);
+                            }
+                        }
                     }
+                }
+                if let Some(payload) = panic_payload {
+                    std::panic::resume_unwind(payload);
                 }
             });
             let dst = out_lock.into_inner().expect("stripe lock");
@@ -209,7 +232,9 @@ fn compute_stripe_digests(payload: &[u8], stripe_size: usize, threads: usize) ->
     out
 }
 
-fn compute_merkle_root(
+/// Single-level unkeyed SHA-256 integrity digest over header prefix, TOC, and stripe digests.
+/// Detects accidental corruption/truncation (not cryptographic authentication against forgery).
+fn compute_integrity_root(
     header_prefix: &[u8; 48],
     toc_bytes: &[u8],
     stripes: &[[u8; 32]],
@@ -623,24 +648,154 @@ impl SnapSource for SliceSource<'_> {
     }
 }
 
+/// Single-pass streaming payload reader that verifies every stripe's SHA-256 digest inline
+/// as bytes are consumed, eliminating verify-then-read TOCTOU windows on disk.
 #[cfg(feature = "native-io")]
-struct FileSectionSource<'a> {
-    reader: &'a mut BufReader<File>,
+struct VerifyingStripeReader {
+    reader: BufReader<File>,
+    recorded_stripes: Vec<[u8; 32]>,
+    stripe_size: usize,
+    payload_len: usize,
+    bytes_read: usize,
+    stripe_idx: usize,
+    stripe_pos: usize,
+    hasher: Sha256,
+    full_hasher: Option<Sha256>,
+}
+
+#[cfg(feature = "native-io")]
+impl VerifyingStripeReader {
+    fn new(
+        reader: BufReader<File>,
+        recorded_stripes: Vec<[u8; 32]>,
+        stripe_size: usize,
+        payload_len: usize,
+        full_hasher: Option<Sha256>,
+    ) -> Self {
+        Self {
+            reader,
+            recorded_stripes,
+            stripe_size,
+            payload_len,
+            bytes_read: 0,
+            stripe_idx: 0,
+            stripe_pos: 0,
+            hasher: Sha256::new(),
+            full_hasher,
+        }
+    }
+
+    fn read_exact_payload(&mut self, dst: &mut [u8]) -> Result<(), KernelError> {
+        if dst.len() > self.payload_len.saturating_sub(self.bytes_read) {
+            return Err(corrupt("unexpected EOF in snapshot section"));
+        }
+        self.reader.read_exact(dst).map_err(|e| {
+            if e.kind() == io::ErrorKind::UnexpectedEof {
+                corrupt("snapshot truncated during streaming verification")
+            } else {
+                KernelError::new(
+                    "SNAPSHOT_IO",
+                    format!("failed reading snapshot section: {e}"),
+                )
+            }
+        })?;
+        if let Some(fh) = &mut self.full_hasher {
+            fh.update(dst);
+        }
+        let mut off = 0usize;
+        while off < dst.len() {
+            let room = self.stripe_size - self.stripe_pos;
+            let take = (dst.len() - off).min(room);
+            self.hasher.update(&dst[off..off + take]);
+            off += take;
+            self.stripe_pos += take;
+            self.bytes_read += take;
+            if self.stripe_pos == self.stripe_size || self.bytes_read == self.payload_len {
+                let actual = std::mem::take(&mut self.hasher).finalize();
+                let Some(expected) = self.recorded_stripes.get(self.stripe_idx) else {
+                    return Err(corrupt("snapshot stripe index out of bounds"));
+                };
+                if actual != *expected {
+                    return Err(corrupt(
+                        "snapshot payload stripe SHA-256 verification failed (corrupted or tampered payload)",
+                    ));
+                }
+                self.stripe_idx += 1;
+                self.stripe_pos = 0;
+            }
+        }
+        Ok(())
+    }
+
+    fn skip_and_hash(&mut self, mut len: usize) -> Result<(), KernelError> {
+        let mut scratch = [0u8; 16 * 1024];
+        while len > 0 {
+            let chunk = len.min(scratch.len());
+            self.read_exact_payload(&mut scratch[..chunk])?;
+            len -= chunk;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Option<[u8; 32]>, KernelError> {
+        if self.payload_len == 0 {
+            let empty = Sha256::new().finalize();
+            if self.recorded_stripes.len() != 1 || self.recorded_stripes[0] != empty {
+                return Err(corrupt(
+                    "snapshot payload stripe SHA-256 verification failed (corrupted or tampered payload)",
+                ));
+            }
+            self.stripe_idx = 1;
+        } else if self.bytes_read < self.payload_len {
+            let rem = self.payload_len - self.bytes_read;
+            self.skip_and_hash(rem)?;
+        }
+        if self.stripe_idx != self.recorded_stripes.len() {
+            return Err(corrupt(
+                "snapshot payload stripe count mismatch after streaming verification",
+            ));
+        }
+        // Reject concurrent file growth / trailing bytes beyond header total length.
+        let mut extra = [0u8; 1];
+        loop {
+            match self.reader.read(&mut extra) {
+                Ok(0) => break,
+                Ok(_) => {
+                    return Err(corrupt(
+                        "snapshot file grew or has trailing bytes during verification",
+                    ));
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(KernelError::new(
+                        "SNAPSHOT_IO",
+                        format!("failed checking snapshot EOF: {e}"),
+                    ));
+                }
+            }
+        }
+        Ok(self.full_hasher.map(|h| h.finalize()))
+    }
+}
+
+#[cfg(feature = "native-io")]
+struct VerifyingSectionSource<'a> {
+    verifier: &'a mut VerifyingStripeReader,
     remaining: usize,
 }
 
 #[cfg(feature = "native-io")]
-impl<'a> FileSectionSource<'a> {
-    fn new(reader: &'a mut BufReader<File>, len: usize) -> Self {
+impl<'a> VerifyingSectionSource<'a> {
+    fn new(verifier: &'a mut VerifyingStripeReader, len: usize) -> Self {
         Self {
-            reader,
+            verifier,
             remaining: len,
         }
     }
 }
 
 #[cfg(feature = "native-io")]
-impl SnapSource for FileSectionSource<'_> {
+impl SnapSource for VerifyingSectionSource<'_> {
     #[inline]
     fn remaining(&self) -> usize {
         self.remaining
@@ -651,16 +806,7 @@ impl SnapSource for FileSectionSource<'_> {
         if dst.len() > self.remaining {
             return Err(corrupt("unexpected EOF in snapshot section"));
         }
-        self.reader.read_exact(dst).map_err(|e| {
-            if e.kind() == io::ErrorKind::UnexpectedEof {
-                corrupt("unexpected EOF in snapshot section")
-            } else {
-                KernelError::new(
-                    "SNAPSHOT_IO",
-                    format!("failed reading snapshot section: {e}"),
-                )
-            }
-        })?;
+        self.verifier.read_exact_payload(dst)?;
         self.remaining -= dst.len();
         Ok(())
     }
@@ -1040,7 +1186,7 @@ fn u8_to_binder_info(raw: u8) -> Result<BinderInfo, KernelError> {
 // =============================================================================
 
 /// Encode a verified `GlobalArena` and metadata into a `FLKSNAP\x01` byte buffer
-/// protected by 16 MiB parallel-striped SHA-256 + TOC Merkle root.
+/// protected by 16 MiB parallel-striped SHA-256 + header/TOC/stripe SHA-256 integrity root.
 pub fn encode_snapshot_bytes(
     arena: &GlobalArena,
     opts: &SnapshotSaveOptions<'_>,
@@ -1236,7 +1382,7 @@ fn validate_encode_inputs(
     opts: &SnapshotSaveOptions<'_>,
     stripe_size: usize,
 ) -> Result<u32, KernelError> {
-    if stripe_size == 0 || stripe_size > MAX_SNAPSHOT_STRIPE_SIZE {
+    if !(MIN_SNAPSHOT_STRIPE_SIZE..=MAX_SNAPSHOT_STRIPE_SIZE).contains(&stripe_size) {
         return Err(corrupt("invalid snapshot stripe size"));
     }
     if arena.expr_hot.len() != arena.expr_uses.len() {
@@ -1290,7 +1436,7 @@ fn build_toc_and_header(
     header_prefix[40..44].copy_from_slice(&(toc.len() as u32).to_le_bytes());
     header_prefix[44..48].copy_from_slice(&stripe_count.to_le_bytes());
 
-    let merkle_root = compute_merkle_root(&header_prefix, &toc_bytes, stripes);
+    let merkle_root = compute_integrity_root(&header_prefix, &toc_bytes, stripes);
     Ok(EncodedHeader {
         toc_bytes,
         header_prefix,
@@ -1392,9 +1538,9 @@ fn parse_snapshot_header(
     }
     let policy = u32_to_policy(u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]))?;
     let stripe_size = u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]) as usize;
-    if stripe_size == 0 || stripe_size > MAX_SNAPSHOT_STRIPE_SIZE {
+    if !(MIN_SNAPSHOT_STRIPE_SIZE..=MAX_SNAPSHOT_STRIPE_SIZE).contains(&stripe_size) {
         return Err(corrupt(format!(
-            "invalid snapshot stripe size {stripe_size}"
+            "invalid snapshot stripe size {stripe_size} (must be in {MIN_SNAPSHOT_STRIPE_SIZE}..={MAX_SNAPSHOT_STRIPE_SIZE})"
         )));
     }
     let verified_decl_len = u64::from_le_bytes([
@@ -1412,6 +1558,11 @@ fn parse_snapshot_header(
     let payload_len = usize::try_from(payload_len_u64)
         .map_err(|_| corrupt("snapshot payload length overflow"))?;
     let expected_stripes = payload_len.div_ceil(stripe_size).max(1);
+    if expected_stripes > MAX_SNAPSHOT_STRIPES {
+        return Err(corrupt(format!(
+            "snapshot stripe count {expected_stripes} exceeds maximum {MAX_SNAPSHOT_STRIPES}"
+        )));
+    }
     if stripe_count != expected_stripes {
         return Err(corrupt(format!(
             "snapshot stripe count {stripe_count} does not match expected {expected_stripes}"
@@ -1743,8 +1894,11 @@ fn assemble_loaded_snapshot(
     Ok(LoadedSnapshot { arena, meta })
 }
 
-/// Verify the TOC Merkle root and all parallel-striped 16 MiB SHA-256 digests, then
-/// bounds-check and reconstruct a verified `GlobalArena` from a `FLKSNAP\x01` buffer.
+/// Verify the unkeyed SHA-256 integrity root and all striped SHA-256 digests, then
+/// bounds-check and reconstruct a `GlobalArena` from a `FLKSNAP\x01` buffer.
+///
+/// Note: `.flksnap` provides unkeyed integrity against corruption/truncation, not cryptographic
+/// authentication against a maliciously re-hashed snapshot.
 pub fn decode_snapshot_bytes(bytes: &[u8], threads: usize) -> Result<LoadedSnapshot, KernelError> {
     if bytes.len() < HEADER_LEN {
         return Err(corrupt("snapshot truncated before header"));
@@ -1753,18 +1907,21 @@ pub fn decode_snapshot_bytes(bytes: &[u8], threads: usize) -> Result<LoadedSnaps
     hdr_bytes.copy_from_slice(&bytes[..HEADER_LEN]);
     let hdr = parse_snapshot_header(&hdr_bytes, bytes.len() as u64)?;
 
-    // 1. Authenticate header + TOC + stripe digest table against Merkle root FIRST.
+    // 1. Verify header + TOC + stripe digest table against unkeyed integrity root FIRST.
     let toc_slice = &bytes[hdr.toc_start..hdr.stripes_start];
     let stripes_slice = &bytes[hdr.stripes_start..hdr.payload_start];
-    let mut recorded_stripes = Vec::with_capacity(hdr.stripe_count);
+    let mut recorded_stripes = Vec::new();
+    recorded_stripes
+        .try_reserve_exact(hdr.stripe_count)
+        .map_err(|_| corrupt("snapshot stripe table allocation failed"))?;
     for &d in stripes_slice.as_chunks::<32>().0 {
         recorded_stripes.push(d);
     }
 
-    let actual_root = compute_merkle_root(&hdr.header_prefix, toc_slice, &recorded_stripes);
+    let actual_root = compute_integrity_root(&hdr.header_prefix, toc_slice, &recorded_stripes);
     if actual_root != hdr.recorded_root {
         return Err(corrupt(
-            "snapshot Merkle root verification failed (tampered header/TOC/stripes)",
+            "snapshot integrity root verification failed (corrupted or modified header/TOC/stripes)",
         ));
     }
 
@@ -2019,163 +2176,36 @@ fn save_snapshot_file_with_stripe_size(
     Ok(meta)
 }
 
-#[cfg(feature = "native-io")]
-fn verify_file_stripes_bounded(
-    file: &mut File,
-    payload_start: u64,
-    payload_len: usize,
-    stripe_size: usize,
-    recorded_stripes: &[[u8; 32]],
-    threads: usize,
-) -> Result<(), KernelError> {
-    let stripe_count = recorded_stripes.len();
-    if payload_len == 0 {
-        let empty = Sha256::new().finalize();
-        if stripe_count != 1 || recorded_stripes[0] != empty {
-            return Err(corrupt(
-                "snapshot payload stripe SHA-256 verification failed (corrupted or tampered payload)",
-            ));
-        }
-        return Ok(());
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt;
-        // Cap concurrent stripe buffers at 8 (<= 128 MiB even on 48C) to keep peak RAM bounded.
-        let eff = threads.clamp(1, 8).min(stripe_count);
-        let read_exact_at = |f: &File,
-                             mut buf: &mut [u8],
-                             mut offset: u64|
-         -> Result<(), KernelError> {
-            while !buf.is_empty() {
-                match f.read_at(buf, offset) {
-                    Ok(0) => return Err(corrupt("snapshot truncated during stripe verification")),
-                    Ok(n) => {
-                        buf = &mut buf[n..];
-                        offset += n as u64;
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => {
-                        return Err(KernelError::new(
-                            "SNAPSHOT_IO",
-                            format!("failed reading snapshot stripe: {e}"),
-                        ));
-                    }
-                }
-            }
-            Ok(())
-        };
-
-        if eff > 1 {
-            let file_ref: &File = file;
-            let next = AtomicUsize::new(0);
-            let first_err: Mutex<Option<KernelError>> = Mutex::new(None);
-            std::thread::scope(|scope| {
-                let mut joins = Vec::with_capacity(eff);
-                for _ in 0..eff {
-                    let next = &next;
-                    let first_err = &first_err;
-                    joins.push(scope.spawn(move || {
-                        let mut buf = vec![0u8; stripe_size];
-                        loop {
-                            if first_err.lock().expect("stripe err").is_some() {
-                                break;
-                            }
-                            let idx = next.fetch_add(1, Ordering::Relaxed);
-                            if idx >= stripe_count {
-                                break;
-                            }
-                            let start = idx * stripe_size;
-                            let len = (payload_len - start).min(stripe_size);
-                            if let Err(err) =
-                                read_exact_at(file_ref, &mut buf[..len], payload_start + start as u64)
-                            {
-                                let mut g = first_err.lock().expect("stripe err");
-                                if g.is_none() {
-                                    *g = Some(err);
-                                }
-                                break;
-                            }
-                            let mut h = Sha256::new();
-                            h.update(&buf[..len]);
-                            if h.finalize() != recorded_stripes[idx] {
-                                let mut g = first_err.lock().expect("stripe err");
-                                if g.is_none() {
-                                    *g = Some(corrupt(
-                                        "snapshot payload stripe SHA-256 verification failed (corrupted or tampered payload)",
-                                    ));
-                                }
-                                break;
-                            }
-                        }
-                    }));
-                }
-                for j in joins {
-                    let _ = j.join();
-                }
-            });
-            if let Some(err) = first_err.into_inner().expect("stripe err") {
-                return Err(err);
-            }
-            return Ok(());
-        }
-
-        let mut buf = vec![0u8; stripe_size.min(payload_len)];
-        for (idx, expected) in recorded_stripes.iter().enumerate() {
-            let start = idx * stripe_size;
-            let len = (payload_len - start).min(stripe_size);
-            read_exact_at(file, &mut buf[..len], payload_start + start as u64)?;
-            let mut h = Sha256::new();
-            h.update(&buf[..len]);
-            if &h.finalize() != expected {
-                return Err(corrupt(
-                    "snapshot payload stripe SHA-256 verification failed (corrupted or tampered payload)",
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    #[cfg(not(unix))]
-    {
-        let _ = threads;
-        file.seek(SeekFrom::Start(payload_start)).map_err(|e| {
-            KernelError::new(
-                "SNAPSHOT_IO",
-                format!("failed seeking snapshot payload: {e}"),
-            )
-        })?;
-        let mut buf = vec![0u8; stripe_size.min(payload_len)];
-        for (idx, expected) in recorded_stripes.iter().enumerate() {
-            let start = idx * stripe_size;
-            let len = (payload_len - start).min(stripe_size);
-            file.read_exact(&mut buf[..len]).map_err(|e| {
-                if e.kind() == io::ErrorKind::UnexpectedEof {
-                    corrupt("snapshot truncated during stripe verification")
-                } else {
-                    KernelError::new(
-                        "SNAPSHOT_IO",
-                        format!("failed reading snapshot stripe: {e}"),
-                    )
-                }
-            })?;
-            let mut h = Sha256::new();
-            h.update(&buf[..len]);
-            if &h.finalize() != expected {
-                return Err(corrupt(
-                    "snapshot payload stripe SHA-256 verification failed (corrupted or tampered payload)",
-                ));
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Safely open, bound-verify (streaming 16 MiB stripes), and stream-reconstruct a `.flksnap`
-/// snapshot file without holding a redundant full-file copy in RAM.
+/// Safely open and single-pass stream-verify/reconstruct a `.flksnap` snapshot file on disk.
+///
+/// Every payload byte is read once through `VerifyingStripeReader`, hashing inline against the
+/// recorded per-stripe SHA-256 digests to eliminate verify-then-read TOCTOU overwrite windows
+/// without buffering a redundant full-file copy in RAM.
 #[cfg(feature = "native-io")]
 pub fn load_snapshot_file(path: &Path, threads: usize) -> Result<LoadedSnapshot, KernelError> {
+    let _ = threads;
+    let (loaded, _bytes, _sha) = load_snapshot_file_inner(path, false)?;
+    Ok(loaded)
+}
+
+/// Like [`load_snapshot_file`], additionally returning the exact `(file_bytes, file_sha256_hex)`
+/// computed over the exact bytes streamed in the same single pass (zero second read / zero TOCTOU).
+#[cfg(feature = "native-io")]
+pub fn load_snapshot_file_with_digest(
+    path: &Path,
+    threads: usize,
+) -> Result<(LoadedSnapshot, u64, String), KernelError> {
+    let _ = threads;
+    let (loaded, bytes, sha_opt) = load_snapshot_file_inner(path, true)?;
+    let sha = sha_opt.expect("full digest requested");
+    Ok((loaded, bytes, sha))
+}
+
+#[cfg(feature = "native-io")]
+fn load_snapshot_file_inner(
+    path: &Path,
+    compute_full_digest: bool,
+) -> Result<(LoadedSnapshot, u64, Option<String>), KernelError> {
     let (mut file, file_meta) = open_regular_file_nofollow(path, "SNAPSHOT_IO")?;
     let total_len = file_meta.len();
     if total_len > MAX_SNAPSHOT_BYTES {
@@ -2198,7 +2228,11 @@ pub fn load_snapshot_file(path: &Path, threads: usize) -> Result<LoadedSnapshot,
     let hdr = parse_snapshot_header(&hdr_bytes, total_len)?;
 
     let prefix_meta_len = hdr.payload_start - HEADER_LEN;
-    let mut prefix_meta = vec![0u8; prefix_meta_len];
+    let mut prefix_meta = Vec::new();
+    prefix_meta
+        .try_reserve_exact(prefix_meta_len)
+        .map_err(|_| corrupt("snapshot TOC/stripe allocation failed"))?;
+    prefix_meta.resize(prefix_meta_len, 0);
     file.read_exact(&mut prefix_meta).map_err(|e| {
         if e.kind() == io::ErrorKind::UnexpectedEof {
             corrupt("snapshot truncated before TOC/stripes")
@@ -2209,107 +2243,132 @@ pub fn load_snapshot_file(path: &Path, threads: usize) -> Result<LoadedSnapshot,
     let toc_len = hdr.stripes_start - hdr.toc_start;
     let toc_slice = &prefix_meta[..toc_len];
     let stripes_slice = &prefix_meta[toc_len..];
-    let mut recorded_stripes = Vec::with_capacity(hdr.stripe_count);
+    let mut recorded_stripes = Vec::new();
+    recorded_stripes
+        .try_reserve_exact(hdr.stripe_count)
+        .map_err(|_| corrupt("snapshot stripe table allocation failed"))?;
     for &d in stripes_slice.as_chunks::<32>().0 {
         recorded_stripes.push(d);
     }
 
-    // 1. Authenticate header + TOC + stripe digest table against Merkle root FIRST.
-    let actual_root = compute_merkle_root(&hdr.header_prefix, toc_slice, &recorded_stripes);
+    // 1. Verify header + TOC + stripe digest table against unkeyed integrity root FIRST.
+    let actual_root = compute_integrity_root(&hdr.header_prefix, toc_slice, &recorded_stripes);
     if actual_root != hdr.recorded_root {
         return Err(corrupt(
-            "snapshot Merkle root verification failed (tampered header/TOC/stripes)",
+            "snapshot integrity root verification failed (corrupted or modified header/TOC/stripes)",
         ));
     }
 
-    // 2. Verify all 16 MiB payload stripes in bounded RAM BEFORE deserializing any section!
-    verify_file_stripes_bounded(
-        &mut file,
-        hdr.payload_start as u64,
-        hdr.payload_len,
-        hdr.stripe_size,
-        &recorded_stripes,
-        threads,
-    )?;
-
-    // Reject concurrent file growth after stripe verification.
-    let post_len = file
-        .metadata()
-        .map_err(|e| KernelError::new("SNAPSHOT_IO", format!("failed stat on snapshot: {e}")))?
-        .len();
-    if post_len != total_len {
-        return Err(corrupt("snapshot file size changed during verification"));
-    }
-
-    // 3. Parse TOC spans and stream-decode each section sequentially via 8 MiB BufReader.
+    // 2. Parse TOC spans and enforce non-overlapping ascending order so every payload byte can be
+    //    decoded and stripe-hashed in a single forward pass with zero seeks and zero TOCTOU.
     let sec_spans = parse_toc_spans(toc_slice, hdr.toc_count, hdr.payload_len)?;
-    let span_of = |id: usize| -> Result<(u64, usize), KernelError> {
+    let mut ordered: [(usize, usize, u32); NUM_SECTIONS] = [(0, 0, 0); NUM_SECTIONS];
+    for id in 1..=NUM_SECTIONS {
         let (off, len) = sec_spans[id]
             .ok_or_else(|| corrupt(format!("missing required snapshot section {id}")))?;
-        Ok((hdr.payload_start as u64 + off as u64, len))
-    };
+        ordered[id - 1] = (off, len, id as u32);
+    }
+    ordered.sort_by_key(|&(off, _, id)| (off, id));
+    let mut prev_end = 0usize;
+    for &(off, len, id) in &ordered {
+        if off < prev_end {
+            return Err(corrupt(format!(
+                "overlapping snapshot TOC span for section {id}"
+            )));
+        }
+        prev_end = off + len;
+    }
 
-    let mut br = BufReader::with_capacity(8 * 1024 * 1024, file);
-    let mut cur_pos = u64::MAX;
-    let seek_section =
-        |br: &mut BufReader<File>, cur: &mut u64, id: usize| -> Result<usize, KernelError> {
-            let (abs_off, len) = span_of(id)?;
-            if *cur != abs_off {
-                br.seek(SeekFrom::Start(abs_off)).map_err(|e| {
-                    KernelError::new(
-                        "SNAPSHOT_IO",
-                        format!("failed seeking snapshot section {id}: {e}"),
-                    )
-                })?;
+    let full_hasher = compute_full_digest.then(|| {
+        let mut h = Sha256::new();
+        h.update(&hdr_bytes);
+        h.update(&prefix_meta);
+        h
+    });
+
+    // 3. Single-pass streaming decode + inline per-stripe SHA-256 verification.
+    let br = BufReader::with_capacity(8 * 1024 * 1024, file);
+    let mut verifier = VerifyingStripeReader::new(
+        br,
+        recorded_stripes,
+        hdr.stripe_size,
+        hdr.payload_len,
+        full_hasher,
+    );
+
+    let mut modules_and_prov: Option<(Vec<String>, Vec<SnapshotInputProvenance>)> = None;
+    let mut names: Option<Vec<NameNode>> = None;
+    let mut levels: Option<Vec<LevelNode>> = None;
+    let mut exprs: Option<(Vec<ExprHot>, Vec<u16>)> = None;
+    let mut cold_opt: Option<DecodedColdTables> = None;
+    let mut decls_opt: Option<(Vec<Decl>, Vec<DeclMeta>)> = None;
+    let mut inductive_blocks: Option<Vec<InductiveBlockSpan>> = None;
+    let mut extra_theorems: Option<Vec<Decl>> = None;
+
+    for &(off, len, sec_id) in &ordered {
+        if off > verifier.bytes_read {
+            let gap = off - verifier.bytes_read;
+            verifier.skip_and_hash(gap)?;
+        }
+        match sec_id {
+            SEC_METADATA => {
+                modules_and_prov = Some(decode_sec_metadata(&mut Reader::from_source(
+                    VerifyingSectionSource::new(&mut verifier, len),
+                ))?);
             }
-            *cur = abs_off + len as u64;
-            Ok(len)
-        };
+            SEC_NAMES => {
+                names = Some(decode_sec_names(&mut Reader::from_source(
+                    VerifyingSectionSource::new(&mut verifier, len),
+                ))?);
+            }
+            SEC_LEVELS => {
+                levels = Some(decode_sec_levels(&mut Reader::from_source(
+                    VerifyingSectionSource::new(&mut verifier, len),
+                ))?);
+            }
+            SEC_EXPRS => {
+                exprs = Some(decode_sec_exprs(&mut Reader::from_source(
+                    VerifyingSectionSource::new(&mut verifier, len),
+                ))?);
+            }
+            SEC_COLD => {
+                cold_opt = Some(decode_sec_cold(&mut Reader::from_source(
+                    VerifyingSectionSource::new(&mut verifier, len),
+                ))?);
+            }
+            SEC_DECLS => {
+                decls_opt = Some(decode_sec_decls(
+                    &mut Reader::from_source(VerifyingSectionSource::new(&mut verifier, len)),
+                    hdr.verified_decl_len,
+                )?);
+            }
+            SEC_IND_BLOCKS => {
+                inductive_blocks = Some(decode_sec_ind_blocks(&mut Reader::from_source(
+                    VerifyingSectionSource::new(&mut verifier, len),
+                ))?);
+            }
+            SEC_EXTRA_THEOREMS => {
+                extra_theorems = Some(decode_sec_extra_theorems(&mut Reader::from_source(
+                    VerifyingSectionSource::new(&mut verifier, len),
+                ))?);
+            }
+            _ => unreachable!("validated section id 1..=NUM_SECTIONS"),
+        }
+    }
 
-    let len = seek_section(&mut br, &mut cur_pos, SEC_METADATA as usize)?;
-    let (modules, provenance) = decode_sec_metadata(&mut Reader::from_source(
-        FileSectionSource::new(&mut br, len),
-    ))?;
+    // Complete stripe hashing through payload end and reject any concurrent trailing bytes.
+    let full_sha = verifier.finish()?.map(|dig| digest_to_hex(&dig));
 
-    let len = seek_section(&mut br, &mut cur_pos, SEC_NAMES as usize)?;
-    let names = decode_sec_names(&mut Reader::from_source(FileSectionSource::new(
-        &mut br, len,
-    )))?;
+    let (modules, provenance) = modules_and_prov.expect("SEC_METADATA decoded");
+    let names = names.expect("SEC_NAMES decoded");
+    let levels = levels.expect("SEC_LEVELS decoded");
+    let (expr_hot, expr_uses) = exprs.expect("SEC_EXPRS decoded");
+    let cold = cold_opt.expect("SEC_COLD decoded");
+    let (decls, decl_meta) = decls_opt.expect("SEC_DECLS decoded");
+    let inductive_blocks = inductive_blocks.expect("SEC_IND_BLOCKS decoded");
+    let extra_theorems = extra_theorems.expect("SEC_EXTRA_THEOREMS decoded");
 
-    let len = seek_section(&mut br, &mut cur_pos, SEC_LEVELS as usize)?;
-    let levels = decode_sec_levels(&mut Reader::from_source(FileSectionSource::new(
-        &mut br, len,
-    )))?;
-
-    let len = seek_section(&mut br, &mut cur_pos, SEC_EXPRS as usize)?;
-    let (expr_hot, expr_uses) = decode_sec_exprs(&mut Reader::from_source(
-        FileSectionSource::new(&mut br, len),
-    ))?;
-
-    let len = seek_section(&mut br, &mut cur_pos, SEC_COLD as usize)?;
-    let cold = decode_sec_cold(&mut Reader::from_source(FileSectionSource::new(
-        &mut br, len,
-    )))?;
-    let (cold_binders, cold_levels, cold_bignats, cold_strings) =
-        (cold.binders, cold.levels, cold.bignats, cold.strings);
-
-    let len = seek_section(&mut br, &mut cur_pos, SEC_DECLS as usize)?;
-    let (decls, decl_meta) = decode_sec_decls(
-        &mut Reader::from_source(FileSectionSource::new(&mut br, len)),
-        hdr.verified_decl_len,
-    )?;
-
-    let len = seek_section(&mut br, &mut cur_pos, SEC_IND_BLOCKS as usize)?;
-    let inductive_blocks = decode_sec_ind_blocks(&mut Reader::from_source(
-        FileSectionSource::new(&mut br, len),
-    ))?;
-
-    let len = seek_section(&mut br, &mut cur_pos, SEC_EXTRA_THEOREMS as usize)?;
-    let extra_theorems = decode_sec_extra_theorems(&mut Reader::from_source(
-        FileSectionSource::new(&mut br, len),
-    ))?;
-
-    assemble_loaded_snapshot(
+    let loaded = assemble_loaded_snapshot(
         &hdr,
         modules,
         provenance,
@@ -2317,15 +2376,16 @@ pub fn load_snapshot_file(path: &Path, threads: usize) -> Result<LoadedSnapshot,
         levels,
         expr_hot,
         expr_uses,
-        cold_binders,
-        cold_levels,
-        cold_bignats,
-        cold_strings,
+        cold.binders,
+        cold.levels,
+        cold.bignats,
+        cold.strings,
         decls,
         decl_meta,
         inductive_blocks,
         extra_theorems,
-    )
+    )?;
+    Ok((loaded, total_len, full_sha))
 }
 
 #[cfg(feature = "native-io")]
@@ -2335,6 +2395,7 @@ fn stream_verify_file_hash(
     expected_sha256: &str,
     module: &str,
     ext: &str,
+    max_file_bytes: u64,
     buf: &mut [u8],
 ) -> Result<(), KernelError> {
     let meta = file.metadata().map_err(|e| {
@@ -2350,17 +2411,17 @@ fn stream_verify_file_hash(
         ));
     }
     let file_len = meta.len();
-    if file_len > DEFAULT_MAX_OLEAN_FILE_BYTES {
+    if file_len > max_file_bytes {
         return Err(KernelError::new(
             "SNAPSHOT_INPUT_DRIFT",
-            format!("snapshot input {module} ({ext}) exceeds size limit ({file_len} bytes)"),
+            format!("snapshot input {module} ({ext}) exceeds size limit"),
         ));
     }
     if file_len != expected_bytes {
         return Err(KernelError::new(
             "SNAPSHOT_INPUT_DRIFT",
             format!(
-                "snapshot input {module} ({ext}) size mismatch: expected {expected_bytes} bytes, got {file_len}"
+                "snapshot input {module} ({ext}) size mismatch (expected {expected_bytes} bytes)"
             ),
         ));
     }
@@ -2394,7 +2455,7 @@ fn stream_verify_file_hash(
         return Err(KernelError::new(
             "SNAPSHOT_INPUT_DRIFT",
             format!(
-                "snapshot input {module} ({ext}) size mismatch: expected {expected_bytes} bytes, got {total}"
+                "snapshot input {module} ({ext}) size mismatch (expected {expected_bytes} bytes)"
             ),
         ));
     }
@@ -2402,43 +2463,208 @@ fn stream_verify_file_hash(
     if actual_sha != expected_sha256 {
         return Err(KernelError::new(
             "SNAPSHOT_INPUT_DRIFT",
-            format!(
-                "snapshot input {module} ({ext}) SHA-256 mismatch: expected {expected_sha256}, got {actual_sha}"
-            ),
+            format!("snapshot input {module} ({ext}) SHA-256 digest mismatch"),
         ));
     }
     Ok(())
 }
 
+#[cfg(all(feature = "native-io", windows))]
+fn windows_prefixes_equal(a: std::path::Prefix<'_>, b: std::path::Prefix<'_>) -> bool {
+    use std::path::Prefix;
+    match (a, b) {
+        (
+            Prefix::Disk(d1) | Prefix::VerbatimDisk(d1),
+            Prefix::Disk(d2) | Prefix::VerbatimDisk(d2),
+        ) => d1.eq_ignore_ascii_case(&d2),
+        (
+            Prefix::UNC(s1, sh1) | Prefix::VerbatimUNC(s1, sh1),
+            Prefix::UNC(s2, sh2) | Prefix::VerbatimUNC(s2, sh2),
+        ) => {
+            s1.to_string_lossy()
+                .eq_ignore_ascii_case(&s2.to_string_lossy())
+                && sh1
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&sh2.to_string_lossy())
+        }
+        _ => a == b,
+    }
+}
+
+#[cfg(feature = "native-io")]
+fn canonical_path_within_root(canon_path: &Path, canon_root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let mut p_it = canon_path.components();
+        let mut r_it = canon_root.components();
+        for r_comp in r_it.by_ref() {
+            let Some(p_comp) = p_it.next() else {
+                return false;
+            };
+            let matched = match (p_comp, r_comp) {
+                (Component::Prefix(p1), Component::Prefix(p2)) => {
+                    windows_prefixes_equal(p1.kind(), p2.kind())
+                }
+                _ => p_comp == r_comp,
+            };
+            if !matched {
+                return false;
+            }
+        }
+        p_it.next().is_some()
+    }
+    #[cfg(not(windows))]
+    {
+        canon_path.starts_with(canon_root) && canon_path != canon_root
+    }
+}
+
+#[cfg(feature = "native-io")]
+fn open_confined_kproof_provenance(
+    raw: &str,
+    canonical_roots: &[PathBuf],
+) -> Result<File, KernelError> {
+    let unconfined = || {
+        KernelError::new(
+            "SNAPSHOT_INPUT_UNCONFINED",
+            "snapshot .kproof provenance input is missing or outside allowed --kproof-root",
+        )
+    };
+    if canonical_roots.is_empty() || raw.is_empty() || raw.as_bytes().contains(&0) {
+        return Err(unconfined());
+    }
+    let req_path = Path::new(raw);
+    let mut has_prefix_or_root = false;
+    for comp in req_path.components() {
+        match comp {
+            Component::ParentDir => return Err(unconfined()),
+            Component::Prefix(_) | Component::RootDir => has_prefix_or_root = true,
+            Component::CurDir | Component::Normal(_) => {}
+        }
+    }
+    let in_any_root = |resolved: &Path| {
+        canonical_roots
+            .iter()
+            .any(|root| canonical_path_within_root(resolved, root))
+    };
+    if req_path.is_absolute() {
+        let (_resolved, file, _meta) =
+            open_regular_file_within_roots(req_path, in_any_root, "SNAPSHOT_INPUT_UNCONFINED")
+                .map_err(|_| unconfined())?;
+        return Ok(file);
+    }
+    if has_prefix_or_root {
+        return Err(unconfined());
+    }
+    for root in canonical_roots {
+        let candidate = root.join(req_path);
+        if let Ok((_resolved, file, _meta)) = open_regular_file_within_roots(
+            &candidate,
+            |resolved| canonical_path_within_root(resolved, root),
+            "SNAPSHOT_INPUT_UNCONFINED",
+        ) {
+            return Ok(file);
+        }
+    }
+    Err(unconfined())
+}
+
 /// Re-hash every `.olean` / `.olean.private` / `.olean.server` file recorded in snapshot
-/// provenance against the active `OleanSearchPath` using a shared `ResolveCache` and bounded
-/// 64 KiB streaming SHA-256 buffers, failing closed on any missing file or drift.
+/// provenance against the active `OleanSearchPath`. Any `.kproof` provenance record fails
+/// closed because no trusted `--kproof-root` confinement directory was supplied (use
+/// `verify_snapshot_inputs_with_roots` to verify snapshots containing `.kproof` provenance).
 #[cfg(feature = "native-io")]
 pub fn verify_snapshot_inputs(
     provenance: &[SnapshotInputProvenance],
     search: &OleanSearchPath,
     threads: usize,
 ) -> Result<usize, KernelError> {
+    verify_snapshot_inputs_with_roots(provenance, search, &[], threads)
+}
+
+/// Re-hash every `.olean` / `.olean.private` / `.olean.server` / `.kproof` file recorded in
+/// snapshot provenance against the active `OleanSearchPath` and explicit trusted `kproof_roots`
+/// using a shared `ResolveCache` and bounded 64 KiB streaming SHA-256 buffers, failing closed on
+/// empty provenance, unconfined `.kproof` paths, mismatched `(kind, ext)` tags, missing files,
+/// or digest/size drift.
+#[cfg(feature = "native-io")]
+pub fn verify_snapshot_inputs_with_roots(
+    provenance: &[SnapshotInputProvenance],
+    search: &OleanSearchPath,
+    kproof_roots: &[PathBuf],
+    threads: usize,
+) -> Result<usize, KernelError> {
     if provenance.is_empty() {
-        return Ok(0);
+        return Err(KernelError::new(
+            "SNAPSHOT_PROVENANCE_EMPTY",
+            "snapshot contains no input provenance records to verify",
+        ));
+    }
+
+    let mut canonical_kproof_roots = Vec::with_capacity(kproof_roots.len());
+    for root in kproof_roots {
+        let canon = fs::canonicalize(root).map_err(|e| {
+            KernelError::new(
+                "SNAPSHOT_INPUT_UNCONFINED",
+                format!("invalid --kproof-root {}: {e}", root.display()),
+            )
+        })?;
+        if !canon.is_dir() {
+            return Err(KernelError::new(
+                "SNAPSHOT_INPUT_UNCONFINED",
+                format!("--kproof-root is not a directory: {}", root.display()),
+            ));
+        }
+        canonical_kproof_roots.push(canon);
     }
 
     let resolve_cache = ResolveCache::new(search);
     let check_one = |p: &SnapshotInputProvenance, buf: &mut [u8]| -> Result<(), KernelError> {
-        let (_root, public_path, pub_file, _pub_len) =
-            resolve_cache.resolve_and_open(&p.module).map_err(|e| {
-                KernelError::new(
-                    "SNAPSHOT_INPUT_MISSING",
-                    format!(
-                        "snapshot input module {} ({}) not found on search path: {e}",
-                        p.module, p.ext
-                    ),
+        match (p.kind.as_str(), p.ext.as_str()) {
+            ("kproof", "kproof") => {
+                let file = open_confined_kproof_provenance(&p.module, &canonical_kproof_roots)?;
+                stream_verify_file_hash(
+                    file,
+                    p.bytes,
+                    &p.sha256,
+                    "<kproof>",
+                    "kproof",
+                    DEFAULT_MAX_KPROOF_FILE_BYTES,
+                    buf,
                 )
-            })?;
-
-        let file = match p.ext.as_str() {
-            "olean" => pub_file,
-            "olean.private" | "olean.server" => {
+            }
+            ("olean", "olean") => {
+                let (_root, _public_path, pub_file, _pub_len) =
+                    resolve_cache.resolve_and_open(&p.module).map_err(|e| {
+                        KernelError::new(
+                            "SNAPSHOT_INPUT_MISSING",
+                            format!(
+                                "snapshot input module {} ({}) not found on search path: {e}",
+                                p.module, p.ext
+                            ),
+                        )
+                    })?;
+                stream_verify_file_hash(
+                    pub_file,
+                    p.bytes,
+                    &p.sha256,
+                    &p.module,
+                    &p.ext,
+                    DEFAULT_MAX_OLEAN_FILE_BYTES,
+                    buf,
+                )
+            }
+            ("olean_private", "olean.private") | ("olean_server", "olean.server") => {
+                let (_root, public_path, pub_file, _pub_len) =
+                    resolve_cache.resolve_and_open(&p.module).map_err(|e| {
+                        KernelError::new(
+                            "SNAPSHOT_INPUT_MISSING",
+                            format!(
+                                "snapshot input module {} ({}) not found on search path: {e}",
+                                p.module, p.ext
+                            ),
+                        )
+                    })?;
                 drop(pub_file);
                 let Some((file, _)) = open_sibling(&public_path, &p.ext).map_err(|e| {
                     KernelError::new(
@@ -2455,20 +2681,21 @@ pub fn verify_snapshot_inputs(
                         ),
                     ));
                 };
-                file
+                stream_verify_file_hash(
+                    file,
+                    p.bytes,
+                    &p.sha256,
+                    &p.module,
+                    &p.ext,
+                    DEFAULT_MAX_OLEAN_FILE_BYTES,
+                    buf,
+                )
             }
-            other => {
-                return Err(KernelError::new(
-                    "SNAPSHOT_INPUT_DRIFT",
-                    format!(
-                        "unsupported snapshot provenance ext {other:?} for {}",
-                        p.module
-                    ),
-                ));
-            }
-        };
-
-        stream_verify_file_hash(file, p.bytes, &p.sha256, &p.module, &p.ext, buf)
+            (kind, ext) => Err(KernelError::new(
+                "SNAPSHOT_INPUT_DRIFT",
+                format!("unsupported snapshot provenance ({kind:?}, {ext:?})"),
+            )),
+        }
     };
 
     let eff = threads.clamp(1, 64).min(provenance.len());
@@ -2508,8 +2735,16 @@ pub fn verify_snapshot_inputs(
                 }
             }));
         }
+        let mut panic_payload = None;
         for j in joins {
-            let _ = j.join();
+            if let Err(payload) = j.join() {
+                if panic_payload.is_none() {
+                    panic_payload = Some(payload);
+                }
+            }
+        }
+        if let Some(payload) = panic_payload {
+            std::panic::resume_unwind(payload);
         }
     });
     if let Some((_, err)) = first_err.into_inner().expect("err lock") {
@@ -2714,9 +2949,19 @@ mod tests {
         assert_eq!(err_ver.code, "SNAPSHOT_CORRUPT");
     }
 
+    fn sample_multi_stripe_arena() -> GlobalArena {
+        let mut arena = sample_rich_arena(true);
+        // Add ~256 KiB of string literals so `MIN_SNAPSHOT_STRIPE_SIZE` (64 KiB) spans >= 4 stripes.
+        let pad = "a".repeat(4096);
+        for i in 0..64 {
+            arena.intern_str(&format!("{i:04}-{pad}"));
+        }
+        arena
+    }
+
     #[test]
     fn snapshot_multi_stripe_parallel_sha256_matches_single_thread() {
-        let arena = sample_rich_arena(true);
+        let arena = sample_multi_stripe_arena();
         let opts_1t = SnapshotSaveOptions {
             policy: CheckPolicy::OleanLibrary,
             flags: 0,
@@ -2728,9 +2973,13 @@ mod tests {
             threads: 4,
             ..opts_1t.clone()
         };
-        // Force multiple stripes using a 128-byte stripe size!
-        let (b1, m1) = encode_snapshot_bytes_with_stripe_size(&arena, &opts_1t, 128).unwrap();
-        let (b4, m4) = encode_snapshot_bytes_with_stripe_size(&arena, &opts_4t, 128).unwrap();
+        // Exercise multiple stripes at `MIN_SNAPSHOT_STRIPE_SIZE` (64 KiB).
+        let (b1, m1) =
+            encode_snapshot_bytes_with_stripe_size(&arena, &opts_1t, MIN_SNAPSHOT_STRIPE_SIZE)
+                .unwrap();
+        let (b4, m4) =
+            encode_snapshot_bytes_with_stripe_size(&arena, &opts_4t, MIN_SNAPSHOT_STRIPE_SIZE)
+                .unwrap();
         assert!(
             m1.stripe_count >= 4,
             "expected multiple stripes, got {}",
@@ -2825,7 +3074,7 @@ mod tests {
             threads: 1,
         };
 
-        // 1. Tampered `expr_uses` (clear free-bvar bit on BVar(0)) re-signed with valid Merkle root.
+        // 1. Tampered `expr_uses` (clear free-bvar bit on BVar(0)) re-hashed with valid integrity root.
         {
             let mut arena = sample_rich_arena(true);
             let b0_idx = arena
@@ -2840,7 +3089,7 @@ mod tests {
             assert!(err.detail.contains("expr_uses"), "{err}");
         }
 
-        // 2. Tampered `loose_bvar_range` (forge open term as closed) re-signed with valid Merkle root.
+        // 2. Tampered `loose_bvar_range` (forge open term as closed) re-hashed with valid integrity root.
         {
             let mut arena = sample_rich_arena(true);
             let b0_idx = arena
@@ -2855,7 +3104,7 @@ mod tests {
             assert!(err.detail.contains("loose_bvar_range"), "{err}");
         }
 
-        // 3. Tampered `ExprHot::flags` (strip HAS_LEVEL_PARAM or HAS_FVAR) re-signed with valid Merkle root.
+        // 3. Tampered `ExprHot::flags` (strip HAS_LEVEL_PARAM or HAS_FVAR) re-hashed with valid integrity root.
         {
             let mut arena = sample_rich_arena(true);
             let sort_param_idx = arena
@@ -2928,7 +3177,7 @@ mod tests {
     #[cfg(feature = "native-io")]
     #[test]
     fn streaming_save_load_bit_for_bit_parity_and_tamper_rejection() {
-        let arena = sample_rich_arena(true);
+        let arena = sample_multi_stripe_arena();
         let mods = vec!["Streaming.Test".to_string()];
         let opts = SnapshotSaveOptions {
             policy: CheckPolicy::StrictArena,
@@ -2937,15 +3186,18 @@ mod tests {
             provenance: &[],
             threads: 4,
         };
-        // Use a small 128-byte stripe size to exercise multi-stripe batching & parallel verification.
+        // Use `MIN_SNAPSHOT_STRIPE_SIZE` (64 KiB) to exercise multi-stripe streaming & verification.
         let (expected_bytes, expected_meta) =
-            encode_snapshot_bytes_with_stripe_size(&arena, &opts, 128).unwrap();
+            encode_snapshot_bytes_with_stripe_size(&arena, &opts, MIN_SNAPSHOT_STRIPE_SIZE)
+                .unwrap();
         assert!(expected_meta.stripe_count >= 4);
 
         let dir = std::env::temp_dir().join(format!("flk_snap_stream_test_{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("parity.flksnap");
-        let saved_meta = save_snapshot_file_with_stripe_size(&path, &arena, &opts, 128).unwrap();
+        let saved_meta =
+            save_snapshot_file_with_stripe_size(&path, &arena, &opts, MIN_SNAPSHOT_STRIPE_SIZE)
+                .unwrap();
         assert_eq!(saved_meta, expected_meta);
 
         let disk_bytes = fs::read(&path).unwrap();
@@ -2955,14 +3207,17 @@ mod tests {
         );
 
         for threads in [1usize, 4] {
-            let loaded = load_snapshot_file(&path, threads).unwrap();
+            let (loaded, file_bytes, file_sha) =
+                load_snapshot_file_with_digest(&path, threads).unwrap();
             assert_eq!(loaded.meta, expected_meta);
+            assert_eq!(file_bytes, disk_bytes.len() as u64);
+            assert_eq!(file_sha, sha256_hex(&disk_bytes));
             assert_eq!(loaded.arena.decls.len(), arena.decls.len());
             assert_eq!(loaded.arena.expr_hot.len(), arena.expr_hot.len());
             assert_eq!(loaded.arena.expr_uses, arena.expr_uses);
         }
 
-        // Flip 1 bit in the payload and ensure streaming load rejects before deserializing.
+        // Flip 1 bit in the payload and ensure single-pass streaming load rejects with SHA-256 error.
         let mut tampered = disk_bytes;
         let last = tampered.len() - 1;
         tampered[last] ^= 0x01;
@@ -2975,5 +3230,153 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ind201_tiny_stripe_size_one_rejected_before_stripe_table_allocation() {
+        let mut hdr = [0u8; HEADER_LEN];
+        hdr[0..8].copy_from_slice(SNAPSHOT_MAGIC);
+        hdr[8..12].copy_from_slice(&SNAPSHOT_FORMAT_VERSION.to_le_bytes());
+        hdr[12..16].copy_from_slice(&0u32.to_le_bytes());
+        hdr[16..20].copy_from_slice(&0u32.to_le_bytes());
+        // Crafted `stripe_size = 1` over a 100 MiB payload would demand 3.2 GiB stripe table!
+        hdr[20..24].copy_from_slice(&1u32.to_le_bytes());
+        hdr[24..32].copy_from_slice(&0u64.to_le_bytes());
+        let payload_len = 100u64 * 1024 * 1024;
+        hdr[32..40].copy_from_slice(&payload_len.to_le_bytes());
+        hdr[40..44].copy_from_slice(&(NUM_SECTIONS as u32).to_le_bytes());
+        hdr[44..48].copy_from_slice(&(payload_len as u32).to_le_bytes());
+        let total = (HEADER_LEN as u64)
+            + (NUM_SECTIONS as u64) * (TOC_ENTRY_LEN as u64)
+            + payload_len * 32
+            + payload_len;
+        let err = parse_snapshot_header(&hdr, total)
+            .err()
+            .expect("stripe_size=1 must fail");
+        assert_eq!(err.code, "SNAPSHOT_CORRUPT");
+        assert!(err.detail.contains("stripe size"), "{err}");
+    }
+
+    #[cfg(feature = "native-io")]
+    #[test]
+    fn ind201_verify_snapshot_inputs_rejects_empty_provenance_and_verifies_kproof() {
+        assert_eq!(MAX_SNAPSHOT_STRIPES, 131_072);
+        let tmp = std::env::temp_dir().join(format!(
+            "flk_ind201_prov_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let trusted_root = tmp.join("trusted_kp");
+        let outside_dir = tmp.join("outside_secret");
+        fs::create_dir_all(&trusted_root).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        let search = OleanSearchPath::new([&tmp]);
+
+        // 1. Empty provenance MUST fail closed instead of returning Ok(0).
+        let empty_err = verify_snapshot_inputs(&[], &search, 2).unwrap_err();
+        assert_eq!(empty_err.code, "SNAPSHOT_PROVENANCE_EMPTY");
+
+        // 2. `.kproof` provenance fails closed without explicit trusted roots.
+        let kp_path = trusted_root.join("delta.kproof");
+        let kp_bytes = b"KPRF\x01dummy-kproof-payload";
+        fs::write(&kp_path, kp_bytes).unwrap();
+        let prov = vec![SnapshotInputProvenance {
+            module: kp_path.to_string_lossy().into_owned(),
+            kind: "kproof".to_string(),
+            ext: "kproof".to_string(),
+            bytes: kp_bytes.len() as u64,
+            sha256: sha256_hex(kp_bytes),
+        }];
+        let unconfined_err = verify_snapshot_inputs(&prov, &search, 2).unwrap_err();
+        assert_eq!(unconfined_err.code, "SNAPSHOT_INPUT_UNCONFINED");
+
+        // 3. Untrusted / escaping `.kproof` paths & `..` & mismatched `kind` fail closed without oracle leak.
+        let secret_path = outside_dir.join("host_secret.txt");
+        let secret_bytes = b"top-secret-host-bytes-12345";
+        fs::write(&secret_path, secret_bytes).unwrap();
+        let secret_sha = sha256_hex(secret_bytes);
+        let outside_prov = vec![SnapshotInputProvenance {
+            module: secret_path.to_string_lossy().into_owned(),
+            kind: "kproof".to_string(),
+            ext: "kproof".to_string(),
+            bytes: 1,
+            sha256: "0".repeat(64),
+        }];
+        let outside_err = verify_snapshot_inputs_with_roots(
+            &outside_prov,
+            &search,
+            std::slice::from_ref(&trusted_root),
+            2,
+        )
+        .unwrap_err();
+        assert_eq!(outside_err.code, "SNAPSHOT_INPUT_UNCONFINED");
+        assert!(!outside_err.detail.contains(&secret_sha));
+        assert!(!outside_err.detail.contains(&secret_bytes.len().to_string()));
+
+        let dotdot_prov = vec![SnapshotInputProvenance {
+            module: "../outside_secret/host_secret.txt".to_string(),
+            kind: "kproof".to_string(),
+            ext: "kproof".to_string(),
+            bytes: secret_bytes.len() as u64,
+            sha256: secret_sha.clone(),
+        }];
+        let dotdot_err = verify_snapshot_inputs_with_roots(
+            &dotdot_prov,
+            &search,
+            std::slice::from_ref(&trusted_root),
+            2,
+        )
+        .unwrap_err();
+        assert_eq!(dotdot_err.code, "SNAPSHOT_INPUT_UNCONFINED");
+
+        let bad_kind_prov = vec![SnapshotInputProvenance {
+            module: kp_path.to_string_lossy().into_owned(),
+            kind: "olean".to_string(),
+            ext: "kproof".to_string(),
+            bytes: kp_bytes.len() as u64,
+            sha256: sha256_hex(kp_bytes),
+        }];
+        let bad_kind_err = verify_snapshot_inputs_with_roots(
+            &bad_kind_prov,
+            &search,
+            std::slice::from_ref(&trusted_root),
+            2,
+        )
+        .unwrap_err();
+        assert_eq!(bad_kind_err.code, "SNAPSHOT_INPUT_DRIFT");
+
+        // 4. Confined `.kproof` provenance verifies cleanly and catches drift without echoing actual SHA-256.
+        assert_eq!(
+            verify_snapshot_inputs_with_roots(
+                &prov,
+                &search,
+                std::slice::from_ref(&trusted_root),
+                2
+            )
+            .unwrap(),
+            1
+        );
+
+        let mut drifted = kp_bytes.to_vec();
+        drifted[0] ^= 0xFF;
+        let drifted_sha = sha256_hex(&drifted);
+        fs::write(&kp_path, &drifted).unwrap();
+        let drift_err = verify_snapshot_inputs_with_roots(
+            &prov,
+            &search,
+            std::slice::from_ref(&trusted_root),
+            2,
+        )
+        .unwrap_err();
+        assert_eq!(drift_err.code, "SNAPSHOT_INPUT_DRIFT");
+        assert!(
+            !drift_err.detail.contains(&drifted_sha),
+            "drift error must not act as a SHA-256 oracle: {drift_err}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
