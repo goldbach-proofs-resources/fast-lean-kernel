@@ -5,8 +5,7 @@
 //! declarations encoded with LEB128 varints.
 
 use crate::arena::intern::GlobalArena;
-#[cfg(feature = "native-io")]
-use crate::parse::olean_loader::{
+use crate::parse::reexport::{
     merge_reexports, merge_reexports_daemon_with_demoted, ReexportMergeDelta,
 };
 use crate::types::{
@@ -386,7 +385,6 @@ pub fn load_kproof_file_with_max_bytes(
 /// Append an in-memory `.kproof` bundle, retaining its declaration names for axiom auditing across
 /// re-export merges. Any load or re-export merge failure atomically rolls back `arena` and
 /// `root_names`.
-#[cfg(feature = "native-io")]
 pub fn load_kproof_overlay_bytes(
     bytes: &[u8],
     arena: &mut GlobalArena,
@@ -431,7 +429,6 @@ pub fn load_kproof_overlay(
 /// base declarations, returning any extra re-exported theorems or base-axiom upgrade undo records
 /// for daemon rollback. Any load or re-export merge failure atomically rolls back `arena` and
 /// `root_names`.
-#[cfg(feature = "native-io")]
 pub fn load_kproof_overlay_daemon_bytes(
     bytes: &[u8],
     arena: &mut GlobalArena,
@@ -443,7 +440,6 @@ pub fn load_kproof_overlay_daemon_bytes(
 /// Like `load_kproof_overlay_daemon_bytes`, passing `demoted_theorem_slots` from `--lazy-proofs`
 /// so re-exported `.kproof` theorems/axioms match non-lazy semantics without overwriting
 /// demoted base theorem slots.
-#[cfg(feature = "native-io")]
 pub fn load_kproof_overlay_daemon_with_demoted_bytes(
     bytes: &[u8],
     arena: &mut GlobalArena,

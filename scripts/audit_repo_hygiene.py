@@ -223,7 +223,7 @@ def cargo_lock_findings(source, local_pkg_names):
 RUST = re.compile(r'''//[^\n]*|/\*|\b(?:br|cr|r)(?P<h>\#*)".*?"(?P=h)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'|\bunsafe\b''', re.S)
 DELIMITER = re.compile(r"/\*|\*/")
 SANDBOX_SYSCALL = re.compile(
-    r"\s+(?:fn\s+raw_syscall6\s*\(|\{\s*raw_syscall6\s*\([^}]*\}\s*;?)"
+    r"\s+(?:fn\s+raw_syscall6\s*\(|\{\s*raw_syscall6\s*\([^};]*\}\s*;?)"
 )
 
 
@@ -231,7 +231,7 @@ SANDBOX_FILES = frozenset({"crates/flk-cli/src/sandbox_linux.rs"})
 FFI_FILES = frozenset({"crates/flk-ffi/src/lib.rs"})
 FFI_BOUNDARY = re.compile(
     r'\s+(?:extern\s+"C"\s+fn\s+flk_[a-z0-9_]+\s*\('
-    r'|\{\s*(?:std::slice::from_raw_parts(?:_mut)?|CStr::from_ptr|flk_verify_[a-z0-9_]+)\s*\([^}]*\}\s*;?)'
+    r'|\{\s*(?:std::slice::from_raw_parts(?:_mut)?|CStr::from_ptr|Box::from_raw|flk_[a-z0-9_]+)\s*\([^};]*\}\s*;?)'
 )
 
 
@@ -441,8 +441,9 @@ def self_test():
             ("src/sandbox_linux.rs", "unsafe fn raw_syscall6(nr: usize) -> isize { 0 }\n", 1),
             ("crates/flk-cli/src/sandbox_linux.rs", "unsafe fn raw_syscall6(nr: usize) -> isize { 0 }\nfn call() { let _ = unsafe { raw_syscall6(0) }; }\n", 0),
             ("crates/flk-cli/src/sandbox_linux.rs", "unsafe fn arbitrary_evil() {}\n", 1),
-            ("crates/flk-ffi/src/lib.rs", 'pub unsafe extern "C" fn flk_verify_ndjson(p: *const u8, n: usize) -> i32 { let _ = unsafe { std::slice::from_raw_parts(p, n) }; 0 }\n', 0),
+            ("crates/flk-ffi/src/lib.rs", 'pub unsafe extern "C" fn flk_verify_ndjson(p: *const u8, n: usize) -> i32 { let _ = unsafe { std::slice::from_raw_parts(p, n) }; 0 }\npub unsafe extern "C" fn flk_session_free(p: *mut u8) { if !p.is_null() { drop(unsafe { Box::from_raw(p) }); } }\n', 0),
             ("crates/flk-ffi/src/lib.rs", "unsafe fn arbitrary_evil() {}\n", 1),
+            ("crates/flk-ffi/src/lib.rs", "fn bad() { unsafe { flk_version(); arbitrary_evil(); } }\n", 1),
             ("crates/flk-kernel/src/bad.rs", "unsafe fn forbidden_in_workspace_crate() {}\n", 1),
             ("crates/flk-ir/build.rs", "fn main() {}\n", 1),
             ("tests/test.rs", "// " + "-" * 5 + "BEGIN PRIVATE KEY-----\n", 1),

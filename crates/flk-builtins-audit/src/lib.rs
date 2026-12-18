@@ -32,6 +32,7 @@ use flk_ir::types::{
 use flk_kernel::audit_support::{
     format_name, AuditEval, AuditProgram, AuditScope as Scope, AuditVal as V, Levels, NatOp, U,
 };
+use flk_kernel::DirectProgram;
 
 /// Formats an interned `NameId` as a dotted string (cycle-guarded).
 fn name_to_string(arena: &GlobalArena, name: NameId) -> String {
@@ -488,8 +489,105 @@ impl BuiltinsPinWatchlist {
     }
 }
 
+/// O(1) leaf-segment pre-filter covering every final segment appearing in `WATCHED_STATIC_PATHS`.
+/// Rejects >99% of user declarations in a single match before walking parent chains.
+#[inline]
+fn is_watched_leaf_segment(leaf: &str) -> bool {
+    matches!(
+        leaf,
+        "Nat"
+            | "zero"
+            | "succ"
+            | "rec"
+            | "pred"
+            | "add"
+            | "sub"
+            | "mul"
+            | "pow"
+            | "gcd"
+            | "mod"
+            | "modCore"
+            | "go"
+            | "div"
+            | "beq"
+            | "ble"
+            | "bitwise"
+            | "land"
+            | "lor"
+            | "xor"
+            | "shiftLeft"
+            | "shiftRight"
+            | "le"
+            | "refl"
+            | "step"
+            | "lt"
+            | "decEq"
+            | "decLe"
+            | "decLt"
+            | "Bool"
+            | "false"
+            | "true"
+            | "and"
+            | "or"
+            | "bne"
+            | "Or"
+            | "inl"
+            | "inr"
+            | "And"
+            | "intro"
+            | "PSigma"
+            | "mk"
+            | "Acc"
+            | "WellFounded"
+            | "fix"
+            | "fixF"
+            | "Decidable"
+            | "dite"
+            | "ite"
+            | "Fin"
+            | "BitVec"
+            | "ofFin"
+            | "UInt8"
+            | "ofBitVec"
+            | "ofNat"
+            | "UInt32"
+            | "Char"
+            | "ofNatAux"
+            | "List"
+            | "nil"
+            | "cons"
+            | "append"
+            | "concat"
+            | "flatMap"
+            | "toByteArray"
+            | "loop"
+            | "utf8Encode"
+            | "Array"
+            | "ByteArray"
+            | "IsValidUTF8"
+            | "String"
+            | "ofByteArray"
+            | "ofList"
+            | "utf8EncodeChar"
+            | "Eq"
+            | "Quot"
+            | "lift"
+            | "ind"
+            | "outParam"
+            | "semiOutParam"
+            | "optParam"
+            | "autoParam"
+    )
+}
+
 /// Return `true` iff `nid` matches any canonical built-in or structural companion name path.
 pub fn is_pinned_or_companion_name(arena: &GlobalArena, nid: NameId) -> bool {
+    let Some(NameNode::Str { s, .. }) = arena.names.get(nid.0 as usize) else {
+        return false;
+    };
+    if !is_watched_leaf_segment(s.as_ref()) {
+        return false;
+    }
     WATCHED_STATIC_PATHS
         .iter()
         .any(|path| name_matches_str_path(arena, nid, path))
@@ -1132,9 +1230,16 @@ impl DeclIndex {
     fn build(arena: &GlobalArena) -> Result<Self, KernelError> {
         let mut target_names: FxHashSet<NameId> = FxHashSet::default();
         target_names.reserve(WATCHED_STATIC_PATHS.len());
+        let mut bloom = [0u64; 4];
+        let mut min_id = u32::MAX;
+        let mut max_id = 0u32;
         for &path in WATCHED_STATIC_PATHS {
             if let Some(nid) = arena.lookup_name_path(path) {
                 target_names.insert(nid);
+                min_id = min_id.min(nid.0);
+                max_id = max_id.max(nid.0);
+                let h = nid.0.wrapping_mul(0x9e37_79b9) >> 24;
+                bloom[(h >> 6) as usize & 3] |= 1u64 << (h & 63);
             }
         }
         let mut by_name: FxHashMap<NameId, DeclId> = FxHashMap::default();
@@ -1144,6 +1249,13 @@ impl DeclIndex {
         by_name.reserve(target_names.len());
         for (idx, decl) in arena.decls.iter().enumerate() {
             let nid = decl.name();
+            if nid.0 < min_id || nid.0 > max_id {
+                continue;
+            }
+            let h = nid.0.wrapping_mul(0x9e37_79b9) >> 24;
+            if (bloom[(h >> 6) as usize & 3] & (1u64 << (h & 63))) == 0 {
+                continue;
+            }
             if target_names.contains(&nid) && by_name.insert(nid, DeclId(idx as u32)).is_some() {
                 return Err(pin_err(format!(
                     "duplicate declaration for pinned built-in `{}`",
@@ -6250,6 +6362,16 @@ fn check_string_family_strict<'a>(
     Ok(())
 }
 
+/// Verify canonical Lean 4 built-in primitives directly from a [`DirectProgram`] without
+/// constructing a full `GlobalArena` copy (extracts only the transitive built-in subgraph).
+pub fn verify_builtins_direct(program: &DirectProgram) -> Result<BuiltinsPinReport, KernelError> {
+    let sub_arena = program.extract_builtins_audit_arena(WATCHED_STATIC_PATHS)?;
+    if sub_arena.decls.is_empty() {
+        return Ok(BuiltinsPinReport::default());
+    }
+    verify_builtins(&sub_arena)
+}
+
 /// Verify every canonical Lean 4 built-in primitive present in `arena` against its expected
 /// structural signature, inductive/constructor/recursor layout, and pure non-native symbolic
 /// definitional semantics.
@@ -6701,6 +6823,93 @@ mod tests {
                 canonical.contains(w) || companions.contains(w),
                 "WATCHED_STATIC_PATHS entry `{w}` is neither canonical nor in COMPANION_WATCHED_PATHS"
             );
+        }
+        // Every path in WATCHED_STATIC_PATHS must be admitted by `is_watched_leaf_segment`.
+        for &path in WATCHED_STATIC_PATHS {
+            let leaf = *path.last().expect("non-empty watched path");
+            assert!(
+                is_watched_leaf_segment(leaf),
+                "leaf `{leaf}` from `{}` missing from `is_watched_leaf_segment`",
+                path.join(".")
+            );
+        }
+        assert!(!is_watched_leaf_segment("DefinitelyNotABuiltinLeaf"));
+    }
+
+    #[test]
+    fn issue391_verify_builtins_direct_accepts_canonical_and_rejects_forged_and_unsafe() {
+        use flk_kernel::{CheckPolicy, DirectProgramBuilder};
+
+        // 1. Canonical `outParam` + unrelated user axiom in DirectProgram -> Accepted.
+        {
+            let mut b = DirectProgramBuilder::with_input_len(4096, CheckPolicy::StrictArena);
+            let n_u = b.intern_name_str(NameId::ANONYMOUS, "u").unwrap();
+            let l_u = b.intern_level(LevelNode::Param(n_u)).unwrap();
+            let sort_u = b.push_sort(l_u).unwrap();
+            let b0 = b.push_bvar(0).unwrap();
+            let out_ty = b.push_forall(sort_u, sort_u).unwrap();
+            let out_val = b.push_lam(sort_u, b0).unwrap();
+            let n_out = b.intern_name_str(NameId::ANONYMOUS, "outParam").unwrap();
+            b.push_def(
+                n_out,
+                &[n_u],
+                out_ty,
+                out_val,
+                flk_ir::types::ReducibilityHints::Abbrev,
+                DefinitionSafety::Safe,
+            );
+            let n_user = b.intern_name_str(NameId::ANONYMOUS, "UserProp").unwrap();
+            let prop = b.push_sort(LevelId::ZERO).unwrap();
+            b.push_axiom(n_user, &[], prop, false);
+            let prog = b.finish();
+            let report = verify_builtins_direct(&prog).expect("canonical DirectProgram passes");
+            assert_eq!(report.verified_count, 1);
+            assert_eq!(report.verified_names, vec!["outParam"]);
+        }
+
+        // 2. Forged `axiom Nat : Prop` in DirectProgram -> Rejected with BUILTIN_PIN_VIOLATION.
+        {
+            let mut b = DirectProgramBuilder::with_input_len(4096, CheckPolicy::StrictArena);
+            let n_nat = b.intern_name_str(NameId::ANONYMOUS, "Nat").unwrap();
+            let prop = b.push_sort(LevelId::ZERO).unwrap();
+            b.push_axiom(n_nat, &[], prop, false);
+            let prog = b.finish();
+            let err = verify_builtins_direct(&prog).expect_err("forged Nat must fail");
+            assert_eq!(err.code, "BUILTIN_PIN_VIOLATION");
+        }
+
+        // 3. Forged `unsafe axiom Nat : Prop` under OleanLibrary policy -> Rejected (not silently skipped!).
+        {
+            let mut b = DirectProgramBuilder::with_input_len(4096, CheckPolicy::OleanLibrary);
+            let n_nat = b.intern_name_str(NameId::ANONYMOUS, "Nat").unwrap();
+            let prop = b.push_sort(LevelId::ZERO).unwrap();
+            b.push_axiom(n_nat, &[], prop, true);
+            let prog = b.finish();
+            let err = verify_builtins_direct(&prog).expect_err("unsafe Nat must fail");
+            assert_eq!(err.code, "BUILTIN_PIN_VIOLATION");
+        }
+
+        // 4. Forged `outParam` with non-identity body (`fun x => Prop`) -> Rejected.
+        {
+            let mut b = DirectProgramBuilder::with_input_len(4096, CheckPolicy::StrictArena);
+            let n_u = b.intern_name_str(NameId::ANONYMOUS, "u").unwrap();
+            let l_u = b.intern_level(LevelNode::Param(n_u)).unwrap();
+            let sort_u = b.push_sort(l_u).unwrap();
+            let prop = b.push_sort(LevelId::ZERO).unwrap();
+            let out_ty = b.push_forall(sort_u, sort_u).unwrap();
+            let bad_val = b.push_lam(sort_u, prop).unwrap();
+            let n_out = b.intern_name_str(NameId::ANONYMOUS, "outParam").unwrap();
+            b.push_def(
+                n_out,
+                &[n_u],
+                out_ty,
+                bad_val,
+                flk_ir::types::ReducibilityHints::Abbrev,
+                DefinitionSafety::Safe,
+            );
+            let prog = b.finish();
+            let err = verify_builtins_direct(&prog).expect_err("forged outParam must fail");
+            assert_eq!(err.code, "BUILTIN_PIN_VIOLATION");
         }
     }
 }

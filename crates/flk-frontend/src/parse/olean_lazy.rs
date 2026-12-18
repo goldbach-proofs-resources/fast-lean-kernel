@@ -15,22 +15,23 @@
 
 use super::{
     olean::{load_olean_into_arena, lower_private_parts},
+    olean_fast::{discover_generic, postorder_generic},
     olean_loader::{
         clamp_loader_threads, context, merge_reexports, metadata_with_private,
-        metadata_with_private_reader, open_regular_contained_file, read_exact_file, LoadOptions,
-        LoadedInputDigest, Metadata, OleanSearchPath, ResolveCache, Toolchain,
+        open_regular_contained_file, read_exact_file, LoadOptions, LoadedInputDigest, Metadata,
+        OleanSearchPath, ResolveCache, Toolchain,
     },
-    olean_private::{open_sibling, read_sibling_bytes_matching_identity, FileIdentity},
+    olean_private::{
+        inspect_module_metadata_with_sidecars, read_sibling_bytes_matching_identity, FileIdentity,
+    },
 };
 use crate::arena::intern::{DeclMeta, GlobalArena};
 use crate::types::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
-    collections::{HashMap, VecDeque},
-    fs::File,
-    io::{BufReader, Cursor},
+    io::Cursor,
     path::PathBuf,
-    sync::{Condvar, Mutex},
+    sync::Mutex,
     thread,
     time::{Duration, Instant},
 };
@@ -193,83 +194,21 @@ fn inspect_module_metadata(
     module: &str,
     include_private: bool,
 ) -> Result<DiscoveredMeta> {
-    // Stream only header/import bytes via small BufReaders so discovery never loads full
-    // `.olean` payloads into memory (avoiding 2x disk reads on multi-GB Mathlib closures).
-    let (canonical_root, path, pub_file, public_bytes) = cache.resolve_and_open(module)?;
-    let public_id = Some(FileIdentity::from_metadata(
-        &pub_file
-            .metadata()
-            .map_err(|e| KernelError::new("olean_io", e.to_string()))?,
-    ));
-    let (meta, has_private, has_server, private_bytes, server_bytes, private_id, server_id) =
-        if include_private {
-            let priv_sidecar = open_sibling(&path, "olean.private")?;
-            let has_private = priv_sidecar.is_some();
-            let private_bytes = priv_sidecar.as_ref().map_or(0, |&(_, len)| len);
-            let private_id = match priv_sidecar.as_ref() {
-                Some((f, _)) => Some(FileIdentity::from_metadata(
-                    &f.metadata()
-                        .map_err(|e| KernelError::new("olean_io", e.to_string()))?,
-                )),
-                None => None,
-            };
-            let srv_sidecar = open_sibling(&path, "olean.server")?;
-            let has_server = srv_sidecar.is_some();
-            let server_bytes = srv_sidecar.as_ref().map_or(0, |&(_, len)| len);
-            let server_id = match srv_sidecar.as_ref() {
-                Some((f, _)) => Some(FileIdentity::from_metadata(
-                    &f.metadata()
-                        .map_err(|e| KernelError::new("olean_io", e.to_string()))?,
-                )),
-                None => None,
-            };
-            let pub_reader = (BufReader::with_capacity(8192, pub_file), public_bytes);
-            let meta = if let Some((priv_f, priv_len)) = priv_sidecar {
-                let mut srv_slot =
-                    srv_sidecar.map(|(f, len)| (BufReader::with_capacity(8192, f), len));
-                metadata_with_private_reader(
-                    pub_reader,
-                    Some((BufReader::with_capacity(8192, priv_f), priv_len)),
-                    || Ok(srv_slot.take()),
-                )?
-            } else if let Some((srv_f, srv_len)) = srv_sidecar {
-                metadata_with_private_reader(
-                    pub_reader,
-                    Some((BufReader::with_capacity(8192, srv_f), srv_len)),
-                    || Ok(None),
-                )?
-            } else {
-                metadata_with_private_reader::<BufReader<File>>(pub_reader, None, || Ok(None))?
-            };
-            (
-                meta,
-                has_private,
-                has_server,
-                private_bytes,
-                server_bytes,
-                private_id,
-                server_id,
-            )
-        } else {
-            let meta = super::olean_loader::metadata(
-                BufReader::with_capacity(8192, pub_file),
-                public_bytes,
-            )?;
-            (meta, false, false, 0, 0, None, None)
-        };
+    let (path, meta, sidecar) =
+        inspect_module_metadata_with_sidecars(cache, module, include_private)?;
     let entry = LazyModuleEntry {
         name: module.to_owned(),
         public_path: path,
-        has_private,
-        public_bytes,
-        private_bytes,
-        server_bytes,
+        has_private: sidecar.has_private,
+        public_bytes: sidecar.public_bytes,
+        private_bytes: sidecar.private_bytes,
+        server_bytes: sidecar.server_bytes,
         imports: meta.imports.clone(),
-        canonical_root,
-        public_id,
-        private_id,
-        server_id,
-        has_server,
+        canonical_root: sidecar.canonical_root,
+        public_id: sidecar.public_id,
+        private_id: sidecar.private_id,
+        server_id: sidecar.server_id,
+        has_server: sidecar.has_server,
         toolchain: meta.toolchain.clone(),
         is_module: meta.is_module,
         import_flags: meta.import_flags,
@@ -290,186 +229,16 @@ pub fn plan_lazy_closure(
     let cache = ResolveCache::new(search);
     let include_private = options.include_private;
 
-    let mut queue = VecDeque::new();
-    let mut scheduled = FxHashSet::default();
-    for entry in entries {
-        let name = entry.as_ref();
-        if scheduled.insert(name.to_owned()) {
-            queue.push_back(name.to_owned());
-        }
-    }
-
-    // Persistent worker pool for parallel BFS discovery over streaming metadata headers.
-    let mut discovered: HashMap<String, Result<DiscoveredMeta>> = if threads <= 1 {
-        let mut out = HashMap::new();
-        while let Some(name) = queue.pop_front() {
-            let res = inspect_module_metadata(&cache, &name, include_private);
-            if let Ok(ref dm) = res {
-                for imp in &dm.meta.imports {
-                    if scheduled.insert(imp.clone()) {
-                        queue.push_back(imp.clone());
-                    }
-                }
-            }
-            out.insert(name, res);
-        }
-        out
-    } else {
-        struct DiscoverState {
-            queue: VecDeque<String>,
-            scheduled: FxHashSet<String>,
-            out: HashMap<String, Result<DiscoveredMeta>>,
-            in_flight: usize,
-        }
-        struct InFlightGuard<'a> {
-            state: &'a Mutex<DiscoverState>,
-            cv: &'a Condvar,
-            active: bool,
-        }
-        impl Drop for InFlightGuard<'_> {
-            fn drop(&mut self) {
-                if self.active {
-                    if let Ok(mut s) = self.state.lock() {
-                        s.in_flight = s.in_flight.saturating_sub(1);
-                    }
-                    self.cv.notify_all();
-                }
-            }
-        }
-
-        let state = Mutex::new(DiscoverState {
-            queue,
-            scheduled,
-            out: HashMap::new(),
-            in_flight: 0,
-        });
-        let cv = Condvar::new();
-        let worker = || loop {
-            let name = {
-                let mut s = state.lock().expect("lazy discover queue");
-                loop {
-                    if let Some(n) = s.queue.pop_front() {
-                        s.in_flight += 1;
-                        break n;
-                    }
-                    if s.in_flight == 0 {
-                        return;
-                    }
-                    s = cv.wait(s).expect("lazy discover wait");
-                }
-            };
-            let mut guard = InFlightGuard {
-                state: &state,
-                cv: &cv,
-                active: true,
-            };
-            let res = inspect_module_metadata(&cache, &name, include_private);
-            {
-                let mut s = state.lock().expect("lazy discover queue");
-                s.in_flight -= 1;
-                guard.active = false;
-                let mut added = 0usize;
-                if let Ok(ref dm) = res {
-                    for imp in &dm.meta.imports {
-                        if s.scheduled.insert(imp.clone()) {
-                            s.queue.push_back(imp.clone());
-                            added += 1;
-                        }
-                    }
-                }
-                s.out.insert(name, res);
-                if s.queue.is_empty() && s.in_flight == 0 {
-                    cv.notify_all();
-                } else if added == 1 {
-                    cv.notify_one();
-                } else if added > 1 {
-                    cv.notify_all();
-                }
-            }
-        };
-        thread::scope(|scope| {
-            let mut peers = Vec::with_capacity(threads - 1);
-            for _ in 1..threads {
-                match thread::Builder::new().spawn_scoped(scope, worker) {
-                    Ok(peer) => peers.push(peer),
-                    Err(_) => break,
-                }
-            }
-            worker();
-            for peer in peers {
-                peer.join().expect("lazy discover worker panicked");
-            }
-        });
-        state.into_inner().expect("lazy discover queue").out
-    };
-
-    // Deterministic postorder DFS matching `olean_fast::postorder` (cycle & toolchain checks).
-    let mut state: HashMap<String, u8> = HashMap::new();
-    let mut order_names: Vec<String> = Vec::with_capacity(discovered.len());
-    let mut toolchain: Option<Toolchain> = None;
-
-    enum Step {
-        Enter(String),
-        Exit(String),
-    }
-
-    for entry in entries {
-        let root = entry.as_ref().to_owned();
-        if state.get(&root).copied() == Some(2) {
-            continue;
-        }
-        let mut stack = vec![Step::Enter(root)];
-        while let Some(step) = stack.pop() {
-            match step {
-                Step::Enter(name) => {
-                    match state.get(&name).copied().unwrap_or(0) {
-                        2 => continue,
-                        1 => {
-                            return Err(context(
-                                &name,
-                                KernelError::new("olean_import_cycle", "cyclic module import"),
-                            ));
-                        }
-                        _ => {}
-                    }
-                    let dm = match discovered.get(&name) {
-                        Some(Ok(dm)) => dm,
-                        Some(Err(e)) => return Err(context(&name, e.clone())),
-                        None => {
-                            return Err(context(
-                                &name,
-                                KernelError::new("olean_missing", "module not discovered"),
-                            ));
-                        }
-                    };
-                    if options.base.strict_toolchain {
-                        if let Some(ref tc) = toolchain {
-                            if *tc != dm.meta.toolchain {
-                                return Err(context(
-                                    &name,
-                                    KernelError::new(
-                                        "olean_toolchain_mismatch",
-                                        "mixed Lean toolchain versions in closure",
-                                    ),
-                                ));
-                            }
-                        } else {
-                            toolchain = Some(dm.meta.toolchain.clone());
-                        }
-                    }
-                    state.insert(name.clone(), 1);
-                    stack.push(Step::Exit(name.clone()));
-                    for imp in dm.meta.imports.iter().rev() {
-                        stack.push(Step::Enter(imp.clone()));
-                    }
-                }
-                Step::Exit(name) => {
-                    state.insert(name.clone(), 2);
-                    order_names.push(name);
-                }
-            }
-        }
-    }
+    let mut discovered = discover_generic(
+        entries,
+        threads,
+        |name| inspect_module_metadata(&cache, name, include_private),
+        |dm| &dm.meta.imports,
+    );
+    let order_names =
+        postorder_generic(&discovered, entries, options.base.strict_toolchain, |dm| {
+            &dm.meta
+        })?;
 
     let mut total_public_bytes = 0u64;
     let mut total_private_bytes = 0u64;
@@ -1432,188 +1201,18 @@ pub fn load_closure_lazy_with_hook<F>(
 where
     F: FnMut(&GlobalArena, &LazyWaveContext<'_>) -> Result<()>,
 {
-    let total_start = Instant::now();
-    let threads = clamp_loader_threads(num_threads);
-
-    let plan = plan_lazy_closure(search, entries, options, threads)?;
-    let waves = partition_into_waves(&plan.load_order, options.wave_budget_bytes);
-
-    let mut arena = GlobalArena::new_uninterned();
-    let mut verified_theorem_all: FxHashMap<NameId, Box<[NameId]>> = FxHashMap::default();
-    let mut hook_time = Duration::ZERO;
-    let mut summary = LazyClosureSummary {
-        modules: plan.load_order.len(),
-        waves: waves.len(),
-        discovery_time: plan.discovery_time,
-        ..LazyClosureSummary::default()
-    };
-
-    let use_prefetch = options.prefetch_next_wave && threads >= 2 && waves.len() >= 2;
-    let prefetch_threads = (threads / 2).max(1);
-    let mut prefetched: Option<Result<Vec<DecodedLazyModule>>> = None;
-
-    for (wave_index, range) in waves.iter().cloned().enumerate() {
-        let wave_entries = &plan.load_order[range];
-        let wave_mod_names: Vec<String> = wave_entries.iter().map(|e| e.name.clone()).collect();
-
-        // 1. Acquire decoded modules for this wave (from 1-wave lookahead prefetch if active,
-        //    otherwise decode directly now), releasing raw file bytes immediately.
-        let shards = match prefetched.take() {
-            Some(res) => res?,
-            None => decode_wave_modules(wave_entries, options.include_private, threads, false)?,
-        };
-        let next_entries = if use_prefetch && wave_index + 1 < waves.len() {
-            Some(&plan.load_order[waves[wave_index + 1].clone()])
-        } else {
-            None
-        };
-
-        let run_wave_body = || -> Result<()> {
-            let mut wave_bytes = 0u64;
-            for m in &shards {
-                wave_bytes = wave_bytes.saturating_add(m.total_bytes);
-                if m.has_private {
-                    summary.private_files_loaded += 1;
-                }
-            }
-            summary.total_bytes = summary.total_bytes.saturating_add(wave_bytes);
-
-            let exprs_before_wave = arena.num_exprs();
-            let wave_decl_start = arena.num_decls();
-            let wave_block_start = arena.inductive_blocks.len();
-
-            // 2. Phase A: Selective-copy ONLY persistent declarations & theorem signatures (NO theorem `val`s!).
-            let mut remaps: Vec<SelectiveRemap> = shards
-                .iter()
-                .map(|s| SelectiveRemap::new(&s.arena))
-                .collect();
-            let pending_proofs =
-                stage_wave_persistent(&shards, &mut remaps, &mut arena, &verified_theorem_all)?;
-
-            // Reconcile cross-module re-exports across the newly appended persistent wave suffix.
-            merge_reexports(&mut arena, wave_decl_start, wave_block_start)?;
-
-            let persistent_decls_added = arena.num_decls() - wave_decl_start;
-            // 3. Checkpoint AFTER all persistent signatures & defs, BEFORE any wave theorem proof terms!
-            let proof_ckpt = arena.checkpoint();
-
-            // 4. Phase B: Materialize wave theorem proof bodies strictly ABOVE `proof_ckpt`.
-            let mut undo_slots: Vec<UndoTheoremSlot> = Vec::with_capacity(pending_proofs.len());
-            let mut extra_theorems: Vec<Decl> = Vec::new();
-            let mut upgraded_base_slots: Vec<usize> = Vec::new();
-            materialize_wave_proofs(
-                pending_proofs,
-                &shards,
-                &mut remaps,
-                &mut arena,
-                &verified_theorem_all,
-                wave_decl_start,
-                &mut undo_slots,
-                None,
-                Some(&mut upgraded_base_slots),
-                &mut extra_theorems,
-            )?;
-
-            // Release all decoded wave shards and remap tables BEFORE wave topo-sort & verification!
-            drop(remaps);
-            drop(shards);
-
-            let exprs_peak_in_wave = arena.num_exprs();
-            if exprs_peak_in_wave > summary.peak_expr_nodes {
-                summary.peak_expr_nodes = exprs_peak_in_wave;
-            }
-
-            let verify_res = match crate::kernel::decl::topo_sort_arena_range_with_upgrades(
-                &mut arena,
-                wave_decl_start,
-                &upgraded_base_slots,
-            ) {
-                Ok(()) => {
-                    let mut materialized_slots: Vec<usize> = Vec::with_capacity(undo_slots.len());
-                    for u in &mut undo_slots {
-                        let post_topo_slot = arena
-                            .get_decl_id(u.name)
-                            .expect("materialized theorem remains indexed after wave topo-sort")
-                            .0 as usize;
-                        u.slot = post_topo_slot;
-                        materialized_slots.push(post_topo_slot);
-                    }
-
-                    // 5. Phase C: Invoke caller's verification hook while wave theorem proofs are materialized.
-                    let wave_ctx = LazyWaveContext {
-                        wave_index,
-                        module_names: &wave_mod_names,
-                        wave_decl_start,
-                        wave_decl_end: arena.num_decls(),
-                        proof_ckpt_exprs: proof_ckpt.exprs_len,
-                        materialized_theorem_slots: &materialized_slots,
-                        extra_theorems: &extra_theorems,
-                    };
-                    let hook_start = Instant::now();
-                    let res = verify_wave(&arena, &wave_ctx);
-                    hook_time += hook_start.elapsed();
-                    res
-                }
-                Err(err) => Err(err),
-            };
-
-            // 6. Phase D: Unconditionally demote verified theorems back to proof-stripped stubs & reclaim!
-            drop(extra_theorems);
-            let theorems_materialized = undo_slots.len();
-            for u in undo_slots {
-                arena.decls[u.slot] = u.stub_decl;
-                arena.decl_meta[u.slot] = u.stub_meta;
-                if verify_res.is_ok() {
-                    verified_theorem_all.insert(u.name, u.all);
-                }
-            }
-            arena.rollback(proof_ckpt);
-
-            verify_res?;
-
-            let exprs_after_reclaim = arena.num_exprs();
-            let exprs_reclaimed = exprs_peak_in_wave.saturating_sub(exprs_after_reclaim);
-            summary.theorems_verified_and_stripped += theorems_materialized;
-            summary.total_exprs_reclaimed += exprs_reclaimed;
-            summary.wave_reports.push(LazyWaveReport {
-                wave_index,
-                modules: wave_mod_names.len(),
-                wave_bytes,
-                persistent_decls_added,
-                theorems_materialized,
-                exprs_before_wave,
-                exprs_peak_in_wave,
-                exprs_after_reclaim,
-                exprs_reclaimed,
-            });
-            Ok(())
-        };
-
-        if let Some(next_wave_entries) = next_entries {
-            let include_priv = options.include_private;
-            let (body_res, next_res) = thread::scope(|scope| {
-                let handle = scope.spawn(move || {
-                    decode_wave_modules(next_wave_entries, include_priv, prefetch_threads, false)
-                });
-                let body_res = run_wave_body();
-                let next_res = handle.join().expect("lazy wave prefetch worker panicked");
-                (body_res, next_res)
-            });
-            body_res?;
-            prefetched = Some(next_res);
-        } else {
-            run_wave_body()?;
-        }
-    }
-
-    summary.total_decls = arena.num_decls();
-    summary.retained_expr_nodes = arena.num_exprs();
-    if summary.retained_expr_nodes > summary.peak_expr_nodes {
-        summary.peak_expr_nodes = summary.retained_expr_nodes;
-    }
-    summary.elapsed = total_start.elapsed();
-    summary.loading_time = summary.elapsed.saturating_sub(hook_time);
-    Ok((arena, summary))
+    load_closure_lazy_core(
+        search,
+        entries,
+        options,
+        num_threads,
+        None,
+        false,
+        |arena, stage| match stage {
+            LazyWaveStage::Durable(_) => Ok(()),
+            LazyWaveStage::Theorems(ctx) => verify_wave(arena, &ctx),
+        },
+    )
 }
 
 /// Two-phase streaming wave loader that verifies durable declarations & theorem signatures BEFORE
@@ -1630,14 +1229,7 @@ pub fn load_closure_lazy_with_two_phase_hooks<F>(
 where
     F: FnMut(&GlobalArena, LazyWaveStage<'_>) -> Result<()>,
 {
-    load_closure_lazy_with_two_phase_hooks_and_digests(
-        search,
-        entries,
-        options,
-        num_threads,
-        None,
-        on_stage,
-    )
+    load_closure_lazy_core(search, entries, options, num_threads, None, true, on_stage)
 }
 
 /// Two-phase streaming wave loader that also optionally collects exact SHA-256 digests of every
@@ -1647,7 +1239,32 @@ pub fn load_closure_lazy_with_two_phase_hooks_and_digests<F>(
     entries: &[impl AsRef<str>],
     options: &LazyLoadOptions,
     num_threads: usize,
+    digests: Option<&mut Vec<LoadedInputDigest>>,
+    on_stage: F,
+) -> Result<(GlobalArena, LazyClosureSummary)>
+where
+    F: FnMut(&GlobalArena, LazyWaveStage<'_>) -> Result<()>,
+{
+    load_closure_lazy_core(
+        search,
+        entries,
+        options,
+        num_threads,
+        digests,
+        true,
+        on_stage,
+    )
+}
+
+/// Unified streaming wave state machine shared by single-phase (`load_closure_lazy_with_hook`)
+/// and two-phase (`load_closure_lazy_with_two_phase_hooks*`) loaders.
+fn load_closure_lazy_core<F>(
+    search: &OleanSearchPath,
+    entries: &[impl AsRef<str>],
+    options: &LazyLoadOptions,
+    num_threads: usize,
     mut digests: Option<&mut Vec<LoadedInputDigest>>,
+    two_phase: bool,
     mut on_stage: F,
 ) -> Result<(GlobalArena, LazyClosureSummary)>
 where
@@ -1710,7 +1327,7 @@ where
             let wave_decl_start = arena.num_decls();
             let wave_block_start = arena.inductive_blocks.len();
 
-            // 2. Phase A: Selective-copy ONLY persistent declarations & theorem stubs (NO theorem `val`s!).
+            // Phase A: Selective-copy ONLY persistent declarations & theorem stubs (NO theorem `val`s!).
             let mut remaps: Vec<SelectiveRemap> = shards
                 .iter()
                 .map(|s| SelectiveRemap::new(&s.arena))
@@ -1718,32 +1335,32 @@ where
             let pending_proofs =
                 stage_wave_persistent(&shards, &mut remaps, &mut arena, &verified_theorem_all)?;
 
-            // Reconcile cross-module re-exports and topologically order the persistent wave suffix
-            // BEFORE checkpointing or materializing any ephemeral theorem proof bodies!
             merge_reexports(&mut arena, wave_decl_start, wave_block_start)?;
-            crate::kernel::decl::topo_sort_arena_range(&mut arena, wave_decl_start)?;
+            if two_phase {
+                crate::kernel::decl::topo_sort_arena_range(&mut arena, wave_decl_start)?;
+            }
 
             let persistent_decls_added = arena.num_decls() - wave_decl_start;
-            // 3. Checkpoint AFTER all persistent signatures & defs, BEFORE any wave theorem proof terms!
             let proof_ckpt = arena.checkpoint();
 
-            // 4. Phase A2: Verify all durable declarations & theorem signatures while ZERO ephemeral
-            //    proof expressions exist in `arena`.
-            let durable_ctx = LazyDurableWaveContext {
-                wave_index,
-                module_names: &wave_mod_names,
-                wave_decl_start,
-                wave_decl_end: arena.num_decls(),
-            };
-            let durable_hook_start = Instant::now();
-            let durable_res = on_stage(&arena, LazyWaveStage::Durable(durable_ctx));
-            hook_time += durable_hook_start.elapsed();
-            durable_res?;
+            if two_phase {
+                let durable_ctx = LazyDurableWaveContext {
+                    wave_index,
+                    module_names: &wave_mod_names,
+                    wave_decl_start,
+                    wave_decl_end: arena.num_decls(),
+                };
+                let durable_hook_start = Instant::now();
+                let durable_res = on_stage(&arena, LazyWaveStage::Durable(durable_ctx));
+                hook_time += durable_hook_start.elapsed();
+                durable_res?;
+            }
 
-            // 5. Phase B: Materialize wave theorem proof bodies strictly ABOVE `proof_ckpt`.
+            // Phase B: Materialize wave theorem proof bodies strictly ABOVE `proof_ckpt`.
             let mut undo_slots: Vec<UndoTheoremSlot> = Vec::with_capacity(pending_proofs.len());
             let mut materialized_slots: Vec<usize> = Vec::with_capacity(pending_proofs.len());
             let mut extra_theorems: Vec<Decl> = Vec::new();
+            let mut upgraded_base_slots: Vec<usize> = Vec::new();
             materialize_wave_proofs(
                 pending_proofs,
                 &shards,
@@ -1752,12 +1369,12 @@ where
                 &verified_theorem_all,
                 wave_decl_start,
                 &mut undo_slots,
-                Some(&mut materialized_slots),
-                None,
+                two_phase.then_some(&mut materialized_slots),
+                (!two_phase).then_some(&mut upgraded_base_slots),
                 &mut extra_theorems,
             )?;
 
-            // Release all decoded wave shards and remap tables BEFORE theorem verification runs!
+            // Release all decoded wave shards and remap tables BEFORE verification runs!
             drop(remaps);
             drop(shards);
 
@@ -1766,21 +1383,54 @@ where
                 summary.peak_expr_nodes = exprs_peak_in_wave;
             }
 
-            // 6. Phase C: Verify materialized wave theorem proof bodies against warm durable cache.
-            let wave_ctx = LazyWaveContext {
-                wave_index,
-                module_names: &wave_mod_names,
-                wave_decl_start,
-                wave_decl_end: arena.num_decls(),
-                proof_ckpt_exprs: proof_ckpt.exprs_len,
-                materialized_theorem_slots: &materialized_slots,
-                extra_theorems: &extra_theorems,
+            let verify_res = if two_phase {
+                let wave_ctx = LazyWaveContext {
+                    wave_index,
+                    module_names: &wave_mod_names,
+                    wave_decl_start,
+                    wave_decl_end: arena.num_decls(),
+                    proof_ckpt_exprs: proof_ckpt.exprs_len,
+                    materialized_theorem_slots: &materialized_slots,
+                    extra_theorems: &extra_theorems,
+                };
+                let hook_start = Instant::now();
+                let res = on_stage(&arena, LazyWaveStage::Theorems(wave_ctx));
+                hook_time += hook_start.elapsed();
+                res
+            } else {
+                match crate::kernel::decl::topo_sort_arena_range_with_upgrades(
+                    &mut arena,
+                    wave_decl_start,
+                    &upgraded_base_slots,
+                ) {
+                    Ok(()) => {
+                        for u in &mut undo_slots {
+                            let post_topo_slot = arena
+                                .get_decl_id(u.name)
+                                .expect("materialized theorem remains indexed after wave topo-sort")
+                                .0 as usize;
+                            u.slot = post_topo_slot;
+                            materialized_slots.push(post_topo_slot);
+                        }
+                        let wave_ctx = LazyWaveContext {
+                            wave_index,
+                            module_names: &wave_mod_names,
+                            wave_decl_start,
+                            wave_decl_end: arena.num_decls(),
+                            proof_ckpt_exprs: proof_ckpt.exprs_len,
+                            materialized_theorem_slots: &materialized_slots,
+                            extra_theorems: &extra_theorems,
+                        };
+                        let hook_start = Instant::now();
+                        let res = on_stage(&arena, LazyWaveStage::Theorems(wave_ctx));
+                        hook_time += hook_start.elapsed();
+                        res
+                    }
+                    Err(err) => Err(err),
+                }
             };
-            let hook_start = Instant::now();
-            let verify_res = on_stage(&arena, LazyWaveStage::Theorems(wave_ctx));
-            hook_time += hook_start.elapsed();
 
-            // 7. Phase D: Unconditionally demote verified theorems back to proof-stripped stubs & reclaim!
+            // Phase D: Unconditionally demote verified theorems back to proof-stripped stubs & reclaim!
             drop(extra_theorems);
             let theorems_materialized = undo_slots.len();
             for u in undo_slots {

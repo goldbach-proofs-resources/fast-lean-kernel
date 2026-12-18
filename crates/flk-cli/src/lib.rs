@@ -1,7 +1,9 @@
 #![deny(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::wildcard_enum_match_arm))]
 
-use flk_builtins_audit::{extract_builtins_audit_subset, verify_builtins, BuiltinsPinWatchlist};
+use flk_builtins_audit::{
+    extract_builtins_audit_subset, verify_builtins, verify_builtins_direct, BuiltinsPinWatchlist,
+};
 use flk_frontend::daemon::{serve_stdio, CheckOutcome, CheckRequest, CheckResponse, DaemonBackend};
 use flk_frontend::io::check_file_v2;
 use flk_frontend::parse::kproof::{
@@ -67,6 +69,7 @@ struct CliArgs {
     kproof_files: Vec<String>,
     kproof_roots: Vec<String>,
     sandbox_dir: Option<String>,
+    sandbox_strict: bool,
     lean_paths: Vec<String>,
     allowed_axioms: Option<Vec<String>>,
     check_axioms_of: Vec<String>,
@@ -138,6 +141,7 @@ fn print_usage() {
          \x20 --verify-snapshot-inputs Re-hash recorded .olean/.kproof provenance files against --lean-path/--kproof-root before trusting --snapshot-in\n\
          \x20 --no-regressions         With --diff-receipt, exit 1 on any TierA trust regression\n\
          \x20 --verify-builtins        Verify canonical signatures & semantics of kernel-accelerated built-in primitives\n\
+         \x20 --sandbox-strict         Linux zero-filesystem Landlock+seccomp sandbox (forbids open/openat after input load; in --serve-kproof mode blocks file-path kproofs)\n\
          \x20 --kernel-v2              Compatibility no-op (unified value-domain kernel is the sole engine)\n\
          \x20 --stats                  Print verification statistics to stderr\n\
          \x20 --json                   Print benchmark + Receipt v1 JSON summary to stdout\n\
@@ -191,6 +195,7 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
         kproof_files: Vec::new(),
         kproof_roots: Vec::new(),
         sandbox_dir: None,
+        sandbox_strict: false,
         lean_paths: Vec::new(),
         allowed_axioms: None,
         check_axioms_of: Vec::new(),
@@ -310,6 +315,9 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
             }
             "--verify-builtins" => {
                 cli.verify_builtins = true;
+            }
+            "--sandbox-strict" => {
+                cli.sandbox_strict = true;
             }
             "--kernel-v2" => {
                 // Compatibility no-op: unified value-domain kernel is the sole engine.
@@ -542,6 +550,26 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
     if cli.sandbox_dir.is_some() && !cli.serve_kproof {
         return Err("--sandbox-dir requires --serve-kproof".to_string());
     }
+    if cli.sandbox_strict && cli.sandbox_dir.is_some() {
+        return Err("cannot combine --sandbox-strict with --sandbox-dir".to_string());
+    }
+    if cli.sandbox_strict && cli.lazy_proofs {
+        return Err(
+            "cannot combine --sandbox-strict with --lazy-proofs (lazy waves open .olean files on demand)"
+                .to_string(),
+        );
+    }
+    if cli.sandbox_strict
+        && (cli.receipt_out.is_some()
+            || cli.timing_sidecar_out.is_some()
+            || cli.snapshot_out.is_some()
+            || cli.diff_receipt.is_some())
+    {
+        return Err(
+            "--sandbox-strict forbids post-load filesystem writes/opens; cannot combine with --receipt-out, --timing-sidecar-out, --snapshot-out, or --diff-receipt"
+                .to_string(),
+        );
+    }
     if cli.wave_budget_mib.is_some() && !cli.lazy_proofs {
         return Err("--wave-budget-mib requires --lazy-proofs".to_string());
     }
@@ -626,6 +654,13 @@ fn json_non_neg_f64(v: f64) -> f64 {
 fn peak_rss_mib() -> f64 {
     #[cfg(target_os = "linux")]
     {
+        // Primary source: `getrusage(RUSAGE_SELF)` (`ru_maxrss` in KiB) — works even inside
+        // `--sandbox-dir` and `--sandbox-strict` where `/proc/self/status` is blocked.
+        if let Some(kib) = sandbox_linux::peak_rss_kib_getrusage() {
+            if kib > 0 {
+                return json_non_neg_f64((kib as f64) / 1024.0);
+            }
+        }
         if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
             for line in status.lines() {
                 if let Some(rest) = line.strip_prefix("VmHWM:") {
@@ -761,6 +796,9 @@ fn build_verifier_flags(cli: &CliArgs, mode: RunMode) -> Vec<String> {
     }
     if cli.verify_builtins {
         flags.push("--verify-builtins".to_string());
+    }
+    if cli.sandbox_strict {
+        flags.push("--sandbox-strict".to_string());
     }
     if let Some(allowed) = cli.allowed_axioms.as_deref() {
         let mut sorted = allowed.to_vec();
@@ -2755,6 +2793,12 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             lazy_snapshot_meta = loaded_lazy_meta;
 
             if cli.kproof_files.is_empty() {
+                if cli.sandbox_strict {
+                    if let Err(msg) = sandbox_linux::apply_strict_sandbox() {
+                        eprintln!("error: {msg}");
+                        process::exit(2);
+                    }
+                }
                 let loaded_lazy_tracker = lazy_snapshot_meta
                     .as_ref()
                     .map(LazyAxiomTracker::from_snapshot_meta);
@@ -3139,6 +3183,27 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
 
         let mut kproof_root_names = Vec::new();
         if mode == RunMode::OleanAndKProof {
+            // Under `--sandbox-strict`, pre-read all `.kproof` inputs into memory BEFORE activating
+            // the zero-filesystem Landlock+seccomp sandbox so neither base verification nor `.kproof`
+            // overlay decoding/verification can perform any `open`/`openat` syscall.
+            let mut preloaded_kproofs: Option<Vec<Result<Vec<u8>, KernelError>>> =
+                if cli.sandbox_strict {
+                    let loaded: Vec<Result<Vec<u8>, KernelError>> = cli
+                        .kproof_files
+                        .iter()
+                        .map(|path| {
+                            read_kproof_file_bounded(Path::new(path), DEFAULT_MAX_KPROOF_FILE_BYTES)
+                        })
+                        .collect();
+                    if let Err(msg) = sandbox_linux::apply_strict_sandbox() {
+                        eprintln!("error: {msg}");
+                        process::exit(2);
+                    }
+                    Some(loaded)
+                } else {
+                    None
+                };
+
             // Layered policy: verify base `.olean` closure under `policy` (default `OleanLibrary`)
             // OR restore pre-verified `.flksnap` snapshot directly without re-checking base decls,
             // then strictly verify every untrusted `.kproof` delta declaration and upgraded base
@@ -3263,31 +3328,36 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             let base_decl_len = arena.num_decls();
             let mut all_upgraded_indices: Vec<usize> = Vec::new();
             let mut all_extra_theorems: Vec<Decl> = Vec::new();
+            let mut preloaded_iter = preloaded_kproofs.take().map(Vec::into_iter);
             for path in &cli.kproof_files {
-                let load_res =
+                let raw_res = if let Some(iter) = preloaded_iter.as_mut() {
+                    iter.next()
+                        .expect("preloaded kproof count matches cli.kproof_files")
+                } else {
                     read_kproof_file_bounded(Path::new(path), DEFAULT_MAX_KPROOF_FILE_BYTES)
-                        .and_then(|kproof_bytes| {
-                            if full_receipt {
-                                record_kproof_bytes_input(path, &kproof_bytes, &mut receipt_inputs);
-                            }
-                            if cli.snapshot_out.is_some() {
-                                kproof_provenance.push(SnapshotInputProvenance {
-                                    module: snapshot_kproof_provenance_path(path),
-                                    kind: "kproof".to_string(),
-                                    ext: "kproof".to_string(),
-                                    bytes: kproof_bytes.len() as u64,
-                                    sha256: sha256_hex(&kproof_bytes),
-                                });
-                            }
-                            load_kproof_overlay_daemon_with_demoted_bytes(
-                                &kproof_bytes,
-                                &mut arena,
-                                &mut kproof_root_names,
-                                loaded_lazy_tracker
-                                    .as_ref()
-                                    .map(|t| &t.demoted_theorem_slots),
-                            )
+                };
+                let load_res = raw_res.and_then(|kproof_bytes| {
+                    if full_receipt {
+                        record_kproof_bytes_input(path, &kproof_bytes, &mut receipt_inputs);
+                    }
+                    if cli.snapshot_out.is_some() {
+                        kproof_provenance.push(SnapshotInputProvenance {
+                            module: snapshot_kproof_provenance_path(path),
+                            kind: "kproof".to_string(),
+                            ext: "kproof".to_string(),
+                            bytes: kproof_bytes.len() as u64,
+                            sha256: sha256_hex(&kproof_bytes),
                         });
+                    }
+                    load_kproof_overlay_daemon_with_demoted_bytes(
+                        &kproof_bytes,
+                        &mut arena,
+                        &mut kproof_root_names,
+                        loaded_lazy_tracker
+                            .as_ref()
+                            .map(|t| &t.demoted_theorem_slots),
+                    )
+                });
                 match load_res {
                     Ok((kp_stats, merge_delta)) => {
                         kproof_modules.push(kp_stats.header.module_name);
@@ -3464,6 +3534,12 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
 
         arena.finalize_readonly();
         arena.drop_expr_intern_tables();
+        if cli.sandbox_strict {
+            if let Err(msg) = sandbox_linux::apply_strict_sandbox() {
+                eprintln!("error: {msg}");
+                process::exit(2);
+            }
+        }
         let config = CheckConfig {
             num_threads: eff_threads,
             policy,
@@ -3672,6 +3748,7 @@ fn check_ndjson_parse_result_for_audit(
     empty_file_msg: &'static str,
     config: CheckConfig,
     verify_builtins_flag: bool,
+    sandbox_strict: bool,
     allowed: Option<&[String]>,
     check_axioms_of: &[String],
     receipt_summary_needed: bool,
@@ -3702,6 +3779,17 @@ fn check_ndjson_parse_result_for_audit(
         Ok(mut arena) => {
             arena.finalize_readonly();
             arena.drop_expr_intern_tables();
+            if sandbox_strict {
+                if let Err(msg) = sandbox_linux::apply_strict_sandbox() {
+                    return (
+                        KernelOutcome::Declined(format!("sandbox error: {msg}")),
+                        CheckStats::default(),
+                        empty_audit_report(allowed, check_axioms_of),
+                        ReceiptData::default(),
+                        wall_start.map_or(Duration::ZERO, |t| t.elapsed()),
+                    );
+                }
+            }
             let builtins_mini = if verify_builtins_flag {
                 extract_builtins_audit_subset(&arena)
             } else {
@@ -3771,6 +3859,8 @@ fn check_ndjson_direct_parse_result(
     summary: &NdjsonStreamSummary,
     empty_file_msg: &'static str,
     config: CheckConfig,
+    verify_builtins_flag: bool,
+    sandbox_strict: bool,
 ) -> (KernelOutcome, CheckStats) {
     match parse_result {
         Ok(_) if !summary.has_records => {
@@ -3784,7 +3874,23 @@ fn check_ndjson_direct_parse_result(
                 CheckStats::default(),
             )
         }
-        Ok(program) => check_direct_program(&program, config),
+        Ok(program) => {
+            if sandbox_strict {
+                if let Err(msg) = sandbox_linux::apply_strict_sandbox() {
+                    return (
+                        KernelOutcome::Declined(format!("sandbox error: {msg}")),
+                        CheckStats::default(),
+                    );
+                }
+            }
+            let (mut outcome, stats) = check_direct_program(&program, config);
+            if verify_builtins_flag && matches!(outcome, KernelOutcome::Accepted) {
+                if let Err(err) = verify_builtins_direct(&program) {
+                    outcome = KernelOutcome::Rejected(err);
+                }
+            }
+            (outcome, stats)
+        }
         Err(e) if e.code == "UNIMPLEMENTED" || e.code == "DECLINED_LIMIT" => {
             (KernelOutcome::Declined(e.detail), CheckStats::default())
         }
@@ -3797,6 +3903,7 @@ fn check_ndjson_file_for_audit(
     path: &str,
     config: CheckConfig,
     verify_builtins_flag: bool,
+    sandbox_strict: bool,
     allowed: Option<&[String]>,
     check_axioms_of: &[String],
     receipt_summary_needed: bool,
@@ -3811,11 +3918,7 @@ fn check_ndjson_file_for_audit(
     ReceiptData,
     Duration,
 ) {
-    if !verify_builtins_flag
-        && allowed.is_none()
-        && check_axioms_of.is_empty()
-        && !receipt_summary_needed
-    {
+    if allowed.is_none() && check_axioms_of.is_empty() && !receipt_summary_needed {
         let (parse_result, summary) = match parse_ndjson_file_direct_bounded(
             Path::new(path),
             DEFAULT_MAX_NDJSON_FILE_BYTES,
@@ -3844,8 +3947,14 @@ fn check_ndjson_file_for_audit(
                 );
             }
         };
-        let (outcome, stats) =
-            check_ndjson_direct_parse_result(parse_result, &summary, "empty file", config);
+        let (outcome, stats) = check_ndjson_direct_parse_result(
+            parse_result,
+            &summary,
+            "empty file",
+            config,
+            verify_builtins_flag,
+            sandbox_strict,
+        );
         let total_wall = wall_start.elapsed();
         let inputs = if include_inputs {
             vec![ReceiptInput {
@@ -3900,6 +4009,7 @@ fn check_ndjson_file_for_audit(
         "empty file",
         config,
         verify_builtins_flag,
+        sandbox_strict,
         allowed,
         check_axioms_of,
         receipt_summary_needed,
@@ -4837,6 +4947,11 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
             eprintln!("error: {msg}");
             process::exit(2);
         }
+    } else if cli.sandbox_strict {
+        if let Err(msg) = sandbox_linux::apply_strict_sandbox() {
+            eprintln!("error: {msg}");
+            process::exit(2);
+        }
     }
 
     if cli.stats {
@@ -4942,6 +5057,7 @@ fn check_ndjson_parse_result_plain(
     }
 }
 
+#[cfg(test)]
 fn read_ndjson_from_reader<R: Read>(
     reader: &mut R,
     config: CheckConfig,
@@ -4950,7 +5066,28 @@ fn read_ndjson_from_reader<R: Read>(
     allowed: Option<&[String]>,
     check_axioms_of: &[String],
 ) -> (KernelOutcome, CheckStats, Option<AxiomAuditReport>) {
-    if !audit_needed && !verify_builtins_flag {
+    read_ndjson_from_reader_inner(
+        reader,
+        config,
+        audit_needed,
+        verify_builtins_flag,
+        false,
+        allowed,
+        check_axioms_of,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_ndjson_from_reader_inner<R: Read>(
+    reader: &mut R,
+    config: CheckConfig,
+    audit_needed: bool,
+    verify_builtins_flag: bool,
+    sandbox_strict: bool,
+    allowed: Option<&[String]>,
+    check_axioms_of: &[String],
+) -> (KernelOutcome, CheckStats, Option<AxiomAuditReport>) {
+    if !audit_needed {
         let (parse_result, summary) = match parse_ndjson_reader_direct_with_summary(
             reader,
             0,
@@ -4971,8 +5108,14 @@ fn read_ndjson_from_reader<R: Read>(
                 );
             }
         };
-        let (outcome, stats) =
-            check_ndjson_direct_parse_result(parse_result, &summary, "empty ndjson input", config);
+        let (outcome, stats) = check_ndjson_direct_parse_result(
+            parse_result,
+            &summary,
+            "empty ndjson input",
+            config,
+            verify_builtins_flag,
+            sandbox_strict,
+        );
         return (outcome, stats, None);
     }
     let (parse_result, summary) = match parse_ndjson_reader_with_summary(
@@ -5004,6 +5147,7 @@ fn read_ndjson_from_reader<R: Read>(
         "empty ndjson input",
         config,
         verify_builtins_flag,
+        sandbox_strict,
         allowed,
         check_axioms_of,
         false,
@@ -5013,6 +5157,7 @@ fn read_ndjson_from_reader<R: Read>(
     (outcome, stats, audit)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn read_ndjson_from_reader_for_receipt<R: Read>(
     reader: &mut R,
@@ -5026,12 +5171,42 @@ fn read_ndjson_from_reader_for_receipt<R: Read>(
     receipt_opts: ReceiptCollectOpts,
     wall_start: Instant,
 ) -> NdjsonReadOutcome {
+    read_ndjson_from_reader_for_receipt_inner(
+        reader,
+        config,
+        audit_needed,
+        verify_builtins_flag,
+        false,
+        allowed,
+        check_axioms_of,
+        receipt_summary_needed,
+        include_inputs,
+        receipt_opts,
+        wall_start,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_ndjson_from_reader_for_receipt_inner<R: Read>(
+    reader: &mut R,
+    config: CheckConfig,
+    audit_needed: bool,
+    verify_builtins_flag: bool,
+    sandbox_strict: bool,
+    allowed: Option<&[String]>,
+    check_axioms_of: &[String],
+    receipt_summary_needed: bool,
+    include_inputs: bool,
+    receipt_opts: ReceiptCollectOpts,
+    wall_start: Instant,
+) -> NdjsonReadOutcome {
     if !receipt_summary_needed && !include_inputs {
-        let (outcome, stats, audit) = read_ndjson_from_reader(
+        let (outcome, stats, audit) = read_ndjson_from_reader_inner(
             reader,
             config,
             audit_needed,
             verify_builtins_flag,
+            sandbox_strict,
             allowed,
             check_axioms_of,
         );
@@ -5044,7 +5219,7 @@ fn read_ndjson_from_reader_for_receipt<R: Read>(
             total_wall: wall_start.elapsed(),
         };
     }
-    if !audit_needed && !receipt_summary_needed && !verify_builtins_flag {
+    if !audit_needed && !receipt_summary_needed {
         let (parse_result, summary) = match parse_ndjson_reader_direct_with_summary(
             reader,
             0,
@@ -5075,8 +5250,14 @@ fn read_ndjson_from_reader_for_receipt<R: Read>(
                 };
             }
         };
-        let (outcome, stats) =
-            check_ndjson_direct_parse_result(parse_result, &summary, "empty ndjson input", config);
+        let (outcome, stats) = check_ndjson_direct_parse_result(
+            parse_result,
+            &summary,
+            "empty ndjson input",
+            config,
+            verify_builtins_flag,
+            sandbox_strict,
+        );
         let total_wall = wall_start.elapsed();
         let inputs = if include_inputs {
             vec![ReceiptInput {
@@ -5134,6 +5315,7 @@ fn read_ndjson_from_reader_for_receipt<R: Read>(
                 "empty ndjson input",
                 config,
                 verify_builtins_flag,
+                sandbox_strict,
                 allowed,
                 check_axioms_of,
                 receipt_summary_needed,
@@ -5267,12 +5449,13 @@ pub fn run_cli() {
     let wall_start = Instant::now();
     let (label, outcome, stats, audit, receipt_inputs, receipt_data, total_wall) =
         if let Some(path) = cli.input_file.as_deref() {
-            if audit_needed || receipt_summary_needed || cli.verify_builtins {
+            if audit_needed || receipt_summary_needed || cli.verify_builtins || cli.sandbox_strict {
                 let (outcome, stats, audit, receipt_inputs, receipt_data, total_wall) =
                     check_ndjson_file_for_audit(
                         path,
                         config,
                         cli.verify_builtins,
+                        cli.sandbox_strict,
                         cli.allowed_axioms.as_deref(),
                         &cli.check_axioms_of,
                         receipt_summary_needed,
@@ -5302,12 +5485,13 @@ pub fn run_cli() {
                 )
             }
         } else if let Ok(in_path) = env::var("IN") {
-            if audit_needed || receipt_summary_needed || cli.verify_builtins {
+            if audit_needed || receipt_summary_needed || cli.verify_builtins || cli.sandbox_strict {
                 let (outcome, stats, audit, receipt_inputs, receipt_data, total_wall) =
                     check_ndjson_file_for_audit(
                         &in_path,
                         config,
                         cli.verify_builtins,
+                        cli.sandbox_strict,
                         cli.allowed_axioms.as_deref(),
                         &cli.check_axioms_of,
                         receipt_summary_needed,
@@ -5338,11 +5522,12 @@ pub fn run_cli() {
             }
         } else {
             let mut stdin = io::stdin();
-            let res = read_ndjson_from_reader_for_receipt(
+            let res = read_ndjson_from_reader_for_receipt_inner(
                 &mut stdin,
                 config,
                 audit_needed,
                 cli.verify_builtins,
+                cli.sandbox_strict,
                 cli.allowed_axioms.as_deref(),
                 &cli.check_axioms_of,
                 receipt_summary_needed,
