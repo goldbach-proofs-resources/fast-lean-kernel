@@ -3301,3 +3301,485 @@ fn issue_345_nested_let_and_reduce_app_on_1mib_stack() {
         .expect("spawn 1 MiB thread");
     handle.join().expect("1 MiB thread panicked or overflowed");
 }
+
+fn assert_direct_vs_arena_parity(
+    ndjson: &str,
+    cfg: CheckConfig,
+) -> (KernelOutcome, fast_lean_kernel::kernel::decl::CheckStats) {
+    use fast_lean_kernel::kernel::decl::CheckStats;
+    use fast_lean_kernel::kernel::{check_arena_v2, check_direct_program};
+    use fast_lean_kernel::parse::ndjson::{parse_ndjson, parse_ndjson_direct};
+
+    let arena_res = parse_ndjson(ndjson.as_bytes());
+    let direct_res = parse_ndjson_direct(ndjson.as_bytes(), cfg.policy);
+
+    match (arena_res, direct_res) {
+        (Err(ae), Err(de)) => {
+            assert_eq!(
+                ae.code, de.code,
+                "parse error code mismatch: {ae:?} vs {de:?}"
+            );
+            (KernelOutcome::Rejected(de), CheckStats::default())
+        }
+        (Ok(mut arena), Ok(direct)) => {
+            arena.finalize_readonly();
+            let (ao, astats) = check_arena_v2(&arena, cfg);
+            let (do_, dstats) = check_direct_program(&direct, cfg);
+            match (&ao, &do_) {
+                (KernelOutcome::Accepted, KernelOutcome::Accepted) => {}
+                (KernelOutcome::Rejected(ae), KernelOutcome::Rejected(de)) => {
+                    assert_eq!(
+                        ae.code, de.code,
+                        "reject code mismatch: arena={ae:?} vs direct={de:?}"
+                    );
+                }
+                (KernelOutcome::Declined(ar), KernelOutcome::Declined(dr)) => {
+                    assert_eq!(
+                        ar, dr,
+                        "decline reason mismatch: arena={ar:?} vs direct={dr:?}"
+                    );
+                }
+                _ => panic!("outcome mismatch: arena={ao:?} vs direct={do_:?}"),
+            }
+            assert_eq!(
+                astats.total_decls, dstats.total_decls,
+                "total_decls mismatch"
+            );
+            assert_eq!(
+                astats.safe_checked, dstats.safe_checked,
+                "safe_checked mismatch"
+            );
+            assert_eq!(
+                astats.unsafe_skipped, dstats.unsafe_skipped,
+                "unsafe_skipped mismatch"
+            );
+            assert_eq!(
+                astats.trust_axioms, dstats.trust_axioms,
+                "trust_axioms mismatch"
+            );
+            assert_eq!(
+                astats.inductive_blocks, dstats.inductive_blocks,
+                "inductive_blocks mismatch"
+            );
+            (do_, dstats)
+        }
+        (a, d) => panic!("parse result mismatch: arena={a:?} vs direct={d:?}"),
+    }
+}
+
+#[test]
+fn direct_ndjson_positive_full_feature_parity() {
+    // Valid NDJSON exercising NameStr, NameNum, levels, nested MData, 16-binder closed `#15`
+    // (`HIGH_USE` set, yet closed), Let, Inductive + Recursor, Proj, and 1T/4T parity.
+    let mut lines = vec![
+        r#"{"meta":{"format":{"version":"3.1.0"}}}"#.to_string(),
+        r#"{"in":1,"str":{"pre":0,"str":"P"}}"#.to_string(),
+        r#"{"in":2,"str":{"pre":0,"str":"x"}}"#.to_string(),
+        r#"{"in":3,"str":{"pre":0,"str":"u"}}"#.to_string(),
+        r#"{"in":4,"str":{"pre":0,"str":"Box"}}"#.to_string(),
+        r#"{"in":5,"str":{"pre":4,"str":"mk"}}"#.to_string(),
+        r#"{"in":6,"str":{"pre":4,"str":"rec"}}"#.to_string(),
+        r#"{"in":7,"num":{"i":7,"pre":0}}"#.to_string(),
+        r#"{"in":8,"str":{"pre":0,"str":"deepClosed"}}"#.to_string(),
+        r#"{"in":9,"str":{"pre":0,"str":"useMdataAndProj"}}"#.to_string(),
+        r#"{"il":1,"succ":0}"#.to_string(),
+        r#"{"il":2,"param":3}"#.to_string(),
+        r#"{"ie":0,"sort":0}"#.to_string(),           // Prop
+        r#"{"ie":1,"sort":1}"#.to_string(),           // Type 0
+        r#"{"ie":2,"sort":2}"#.to_string(),           // Sort u
+        r#"{"const":{"name":1,"us":[]},"ie":3}"#.to_string(), // P
+        r#"{"ie":4,"mdata":{"data":[],"expr":0}}"#.to_string(),
+        r#"{"ie":5,"mdata":{"data":[],"expr":4}}"#.to_string(), // nested mdata(mdata(Prop))
+        r#"{"axiom":{"isUnsafe":false,"levelParams":[],"name":1,"type":5}}"#.to_string(),
+        // `inductive Box : Type 0 | Box.mk (x : P) : Box`
+        r#"{"const":{"name":4,"us":[]},"ie":6}"#.to_string(), // Box
+        r#"{"const":{"name":5,"us":[]},"ie":7}"#.to_string(), // Box.mk
+        r#"{"bvar":0,"ie":8}"#.to_string(),
+        r#"{"bvar":1,"ie":9}"#.to_string(),
+        r#"{"bvar":2,"ie":10}"#.to_string(),
+        r#"{"forallE":{"binderInfo":"default","body":6,"name":2,"type":3},"ie":11}"#.to_string(), // P -> Box
+        // motive : Box -> Sort u
+        r#"{"forallE":{"binderInfo":"default","body":2,"name":2,"type":6},"ie":12}"#.to_string(),
+        // minor : forall (x : P), #1 (Box.mk #0)
+        r#"{"app":{"arg":8,"fn":7},"ie":13}"#.to_string(),
+        r#"{"app":{"arg":13,"fn":9},"ie":14}"#.to_string(),
+        r#"{"forallE":{"binderInfo":"default","body":14,"name":2,"type":3},"ie":15}"#.to_string(),
+        // rec_ty : forall (motive : Box -> Sort u) (h : minor) (t : Box), #2 #0
+        r#"{"app":{"arg":8,"fn":10},"ie":16}"#.to_string(),
+        r#"{"forallE":{"binderInfo":"default","body":16,"name":2,"type":6},"ie":17}"#.to_string(),
+        r#"{"forallE":{"binderInfo":"default","body":17,"name":2,"type":15},"ie":18}"#.to_string(),
+        r#"{"forallE":{"binderInfo":"implicit","body":18,"name":2,"type":12},"ie":19}"#.to_string(),
+        // rule rhs : fun motive h x => #1 #0
+        r#"{"app":{"arg":8,"fn":9},"ie":20}"#.to_string(),
+        r#"{"ie":21,"lam":{"binderInfo":"default","body":20,"name":2,"type":3}}"#.to_string(),
+        r#"{"ie":22,"lam":{"binderInfo":"default","body":21,"name":2,"type":15}}"#.to_string(),
+        r#"{"ie":23,"lam":{"binderInfo":"implicit","body":22,"name":2,"type":12}}"#.to_string(),
+        r#"{"inductive":{"ctors":[{"cidx":0,"induct":4,"isUnsafe":false,"levelParams":[],"name":5,"numFields":1,"numParams":0,"type":11}],"recs":[{"all":[4],"isUnsafe":false,"k":false,"levelParams":[3],"name":6,"numIndices":0,"numMinors":1,"numMotives":1,"numParams":0,"rules":[{"ctor":5,"nfields":1,"rhs":23}],"type":19}],"types":[{"all":[4],"ctors":[5],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":4,"numIndices":0,"numNested":0,"numParams":0,"type":1}]}}"#.to_string(),
+        // `def useMdataAndProj (b : mdata(Box)) : P := let y : P := b.0; y`
+        r#"{"ie":24,"mdata":{"data":[],"expr":6}}"#.to_string(),
+        r#"{"ie":25,"proj":{"idx":0,"struct":8,"typeName":4}}"#.to_string(),
+        r#"{"ie":26,"letE":{"body":8,"name":2,"nondep":false,"type":3,"value":25}}"#.to_string(),
+        r#"{"ie":27,"lam":{"binderInfo":"default","body":26,"name":2,"type":24}}"#.to_string(),
+        r#"{"forallE":{"binderInfo":"default","body":3,"name":2,"type":24},"ie":28}"#.to_string(),
+        r#"{"def":{"all":[9],"hints":{"regular":1},"levelParams":[],"name":9,"safety":"safe","type":28,"value":27}}"#.to_string(),
+        // `thm 7 : P -> P := fun x => x` (NameNum declaration)
+        r#"{"forallE":{"binderInfo":"default","body":3,"name":2,"type":3},"ie":29}"#.to_string(),
+        r#"{"ie":30,"lam":{"binderInfo":"default","body":8,"name":2,"type":3}}"#.to_string(),
+        r#"{"thm":{"all":[7],"levelParams":[],"name":7,"type":29,"value":30}}"#.to_string(),
+    ];
+
+    // Add 16-binder closed term referencing `#15` (forces `HIGH_USE` bit + exact check).
+    let mut next_ie = 31u32;
+    lines.push(format!(r#"{{"bvar":15,"ie":{next_ie}}}"#));
+    let mut body = next_ie;
+    next_ie += 1;
+    let mut ty = 3u32; // P
+    for _ in 0..16 {
+        lines.push(format!(
+            r#"{{"ie":{next_ie},"lam":{{"binderInfo":"default","body":{body},"name":2,"type":3}}}}"#
+        ));
+        body = next_ie;
+        next_ie += 1;
+        lines.push(format!(
+            r#"{{"forallE":{{"binderInfo":"default","body":{ty},"name":2,"type":3}},"ie":{next_ie}}}"#
+        ));
+        ty = next_ie;
+        next_ie += 1;
+    }
+    lines.push(format!(
+        r#"{{"thm":{{"all":[8],"levelParams":[],"name":8,"type":{ty},"value":{body}}}}}"#
+    ));
+    let ndjson = lines.join("\n") + "\n";
+
+    for threads in [1, 4] {
+        let cfg = CheckConfig {
+            num_threads: threads,
+            policy: CheckPolicy::StrictArena,
+            ..CheckConfig::default()
+        };
+        let (out, stats) = assert_direct_vs_arena_parity(&ndjson, cfg);
+        assert!(
+            matches!(out, KernelOutcome::Accepted),
+            "expected Accepted on {threads}T, got {out:?}"
+        );
+        assert_eq!(stats.inductive_blocks, 1);
+    }
+}
+
+#[test]
+fn direct_ndjson_adversarial_dedup_bvar_level_policy_parity() {
+    let strict = CheckConfig {
+        num_threads: 1,
+        policy: CheckPolicy::StrictArena,
+        ..CheckConfig::default()
+    };
+    let olean = CheckConfig {
+        num_threads: 1,
+        policy: CheckPolicy::OleanLibrary,
+        ..CheckConfig::default()
+    };
+
+    // 1. Adversarial duplicate external `in` IDs spelling the same Str name -> DUP_DECL.
+    let dup_str_name = concat!(
+        r#"{"in":1,"str":{"pre":0,"str":"Dup"}}"#,
+        "\n",
+        r#"{"in":2,"str":{"pre":0,"str":"Dup"}}"#,
+        "\n",
+        r#"{"ie":0,"sort":0}"#,
+        "\n",
+        r#"{"axiom":{"isUnsafe":false,"levelParams":[],"name":1,"type":0}}"#,
+        "\n",
+        r#"{"axiom":{"isUnsafe":false,"levelParams":[],"name":2,"type":0}}"#,
+        "\n",
+    );
+    let (out, _) = assert_direct_vs_arena_parity(dup_str_name, strict);
+    assert!(matches!(out, KernelOutcome::Rejected(ref e) if e.code == "DUP_DECL"));
+
+    // 2. Adversarial duplicate external `in` IDs spelling the same Num name -> DUP_DECL.
+    let dup_num_name = concat!(
+        r#"{"in":1,"num":{"i":99,"pre":0}}"#,
+        "\n",
+        r#"{"in":2,"num":{"i":99,"pre":0}}"#,
+        "\n",
+        r#"{"ie":0,"sort":0}"#,
+        "\n",
+        r#"{"axiom":{"isUnsafe":false,"levelParams":[],"name":1,"type":0}}"#,
+        "\n",
+        r#"{"axiom":{"isUnsafe":false,"levelParams":[],"name":2,"type":0}}"#,
+        "\n",
+    );
+    let (out, _) = assert_direct_vs_arena_parity(dup_num_name, strict);
+    assert!(matches!(out, KernelOutcome::Rejected(ref e) if e.code == "DUP_DECL"));
+
+    // 3. Loose BVar >= 14 escaping 16 binders (`#16` under 16 binders) -> LOOSE_BVAR.
+    let mut loose_high_lines = vec![
+        r#"{"in":1,"str":{"pre":0,"str":"P"}}"#.to_string(),
+        r#"{"in":2,"str":{"pre":0,"str":"x"}}"#.to_string(),
+        r#"{"in":3,"str":{"pre":0,"str":"BadHigh"}}"#.to_string(),
+        r#"{"ie":0,"sort":0}"#.to_string(),
+        r#"{"const":{"name":1,"us":[]},"ie":1}"#.to_string(),
+        r#"{"axiom":{"isUnsafe":false,"levelParams":[],"name":1,"type":0}}"#.to_string(),
+        r#"{"bvar":16,"ie":2}"#.to_string(),
+    ];
+    let mut cur = 2u32;
+    for next in 3u32..19 {
+        loose_high_lines.push(format!(
+            r#"{{"forallE":{{"binderInfo":"default","body":{cur},"name":2,"type":1}},"ie":{next}}}"#
+        ));
+        cur = next;
+    }
+    loose_high_lines.push(format!(
+        r#"{{"axiom":{{"isUnsafe":false,"levelParams":[],"name":3,"type":{cur}}}}}"#
+    ));
+    let loose_high = loose_high_lines.join("\n") + "\n";
+    let (out, _) = assert_direct_vs_arena_parity(&loose_high, strict);
+    assert!(matches!(out, KernelOutcome::Rejected(ref e) if e.code == "LOOSE_BVAR"));
+
+    // 3b. Pre-check precedence parity: loose BVar >= 14 on decl #2 must fail during header
+    //     validation BEFORE decl #1's checking-phase `TYPE_MISMATCH`.
+    let mut loose_high_prec_lines = vec![
+        r#"{"in":1,"str":{"pre":0,"str":"P"}}"#.to_string(),
+        r#"{"in":2,"str":{"pre":0,"str":"x"}}"#.to_string(),
+        r#"{"in":3,"str":{"pre":0,"str":"BadHigh"}}"#.to_string(),
+        r#"{"in":4,"str":{"pre":0,"str":"BadBody"}}"#.to_string(),
+        r#"{"ie":0,"sort":0}"#.to_string(),
+        r#"{"const":{"name":1,"us":[]},"ie":1}"#.to_string(),
+        r#"{"axiom":{"isUnsafe":false,"levelParams":[],"name":1,"type":0}}"#.to_string(),
+        r#"{"thm":{"all":[4],"levelParams":[],"name":4,"type":1,"value":0}}"#.to_string(),
+        r#"{"bvar":16,"ie":2}"#.to_string(),
+    ];
+    let mut cur_p = 2u32;
+    for next_p in 3u32..19 {
+        loose_high_prec_lines.push(format!(
+            r#"{{"forallE":{{"binderInfo":"default","body":{cur_p},"name":2,"type":1}},"ie":{next_p}}}"#
+        ));
+        cur_p = next_p;
+    }
+    loose_high_prec_lines.push(format!(
+        r#"{{"axiom":{{"isUnsafe":false,"levelParams":[],"name":3,"type":{cur_p}}}}}"#
+    ));
+    let loose_high_prec = loose_high_prec_lines.join("\n") + "\n";
+    let (out, _) = assert_direct_vs_arena_parity(&loose_high_prec, strict);
+    assert!(matches!(out, KernelOutcome::Rejected(ref e) if e.code == "LOOSE_BVAR"));
+
+    // 3c. Saturated `max_loose == 255` fallback (`#260` escaping 260 binders) with pre-check
+    //     precedence over decl #1's checking-phase `TYPE_MISMATCH` -> LOOSE_BVAR via
+    //     `pending_high_roots` (also kills `v2_direct_loose_bvar_exact` guard mutation).
+    let mut loose_sat_lines = vec![
+        r#"{"in":1,"str":{"pre":0,"str":"P"}}"#.to_string(),
+        r#"{"in":2,"str":{"pre":0,"str":"x"}}"#.to_string(),
+        r#"{"in":3,"str":{"pre":0,"str":"BadSat"}}"#.to_string(),
+        r#"{"in":4,"str":{"pre":0,"str":"BadBody"}}"#.to_string(),
+        r#"{"ie":0,"sort":0}"#.to_string(),
+        r#"{"const":{"name":1,"us":[]},"ie":1}"#.to_string(),
+        r#"{"axiom":{"isUnsafe":false,"levelParams":[],"name":1,"type":0}}"#.to_string(),
+        r#"{"thm":{"all":[4],"levelParams":[],"name":4,"type":1,"value":0}}"#.to_string(),
+        r#"{"bvar":260,"ie":2}"#.to_string(),
+    ];
+    let mut cur_s = 2u32;
+    for next_s in 3u32..263 {
+        loose_sat_lines.push(format!(
+            r#"{{"forallE":{{"binderInfo":"default","body":{cur_s},"name":2,"type":1}},"ie":{next_s}}}"#
+        ));
+        cur_s = next_s;
+    }
+    loose_sat_lines.push(format!(
+        r#"{{"axiom":{{"isUnsafe":false,"levelParams":[],"name":3,"type":{cur_s}}}}}"#
+    ));
+    let loose_sat = loose_sat_lines.join("\n") + "\n";
+    let (out, _) = assert_direct_vs_arena_parity(&loose_sat, strict);
+    assert!(matches!(out, KernelOutcome::Rejected(ref e) if e.code == "LOOSE_BVAR"));
+
+    // 3d. Saturated `max_loose == 255` closed valid deep binder (`#259` bound under 260
+    //     `forallE (x : Prop)` binders) -> Accepted via exact `verify_pending_high_roots`.
+    let mut closed_sat_lines = vec![
+        r#"{"in":1,"str":{"pre":0,"str":"x"}}"#.to_string(),
+        r#"{"in":2,"str":{"pre":0,"str":"OkSat"}}"#.to_string(),
+        r#"{"ie":0,"sort":0}"#.to_string(),
+        r#"{"bvar":259,"ie":1}"#.to_string(),
+    ];
+    let mut cur_ok = 1u32;
+    for next_ok in 2u32..262 {
+        closed_sat_lines.push(format!(
+            r#"{{"forallE":{{"binderInfo":"default","body":{cur_ok},"name":1,"type":0}},"ie":{next_ok}}}"#
+        ));
+        cur_ok = next_ok;
+    }
+    closed_sat_lines.push(format!(
+        r#"{{"axiom":{{"isUnsafe":false,"levelParams":[],"name":2,"type":{cur_ok}}}}}"#
+    ));
+    let closed_sat = closed_sat_lines.join("\n") + "\n";
+    let (out, _) = assert_direct_vs_arena_parity(&closed_sat, strict);
+    assert!(matches!(out, KernelOutcome::Accepted));
+
+    // 4. Undeclared level parameter with empty `levelParams` -> UNDECLARED_LEVEL_PARAM
+    //    (also verified to precede an earlier decl's checking-phase `TYPE_MISMATCH`).
+    let undecl_lvl = concat!(
+        r#"{"in":1,"str":{"pre":0,"str":"u"}}"#,
+        "\n",
+        r#"{"in":2,"str":{"pre":0,"str":"BadLvl"}}"#,
+        "\n",
+        r#"{"in":3,"str":{"pre":0,"str":"P"}}"#,
+        "\n",
+        r#"{"in":4,"str":{"pre":0,"str":"BadBody"}}"#,
+        "\n",
+        r#"{"il":1,"param":1}"#,
+        "\n",
+        r#"{"ie":0,"sort":0}"#,
+        "\n",
+        r#"{"ie":1,"sort":1}"#,
+        "\n",
+        r#"{"const":{"name":3,"us":[]},"ie":2}"#,
+        "\n",
+        r#"{"axiom":{"isUnsafe":false,"levelParams":[],"name":3,"type":0}}"#,
+        "\n",
+        r#"{"thm":{"all":[4],"levelParams":[],"name":4,"type":2,"value":0}}"#,
+        "\n",
+        r#"{"axiom":{"isUnsafe":false,"levelParams":[],"name":2,"type":1}}"#,
+        "\n",
+    );
+    let (out, _) = assert_direct_vs_arena_parity(undecl_lvl, strict);
+    assert!(matches!(out, KernelOutcome::Rejected(ref e) if e.code == "UNDECLARED_LEVEL_PARAM"));
+
+    // 5. Duplicate level parameter -> DUP_LEVEL_PARAM.
+    let dup_lvl = concat!(
+        r#"{"in":1,"str":{"pre":0,"str":"u"}}"#,
+        "\n",
+        r#"{"in":2,"str":{"pre":0,"str":"DupLvl"}}"#,
+        "\n",
+        r#"{"ie":0,"sort":0}"#,
+        "\n",
+        r#"{"axiom":{"isUnsafe":false,"levelParams":[1,1],"name":2,"type":0}}"#,
+        "\n",
+    );
+    let (out, _) = assert_direct_vs_arena_parity(dup_lvl, strict);
+    assert!(matches!(out, KernelOutcome::Rejected(ref e) if e.code == "DUP_LEVEL_PARAM"));
+
+    // 6. `Lean.trustCompiler`:
+    //    - StrictArena with valid prefix + bad suffix -> Declined
+    //    - OleanLibrary -> Accepted (trust_axioms == 1)
+    let trust_doc = concat!(
+        r#"{"in":1,"str":{"pre":0,"str":"Lean"}}"#,
+        "\n",
+        r#"{"in":2,"str":{"pre":1,"str":"trustCompiler"}}"#,
+        "\n",
+        r#"{"in":3,"str":{"pre":0,"str":"Ok"}}"#,
+        "\n",
+        r#"{"ie":0,"sort":0}"#,
+        "\n",
+        r#"{"axiom":{"isUnsafe":false,"levelParams":[],"name":3,"type":0}}"#,
+        "\n",
+        r#"{"axiom":{"isUnsafe":false,"levelParams":[],"name":2,"type":0}}"#,
+        "\n",
+    );
+    let (out, _) = assert_direct_vs_arena_parity(trust_doc, strict);
+    assert!(matches!(out, KernelOutcome::Declined(_)));
+    let (out, stats) = assert_direct_vs_arena_parity(trust_doc, olean);
+    assert!(matches!(out, KernelOutcome::Accepted));
+    assert_eq!(stats.trust_axioms, 1);
+
+    // 7. Invalid declaration BEFORE `Lean.trustCompiler` -> Rejected (never Declined).
+    let bad_before_trust = concat!(
+        r#"{"in":1,"str":{"pre":0,"str":"Lean"}}"#,
+        "\n",
+        r#"{"in":2,"str":{"pre":1,"str":"trustCompiler"}}"#,
+        "\n",
+        r#"{"in":3,"str":{"pre":0,"str":"Bad"}}"#,
+        "\n",
+        r#"{"in":4,"str":{"pre":0,"str":"Ghost"}}"#,
+        "\n",
+        r#"{"ie":0,"sort":0}"#,
+        "\n",
+        r#"{"const":{"name":4,"us":[]},"ie":1}"#,
+        "\n",
+        r#"{"axiom":{"isUnsafe":false,"levelParams":[],"name":3,"type":1}}"#,
+        "\n",
+        r#"{"axiom":{"isUnsafe":false,"levelParams":[],"name":2,"type":0}}"#,
+        "\n",
+    );
+    let (out, _) = assert_direct_vs_arena_parity(bad_before_trust, strict);
+    assert!(matches!(out, KernelOutcome::Rejected(ref e) if e.code == "UNKNOWN_CONST"));
+
+    // 8. Empty inductive block even after `Lean.trustCompiler` -> INVALID_IND_BLOCK_SPAN.
+    let empty_ind_after_trust = concat!(
+        r#"{"in":1,"str":{"pre":0,"str":"Lean"}}"#,
+        "\n",
+        r#"{"in":2,"str":{"pre":1,"str":"trustCompiler"}}"#,
+        "\n",
+        r#"{"ie":0,"sort":0}"#,
+        "\n",
+        r#"{"axiom":{"isUnsafe":false,"levelParams":[],"name":2,"type":0}}"#,
+        "\n",
+        r#"{"inductive":{"ctors":[],"recs":[],"types":[]}}"#,
+        "\n",
+    );
+    let (out, _) = assert_direct_vs_arena_parity(empty_ind_after_trust, strict);
+    assert!(matches!(out, KernelOutcome::Rejected(ref e) if e.code == "INVALID_IND_BLOCK_SPAN"));
+
+    // 9. Unsafe axiom: StrictArena -> UNSAFE_AXIOM; OleanLibrary -> skipped (unsafe_skipped == 1).
+    let unsafe_ax = concat!(
+        r#"{"in":1,"str":{"pre":0,"str":"U"}}"#,
+        "\n",
+        r#"{"ie":0,"sort":0}"#,
+        "\n",
+        r#"{"axiom":{"isUnsafe":true,"levelParams":[],"name":1,"type":0}}"#,
+        "\n",
+    );
+    let (out, _) = assert_direct_vs_arena_parity(unsafe_ax, strict);
+    assert!(matches!(out, KernelOutcome::Rejected(ref e) if e.code == "UNSAFE_AXIOM"));
+    let (out, stats) = assert_direct_vs_arena_parity(unsafe_ax, olean);
+    assert!(matches!(out, KernelOutcome::Accepted));
+    assert_eq!(stats.unsafe_skipped, 1);
+
+    // 10. Compiler-recursive partial def under OleanLibrary: hidden from later safe decls.
+    let partial_hidden = concat!(
+        r#"{"in":1,"str":{"pre":0,"str":"P"}}"#,
+        "\n",
+        r#"{"in":2,"str":{"pre":0,"str":"x"}}"#,
+        "\n",
+        r#"{"in":3,"str":{"pre":0,"str":"myPart"}}"#,
+        "\n",
+        r#"{"in":4,"str":{"pre":0,"str":"usesPart"}}"#,
+        "\n",
+        r#"{"ie":0,"sort":0}"#,
+        "\n",
+        r#"{"const":{"name":1,"us":[]},"ie":1}"#,
+        "\n",
+        r#"{"axiom":{"isUnsafe":false,"levelParams":[],"name":1,"type":0}}"#,
+        "\n",
+        r#"{"forallE":{"binderInfo":"default","body":1,"name":2,"type":1},"ie":2}"#,
+        "\n",
+        r#"{"const":{"name":3,"us":[]},"ie":3}"#,
+        "\n",
+        r#"{"bvar":0,"ie":4}"#,
+        "\n",
+        r#"{"app":{"arg":4,"fn":3},"ie":5}"#,
+        "\n",
+        r#"{"ie":6,"lam":{"binderInfo":"default","body":5,"name":2,"type":1}}"#,
+        "\n",
+        r#"{"def":{"all":[3],"hints":"opaque","levelParams":[],"name":3,"safety":"partial","type":2,"value":6}}"#,
+        "\n",
+        r#"{"thm":{"all":[4],"levelParams":[],"name":4,"type":2,"value":3}}"#,
+        "\n",
+    );
+    let (out, _) = assert_direct_vs_arena_parity(partial_hidden, strict);
+    assert!(matches!(out, KernelOutcome::Rejected(ref e) if e.code == "UNSAFE_DEF"));
+    let (out, _) = assert_direct_vs_arena_parity(partial_hidden, olean);
+    assert!(matches!(out, KernelOutcome::Rejected(ref e) if e.code == "UNKNOWN_CONST"));
+
+    // 11. Syntax error after earlier semantic error still reports PARSE_ERROR.
+    let syntax_after_dup = concat!(
+        r#"{"in":1,"str":{"pre":0,"str":"Dup"}}"#,
+        "\n",
+        r#"{"ie":0,"sort":0}"#,
+        "\n",
+        r#"{"axiom":{"isUnsafe":false,"levelParams":[],"name":1,"type":0}}"#,
+        "\n",
+        r#"{"axiom":{"isUnsafe":false,"levelParams":[],"name":1,"type":0}}"#,
+        "\n",
+        r#"{"not_valid_json"#,
+        "\n",
+    );
+    let (out, _) = assert_direct_vs_arena_parity(syntax_after_dup, strict);
+    assert!(matches!(out, KernelOutcome::Rejected(ref e) if e.code == "PARSE_ERROR"));
+}

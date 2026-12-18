@@ -49,9 +49,32 @@ pub(crate) struct Index {
 }
 
 impl Index {
+    pub(crate) fn with_capacity(expected_items: usize) -> Self {
+        if expected_items == 0 {
+            return Self::default();
+        }
+        let min_slots = (expected_items.saturating_mul(4) / 3)
+            .saturating_add(1)
+            .max(64);
+        let Some(cap) = min_slots.checked_next_power_of_two() else {
+            return Self::default();
+        };
+        let mut entries = Vec::new();
+        if entries.try_reserve_exact(cap).is_err() {
+            return Self::default();
+        }
+        entries.resize(cap, 0);
+        let shift = cap.leading_zeros() + 1 - (usize::BITS - 32);
+        Self {
+            entries,
+            len: 0,
+            shift,
+        }
+    }
+
     #[cold]
-    fn grow(&mut self) {
-        let n = (self.entries.len() * 2).max(16_384);
+    fn grow_with_min(&mut self, min_n: usize) {
+        let n = (self.entries.len() * 2).max(min_n);
         let mut dest = vec![0u64; n];
         let shift = n.leading_zeros() + 1 - (usize::BITS - 32);
         let mask = n - 1;
@@ -69,6 +92,11 @@ impl Index {
         self.shift = shift;
     }
 
+    #[cold]
+    fn grow(&mut self) {
+        self.grow_with_min(16_384);
+    }
+
     pub(crate) fn clear_and_shrink(&mut self, max_len: usize) {
         self.len = 0;
         if self.entries.len() > max_len {
@@ -79,10 +107,35 @@ impl Index {
         }
     }
 
+    #[inline]
+    pub(crate) fn is_empty_storage(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     pub(crate) fn drop_storage(&mut self) {
         self.entries = Vec::new();
         self.len = 0;
         self.shift = 0;
+    }
+
+    #[inline(always)]
+    pub(crate) fn lookup(&self, hash: u32, same: impl Fn(usize) -> bool) -> Option<u32> {
+        let cap = self.entries.len();
+        if cap == 0 {
+            return None;
+        }
+        let mask = cap - 1;
+        let mut pos = (hash >> self.shift) as usize;
+        loop {
+            let slot = self.entries[pos];
+            if slot == 0 {
+                return None;
+            }
+            if (slot as u32) == hash && same((slot >> 32) as usize) {
+                return Some((slot >> 32) as u32);
+            }
+            pos = (pos + 1) & mask;
+        }
     }
 
     #[inline(always)]
@@ -99,6 +152,32 @@ impl Index {
     ) -> Option<u32> {
         if (self.len + 1) * 4 >= self.entries.len() * 3 {
             self.grow();
+        }
+        let mask = self.entries.len() - 1;
+        let mut pos = (hash >> self.shift) as usize;
+        loop {
+            let slot = self.entries[pos];
+            if slot == 0 {
+                self.entries[pos] = u64::from(hash) | ((next_id as u64) << 32);
+                self.len += 1;
+                return None;
+            }
+            if (slot as u32) == hash && same((slot >> 32) as usize) {
+                return Some((slot >> 32) as u32);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn register_small(
+        &mut self,
+        next_id: usize,
+        hash: u32,
+        same: impl Fn(usize) -> bool,
+    ) -> Option<u32> {
+        if (self.len + 1) * 4 >= self.entries.len() * 3 {
+            self.grow_with_min(64);
         }
         let mask = self.entries.len() - 1;
         let mut pos = (hash >> self.shift) as usize;

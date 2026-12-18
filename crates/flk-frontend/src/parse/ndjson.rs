@@ -7,6 +7,7 @@
 //! and out-of-order or sparse external IDs.
 
 use crate::arena::intern::GlobalArena;
+use crate::kernel::{check_direct_program, CheckPolicy, DirectProgram, DirectProgramBuilder};
 use crate::types::*;
 use memchr::{memchr, memchr2, memrchr};
 use num_bigint::BigUint;
@@ -934,8 +935,462 @@ impl<'a> Compact<'a> {
     }
 }
 
-struct NdjsonParser {
-    arena: GlobalArena,
+/// Streaming NDJSON sink implemented by both `GlobalArena` (full cold metadata for
+/// audits/receipts/builtins) and `DirectProgramBuilder` (zero-`GlobalArena` direct
+/// decode into `OwnedProgram` + `DirectCold`).
+trait NdjsonSink {
+    fn set_format_version(&mut self, ver: Box<str>);
+    fn intern_name_str(&mut self, parent: NameId, s: &str) -> Result<NameId, KernelError>;
+    fn intern_name_num(&mut self, parent: NameId, n: u64) -> Result<NameId, KernelError>;
+    fn intern_level(&mut self, node: LevelNode) -> Result<LevelId, KernelError>;
+    fn push_bvar(&mut self, idx: u32) -> Result<ExprId, KernelError>;
+    fn push_sort(&mut self, level: LevelId) -> Result<ExprId, KernelError>;
+    fn push_const(&mut self, name: NameId, levels: &[LevelId]) -> Result<ExprId, KernelError>;
+    fn push_app(&mut self, fn_id: ExprId, arg_id: ExprId) -> Result<ExprId, KernelError>;
+    fn push_app_fast(&mut self, fn_id: u32, arg_id: u32) -> Option<u32>;
+    fn push_lam(
+        &mut self,
+        binder_name: NameId,
+        domain_ty: ExprId,
+        body: ExprId,
+        info: BinderInfo,
+    ) -> Result<ExprId, KernelError>;
+    fn push_forall(
+        &mut self,
+        binder_name: NameId,
+        domain_ty: ExprId,
+        body: ExprId,
+        info: BinderInfo,
+    ) -> Result<ExprId, KernelError>;
+    fn push_let(
+        &mut self,
+        binder_name: NameId,
+        ty: ExprId,
+        val: ExprId,
+        body: ExprId,
+        non_dep: bool,
+    ) -> Result<ExprId, KernelError>;
+    fn push_nat_u64(&mut self, v: u64) -> Result<ExprId, KernelError>;
+    fn push_nat_big(&mut self, v: &BigUint) -> Result<ExprId, KernelError>;
+    fn push_str(&mut self, s: &str) -> Result<ExprId, KernelError>;
+    fn push_proj(
+        &mut self,
+        struct_name: NameId,
+        field_idx: u32,
+        struct_expr: ExprId,
+    ) -> Result<ExprId, KernelError>;
+    fn push_mdata(&mut self, inner: ExprId) -> Result<ExprId, KernelError>;
+    fn push_axiom(&mut self, name: NameId, level_params: &[NameId], ty: ExprId, is_unsafe: bool);
+    #[allow(clippy::too_many_arguments)]
+    fn push_def(
+        &mut self,
+        name: NameId,
+        level_params: &[NameId],
+        ty: ExprId,
+        val: ExprId,
+        hints: ReducibilityHints,
+        safety: DefinitionSafety,
+        all: &[NameId],
+    );
+    fn push_thm(
+        &mut self,
+        name: NameId,
+        level_params: &[NameId],
+        ty: ExprId,
+        val: ExprId,
+        all: &[NameId],
+    );
+    fn push_opaque(
+        &mut self,
+        name: NameId,
+        level_params: &[NameId],
+        ty: ExprId,
+        val: ExprId,
+        is_unsafe: bool,
+        all: &[NameId],
+    );
+    fn push_quot(&mut self, name: NameId, level_params: &[NameId], ty: ExprId, kind: QuotKind);
+    fn push_inductive_block(
+        &mut self,
+        types: Vec<InductiveInfo>,
+        ctors: Vec<ConstructorInfo>,
+        recs: Vec<RecursorInfo>,
+    );
+}
+
+impl NdjsonSink for GlobalArena {
+    #[inline]
+    fn set_format_version(&mut self, ver: Box<str>) {
+        self.format_version = Some(ver);
+    }
+
+    #[inline]
+    fn intern_name_str(&mut self, parent: NameId, s: &str) -> Result<NameId, KernelError> {
+        Ok(GlobalArena::intern_name_str(self, parent, s))
+    }
+
+    #[inline]
+    fn intern_name_num(&mut self, parent: NameId, n: u64) -> Result<NameId, KernelError> {
+        Ok(GlobalArena::intern_name_num(self, parent, n))
+    }
+
+    #[inline]
+    fn intern_level(&mut self, node: LevelNode) -> Result<LevelId, KernelError> {
+        Ok(GlobalArena::intern_level(self, node))
+    }
+
+    #[inline]
+    fn push_bvar(&mut self, idx: u32) -> Result<ExprId, KernelError> {
+        Ok(self.push_uninterned_bvar(idx))
+    }
+
+    #[inline]
+    fn push_sort(&mut self, level: LevelId) -> Result<ExprId, KernelError> {
+        Ok(self.push_uninterned_sort(level))
+    }
+
+    #[inline]
+    fn push_const(&mut self, name: NameId, levels: &[LevelId]) -> Result<ExprId, KernelError> {
+        Ok(self.push_uninterned_const(name, levels))
+    }
+
+    #[inline]
+    fn push_app(&mut self, fn_id: ExprId, arg_id: ExprId) -> Result<ExprId, KernelError> {
+        Ok(self.push_uninterned_app(fn_id, arg_id))
+    }
+
+    #[inline(always)]
+    fn push_app_fast(&mut self, fn_id: u32, arg_id: u32) -> Option<u32> {
+        Some(self.push_uninterned_app(ExprId(fn_id), ExprId(arg_id)).0)
+    }
+
+    #[inline]
+    fn push_lam(
+        &mut self,
+        binder_name: NameId,
+        domain_ty: ExprId,
+        body: ExprId,
+        info: BinderInfo,
+    ) -> Result<ExprId, KernelError> {
+        Ok(self.push_uninterned_lam(binder_name, domain_ty, body, info))
+    }
+
+    #[inline]
+    fn push_forall(
+        &mut self,
+        binder_name: NameId,
+        domain_ty: ExprId,
+        body: ExprId,
+        info: BinderInfo,
+    ) -> Result<ExprId, KernelError> {
+        Ok(self.push_uninterned_forall(binder_name, domain_ty, body, info))
+    }
+
+    #[inline]
+    fn push_let(
+        &mut self,
+        binder_name: NameId,
+        ty: ExprId,
+        val: ExprId,
+        body: ExprId,
+        non_dep: bool,
+    ) -> Result<ExprId, KernelError> {
+        Ok(self.push_uninterned_let(binder_name, ty, val, body, non_dep))
+    }
+
+    #[inline]
+    fn push_nat_u64(&mut self, v: u64) -> Result<ExprId, KernelError> {
+        Ok(self.push_uninterned_nat_u64(v))
+    }
+
+    #[inline]
+    fn push_nat_big(&mut self, v: &BigUint) -> Result<ExprId, KernelError> {
+        Ok(self.push_uninterned_nat_big(v))
+    }
+
+    #[inline]
+    fn push_str(&mut self, s: &str) -> Result<ExprId, KernelError> {
+        Ok(self.push_uninterned_str(s))
+    }
+
+    #[inline]
+    fn push_proj(
+        &mut self,
+        struct_name: NameId,
+        field_idx: u32,
+        struct_expr: ExprId,
+    ) -> Result<ExprId, KernelError> {
+        Ok(self.push_uninterned_proj(struct_name, field_idx, struct_expr))
+    }
+
+    #[inline]
+    fn push_mdata(&mut self, inner: ExprId) -> Result<ExprId, KernelError> {
+        Ok(self.push_uninterned_mdata(inner))
+    }
+
+    #[inline]
+    fn push_axiom(&mut self, name: NameId, level_params: &[NameId], ty: ExprId, is_unsafe: bool) {
+        self.push_decl(Decl::Axiom {
+            name,
+            level_params: level_params.into(),
+            ty,
+            is_unsafe,
+        });
+    }
+
+    #[inline]
+    fn push_def(
+        &mut self,
+        name: NameId,
+        level_params: &[NameId],
+        ty: ExprId,
+        val: ExprId,
+        hints: ReducibilityHints,
+        safety: DefinitionSafety,
+        all: &[NameId],
+    ) {
+        self.push_decl(Decl::Definition {
+            name,
+            level_params: level_params.into(),
+            ty,
+            val,
+            hints,
+            safety,
+            all: all.into(),
+        });
+    }
+
+    #[inline]
+    fn push_thm(
+        &mut self,
+        name: NameId,
+        level_params: &[NameId],
+        ty: ExprId,
+        val: ExprId,
+        all: &[NameId],
+    ) {
+        self.push_decl(Decl::Theorem {
+            name,
+            level_params: level_params.into(),
+            ty,
+            val,
+            all: all.into(),
+        });
+    }
+
+    #[inline]
+    fn push_opaque(
+        &mut self,
+        name: NameId,
+        level_params: &[NameId],
+        ty: ExprId,
+        val: ExprId,
+        is_unsafe: bool,
+        all: &[NameId],
+    ) {
+        self.push_decl(Decl::Opaque {
+            name,
+            level_params: level_params.into(),
+            ty,
+            val,
+            is_unsafe,
+            all: all.into(),
+        });
+    }
+
+    #[inline]
+    fn push_quot(&mut self, name: NameId, level_params: &[NameId], ty: ExprId, kind: QuotKind) {
+        self.push_decl(Decl::Quot {
+            name,
+            level_params: level_params.into(),
+            ty,
+            kind,
+        });
+    }
+
+    #[inline]
+    fn push_inductive_block(
+        &mut self,
+        types: Vec<InductiveInfo>,
+        ctors: Vec<ConstructorInfo>,
+        recs: Vec<RecursorInfo>,
+    ) {
+        GlobalArena::push_inductive_block(self, types, ctors, recs);
+    }
+}
+
+impl NdjsonSink for DirectProgramBuilder {
+    #[inline]
+    fn set_format_version(&mut self, ver: Box<str>) {
+        DirectProgramBuilder::set_format_version(self, ver);
+    }
+
+    #[inline]
+    fn intern_name_str(&mut self, parent: NameId, s: &str) -> Result<NameId, KernelError> {
+        DirectProgramBuilder::intern_name_str(self, parent, s)
+    }
+
+    #[inline]
+    fn intern_name_num(&mut self, parent: NameId, n: u64) -> Result<NameId, KernelError> {
+        DirectProgramBuilder::intern_name_num(self, parent, n)
+    }
+
+    #[inline]
+    fn intern_level(&mut self, node: LevelNode) -> Result<LevelId, KernelError> {
+        DirectProgramBuilder::intern_level(self, node)
+    }
+
+    #[inline]
+    fn push_bvar(&mut self, idx: u32) -> Result<ExprId, KernelError> {
+        DirectProgramBuilder::push_bvar(self, idx)
+    }
+
+    #[inline]
+    fn push_sort(&mut self, level: LevelId) -> Result<ExprId, KernelError> {
+        DirectProgramBuilder::push_sort(self, level)
+    }
+
+    #[inline]
+    fn push_const(&mut self, name: NameId, levels: &[LevelId]) -> Result<ExprId, KernelError> {
+        DirectProgramBuilder::push_const(self, name, levels)
+    }
+
+    #[inline]
+    fn push_app(&mut self, fn_id: ExprId, arg_id: ExprId) -> Result<ExprId, KernelError> {
+        DirectProgramBuilder::push_app(self, fn_id, arg_id)
+    }
+
+    #[inline(always)]
+    fn push_app_fast(&mut self, fn_id: u32, arg_id: u32) -> Option<u32> {
+        DirectProgramBuilder::push_app_fast(self, fn_id, arg_id)
+    }
+
+    #[inline]
+    fn push_lam(
+        &mut self,
+        _binder_name: NameId,
+        domain_ty: ExprId,
+        body: ExprId,
+        _info: BinderInfo,
+    ) -> Result<ExprId, KernelError> {
+        DirectProgramBuilder::push_lam(self, domain_ty, body)
+    }
+
+    #[inline]
+    fn push_forall(
+        &mut self,
+        _binder_name: NameId,
+        domain_ty: ExprId,
+        body: ExprId,
+        _info: BinderInfo,
+    ) -> Result<ExprId, KernelError> {
+        DirectProgramBuilder::push_forall(self, domain_ty, body)
+    }
+
+    #[inline]
+    fn push_let(
+        &mut self,
+        _binder_name: NameId,
+        ty: ExprId,
+        val: ExprId,
+        body: ExprId,
+        _non_dep: bool,
+    ) -> Result<ExprId, KernelError> {
+        DirectProgramBuilder::push_let(self, ty, val, body)
+    }
+
+    #[inline]
+    fn push_nat_u64(&mut self, v: u64) -> Result<ExprId, KernelError> {
+        DirectProgramBuilder::push_nat_u64(self, v)
+    }
+
+    #[inline]
+    fn push_nat_big(&mut self, v: &BigUint) -> Result<ExprId, KernelError> {
+        DirectProgramBuilder::push_nat_big(self, v)
+    }
+
+    #[inline]
+    fn push_str(&mut self, s: &str) -> Result<ExprId, KernelError> {
+        DirectProgramBuilder::push_str(self, s)
+    }
+
+    #[inline]
+    fn push_proj(
+        &mut self,
+        struct_name: NameId,
+        field_idx: u32,
+        struct_expr: ExprId,
+    ) -> Result<ExprId, KernelError> {
+        DirectProgramBuilder::push_proj(self, struct_name, field_idx, struct_expr)
+    }
+
+    #[inline]
+    fn push_mdata(&mut self, inner: ExprId) -> Result<ExprId, KernelError> {
+        DirectProgramBuilder::push_mdata(self, inner)
+    }
+
+    #[inline]
+    fn push_axiom(&mut self, name: NameId, level_params: &[NameId], ty: ExprId, is_unsafe: bool) {
+        DirectProgramBuilder::push_axiom(self, name, level_params, ty, is_unsafe);
+    }
+
+    #[inline]
+    fn push_def(
+        &mut self,
+        name: NameId,
+        level_params: &[NameId],
+        ty: ExprId,
+        val: ExprId,
+        hints: ReducibilityHints,
+        safety: DefinitionSafety,
+        _all: &[NameId],
+    ) {
+        DirectProgramBuilder::push_def(self, name, level_params, ty, val, hints, safety);
+    }
+
+    #[inline]
+    fn push_thm(
+        &mut self,
+        name: NameId,
+        level_params: &[NameId],
+        ty: ExprId,
+        val: ExprId,
+        _all: &[NameId],
+    ) {
+        DirectProgramBuilder::push_thm(self, name, level_params, ty, val);
+    }
+
+    #[inline]
+    fn push_opaque(
+        &mut self,
+        name: NameId,
+        level_params: &[NameId],
+        ty: ExprId,
+        val: ExprId,
+        is_unsafe: bool,
+        _all: &[NameId],
+    ) {
+        DirectProgramBuilder::push_opaque(self, name, level_params, ty, val, is_unsafe);
+    }
+
+    #[inline]
+    fn push_quot(&mut self, name: NameId, level_params: &[NameId], ty: ExprId, kind: QuotKind) {
+        DirectProgramBuilder::push_quot(self, name, level_params, ty, kind);
+    }
+
+    #[inline]
+    fn push_inductive_block(
+        &mut self,
+        types: Vec<InductiveInfo>,
+        ctors: Vec<ConstructorInfo>,
+        recs: Vec<RecursorInfo>,
+    ) {
+        DirectProgramBuilder::push_inductive_block(self, types, ctors, recs);
+    }
+}
+
+struct NdjsonParser<S: NdjsonSink> {
+    sink: S,
     prealloc_failed: bool,
     name_map: IdMap,
     level_map: IdMap,
@@ -946,7 +1401,7 @@ struct NdjsonParser {
     names_scratch: Vec<NameId>,
 }
 
-impl NdjsonParser {
+impl NdjsonParser<GlobalArena> {
     fn with_input_len(byte_len: usize) -> Self {
         // Heuristic pre-sizing: lean4export NDJSON averages ~59 bytes per expression line
         // on large corpora (Mathlib: 59.1 B/expr). Reserve large tables fallibly via
@@ -984,8 +1439,35 @@ impl NdjsonParser {
             && try_res(arena.decl_meta.try_reserve(est_decls))
             && try_res(arena.decl_by_name.try_reserve(est_decls));
 
+        let (id_names, id_levels) = if prealloc_failed {
+            (0, 0)
+        } else {
+            (est_names, est_levels)
+        };
+        Self::with_sink(arena, prealloc_failed, id_names, id_levels)
+    }
+}
+
+impl NdjsonParser<DirectProgramBuilder> {
+    fn with_input_len_direct(byte_len: usize, policy: CheckPolicy) -> Self {
+        let est_exprs = (byte_len / 55).min(1 << 27);
+        let est_names = (est_exprs / 24).clamp(16, 1 << 23);
+        let est_levels = (est_exprs / 64).clamp(16, 1 << 16);
+        let builder = DirectProgramBuilder::with_input_len(byte_len, policy);
+        let prealloc_failed = builder.prealloc_failed();
+        let (id_names, id_levels) = if prealloc_failed {
+            (0, 0)
+        } else {
+            (est_names, est_levels)
+        };
+        Self::with_sink(builder, prealloc_failed, id_names, id_levels)
+    }
+}
+
+impl<S: NdjsonSink> NdjsonParser<S> {
+    fn with_sink(sink: S, prealloc_failed: bool, est_names: usize, est_levels: usize) -> Self {
         Self {
-            arena,
+            sink,
             prealloc_failed,
             name_map: IdMap::new("name", est_names, Some(NameId::ANONYMOUS.0)),
             level_map: IdMap::new("level", est_levels, Some(LevelId::ZERO.0)),
@@ -1011,10 +1493,8 @@ impl NdjsonParser {
         if id != cur64 || fun >= cur64 || arg >= cur64 {
             return None;
         }
-        let pushed = self
-            .arena
-            .push_uninterned_app(ExprId(fun as u32), ExprId(arg as u32));
-        debug_assert_eq!(pushed.0, cur);
+        let pushed = self.sink.push_app_fast(fun as u32, arg as u32)?;
+        debug_assert_eq!(pushed, cur);
         self.expr_map.direct_len = Some(cur + 1);
         Some(c.0)
     }
@@ -1054,7 +1534,7 @@ impl NdjsonParser {
                 c.end()?;
                 let expr = self.get_expr(fun, line).and_then(|f| {
                     let a = self.get_expr(arg, line)?;
-                    Ok(self.arena.push_uninterned_app(f, a))
+                    self.sink.push_app(f, a)
                 });
                 (id, expr)
             }
@@ -1087,7 +1567,7 @@ impl NdjsonParser {
                 (
                     id,
                     self.get_name(name, line)
-                        .map(|n| self.arena.push_uninterned_const(n, &self.levels_scratch)),
+                        .and_then(|n| self.sink.push_const(n, &self.levels_scratch)),
                 )
             }
             b't' => {
@@ -1186,14 +1666,16 @@ impl NdjsonParser {
                     return Some(Err(error));
                 }
                 return Some((|| {
-                    let decl = Decl::Theorem {
-                        name: self.get_name(name, line)?,
-                        level_params: self.names_scratch[params_range].into(),
-                        ty: self.get_expr(ty, line)?,
-                        val: self.get_expr(value, line)?,
-                        all: self.names_scratch[all_range].into(),
-                    };
-                    self.arena.push_decl(decl);
+                    let name = self.get_name(name, line)?;
+                    let ty = self.get_expr(ty, line)?;
+                    let val = self.get_expr(value, line)?;
+                    self.sink.push_thm(
+                        name,
+                        &self.names_scratch[params_range],
+                        ty,
+                        val,
+                        &self.names_scratch[all_range],
+                    );
                     Ok(c.0)
                 })());
             }
@@ -1280,16 +1762,18 @@ impl NdjsonParser {
                     return Some(Err(error));
                 }
                 return Some((|| {
-                    let decl = Decl::Definition {
-                        name: self.get_name(name, line)?,
-                        level_params: self.names_scratch[all_end..].into(),
-                        ty: self.get_expr(ty, line)?,
-                        val: self.get_expr(value, line)?,
+                    let name = self.get_name(name, line)?;
+                    let ty = self.get_expr(ty, line)?;
+                    let val = self.get_expr(value, line)?;
+                    self.sink.push_def(
+                        name,
+                        &self.names_scratch[all_end..],
+                        ty,
+                        val,
                         hints,
                         safety,
-                        all: self.names_scratch[..all_end].into(),
-                    };
-                    self.arena.push_decl(decl);
+                        &self.names_scratch[..all_end],
+                    );
                     Ok(c.0)
                 })());
             }
@@ -1335,7 +1819,7 @@ impl NdjsonParser {
                             let t = self.get_expr(ty, line)?;
                             let v = self.get_expr(value, line)?;
                             let b = self.get_expr(body, line)?;
-                            Ok(self.arena.push_uninterned_let(n, t, v, b, non_dep))
+                            self.sink.push_let(n, t, v, b, non_dep)
                         })();
                         (id, expr)
                     }
@@ -1351,7 +1835,7 @@ impl NdjsonParser {
                         let expr = (|| {
                             let tn = self.get_name(type_name, line)?;
                             let se = self.get_expr(struct_expr, line)?;
-                            Ok(self.arena.push_uninterned_proj(tn, field_idx, se))
+                            self.sink.push_proj(tn, field_idx, se)
                         })();
                         (id, expr)
                     }
@@ -1360,12 +1844,12 @@ impl NdjsonParser {
                         let v = c.number()?;
                         c.take(b"\"")?;
                         c.end()?;
-                        (id, Ok(self.arena.push_uninterned_nat_u64(v)))
+                        (id, self.sink.push_nat_u64(v))
                     }
                     b's' if c.take(br#"strVal":""#).is_some() => {
                         let s = c.unescaped_str()?;
                         c.end()?;
-                        (id, Ok(self.arena.push_uninterned_str(s)))
+                        (id, self.sink.push_str(s))
                     }
                     b's' => {
                         c.take(br#"sort":"#)?;
@@ -1373,8 +1857,7 @@ impl NdjsonParser {
                         c.end()?;
                         (
                             id,
-                            self.get_level(u, line)
-                                .map(|l| self.arena.push_uninterned_sort(l)),
+                            self.get_level(u, line).and_then(|l| self.sink.push_sort(l)),
                         )
                     }
                     _ => return None,
@@ -1386,7 +1869,7 @@ impl NdjsonParser {
                 c.take(br#","ie":"#)?;
                 let id = c.number()?;
                 c.end()?;
-                (id, Ok(self.arena.push_uninterned_bvar(index)))
+                (id, self.sink.push_bvar(index))
             }
             b'i' if input.starts_with(br#"{"il":"#) => {
                 c.take(br#"{"il":"#)?;
@@ -1403,7 +1886,7 @@ impl NdjsonParser {
                         (|| {
                             let lu = self.get_level(u, line)?;
                             let lv = self.get_level(v, line)?;
-                            Ok(self.arena.intern_level(LevelNode::Max(lu, lv)))
+                            self.sink.intern_level(LevelNode::Max(lu, lv))
                         })()
                     }
                     b's' => {
@@ -1411,7 +1894,7 @@ impl NdjsonParser {
                         let u = c.number()?;
                         c.end()?;
                         self.get_level(u, line)
-                            .map(|lu| self.arena.intern_level(LevelNode::Succ(lu)))
+                            .and_then(|lu| self.sink.intern_level(LevelNode::Succ(lu)))
                     }
                     b'i' => {
                         c.take(br#"imax":["#)?;
@@ -1423,7 +1906,7 @@ impl NdjsonParser {
                         (|| {
                             let lu = self.get_level(u, line)?;
                             let lv = self.get_level(v, line)?;
-                            Ok(self.arena.intern_level(LevelNode::IMax(lu, lv)))
+                            self.sink.intern_level(LevelNode::IMax(lu, lv))
                         })()
                     }
                     b'p' => {
@@ -1431,7 +1914,7 @@ impl NdjsonParser {
                         let n = c.number()?;
                         c.end()?;
                         self.get_name(n, line)
-                            .map(|ln| self.arena.intern_level(LevelNode::Param(ln)))
+                            .and_then(|ln| self.sink.intern_level(LevelNode::Param(ln)))
                     }
                     _ => return None,
                 };
@@ -1450,7 +1933,7 @@ impl NdjsonParser {
                     c.take(b"}")?;
                     c.end()?;
                     return Some(self.get_name(parent, line).and_then(|parent| {
-                        let name = self.arena.intern_name_num(parent, number);
+                        let name = self.sink.intern_name_num(parent, number)?;
                         self.name_map.set(id, name.0, line)?;
                         Ok(c.0)
                     }));
@@ -1462,7 +1945,7 @@ impl NdjsonParser {
                 c.take(b"}")?;
                 c.end()?;
                 return Some(self.get_name(pre, line).and_then(|parent| {
-                    let name = self.arena.intern_name_str(parent, name);
+                    let name = self.sink.intern_name_str(parent, name)?;
                     self.name_map.set(id, name.0, line)?;
                     Ok(c.0)
                 }));
@@ -1484,11 +1967,11 @@ impl NdjsonParser {
         let name = self.get_name(name, line)?;
         let ty = self.get_expr(ty, line)?;
         let body = self.get_expr(body, line)?;
-        Ok(if lam {
-            self.arena.push_uninterned_lam(name, ty, body, info)
+        if lam {
+            self.sink.push_lam(name, ty, body, info)
         } else {
-            self.arena.push_uninterned_forall(name, ty, body, info)
-        })
+            self.sink.push_forall(name, ty, body, info)
+        }
     }
 
     fn parse_line(&mut self, line: &[u8], line_no: usize) -> Result<(), KernelError> {
@@ -1590,32 +2073,32 @@ impl NdjsonParser {
                 TopKey::LevelSucc => {
                     Self::ensure_no_payload(&payload, &cursor)?;
                     let u = self.get_level(cursor.parse_u64()?, line_no)?;
-                    payload = TopPayload::Level(self.arena.intern_level(LevelNode::Succ(u)));
+                    payload = TopPayload::Level(self.sink.intern_level(LevelNode::Succ(u))?);
                 }
                 TopKey::LevelMax => {
                     Self::ensure_no_payload(&payload, &cursor)?;
                     let (u, v) = self.parse_level_pair(&mut cursor)?;
-                    payload = TopPayload::Level(self.arena.intern_level(LevelNode::Max(u, v)));
+                    payload = TopPayload::Level(self.sink.intern_level(LevelNode::Max(u, v))?);
                 }
                 TopKey::LevelIMax => {
                     Self::ensure_no_payload(&payload, &cursor)?;
                     let (u, v) = self.parse_level_pair(&mut cursor)?;
-                    payload = TopPayload::Level(self.arena.intern_level(LevelNode::IMax(u, v)));
+                    payload = TopPayload::Level(self.sink.intern_level(LevelNode::IMax(u, v))?);
                 }
                 TopKey::LevelParam => {
                     Self::ensure_no_payload(&payload, &cursor)?;
                     let n = self.get_name(cursor.parse_u64()?, line_no)?;
-                    payload = TopPayload::Level(self.arena.intern_level(LevelNode::Param(n)));
+                    payload = TopPayload::Level(self.sink.intern_level(LevelNode::Param(n))?);
                 }
                 TopKey::ExprBVar => {
                     Self::ensure_no_payload(&payload, &cursor)?;
                     let idx = cursor.parse_u32()?;
-                    payload = TopPayload::Expr(self.arena.push_uninterned_bvar(idx));
+                    payload = TopPayload::Expr(self.sink.push_bvar(idx)?);
                 }
                 TopKey::ExprSort => {
                     Self::ensure_no_payload(&payload, &cursor)?;
                     let u = self.get_level(cursor.parse_u64()?, line_no)?;
-                    payload = TopPayload::Expr(self.arena.push_uninterned_sort(u));
+                    payload = TopPayload::Expr(self.sink.push_sort(u)?);
                 }
                 TopKey::ExprConst => {
                     Self::ensure_no_payload(&payload, &cursor)?;
@@ -1649,7 +2132,7 @@ impl NdjsonParser {
                     Self::ensure_no_payload(&payload, &cursor)?;
                     let s_ref = cursor.parse_str_into(&mut self.val_scratch)?;
                     let s = s_ref.as_str(&self.val_scratch);
-                    payload = TopPayload::Expr(self.arena.push_uninterned_str(s));
+                    payload = TopPayload::Expr(self.sink.push_str(s)?);
                 }
                 TopKey::ExprMData => {
                     Self::ensure_no_payload(&payload, &cursor)?;
@@ -1752,7 +2235,7 @@ impl NdjsonParser {
         let parent = self.get_name(require(pre, "pre", cursor)?, cursor.line_no)?;
         let s_ref = require(s_slot, "str", cursor)?;
         let s = s_ref.as_str(&self.val_scratch);
-        Ok(self.arena.intern_name_str(parent, s))
+        self.sink.intern_name_str(parent, s)
     }
 
     fn parse_name_num(&mut self, cursor: &mut JsonCursor<'_>) -> Result<NameId, KernelError> {
@@ -1765,7 +2248,7 @@ impl NdjsonParser {
         })?;
         let parent = self.get_name(require(pre, "pre", cursor)?, cursor.line_no)?;
         let n = require(num, "i", cursor)?;
-        Ok(self.arena.intern_name_num(parent, n))
+        self.sink.intern_name_num(parent, n)
     }
 
     fn parse_level_pair(
@@ -1825,7 +2308,7 @@ impl NdjsonParser {
             return Err(cursor.err("missing required field 'us'"));
         }
         let name = self.get_name(require(name_ext, "name", cursor)?, line_no)?;
-        Ok(self.arena.push_uninterned_const(name, &self.levels_scratch))
+        self.sink.push_const(name, &self.levels_scratch)
     }
 
     fn parse_expr_app(&mut self, cursor: &mut JsonCursor<'_>) -> Result<ExprId, KernelError> {
@@ -1838,7 +2321,7 @@ impl NdjsonParser {
         })?;
         let fn_id = self.get_expr(require(fn_ext, "fn", cursor)?, cursor.line_no)?;
         let arg_id = self.get_expr(require(arg_ext, "arg", cursor)?, cursor.line_no)?;
-        Ok(self.arena.push_uninterned_app(fn_id, arg_id))
+        self.sink.push_app(fn_id, arg_id)
     }
 
     fn parse_binder_info(s: &str, cursor: &JsonCursor<'_>) -> Result<BinderInfo, KernelError> {
@@ -1880,13 +2363,11 @@ impl NdjsonParser {
         let body = self.get_expr(require(body_ext, "body", cursor)?, line_no)?;
         let binder_info = require(info, "binderInfo", cursor)?;
         if is_lam {
-            Ok(self
-                .arena
-                .push_uninterned_lam(binder_name, domain_ty, body, binder_info))
+            self.sink
+                .push_lam(binder_name, domain_ty, body, binder_info)
         } else {
-            Ok(self
-                .arena
-                .push_uninterned_forall(binder_name, domain_ty, body, binder_info))
+            self.sink
+                .push_forall(binder_name, domain_ty, body, binder_info)
         }
     }
 
@@ -1912,9 +2393,7 @@ impl NdjsonParser {
         let value = self.get_expr(require(val_ext, "value", cursor)?, line_no)?;
         let body = self.get_expr(require(body_ext, "body", cursor)?, line_no)?;
         let non_dep = require(nondep, "nondep", cursor)?;
-        Ok(self
-            .arena
-            .push_uninterned_let(binder_name, ty, value, body, non_dep))
+        self.sink.push_let(binder_name, ty, value, body, non_dep)
     }
 
     fn parse_expr_proj(&mut self, cursor: &mut JsonCursor<'_>) -> Result<ExprId, KernelError> {
@@ -1933,9 +2412,7 @@ impl NdjsonParser {
         let struct_name = self.get_name(require(type_name_ext, "typeName", cursor)?, line_no)?;
         let field_idx = require(idx, "idx", cursor)?;
         let struct_expr = self.get_expr(require(struct_ext, "struct", cursor)?, line_no)?;
-        Ok(self
-            .arena
-            .push_uninterned_proj(struct_name, field_idx, struct_expr))
+        self.sink.push_proj(struct_name, field_idx, struct_expr)
     }
 
     fn parse_expr_nat_val(&mut self, cursor: &mut JsonCursor<'_>) -> Result<ExprId, KernelError> {
@@ -1964,16 +2441,16 @@ impl NdjsonParser {
             for &b in s.as_bytes() {
                 v = v * 10 + (b - b'0') as u64;
             }
-            return Ok(self.arena.push_uninterned_nat_u64(v));
+            return self.sink.push_nat_u64(v);
         }
         if s.len() == 20 {
             if let Ok(v) = s.parse::<u64>() {
-                return Ok(self.arena.push_uninterned_nat_u64(v));
+                return self.sink.push_nat_u64(v);
             }
         }
         let big = BigUint::parse_bytes(s.as_bytes(), 10)
             .ok_or_else(|| cursor.err("failed to parse BigUint natVal"))?;
-        Ok(self.arena.push_uninterned_nat_big(&big))
+        self.sink.push_nat_big(&big)
     }
 
     fn parse_expr_mdata(&mut self, cursor: &mut JsonCursor<'_>) -> Result<ExprId, KernelError> {
@@ -1997,7 +2474,7 @@ impl NdjsonParser {
             return Err(cursor.err("missing required field 'data' in expr.mdata"));
         }
         let inner = self.get_expr(require(expr_ext, "expr", cursor)?, cursor.line_no)?;
-        Ok(self.arena.push_uninterned_mdata(inner))
+        self.sink.push_mdata(inner)
     }
 
     // -------------------------------------------------------------------------
@@ -2042,7 +2519,7 @@ impl NdjsonParser {
                     format!("unsupported NDJSON format version '{ver}', expected '3.1.0'"),
                 ));
             }
-            self.arena.format_version = Some(ver);
+            self.sink.set_format_version(ver);
         }
         Ok(())
     }
@@ -2129,13 +2606,11 @@ impl NdjsonParser {
         })?;
 
         let line_no = cursor.line_no;
-        let decl = Decl::Axiom {
-            name: self.get_name(require(name_ext, "name", cursor)?, line_no)?,
-            level_params: require(level_params, "levelParams", cursor)?,
-            ty: self.get_expr(require(type_ext, "type", cursor)?, line_no)?,
-            is_unsafe: require(is_unsafe, "isUnsafe", cursor)?,
-        };
-        self.arena.push_decl(decl);
+        let name = self.get_name(require(name_ext, "name", cursor)?, line_no)?;
+        let lp = require(level_params, "levelParams", cursor)?;
+        let ty = self.get_expr(require(type_ext, "type", cursor)?, line_no)?;
+        let is_unsafe = require(is_unsafe, "isUnsafe", cursor)?;
+        self.sink.push_axiom(name, &lp, ty, is_unsafe);
         Ok(())
     }
 
@@ -2176,16 +2651,14 @@ impl NdjsonParser {
         })?;
 
         let line_no = cursor.line_no;
-        let decl = Decl::Definition {
-            name: self.get_name(require(name_ext, "name", cursor)?, line_no)?,
-            level_params: require(level_params, "levelParams", cursor)?,
-            ty: self.get_expr(require(type_ext, "type", cursor)?, line_no)?,
-            val: self.get_expr(require(val_ext, "value", cursor)?, line_no)?,
-            hints: require(hints, "hints", cursor)?,
-            safety: require(safety, "safety", cursor)?,
-            all: require(all, "all", cursor)?,
-        };
-        self.arena.push_decl(decl);
+        let name = self.get_name(require(name_ext, "name", cursor)?, line_no)?;
+        let lp = require(level_params, "levelParams", cursor)?;
+        let ty = self.get_expr(require(type_ext, "type", cursor)?, line_no)?;
+        let val = self.get_expr(require(val_ext, "value", cursor)?, line_no)?;
+        let hints = require(hints, "hints", cursor)?;
+        let safety = require(safety, "safety", cursor)?;
+        let all = require(all, "all", cursor)?;
+        self.sink.push_def(name, &lp, ty, val, hints, safety, &all);
         Ok(())
     }
 
@@ -2214,14 +2687,12 @@ impl NdjsonParser {
         })?;
 
         let line_no = cursor.line_no;
-        let decl = Decl::Theorem {
-            name: self.get_name(require(name_ext, "name", cursor)?, line_no)?,
-            level_params: require(level_params, "levelParams", cursor)?,
-            ty: self.get_expr(require(type_ext, "type", cursor)?, line_no)?,
-            val: self.get_expr(require(val_ext, "value", cursor)?, line_no)?,
-            all: require(all, "all", cursor)?,
-        };
-        self.arena.push_decl(decl);
+        let name = self.get_name(require(name_ext, "name", cursor)?, line_no)?;
+        let lp = require(level_params, "levelParams", cursor)?;
+        let ty = self.get_expr(require(type_ext, "type", cursor)?, line_no)?;
+        let val = self.get_expr(require(val_ext, "value", cursor)?, line_no)?;
+        let all = require(all, "all", cursor)?;
+        self.sink.push_thm(name, &lp, ty, val, &all);
         Ok(())
     }
 
@@ -2252,15 +2723,13 @@ impl NdjsonParser {
         })?;
 
         let line_no = cursor.line_no;
-        let decl = Decl::Opaque {
-            name: self.get_name(require(name_ext, "name", cursor)?, line_no)?,
-            level_params: require(level_params, "levelParams", cursor)?,
-            ty: self.get_expr(require(type_ext, "type", cursor)?, line_no)?,
-            val: self.get_expr(require(val_ext, "value", cursor)?, line_no)?,
-            is_unsafe: require(is_unsafe, "isUnsafe", cursor)?,
-            all: require(all, "all", cursor)?,
-        };
-        self.arena.push_decl(decl);
+        let name = self.get_name(require(name_ext, "name", cursor)?, line_no)?;
+        let lp = require(level_params, "levelParams", cursor)?;
+        let ty = self.get_expr(require(type_ext, "type", cursor)?, line_no)?;
+        let val = self.get_expr(require(val_ext, "value", cursor)?, line_no)?;
+        let is_unsafe = require(is_unsafe, "isUnsafe", cursor)?;
+        let all = require(all, "all", cursor)?;
+        self.sink.push_opaque(name, &lp, ty, val, is_unsafe, &all);
         Ok(())
     }
 
@@ -2289,13 +2758,11 @@ impl NdjsonParser {
         })?;
 
         let line_no = cursor.line_no;
-        let decl = Decl::Quot {
-            name: self.get_name(require(name_ext, "name", cursor)?, line_no)?,
-            level_params: require(level_params, "levelParams", cursor)?,
-            ty: self.get_expr(require(type_ext, "type", cursor)?, line_no)?,
-            kind: require(kind, "kind", cursor)?,
-        };
-        self.arena.push_decl(decl);
+        let name = self.get_name(require(name_ext, "name", cursor)?, line_no)?;
+        let lp = require(level_params, "levelParams", cursor)?;
+        let ty = self.get_expr(require(type_ext, "type", cursor)?, line_no)?;
+        let kind = require(kind, "kind", cursor)?;
+        self.sink.push_quot(name, &lp, ty, kind);
         Ok(())
     }
 
@@ -2363,7 +2830,7 @@ impl NdjsonParser {
         let types = require(types, "types", cursor)?;
         let ctors = require(ctors, "ctors", cursor)?;
         let recs = require(recs, "recs", cursor)?;
-        self.arena.push_inductive_block(types, ctors, recs);
+        self.sink.push_inductive_block(types, ctors, recs);
         Ok(())
     }
 
@@ -2569,8 +3036,8 @@ pub struct NdjsonStreamSummary {
     pub sha256: Option<String>,
 }
 
-fn parse_complete_slice(
-    parser: &mut NdjsonParser,
+fn parse_complete_slice<S: NdjsonSink>(
+    parser: &mut NdjsonParser<S>,
     slice: &[u8],
     line_no: &mut usize,
     saw_non_ws: &mut bool,
@@ -2609,19 +3076,26 @@ fn parse_complete_slice(
     Ok(())
 }
 
-fn parse_ndjson_reader_inner<R: std::io::Read>(
+#[allow(clippy::too_many_arguments)]
+fn parse_ndjson_reader_inner_sink<R, S, Out, FFinish>(
     reader: &mut R,
+    mut parser: NdjsonParser<S>,
     size_hint: usize,
     max_bytes: u64,
     source_label: &str,
     compute_sha256: bool,
     chunk_size: usize,
-) -> Result<(Result<GlobalArena, KernelError>, NdjsonStreamSummary), KernelError> {
+    finish: FFinish,
+) -> Result<(Result<Out, KernelError>, NdjsonStreamSummary), KernelError>
+where
+    R: std::io::Read,
+    S: NdjsonSink,
+    FFinish: FnOnce(S, bool) -> Out,
+{
     let chunk_size = chunk_size.max(1);
     let max_line_bytes = DEFAULT_MAX_NDJSON_LINE_BYTES;
     let max_buf_len = max_line_bytes.saturating_add(1).max(chunk_size);
     let clamped_hint = size_hint.min(usize::try_from(max_bytes).unwrap_or(usize::MAX));
-    let mut parser = NdjsonParser::with_input_len(clamped_hint);
     let initial_buf = if clamped_hint > 0 {
         clamped_hint.saturating_add(1).min(chunk_size)
     } else {
@@ -2797,26 +3271,115 @@ fn parse_ndjson_reader_inner<R: std::io::Read>(
     };
     let result = match parse_err {
         Some(err) => Err(err),
-        None => {
+        None => Ok(finish(parser.sink, parser.prealloc_failed)),
+    };
+    Ok((result, summary))
+}
+
+fn parse_ndjson_reader_inner<R: std::io::Read>(
+    reader: &mut R,
+    size_hint: usize,
+    max_bytes: u64,
+    source_label: &str,
+    compute_sha256: bool,
+    chunk_size: usize,
+) -> Result<(Result<GlobalArena, KernelError>, NdjsonStreamSummary), KernelError> {
+    let clamped_hint = size_hint.min(usize::try_from(max_bytes).unwrap_or(usize::MAX));
+    let parser = NdjsonParser::with_input_len(clamped_hint);
+    parse_ndjson_reader_inner_sink(
+        reader,
+        parser,
+        clamped_hint,
+        max_bytes,
+        source_label,
+        compute_sha256,
+        chunk_size,
+        |mut arena, prealloc_failed| {
             // Only shrink when preallocation partially failed or actual parsed tables are
             // vastly smaller than the upfront heuristic hint (e.g., whitespace/comment-heavy
             // or inflated-size inputs). Shrinking a close-fit large corpus (like `std`/`mathlib`)
             // triggers a duplicate `realloc` copy that spikes peak RSS right before
             // `OwnedProgram::from_arena`.
-            if parser.prealloc_failed
-                || parser.arena.expr_hot.capacity()
-                    > parser.arena.expr_hot.len().saturating_mul(4).max(4096)
-                || parser.arena.expr_uses.capacity()
-                    > parser.arena.expr_uses.len().saturating_mul(4).max(4096)
-                || parser.arena.names.capacity()
-                    > parser.arena.names.len().saturating_mul(4).max(4096)
+            if prealloc_failed
+                || arena.expr_hot.capacity() > arena.expr_hot.len().saturating_mul(4).max(4096)
+                || arena.expr_uses.capacity() > arena.expr_uses.len().saturating_mul(4).max(4096)
+                || arena.names.capacity() > arena.names.len().saturating_mul(4).max(4096)
             {
-                parser.arena.shrink_excess_capacity();
+                arena.shrink_excess_capacity();
             }
-            Ok(parser.arena)
-        }
-    };
-    Ok((result, summary))
+            arena
+        },
+    )
+}
+
+/// Stream-parse `lean4export` v3.1.0 NDJSON directly into a `DirectProgram` (`OwnedProgram`
+/// + `DirectCold`), bypassing intermediate `GlobalArena` allocation and lowering.
+pub fn parse_ndjson_reader_direct_with_summary<R: std::io::Read>(
+    reader: &mut R,
+    size_hint: usize,
+    max_bytes: u64,
+    source_label: &str,
+    compute_sha256: bool,
+    policy: CheckPolicy,
+) -> Result<(Result<DirectProgram, KernelError>, NdjsonStreamSummary), KernelError> {
+    let clamped_hint = size_hint.min(usize::try_from(max_bytes).unwrap_or(usize::MAX));
+    let parser = NdjsonParser::with_input_len_direct(clamped_hint, policy);
+    parse_ndjson_reader_inner_sink(
+        reader,
+        parser,
+        clamped_hint,
+        max_bytes,
+        source_label,
+        compute_sha256,
+        DEFAULT_STREAM_CHUNK_BYTES,
+        |builder, _| builder.finish(),
+    )
+}
+
+/// Stream-parse a regular NDJSON file (following symlinks to regular files) directly into a
+/// `DirectProgram` within `max_bytes`, without ever materializing `GlobalArena`.
+#[cfg(feature = "native-io")]
+pub fn parse_ndjson_file_direct_bounded(
+    path: &std::path::Path,
+    max_bytes: u64,
+    compute_sha256: bool,
+    policy: CheckPolicy,
+) -> Result<(Result<DirectProgram, KernelError>, NdjsonStreamSummary), KernelError> {
+    let (mut file, meta) =
+        crate::parse::olean_loader::open_regular_file_follow_symlinks(path, "NDJSON_IO")?;
+    if meta.len() > max_bytes {
+        return Err(KernelError::new(
+            "NDJSON_LIMIT",
+            format!(
+                "{}: file size {} exceeds limit {} bytes",
+                path.display(),
+                meta.len(),
+                max_bytes
+            ),
+        ));
+    }
+    let size_hint = usize::try_from(meta.len().min(max_bytes)).unwrap_or(usize::MAX);
+    let label = path.display().to_string();
+    parse_ndjson_reader_direct_with_summary(
+        &mut file,
+        size_hint,
+        max_bytes,
+        &label,
+        compute_sha256,
+        policy,
+    )
+}
+
+/// Parse raw `lean4export` v3.1.0 NDJSON bytes directly into a `DirectProgram`.
+pub fn parse_ndjson_direct(
+    bytes: &[u8],
+    policy: CheckPolicy,
+) -> Result<DirectProgram, KernelError> {
+    let mut parser = NdjsonParser::with_input_len_direct(bytes.len(), policy);
+    let mut line_no = 0usize;
+    let mut saw_non_ws = false;
+    parse_complete_slice(&mut parser, bytes, &mut line_no, &mut saw_non_ws)?;
+    Ok(parser.sink.finish())
 }
 
 /// Stream-parse `lean4export` v3.1.0 NDJSON from any `Read` source in fixed-size chunks,
@@ -2913,8 +3476,8 @@ pub fn parse_ndjson(bytes: &[u8]) -> Result<GlobalArena, KernelError> {
     let mut line_no = 0usize;
     let mut saw_non_ws = false;
     parse_complete_slice(&mut parser, bytes, &mut line_no, &mut saw_non_ws)?;
-    parser.arena.shrink_excess_capacity();
-    Ok(parser.arena)
+    parser.sink.shrink_excess_capacity();
+    Ok(parser.sink)
 }
 
 /// Parse and type-check raw NDJSON bytes with default `CheckConfig`.
@@ -2939,12 +3502,9 @@ pub fn check_ndjson_bytes_with_config(
             crate::kernel::decl::CheckStats::default(),
         );
     }
-    match parse_ndjson(bytes) {
-        Ok(mut arena) => {
-            arena.finalize_readonly();
-            crate::kernel::check_arena_v2_consuming(&mut arena, config)
-        }
-        Err(e) if e.code == "UNIMPLEMENTED" => (
+    match parse_ndjson_direct(bytes, config.policy) {
+        Ok(program) => check_direct_program(&program, config),
+        Err(e) if e.code == "UNIMPLEMENTED" || e.code == "DECLINED_LIMIT" => (
             crate::types::KernelOutcome::Declined(e.detail),
             crate::kernel::decl::CheckStats::default(),
         ),
@@ -3350,9 +3910,9 @@ mod tests {
                 .unwrap();
         }
         assert!(rest.is_empty());
-        assert_eq!(parser.arena.num_exprs(), 4);
-        assert_eq!(parser.arena.get_lit_str(ExprId(0)), "α 🦀");
-        assert_eq!(parser.arena.get_lit_str(ExprId(3)), "");
+        assert_eq!(parser.sink.num_exprs(), 4);
+        assert_eq!(parser.sink.get_lit_str(ExprId(0)), "α 🦀");
+        assert_eq!(parser.sink.get_lit_str(ExprId(3)), "");
 
         for invalid in [
             b"{\"ie\":4,\"strVal\":\"bad\nline\"}\r\n".as_slice(),
@@ -3364,7 +3924,7 @@ mod tests {
             assert!(parser.compact_line(invalid, 5).is_none());
             assert_eq!(parse_ndjson(invalid).unwrap_err().code, "PARSE_ERROR");
         }
-        assert_eq!(parser.arena.num_exprs(), 4);
+        assert_eq!(parser.sink.num_exprs(), 4);
         let escaped = b"{\"ie\":4,\"strVal\":\"a\\u000ab\"}\r\n";
         assert!(parser.compact_line(escaped, 5).is_none());
         assert_eq!(

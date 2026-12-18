@@ -132,7 +132,7 @@ fn binder_brackets(info: BinderInfo) -> (&'static str, &'static str) {
 }
 
 /// Format a cold binder annotation for an enclosing `Lam` / `ForallE` `ExprId` if available.
-fn cold_binder_prefix(
+pub(crate) fn cold_binder_prefix(
     arena: &GlobalArena,
     src_expr_id: u32,
 ) -> Option<(String, &'static str, &'static str)> {
@@ -577,7 +577,7 @@ impl Check<'_> {
             Val::Sort(0) => "Prop".to_string(),
             Val::Sort(1) => "Type".to_string(),
             Val::Sort(u) => format!("Sort({u})"),
-            Val::Const(n, _) => format_name(self.p.arena, NameId(n)),
+            Val::Const(n, _) => self.p.display_name(n),
             Val::App(f, ..) => {
                 let args = self.slice(v);
                 let mut out = format!("({}", self.describe(f, depth - 1));
@@ -602,7 +602,7 @@ impl Check<'_> {
                 let dom_str = self.describe(dom, depth - 1);
                 let src = self.memo_src(v);
                 if src != u32::MAX {
-                    if let Some((bname, open, close)) = cold_binder_prefix(self.p.arena, src) {
+                    if let Some((bname, open, close)) = self.p.cold_binder_prefix(src) {
                         return format!("fun {open}{bname} : {dom_str}{close} => ...");
                     }
                 }
@@ -612,7 +612,7 @@ impl Check<'_> {
                 let dom_str = self.describe(dom, depth - 1);
                 let src = self.memo_src(v);
                 if src != u32::MAX {
-                    if let Some((bname, open, close)) = cold_binder_prefix(self.p.arena, src) {
+                    if let Some((bname, open, close)) = self.p.cold_binder_prefix(src) {
                         return format!("∀ {open}{bname} : {dom_str}{close}, ...");
                     }
                 }
@@ -621,7 +621,7 @@ impl Check<'_> {
             Val::Let(_, _, body) => self.describe(body, depth - 1),
             Val::Proj(n, i, x) => format!(
                 "{}.{} {}",
-                format_name(self.p.arena, NameId(n)),
+                self.p.display_name(n),
                 i,
                 self.describe(x, depth - 1)
             ),
@@ -654,7 +654,7 @@ impl Check<'_> {
             Val::Sort(0) => "Prop".to_string(),
             Val::Sort(1) => "Type".to_string(),
             Val::Sort(u) => format!("Sort({u})"),
-            Val::Const(n, _) => format_name(self.p.arena, NameId(n)),
+            Val::Const(n, _) => self.p.display_name(n),
             Val::App(f, ..) => {
                 let args = self.args(v);
                 let mut out = format!("({}", self.pretty_val_inner(f, depth - 1, local_names));
@@ -682,7 +682,8 @@ impl Check<'_> {
                 let dom_str = self.pretty_val_inner(dom, depth - 1, local_names);
                 let src = self.memo_src(v);
                 let (bname, open, close) = if src != u32::MAX {
-                    cold_binder_prefix(self.p.arena, src)
+                    self.p
+                        .cold_binder_prefix(src)
                         .unwrap_or_else(|| ("_".to_string(), "(", ")"))
                 } else {
                     ("_".to_string(), "(", ")")
@@ -711,7 +712,8 @@ impl Check<'_> {
                 let dom_str = self.pretty_val_inner(dom, depth - 1, local_names);
                 let src = self.memo_src(v);
                 let (bname, open, close) = if src != u32::MAX {
-                    cold_binder_prefix(self.p.arena, src)
+                    self.p
+                        .cold_binder_prefix(src)
                         .unwrap_or_else(|| ("_".to_string(), "(", ")"))
                 } else {
                     ("_".to_string(), "(", ")")
@@ -746,7 +748,7 @@ impl Check<'_> {
             Val::Let(_, _, body) => self.pretty_val_inner(body, depth - 1, local_names),
             Val::Proj(n, i, x) => format!(
                 "{}.{} {}",
-                format_name(self.p.arena, NameId(n)),
+                self.p.display_name(n),
                 i,
                 self.pretty_val_inner(x, depth - 1, local_names)
             ),
@@ -1109,13 +1111,7 @@ impl Check<'_> {
     fn readback_binder_meta(&self, v: V) -> (NameId, BinderInfo) {
         let src = self.memo_src(v);
         if src != u32::MAX {
-            if let Some(hot) = self.p.arena.expr_hot.get(src as usize) {
-                if matches!(hot.tag, ExprTag::Lam | ExprTag::ForallE) {
-                    if let Some(b) = self.p.arena.cold_binders.get(hot.c as usize) {
-                        return (b.name, b.info);
-                    }
-                }
-            }
+            return self.p.cold_binder_meta(src);
         }
         (NameId::ANONYMOUS, BinderInfo::Default)
     }

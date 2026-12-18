@@ -3,7 +3,7 @@
 //! Keeps all filesystem paths and `std::fs` reads strictly outside `src/kernel/`,
 //! while delegating bounded streaming regular-file parsing to `parse::ndjson`.
 
-use crate::kernel::check_arena_v2_consuming;
+use crate::kernel::check_direct_program;
 use crate::kernel::decl::{CheckConfig, CheckStats};
 use crate::types::{KernelError, KernelOutcome};
 use std::path::Path;
@@ -18,10 +18,11 @@ pub fn check_file_v2(path: &str, config: CheckConfig) -> (KernelOutcome, CheckSt
 }
 
 pub fn check_file_with_config(path: &str, config: CheckConfig) -> (KernelOutcome, CheckStats) {
-    let (parse_result, summary) = match crate::parse::ndjson::parse_ndjson_file_bounded(
+    let (parse_result, summary) = match crate::parse::ndjson::parse_ndjson_file_direct_bounded(
         Path::new(path),
         crate::parse::olean_loader::DEFAULT_MAX_NDJSON_FILE_BYTES,
         false,
+        config.policy,
     ) {
         Ok(res) => res,
         Err(e) if e.code == "NDJSON_LIMIT" => {
@@ -46,11 +47,8 @@ pub fn check_file_with_config(path: &str, config: CheckConfig) -> (KernelOutcome
                 CheckStats::default(),
             )
         }
-        Ok(mut arena) => {
-            arena.finalize_readonly();
-            check_arena_v2_consuming(&mut arena, config)
-        }
-        Err(e) if e.code == "UNIMPLEMENTED" => {
+        Ok(program) => check_direct_program(&program, config),
+        Err(e) if e.code == "UNIMPLEMENTED" || e.code == "DECLINED_LIMIT" => {
             (KernelOutcome::Declined(e.detail), CheckStats::default())
         }
         Err(e) => (KernelOutcome::Rejected(e), CheckStats::default()),

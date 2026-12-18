@@ -1,5 +1,8 @@
 //! Run the full old/new comparison with ARENA_ASSETS set and --release -- --ignored --nocapture.
-use fast_lean_kernel::parse::ndjson::{parse_ndjson, parse_ndjson_reader_with_summary};
+use fast_lean_kernel::kernel::CheckPolicy;
+use fast_lean_kernel::parse::ndjson::{
+    parse_ndjson, parse_ndjson_reader_direct_with_summary, parse_ndjson_reader_with_summary,
+};
 
 struct EndlessSpacesReader {
     remaining: usize,
@@ -177,6 +180,22 @@ fn issue367_ndjson_size_hint_clamped_to_max_bytes() {
         "clamped size_hint must not over-reserve decl_by_name (got {})",
         arena.decl_by_name.capacity()
     );
+
+    // Direct NDJSON path must identically clamp `size_hint` to `max_bytes`.
+    let mut cursor_direct = std::io::Cursor::new(&tiny[..]);
+    let (res_d, summary_d) = parse_ndjson_reader_direct_with_summary(
+        &mut cursor_direct,
+        usize::MAX,
+        4096,
+        "<clamped-hint-direct>",
+        false,
+        CheckPolicy::StrictArena,
+    )
+    .expect("clamped size_hint on direct path must succeed");
+    assert_eq!(summary_d.bytes_read, tiny.len() as u64);
+    let prog = res_d.expect("tiny direct NDJSON must parse");
+    assert_eq!(prog.expr_count(), 1);
+    assert_eq!(prog.name_count(), 2);
 }
 
 #[test]
