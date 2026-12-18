@@ -216,11 +216,25 @@ impl Lists {
         }
         self.items.truncate(ckpt.items_len);
         self.spans.truncate(ckpt.spans_len);
-        if self.items.capacity() > self.items.len().saturating_mul(2).saturating_add(4_096) {
-            self.items.shrink_to(self.items.len() + 1_024);
+        if self.items.capacity()
+            > self
+                .items
+                .len()
+                .saturating_add(self.items.len() / 2)
+                .saturating_add(16_384)
+        {
+            self.items
+                .shrink_to(self.items.len() + self.items.len() / 4 + 4_096);
         }
-        if self.spans.capacity() > self.spans.len().saturating_mul(2).saturating_add(1_024) {
-            self.spans.shrink_to(self.spans.len() + 256);
+        if self.spans.capacity()
+            > self
+                .spans
+                .len()
+                .saturating_add(self.spans.len() / 2)
+                .saturating_add(4_096)
+        {
+            self.spans
+                .shrink_to(self.spans.len() + self.spans.len() / 4 + 1_024);
         }
     }
 
@@ -492,6 +506,11 @@ pub(crate) struct OwnedProgram {
     pub(crate) synced_decls: usize,
     pub(crate) synced_blocks: usize,
     pub(crate) has_any_mdata: bool,
+    /// Compact 1-bit-per-expr bitset of all synced `ExprTag::MData` nodes (`0..synced_exprs`),
+    /// eliminating random DRAM reads into `arena.expr_hot` across incremental waves.
+    pub(crate) mdata_bits: Vec<u64>,
+    /// Resolved non-`MData` inner target for each synced `ExprTag::MData` node.
+    pub(crate) mdata_target: FxHashMap<u32, u32>,
     pub(crate) cached_well_known: WellKnownNames,
     pub(crate) cached_type_anns: [Option<Name>; 4],
     pub(crate) cached_wk_names_len: usize,
@@ -870,6 +889,8 @@ impl OwnedProgram {
             synced_decls: 0,
             synced_blocks: 0,
             has_any_mdata: false,
+            mdata_bits: Vec::new(),
+            mdata_target: FxHashMap::default(),
             cached_well_known: WellKnownNames::default(),
             cached_type_anns: [None; 4],
             cached_wk_names_len: 0,
@@ -937,7 +958,7 @@ impl OwnedProgram {
         #[cfg(feature = "native-io")]
         {
             if workers > 1 && arena.expr_hot.len() >= 65_536 {
-                owned.translate_exprs_parallel(arena, workers)?;
+                owned.sync_exprs_up_to_parallel(arena, arena.expr_hot.len(), workers)?;
             } else {
                 owned.exprs.reserve(arena.expr_hot.len());
                 owned.sync_exprs(arena)?;
@@ -966,9 +987,76 @@ impl OwnedProgram {
         Ok(owned)
     }
 
-    #[cfg(feature = "native-io")]
-    fn translate_exprs_parallel(&mut self, arena: &GlobalArena, workers: usize) -> R<()> {
+    pub(crate) fn sync_exprs_ephemeral_parallel(
+        &mut self,
+        arena: &GlobalArena,
+        workers: usize,
+    ) -> R<()> {
         let n = arena.expr_hot.len();
+        if n > self.exprs.capacity() {
+            self.exprs
+                .reserve_exact((n - self.exprs.len()).saturating_add(262_144));
+        }
+        self.sync_exprs_up_to_parallel(arena, n, workers)
+    }
+
+    pub(crate) fn sync_exprs_parallel(&mut self, arena: &GlobalArena, workers: usize) -> R<()> {
+        self.sync_exprs_up_to_parallel(arena, arena.expr_hot.len(), workers)
+    }
+
+    #[cfg(all(test, feature = "native-io"))]
+    fn translate_exprs_parallel(&mut self, arena: &GlobalArena, workers: usize) -> R<()> {
+        self.translate_exprs_range_parallel(arena, arena.expr_hot.len(), workers)
+    }
+
+    pub(crate) fn sync_exprs_up_to_parallel(
+        &mut self,
+        arena: &GlobalArena,
+        limit: usize,
+        workers: usize,
+    ) -> R<()> {
+        #[cfg(feature = "native-io")]
+        {
+            let start = self.synced_exprs;
+            if workers > 1 && limit > start && (limit - start) >= 32_768 {
+                return self.translate_exprs_range_parallel(arena, limit, workers);
+            }
+        }
+        #[cfg(not(feature = "native-io"))]
+        let _ = workers;
+        self.sync_exprs_up_to(arena, limit)
+    }
+
+    #[cfg(feature = "native-io")]
+    fn translate_exprs_range_parallel(
+        &mut self,
+        arena: &GlobalArena,
+        limit: usize,
+        workers: usize,
+    ) -> R<()> {
+        let ckpt = self.checkpoint();
+        let res = self.translate_exprs_range_parallel_inner(arena, limit, workers);
+        if res.is_err() {
+            self.rollback_ephemeral(ckpt);
+        }
+        res
+    }
+
+    #[cfg(feature = "native-io")]
+    fn translate_exprs_range_parallel_inner(
+        &mut self,
+        arena: &GlobalArena,
+        limit: usize,
+        workers: usize,
+    ) -> R<()> {
+        let total = arena.expr_hot.len();
+        if limit > total {
+            return Err(V2Error::invalid(
+                "INVALID_EXPR_SYNC",
+                format!("sync limit {limit} exceeds arena expr count {total}"),
+            ));
+        }
+        let n = limit;
         if n >= MAX_28BIT {
             return Err(V2Error::declined(format!(
                 "expression count {n} exceeds 28-bit index limit"
@@ -980,6 +1068,17 @@ impl OwnedProgram {
                 arena.names.len()
             )));
         }
+        let start = self.synced_exprs;
+        if start > n {
+            return Err(V2Error::invalid(
+                "INVALID_EXPR_SYNC",
+                format!("synced_exprs {start} exceeds arena expr count {n}"),
+            ));
+        }
+        if start == n {
+            return Ok(());
+        }
+        let new_len = n - start;
         let n_u32 = n as u32;
         let num_names = arena.names.len();
         let num_levels = arena.levels.len();
@@ -988,11 +1087,16 @@ impl OwnedProgram {
         self.lists.ensure_singletons(num_levels);
         let reserved_singletons = self.lists.singletons.len();
 
-        // Allocate via OS demand-zero CoW (`vec![0u64; n]` routes to `alloc_zeroed`)
-        // so page faults happen in parallel across workers instead of single-core memset.
-        let mut exprs = vec![0u64; n];
-        let eff = workers.min(16).min(n / 16_384).max(1);
-        let chunk_len = n.div_ceil(eff);
+        // When starting from empty (`start == 0`), allocate via OS demand-zero CoW
+        // (`vec![0u64; n]`) so page faults happen in parallel across workers instead of
+        // single-core memset.
+        if start == 0 && self.exprs.is_empty() {
+            self.exprs = vec![0u64; n];
+        } else {
+            self.exprs.resize(n, 0);
+        }
+        let eff = workers.min(16).min(new_len / 16_384).max(1);
+        let chunk_len = new_len.div_ceil(eff);
 
         struct ChunkOut {
             lets: Vec<(E, E)>,
@@ -1008,13 +1112,12 @@ impl OwnedProgram {
 
         let chunks_res: R<Vec<ChunkOut>> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(eff);
-            for (chunk_i, (hot_slice, out_slice)) in arena
-                .expr_hot
+            for (chunk_i, (hot_slice, out_slice)) in arena.expr_hot[start..n]
                 .chunks(chunk_len)
-                .zip(exprs.chunks_mut(chunk_len))
+                .zip(self.exprs[start..n].chunks_mut(chunk_len))
                 .enumerate()
             {
-                let base_idx = chunk_i * chunk_len;
+                let base_idx = start + chunk_i * chunk_len;
                 let cold_levels = &arena.cold_levels;
                 handles.push(scope.spawn(move || -> R<ChunkOut> {
                     let mut out = ChunkOut {
@@ -1214,17 +1317,30 @@ impl OwnedProgram {
             }
             Ok(results)
         });
-        let chunks = chunks_res?;
+        let chunks = match chunks_res {
+            Ok(c) => c,
+            Err(e) => {
+                self.exprs.truncate(start);
+                return Err(e);
+            }
+        };
 
         // Merge tiny per-chunk auxiliary tables and compute prefix offsets + list remaps.
+        let let_start = self.lets.len();
         let total_lets: usize = chunks.iter().map(|c| c.lets.len()).sum();
         let total_projs: usize = chunks.iter().map(|c| c.projs.len()).sum();
         let total_nat64s: usize = chunks.iter().map(|c| c.nat64s.len()).sum();
-        if total_lets >= MAX_28BIT {
+        if let_start.saturating_add(total_lets) >= MAX_28BIT {
+            self.exprs.truncate(start);
             return Err(V2Error::declined("Let node count exceeds 28-bit limit"));
         }
-        if total_projs >= MAX_28BIT {
+        if self.projs.len().saturating_add(total_projs) >= MAX_28BIT {
+            self.exprs.truncate(start);
             return Err(V2Error::declined("Proj node count exceeds 28-bit limit"));
+        }
+        if self.nat64s.len().saturating_add(total_nat64s) > u32::MAX as usize {
+            self.exprs.truncate(start);
+            return Err(V2Error::declined("nat64 literal table overflow"));
         }
 
         self.lets.reserve(total_lets);
@@ -1263,54 +1379,74 @@ impl OwnedProgram {
             all_mdata.extend_from_slice(&chunk.mdata_pos);
         }
 
-        // Resolve `MData` nodes into a compact 1-bit bitset + sparse target map so parents
-        // pointing at `MData` can be canonically rewritten in parallel with zero random DRAM reads.
-        let mut is_mdata: Vec<u64> = Vec::new();
-        let mut mdata_target: FxHashMap<u32, u32> = FxHashMap::default();
+        // Resolve new `MData` nodes into persistent `self.mdata_bits` + `self.mdata_target` so
+        // parents pointing at any `MData` (in `0..n`) rewrite in parallel with L2-cached bit checks.
         if !all_mdata.is_empty() {
-            is_mdata.resize(n.div_ceil(64), 0);
-            mdata_target.reserve(all_mdata.len());
+            self.has_any_mdata = true;
+            self.mdata_target.reserve(all_mdata.len());
+        }
+        let has_mdata = self.has_any_mdata;
+        if has_mdata {
+            let words = n.div_ceil(64);
+            if self.mdata_bits.len() < words {
+                self.mdata_bits.resize(words, 0);
+            }
             for &idx in &all_mdata {
-                let inner = strip_mdata(arena, idx)?;
-                is_mdata[(idx as usize) >> 6] |= 1u64 << (idx & 63);
-                mdata_target.insert(idx, inner);
+                let inner = match strip_mdata(arena, idx) {
+                    Ok(inner) => inner,
+                    Err(e) => {
+                        self.exprs.truncate(start);
+                        return Err(e);
+                    }
+                };
+                if (inner as usize) >= n {
+                    self.exprs.truncate(start);
+                    return Err(V2Error::invalid(
+                        "INVALID_EXPR",
+                        format!("MData target ExprId({inner}) exceeds synced prefix {n}"),
+                    ));
+                }
+                self.mdata_bits[(idx as usize) >> 6] |= 1u64 << (idx & 63);
+                self.mdata_target.insert(idx, inner);
             }
         }
-        let has_mdata = !all_mdata.is_empty();
-        let is_mdata_ref = &is_mdata;
-        let mdata_target_ref = &mdata_target;
+        let is_mdata_ref = &self.mdata_bits;
+        let mdata_target_ref = &self.mdata_target;
 
         // Parallel sparse patch of relocated auxiliary indices + canonical MData child rewrite.
         std::thread::scope(|scope| {
-            for ((out_slice, chunk), patch) in exprs
+            for ((out_slice, chunk), patch) in self.exprs[start..n]
                 .chunks_mut(chunk_len)
                 .zip(chunks.iter())
                 .zip(patches.iter())
             {
+                let need_let = patch.let_base != 0 && !chunk.let_pos.is_empty();
+                let need_proj = patch.proj_base != 0 && !chunk.proj_pos.is_empty();
+                let need_nat64 = patch.nat64_base != 0 && !chunk.nat64_pos.is_empty();
                 if !has_mdata
-                    && patch.let_base == 0
-                    && patch.proj_base == 0
-                    && patch.nat64_base == 0
+                    && !need_let
+                    && !need_proj
+                    && !need_nat64
                     && chunk.const2_pos.is_empty()
                 {
                     continue;
                 }
                 scope.spawn(move || {
-                    if patch.let_base != 0 {
+                    if need_let {
                         for &off in &chunk.let_pos {
                             let cur = SrcExpr::from_raw(out_slice[off as usize]);
                             out_slice[off as usize] =
                                 SrcExpr::new(TAG_LET, cur.a() + patch.let_base, cur.b()).raw();
                         }
                     }
-                    if patch.proj_base != 0 {
+                    if need_proj {
                         for &off in &chunk.proj_pos {
                             let cur = SrcExpr::from_raw(out_slice[off as usize]);
                             out_slice[off as usize] =
                                 SrcExpr::new(TAG_PROJ, cur.a() + patch.proj_base, cur.b()).raw();
                         }
                     }
-                    if patch.nat64_base != 0 {
+                    if need_nat64 {
                         for &off in &chunk.nat64_pos {
                             let cur = SrcExpr::from_raw(out_slice[off as usize]);
                             out_slice[off as usize] =
@@ -1356,22 +1492,20 @@ impl OwnedProgram {
         });
 
         if has_mdata {
-            for (ty, val) in &mut self.lets {
-                if (is_mdata[(*ty as usize) >> 6] & (1u64 << (*ty & 63))) != 0 {
-                    *ty = mdata_target[ty];
+            for (ty, val) in &mut self.lets[let_start..] {
+                if (self.mdata_bits[(*ty as usize) >> 6] & (1u64 << (*ty & 63))) != 0 {
+                    *ty = self.mdata_target[ty];
                 }
-                if (is_mdata[(*val as usize) >> 6] & (1u64 << (*val & 63))) != 0 {
-                    *val = mdata_target[val];
+                if (self.mdata_bits[(*val as usize) >> 6] & (1u64 << (*val & 63))) != 0 {
+                    *val = self.mdata_target[val];
                 }
             }
             for idx in all_mdata {
-                let inner = mdata_target[&idx];
-                exprs[idx as usize] = exprs[inner as usize];
+                let inner = self.mdata_target[&idx];
+                self.exprs[idx as usize] = self.exprs[inner as usize];
             }
-            self.has_any_mdata = true;
         }
 
-        self.exprs = exprs;
         self.synced_exprs = n;
         Ok(())
     }
@@ -1381,6 +1515,15 @@ impl OwnedProgram {
     }
 
     pub(crate) fn sync_exprs_up_to(&mut self, arena: &GlobalArena, limit: usize) -> R<()> {
+        let ckpt = self.checkpoint();
+        let res = self.sync_exprs_up_to_inner(arena, limit);
+        if res.is_err() {
+            self.rollback_ephemeral(ckpt);
+        }
+        res
+    }
+
+    fn sync_exprs_up_to_inner(&mut self, arena: &GlobalArena, limit: usize) -> R<()> {
         let total = arena.expr_hot.len();
         if limit > total {
             return Err(V2Error::invalid(
@@ -1576,34 +1719,45 @@ impl OwnedProgram {
         // and `ValueCache` keys never fragment across `MData` wrappers.
         if !mdata_indices.is_empty() {
             self.has_any_mdata = true;
+            self.mdata_target.reserve(mdata_indices.len());
         }
-        if !mdata_indices.is_empty() || self.has_any_mdata {
-            let strip_if_mdata = |id: u32| -> R<u32> {
-                if arena.expr_hot[id as usize].tag == ExprTag::MData {
-                    let inner = strip_mdata(arena, id)?;
-                    if (inner as usize) >= n {
-                        return Err(V2Error::invalid(
-                            "INVALID_EXPR",
-                            format!("MData target ExprId({inner}) exceeds synced prefix {n}"),
-                        ));
-                    }
-                    Ok(inner)
+        if self.has_any_mdata {
+            let words = n.div_ceil(64);
+            if self.mdata_bits.len() < words {
+                self.mdata_bits.resize(words, 0);
+            }
+            for &idx in &mdata_indices {
+                let inner = strip_mdata(arena, idx as u32)?;
+                if (inner as usize) >= n {
+                    return Err(V2Error::invalid(
+                        "INVALID_EXPR",
+                        format!("MData target ExprId({inner}) exceeds synced prefix {n}"),
+                    ));
+                }
+                self.mdata_bits[idx >> 6] |= 1u64 << (idx & 63);
+                self.mdata_target.insert(idx as u32, inner);
+            }
+            let bits = &self.mdata_bits;
+            let targets = &self.mdata_target;
+            let resolve = |id: u32| -> u32 {
+                if (bits[(id as usize) >> 6] & (1u64 << (id & 63))) != 0 {
+                    targets[&id]
                 } else {
-                    Ok(id)
+                    id
                 }
             };
             for slot in &mut self.exprs[start..n] {
                 let cur = SrcExpr::from_raw(*slot);
                 match cur.tag() {
                     TAG_APP | TAG_LAM | TAG_PI => {
-                        let a = strip_if_mdata(cur.a())?;
-                        let b = strip_if_mdata(cur.b())?;
+                        let a = resolve(cur.a());
+                        let b = resolve(cur.b());
                         if a != cur.a() || b != cur.b() {
                             *slot = SrcExpr::new(cur.tag(), a, b).raw();
                         }
                     }
                     TAG_LET | TAG_PROJ => {
-                        let b = strip_if_mdata(cur.b())?;
+                        let b = resolve(cur.b());
                         if b != cur.b() {
                             *slot = SrcExpr::new(cur.tag(), cur.a(), b).raw();
                         }
@@ -1612,17 +1766,11 @@ impl OwnedProgram {
                 }
             }
             for (ty, val) in &mut self.lets[let_start..] {
-                *ty = strip_if_mdata(*ty)?;
-                *val = strip_if_mdata(*val)?;
+                *ty = resolve(*ty);
+                *val = resolve(*val);
             }
             for idx in mdata_indices {
-                let inner = strip_mdata(arena, idx as u32)?;
-                if (inner as usize) >= n {
-                    return Err(V2Error::invalid(
-                        "INVALID_EXPR",
-                        format!("MData target ExprId({inner}) exceeds synced prefix {n}"),
-                    ));
-                }
+                let inner = self.mdata_target[&(idx as u32)];
                 self.exprs[idx] = self.exprs[inner as usize];
             }
         }
@@ -2257,22 +2405,49 @@ impl OwnedProgram {
     }
 
     pub(crate) fn rollback_ephemeral(&mut self, ckpt: OwnedCheckpoint) {
+        #[inline]
+        fn shrink_tail<T>(v: &mut Vec<T>, max_slack: usize, target_slack: usize) {
+            let len = v.len();
+            if v.capacity() > len.saturating_add(len / 2).saturating_add(max_slack) {
+                v.shrink_to(len.saturating_add(len / 4).saturating_add(target_slack));
+            }
+        }
+
         self.exprs.truncate(ckpt.exprs_len);
-        if self.exprs.capacity() > self.exprs.len().saturating_mul(2).saturating_add(262_144) {
-            self.exprs.shrink_to(self.exprs.len() + 65_536);
-        }
+        shrink_tail(&mut self.exprs, 262_144, 65_536);
         self.lets.truncate(ckpt.lets_len);
-        if self.lets.capacity() > self.lets.len().saturating_mul(2).saturating_add(16_384) {
-            self.lets.shrink_to(self.lets.len() + 4_096);
-        }
+        shrink_tail(&mut self.lets, 16_384, 4_096);
         self.projs.truncate(ckpt.projs_len);
-        if self.projs.capacity() > self.projs.len().saturating_mul(2).saturating_add(16_384) {
-            self.projs.shrink_to(self.projs.len() + 4_096);
-        }
+        shrink_tail(&mut self.projs, 16_384, 4_096);
         self.nat64s.truncate(ckpt.nat64s_len);
-        if self.nat64s.capacity() > self.nat64s.len().saturating_mul(2).saturating_add(4_096) {
-            self.nat64s.shrink_to(self.nat64s.len() + 1_024);
+        shrink_tail(&mut self.nat64s, 4_096, 1_024);
+        if !self.mdata_bits.is_empty() {
+            let words = ckpt.exprs_len.div_ceil(64);
+            self.mdata_bits.truncate(words);
+            let rem = ckpt.exprs_len & 63;
+            if rem != 0 {
+                if let Some(last) = self.mdata_bits.last_mut() {
+                    *last &= (1u64 << rem) - 1;
+                }
+            }
+            shrink_tail(&mut self.mdata_bits, 8_192, 4_096);
         }
+        if !self.mdata_target.is_empty() {
+            self.mdata_target
+                .retain(|&k, _| (k as usize) < ckpt.exprs_len);
+            let len = self.mdata_target.len();
+            if len == 0 {
+                if self.mdata_target.capacity() > 4_096 {
+                    self.mdata_target = FxHashMap::default();
+                }
+            } else if self.mdata_target.capacity()
+                > len.saturating_add(len / 2).saturating_add(4_096)
+            {
+                self.mdata_target
+                    .shrink_to(len.saturating_add(len / 4).saturating_add(1_024));
+            }
+        }
+        self.has_any_mdata = !self.mdata_target.is_empty();
         self.lists.rollback(ckpt.lists);
         self.synced_exprs = ckpt.exprs_len;
     }
@@ -2346,6 +2521,8 @@ impl OwnedProgram {
         self.projs.shrink_to_fit();
         self.nat64s.shrink_to_fit();
         self.groups.shrink_to_fit();
+        self.mdata_bits = Vec::new();
+        self.mdata_target = FxHashMap::default();
     }
 
     pub(crate) fn view<'a>(&'a self, arena: &'a GlobalArena) -> ProgramView<'a> {
@@ -3238,6 +3415,98 @@ mod tests {
                 matches!(err.into_outcome(), KernelOutcome::Rejected(ref e) if e.code == "CYCLIC_EXPR"),
                 "expected CYCLIC_EXPR for mutual cycle"
             );
+        }
+    }
+
+    #[test]
+    fn issue389_p1_mdata_error_rolls_back_mdata_tables_cleanly() {
+        let build_bad_mdata_arena = |prefix_extra: usize| -> (GlobalArena, usize) {
+            let mut a = GlobalArena::new();
+            let prop = a.intern_sort(LevelId::ZERO);
+            // Sync a clean prefix first.
+            let mut cur = prop;
+            for _ in 0..prefix_extra {
+                cur = a.intern_app(cur, prop);
+            }
+            let prefix_len = a.expr_hot.len();
+            // Add a valid MData followed by an out-of-bounds MData in the new tail.
+            let valid_mdata_id = a.expr_hot.len() as u32;
+            a.expr_hot.push(ExprHot {
+                tag: ExprTag::MData,
+                flags: 0,
+                loose_bvar_range: 0,
+                a: prop.0,
+                b: 0,
+                c: 0,
+            });
+            let bad_mdata_id = a.expr_hot.len() as u32;
+            a.expr_hot.push(ExprHot {
+                tag: ExprTag::MData,
+                flags: 0,
+                loose_bvar_range: 0,
+                a: bad_mdata_id + 10, // out of bounds target
+                b: 0,
+                c: 0,
+            });
+            // Also include a LetE in the failing tail to verify auxiliary tables roll back too.
+            a.expr_hot.push(ExprHot {
+                tag: ExprTag::LetE,
+                flags: 0,
+                loose_bvar_range: 0,
+                a: prop.0,
+                b: valid_mdata_id,
+                c: prop.0,
+            });
+            while a.expr_uses.len() < a.expr_hot.len() {
+                a.expr_uses.push(0);
+            }
+            (a, prefix_len)
+        };
+
+        // 1. Sequential `sync_exprs_up_to` failure must roll back `mdata_bits`, `mdata_target`,
+        // `has_any_mdata`, `exprs`, and `lets` cleanly.
+        {
+            let (a, prefix_len) = build_bad_mdata_arena(4);
+            let mut owned = OwnedProgram::new();
+            owned
+                .sync_exprs_up_to(&a, prefix_len)
+                .expect("clean prefix");
+            let err = owned
+                .sync_exprs_up_to(&a, a.expr_hot.len())
+                .expect_err("malformed MData must fail sync_exprs_up_to");
+            assert!(matches!(
+                err.into_outcome(),
+                KernelOutcome::Rejected(ref e) if e.code == "INVALID_EXPR"
+            ));
+            assert_eq!(owned.synced_exprs, prefix_len);
+            assert_eq!(owned.exprs.len(), prefix_len);
+            assert!(owned.lets.is_empty());
+            assert!(!owned.has_any_mdata);
+            assert!(owned.mdata_target.is_empty());
+            assert!(owned.mdata_bits.iter().all(|&w| w == 0));
+        }
+
+        // 2. Parallel `translate_exprs_range_parallel` failure must likewise leave zero stale state.
+        #[cfg(feature = "native-io")]
+        {
+            let (a, prefix_len) = build_bad_mdata_arena(4);
+            let mut owned = OwnedProgram::new();
+            owned
+                .sync_exprs_up_to(&a, prefix_len)
+                .expect("clean prefix");
+            let err = owned
+                .translate_exprs_range_parallel(&a, a.expr_hot.len(), 2)
+                .expect_err("malformed MData must fail translate_exprs_range_parallel");
+            assert!(matches!(
+                err.into_outcome(),
+                KernelOutcome::Rejected(ref e) if e.code == "INVALID_EXPR"
+            ));
+            assert_eq!(owned.synced_exprs, prefix_len);
+            assert_eq!(owned.exprs.len(), prefix_len);
+            assert!(owned.lets.is_empty());
+            assert!(!owned.has_any_mdata);
+            assert!(owned.mdata_target.is_empty());
+            assert!(owned.mdata_bits.iter().all(|&w| w == 0));
         }
     }
 }

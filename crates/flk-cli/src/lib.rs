@@ -1455,10 +1455,15 @@ impl LazyAxiomTracker {
         }
     }
 
-    /// Capture verified theorem slots and (when subgraph auditing is active) the exact set of
-    /// declaration indices referenced by each materialized and duplicate/re-exported theorem
-    /// proof body before Phase-D demotion & rollback strips those proof terms.
-    fn record_wave(&mut self, arena: &GlobalArena, ctx: &LazyWaveContext<'_>) {
+    /// Capture verified theorem slots and (when subgraph auditing is active) merge the exact
+    /// per-theorem declaration-index dependencies precomputed in parallel during
+    /// `V2Session::verify_wave_theorems_with_extras_and_deps`.
+    fn record_wave_precomputed(
+        &mut self,
+        arena: &GlobalArena,
+        ctx: &LazyWaveContext<'_>,
+        exact_deps: Vec<(usize, Vec<usize>)>,
+    ) {
         for &slot in ctx.materialized_theorem_slots {
             self.demoted_theorem_slots.insert(slot);
         }
@@ -1470,47 +1475,19 @@ impl LazyAxiomTracker {
         if !self.track_theorem_val_deps {
             return;
         }
-        let wk = WellKnownNames::from_arena(arena);
-        let mut expr_stack: Vec<ExprId> = Vec::new();
-        let mut visited_expr: FxHashSet<ExprId> = FxHashSet::default();
-        let mut record_val = |slot: usize, val: ExprId| {
-            expr_stack.clear();
-            visited_expr.clear();
-            let mut deps: Vec<usize> = Vec::new();
-            let mut implicit_seen = ImplicitDepFlags::default();
-            if (val.0 as usize) < arena.expr_hot.len() && visited_expr.insert(val) {
-                expr_stack.push(val);
+        for (slot, mut deps) in exact_deps {
+            if deps.is_empty() {
+                continue;
             }
-            drain_expr_stack(
-                arena,
-                &wk,
-                &mut expr_stack,
-                &mut implicit_seen,
-                |eid| visited_expr.insert(eid),
-                |name| {
-                    if let Some(did) = arena.get_decl_id(name) {
-                        deps.push(did.0 as usize);
-                    }
-                },
-            );
-            if !deps.is_empty() {
-                let entry = self.stripped_val_deps.entry(slot).or_default();
+            let entry = self.stripped_val_deps.entry(slot).or_default();
+            if entry.is_empty() {
+                deps.sort_unstable();
+                deps.dedup();
+                *entry = deps;
+            } else {
                 entry.extend(deps);
                 entry.sort_unstable();
                 entry.dedup();
-            }
-        };
-
-        for &slot in ctx.materialized_theorem_slots {
-            if let Decl::Theorem { val, .. } = &arena.decls[slot] {
-                record_val(slot, *val);
-            }
-        }
-        for extra in ctx.extra_theorems {
-            if let Decl::Theorem { name, val, .. } = extra {
-                if let Some(did) = arena.get_decl_id(*name) {
-                    record_val(did.0 as usize, *val);
-                }
             }
         }
     }
@@ -2945,11 +2922,16 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                         partial_retained_exprs = ctx.proof_ckpt_exprs;
                         partial_reclaimed_exprs += wave_peak.saturating_sub(ctx.proof_ckpt_exprs);
 
-                        let wave_outcome = session.verify_wave_theorems_with_extras(
+                        let mut wave_exact_deps = Vec::new();
+                        let need_exact_deps = axiom_tracker
+                            .as_ref()
+                            .is_some_and(|t| t.track_theorem_val_deps);
+                        let wave_outcome = session.verify_wave_theorems_with_extras_and_deps(
                             wave_arena,
                             ctx.wave_decl_start,
                             ctx.materialized_theorem_slots,
                             ctx.extra_theorems,
+                            need_exact_deps.then_some(&mut wave_exact_deps),
                         );
                         if !matches!(wave_outcome, KernelOutcome::Accepted) {
                             hook_outcome = Some(wave_outcome);
@@ -2960,7 +2942,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                         }
                         partial_thms_stripped += ctx.materialized_theorem_slots.len();
                         if let Some(tracker) = axiom_tracker.as_mut() {
-                            tracker.record_wave(wave_arena, &ctx);
+                            tracker.record_wave_precomputed(wave_arena, &ctx, wave_exact_deps);
                         }
                         Ok(())
                     }

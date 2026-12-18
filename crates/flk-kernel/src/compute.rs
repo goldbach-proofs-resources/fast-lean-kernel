@@ -547,6 +547,24 @@ impl ComputeScratch {
             self.mask_cache = Map::default();
         }
     }
+
+    /// Clear all `ExprId`-/`Name`-/`limit`-keyed caches while preserving warm backing capacities
+    /// across waves or rolled-back arenas.
+    pub(crate) fn clear_for_new_program(&mut self) {
+        self.reset_and_shrink();
+        self.mask_cache.clear();
+        self.prims.binary_ops.fill((0, 0, 0));
+        self.prims.nat_wrappers.clear();
+        if self.prims.nat_wrappers.capacity() > 1_024 {
+            self.prims.nat_wrappers = Map::default();
+        }
+        self.erased_cache.fill((0, 0));
+        self.erased_limit = u32::MAX;
+        self.erased_gen = 1;
+        if let Some(p) = self.probe_scratch.as_mut() {
+            p.clear_for_new_program();
+        }
+    }
 }
 
 /// Extract `(a >> shift) & ((1 << width) - 1)` reading only the relevant limbs.

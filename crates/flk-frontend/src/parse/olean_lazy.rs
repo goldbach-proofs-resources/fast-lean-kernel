@@ -25,7 +25,7 @@ use super::{
         inspect_module_metadata_with_sidecars, read_sibling_bytes_matching_identity, FileIdentity,
     },
 };
-use crate::arena::intern::{DeclMeta, GlobalArena};
+use crate::arena::intern::{DeclMeta, GlobalArena, InductiveBlockSpan};
 use crate::types::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
@@ -287,9 +287,10 @@ pub fn partition_into_waves(
 
 /// Iterative selective DAG copier from a decoded module shard `src` into persistent `dst`.
 ///
-/// Copies ONLY names, levels, and expression subtrees actually requested (so Phase A copies
-/// persistent signatures & unfoldable definitions without touching theorem proof bodies, and
-/// Phase B copies theorem proof bodies strictly above `GlobalArena::checkpoint()`).
+/// Retained under `#[cfg(test)]` for regression coverage of `GlobalArena::checkpoint`/`rollback`
+/// against arbitrary interned DAGs; production `--lazy-proofs` uses parallel worker-side
+/// [`split_lazy_module`] + O(1) bulk-append.
+#[cfg(test)]
 struct SelectiveRemap {
     names: Vec<u32>,
     levels: Vec<u32>,
@@ -302,6 +303,7 @@ struct SelectiveRemap {
     const_levels: Vec<LevelId>,
 }
 
+#[cfg(test)]
 impl SelectiveRemap {
     fn new(src: &GlobalArena) -> Self {
         let mut names = vec![u32::MAX; src.num_names()];
@@ -503,22 +505,799 @@ impl SelectiveRemap {
         }
         ExprId(self.exprs[root.0 as usize])
     }
+}
 
-    fn copy_names(
-        &mut self,
-        src: &GlobalArena,
-        dst: &mut GlobalArena,
-        xs: &[NameId],
-    ) -> Box<[NameId]> {
-        xs.iter().map(|&n| self.copy_name(src, dst, n)).collect()
-    }
+/// Persistent (non-proof) portion of one decoded `.olean` module, produced in parallel inside
+/// worker threads and immediately dropped as soon as Phase A bulk-appends it into `GlobalArena`.
+struct PersistShard {
+    names: Vec<NameNode>,
+    levels: Vec<LevelNode>,
+    expr_hot: Vec<ExprHot>,
+    expr_uses: Vec<u16>,
+    cold_binders: Vec<ColdBinder>,
+    cold_levels: Vec<LevelId>,
+    cold_bignats: Vec<num_bigint::BigUint>,
+    cold_strings: Vec<Box<str>>,
+    decls: Vec<Decl>,
+    inductive_blocks: Vec<InductiveBlockSpan>,
+}
+
+/// Proof-exclusive portion of one decoded `.olean` module (`ExprId >= persist_exprs_len`,
+/// `NameId >= persist_names_len`, `LevelId >= persist_levels_len`), bulk-appended strictly above
+/// `GlobalArena::checkpoint()` in Phase B and immediately dropped before Phase C verification.
+struct ProofTailShard {
+    extra_names: Vec<NameNode>,
+    extra_levels: Vec<LevelNode>,
+    expr_hot: Vec<ExprHot>,
+    expr_uses: Vec<u16>,
+    cold_binders: Vec<ColdBinder>,
+    cold_levels: Vec<LevelId>,
+    cold_bignats: Vec<num_bigint::BigUint>,
+    cold_strings: Vec<Box<str>>,
 }
 
 struct DecodedLazyModule {
-    arena: GlobalArena,
+    persist: Option<PersistShard>,
+    proof_tail: Option<ProofTailShard>,
+    persist_exprs_len: u32,
+    persist_base: u32,
+    name_map: Vec<NameId>,
+    level_map: Vec<LevelId>,
     has_private: bool,
     total_bytes: u64,
     digests: Vec<LoadedInputDigest>,
+}
+
+/// Compact set of verified theorem `all` lists: >99.9% of theorems are singletons (`all == [name]`)
+/// and live in a zero-allocation `FxHashSet<NameId>`; only mutual theorem blocks allocate a
+/// `Box<[NameId]>` slice.
+#[derive(Default)]
+struct VerifiedTheoremAll {
+    singleton: FxHashSet<NameId>,
+    mutual: FxHashMap<NameId, Box<[NameId]>>,
+}
+
+impl VerifiedTheoremAll {
+    #[inline]
+    fn contains(&self, name: NameId) -> bool {
+        self.singleton.contains(&name) || self.mutual.contains_key(&name)
+    }
+
+    #[inline]
+    fn matches_compact(&self, name: NameId, all: Option<&[NameId]>) -> Option<bool> {
+        if self.singleton.contains(&name) {
+            Some(all.is_none())
+        } else {
+            self.mutual.get(&name).map(|orig| match all {
+                Some(slice) => orig.as_ref() == slice,
+                None => orig.as_ref() == [name],
+            })
+        }
+    }
+
+    #[inline]
+    fn is_singleton(&self, name: NameId) -> Option<bool> {
+        if self.singleton.contains(&name) {
+            Some(true)
+        } else if self.mutual.contains_key(&name) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn insert_compact(&mut self, name: NameId, all: Option<Box<[NameId]>>) {
+        match all {
+            None => {
+                self.mutual.remove(&name);
+                self.singleton.insert(name);
+            }
+            Some(slice) if slice.as_ref() == [name] => {
+                self.mutual.remove(&name);
+                self.singleton.insert(name);
+            }
+            Some(slice) => {
+                self.singleton.remove(&name);
+                self.mutual.insert(name, slice);
+            }
+        }
+    }
+}
+
+/// Split a freshly decoded module `GlobalArena` inside the decode worker thread into
+/// `(PersistShard, Option<ProofTailShard>, persist_exprs_len)` with zero recursion and zero
+/// `BigUint`/`Box<str>` clones in the common unique-reference case.
+///
+/// Coordinate invariant:
+/// - `PersistShard` contains all names (`0..P_n`), levels (`0..P_l`), and expressions (`0..P_e`)
+///   reachable from non-theorem declarations and theorem signatures (`name`, `level_params`, `ty`,
+///   `all`), plus all declarations (with `Decl::Theorem::val` remapped into the unified
+///   `0..(P_e + T_e)` split space).
+/// - `ProofTailShard` contains ONLY names (`P_n..`), levels (`P_l..`), and expressions (`P_e..`)
+///   exclusively reachable from `Decl::Theorem::val` proof bodies.
+fn split_lazy_module(mut raw: GlobalArena) -> (PersistShard, Option<ProofTailShard>, u32) {
+    let mut name_state = vec![0u8; raw.names.len()];
+    if !name_state.is_empty() {
+        name_state[NameId::ANONYMOUS.0 as usize] = 1;
+    }
+    let mut level_state = vec![0u8; raw.levels.len()];
+    if !level_state.is_empty() {
+        level_state[LevelId::ZERO.0 as usize] = 1;
+    }
+    let mut expr_state = vec![0u8; raw.expr_hot.len()];
+    let mut level_stack: Vec<LevelId> = Vec::new();
+    let mut expr_stack: Vec<ExprId> = Vec::new();
+
+    #[inline]
+    fn mark_name(names: &[NameNode], name_state: &mut [u8], root: NameId, state: u8) {
+        let mut cur = root;
+        while (cur.0 as usize) < name_state.len() && name_state[cur.0 as usize] == 0 {
+            name_state[cur.0 as usize] = state;
+            match names[cur.0 as usize] {
+                NameNode::Anonymous => break,
+                NameNode::Str { parent, .. } | NameNode::Num { parent, .. } => cur = parent,
+            }
+        }
+    }
+
+    fn mark_level(
+        names: &[NameNode],
+        levels: &[LevelNode],
+        name_state: &mut [u8],
+        level_state: &mut [u8],
+        level_stack: &mut Vec<LevelId>,
+        root: LevelId,
+        state: u8,
+    ) {
+        if (root.0 as usize) >= level_state.len() || level_state[root.0 as usize] != 0 {
+            return;
+        }
+        level_stack.push(root);
+        while let Some(lid) = level_stack.pop() {
+            let idx = lid.0 as usize;
+            if idx >= level_state.len() || level_state[idx] != 0 {
+                continue;
+            }
+            level_state[idx] = state;
+            match levels[idx] {
+                LevelNode::Zero => {}
+                LevelNode::Param(n) => mark_name(names, name_state, n, state),
+                LevelNode::Succ(a) => level_stack.push(a),
+                LevelNode::Max(a, b) | LevelNode::IMax(a, b) => {
+                    level_stack.push(a);
+                    level_stack.push(b);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mark_expr(
+        raw: &GlobalArena,
+        name_state: &mut [u8],
+        level_state: &mut [u8],
+        expr_state: &mut [u8],
+        level_stack: &mut Vec<LevelId>,
+        expr_stack: &mut Vec<ExprId>,
+        root: ExprId,
+        state: u8,
+    ) {
+        if (root.0 as usize) >= expr_state.len() || expr_state[root.0 as usize] != 0 {
+            return;
+        }
+        #[inline(always)]
+        fn push_unmarked(expr_state: &[u8], expr_stack: &mut Vec<ExprId>, id: u32) {
+            let idx = id as usize;
+            if idx < expr_state.len() && expr_state[idx] == 0 {
+                expr_stack.push(ExprId(id));
+            }
+        }
+
+        expr_stack.push(root);
+        while let Some(eid) = expr_stack.pop() {
+            let idx = eid.0 as usize;
+            if idx >= expr_state.len() || expr_state[idx] != 0 {
+                continue;
+            }
+            expr_state[idx] = state;
+            let e = raw.expr_hot[idx];
+            match e.tag {
+                ExprTag::BVar | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => {}
+                ExprTag::Sort => {
+                    mark_level(
+                        &raw.names,
+                        &raw.levels,
+                        name_state,
+                        level_state,
+                        level_stack,
+                        LevelId(e.a),
+                        state,
+                    );
+                }
+                ExprTag::Const => {
+                    mark_name(&raw.names, name_state, NameId(e.a), state);
+                    let start = e.b as usize;
+                    let end = start + e.c as usize;
+                    for &u in &raw.cold_levels[start..end] {
+                        mark_level(
+                            &raw.names,
+                            &raw.levels,
+                            name_state,
+                            level_state,
+                            level_stack,
+                            u,
+                            state,
+                        );
+                    }
+                }
+                ExprTag::App => {
+                    push_unmarked(expr_state, expr_stack, e.a);
+                    push_unmarked(expr_state, expr_stack, e.b);
+                }
+                ExprTag::Lam | ExprTag::ForallE => {
+                    let b = raw.cold_binders[e.c as usize];
+                    mark_name(&raw.names, name_state, b.name, state);
+                    push_unmarked(expr_state, expr_stack, e.a);
+                    push_unmarked(expr_state, expr_stack, e.b);
+                }
+                ExprTag::LetE => {
+                    push_unmarked(expr_state, expr_stack, e.a);
+                    push_unmarked(expr_state, expr_stack, e.b);
+                    push_unmarked(expr_state, expr_stack, e.c);
+                }
+                ExprTag::MData => push_unmarked(expr_state, expr_stack, e.a),
+                ExprTag::Proj => {
+                    mark_name(&raw.names, name_state, NameId(e.a), state);
+                    push_unmarked(expr_state, expr_stack, e.c);
+                }
+            }
+        }
+    }
+
+    // Pass 1: Mark all persistent roots (`state = 1`).
+    for d in &raw.decls {
+        match d {
+            Decl::Theorem {
+                name,
+                level_params,
+                ty,
+                all,
+                ..
+            } => {
+                mark_name(&raw.names, &mut name_state, *name, 1);
+                for &n in level_params.iter() {
+                    mark_name(&raw.names, &mut name_state, n, 1);
+                }
+                for &n in all.iter() {
+                    mark_name(&raw.names, &mut name_state, n, 1);
+                }
+                mark_expr(
+                    &raw,
+                    &mut name_state,
+                    &mut level_state,
+                    &mut expr_state,
+                    &mut level_stack,
+                    &mut expr_stack,
+                    *ty,
+                    1,
+                );
+            }
+            Decl::Axiom {
+                name,
+                level_params,
+                ty,
+                ..
+            }
+            | Decl::Quot {
+                name,
+                level_params,
+                ty,
+                ..
+            } => {
+                mark_name(&raw.names, &mut name_state, *name, 1);
+                for &n in level_params.iter() {
+                    mark_name(&raw.names, &mut name_state, n, 1);
+                }
+                mark_expr(
+                    &raw,
+                    &mut name_state,
+                    &mut level_state,
+                    &mut expr_state,
+                    &mut level_stack,
+                    &mut expr_stack,
+                    *ty,
+                    1,
+                );
+            }
+            Decl::Definition {
+                name,
+                level_params,
+                ty,
+                val,
+                all,
+                ..
+            }
+            | Decl::Opaque {
+                name,
+                level_params,
+                ty,
+                val,
+                all,
+                ..
+            } => {
+                mark_name(&raw.names, &mut name_state, *name, 1);
+                for &n in level_params.iter() {
+                    mark_name(&raw.names, &mut name_state, n, 1);
+                }
+                for &n in all.iter() {
+                    mark_name(&raw.names, &mut name_state, n, 1);
+                }
+                mark_expr(
+                    &raw,
+                    &mut name_state,
+                    &mut level_state,
+                    &mut expr_state,
+                    &mut level_stack,
+                    &mut expr_stack,
+                    *ty,
+                    1,
+                );
+                mark_expr(
+                    &raw,
+                    &mut name_state,
+                    &mut level_state,
+                    &mut expr_state,
+                    &mut level_stack,
+                    &mut expr_stack,
+                    *val,
+                    1,
+                );
+            }
+            Decl::Inductive(info) => {
+                mark_name(&raw.names, &mut name_state, info.name, 1);
+                for &n in info.level_params.iter() {
+                    mark_name(&raw.names, &mut name_state, n, 1);
+                }
+                for &n in info.all.iter() {
+                    mark_name(&raw.names, &mut name_state, n, 1);
+                }
+                for &n in info.ctors.iter() {
+                    mark_name(&raw.names, &mut name_state, n, 1);
+                }
+                mark_expr(
+                    &raw,
+                    &mut name_state,
+                    &mut level_state,
+                    &mut expr_state,
+                    &mut level_stack,
+                    &mut expr_stack,
+                    info.ty,
+                    1,
+                );
+            }
+            Decl::Constructor(info) => {
+                mark_name(&raw.names, &mut name_state, info.name, 1);
+                mark_name(&raw.names, &mut name_state, info.indep_ind, 1);
+                for &n in info.level_params.iter() {
+                    mark_name(&raw.names, &mut name_state, n, 1);
+                }
+                mark_expr(
+                    &raw,
+                    &mut name_state,
+                    &mut level_state,
+                    &mut expr_state,
+                    &mut level_stack,
+                    &mut expr_stack,
+                    info.ty,
+                    1,
+                );
+            }
+            Decl::Recursor(info) => {
+                mark_name(&raw.names, &mut name_state, info.name, 1);
+                for &n in info.level_params.iter() {
+                    mark_name(&raw.names, &mut name_state, n, 1);
+                }
+                for &n in info.all.iter() {
+                    mark_name(&raw.names, &mut name_state, n, 1);
+                }
+                mark_expr(
+                    &raw,
+                    &mut name_state,
+                    &mut level_state,
+                    &mut expr_state,
+                    &mut level_stack,
+                    &mut expr_stack,
+                    info.ty,
+                    1,
+                );
+                for r in info.rules.iter() {
+                    mark_name(&raw.names, &mut name_state, r.ctor, 1);
+                    mark_expr(
+                        &raw,
+                        &mut name_state,
+                        &mut level_state,
+                        &mut expr_state,
+                        &mut level_stack,
+                        &mut expr_stack,
+                        r.rhs,
+                        1,
+                    );
+                }
+            }
+        }
+    }
+
+    // Pass 2: Mark all proof-exclusive nodes reachable from `Decl::Theorem::val` (`state = 2`).
+    for d in &raw.decls {
+        if let Decl::Theorem { val, .. } = d {
+            mark_expr(
+                &raw,
+                &mut name_state,
+                &mut level_state,
+                &mut expr_state,
+                &mut level_stack,
+                &mut expr_stack,
+                *val,
+                2,
+            );
+        }
+    }
+
+    // Assign dense split indices preserving ascending parent/child topological order.
+    let mut name_remap = vec![u32::MAX; raw.names.len()];
+    let mut p_names_len = 0u32;
+    let mut t_names_len = 0u32;
+    for (i, &st) in name_state.iter().enumerate() {
+        if st == 1 {
+            name_remap[i] = p_names_len;
+            p_names_len += 1;
+        }
+    }
+    for (i, &st) in name_state.iter().enumerate() {
+        if st == 2 {
+            name_remap[i] = p_names_len + t_names_len;
+            t_names_len += 1;
+        }
+    }
+
+    let mut level_remap = vec![u32::MAX; raw.levels.len()];
+    let mut p_levels_len = 0u32;
+    let mut t_levels_len = 0u32;
+    for (i, &st) in level_state.iter().enumerate() {
+        if st == 1 {
+            level_remap[i] = p_levels_len;
+            p_levels_len += 1;
+        }
+    }
+    for (i, &st) in level_state.iter().enumerate() {
+        if st == 2 {
+            level_remap[i] = p_levels_len + t_levels_len;
+            t_levels_len += 1;
+        }
+    }
+
+    let mut expr_remap = vec![u32::MAX; raw.expr_hot.len()];
+    let mut p_exprs_len = 0u32;
+    let mut t_exprs_len = 0u32;
+    let mut bignat_refs = vec![0u32; raw.cold_bignats.len()];
+    let mut string_refs = vec![0u32; raw.cold_strings.len()];
+    for (i, &st) in expr_state.iter().enumerate() {
+        if st == 1 {
+            expr_remap[i] = p_exprs_len;
+            p_exprs_len += 1;
+        }
+        if st != 0 {
+            let e = raw.expr_hot[i];
+            match e.tag {
+                ExprTag::LitNat if e.c > 0 => {
+                    bignat_refs[(e.c - 1) as usize] += 1;
+                }
+                ExprTag::LitStr => {
+                    string_refs[e.a as usize] += 1;
+                }
+                ExprTag::BVar
+                | ExprTag::Sort
+                | ExprTag::Const
+                | ExprTag::App
+                | ExprTag::Lam
+                | ExprTag::ForallE
+                | ExprTag::LetE
+                | ExprTag::LitNat
+                | ExprTag::Proj
+                | ExprTag::MData
+                | ExprTag::FVar => {}
+            }
+        }
+    }
+    for (i, &st) in expr_state.iter().enumerate() {
+        if st == 2 {
+            expr_remap[i] = p_exprs_len + t_exprs_len;
+            t_exprs_len += 1;
+        }
+    }
+
+    // Consume names with zero string clones.
+    let mut p_names = Vec::with_capacity(p_names_len as usize);
+    let mut t_names = Vec::with_capacity(t_names_len as usize);
+    for (i, node) in std::mem::take(&mut raw.names).into_iter().enumerate() {
+        let st = name_state[i];
+        if st == 0 {
+            continue;
+        }
+        let remapped = match node {
+            NameNode::Anonymous => NameNode::Anonymous,
+            NameNode::Num { parent, n } => NameNode::Num {
+                parent: NameId(name_remap[parent.0 as usize]),
+                n,
+            },
+            NameNode::Str { parent, s } => NameNode::Str {
+                parent: NameId(name_remap[parent.0 as usize]),
+                s,
+            },
+        };
+        if st == 1 {
+            p_names.push(remapped);
+        } else {
+            t_names.push(remapped);
+        }
+    }
+
+    // Consume levels.
+    let mut p_levels = Vec::with_capacity(p_levels_len as usize);
+    let mut t_levels = Vec::with_capacity(t_levels_len as usize);
+    for (i, &node) in raw.levels.iter().enumerate() {
+        let st = level_state[i];
+        if st == 0 {
+            continue;
+        }
+        let remapped = match node {
+            LevelNode::Zero => LevelNode::Zero,
+            LevelNode::Param(n) => LevelNode::Param(NameId(name_remap[n.0 as usize])),
+            LevelNode::Succ(a) => LevelNode::Succ(LevelId(level_remap[a.0 as usize])),
+            LevelNode::Max(a, b) => LevelNode::Max(
+                LevelId(level_remap[a.0 as usize]),
+                LevelId(level_remap[b.0 as usize]),
+            ),
+            LevelNode::IMax(a, b) => LevelNode::IMax(
+                LevelId(level_remap[a.0 as usize]),
+                LevelId(level_remap[b.0 as usize]),
+            ),
+        };
+        if st == 1 {
+            p_levels.push(remapped);
+        } else {
+            t_levels.push(remapped);
+        }
+    }
+
+    // Partition expressions and cold tables into persistent vs proof-tail vectors.
+    let mut p_expr_hot = Vec::with_capacity(p_exprs_len as usize);
+    let mut p_expr_uses = Vec::with_capacity(p_exprs_len as usize);
+    let mut p_cold_binders = Vec::new();
+    let mut p_cold_levels = Vec::new();
+    let mut p_cold_bignats = Vec::new();
+    let mut p_cold_strings = Vec::new();
+
+    let mut t_expr_hot = Vec::with_capacity(t_exprs_len as usize);
+    let mut t_expr_uses = Vec::with_capacity(t_exprs_len as usize);
+    let mut t_cold_binders = Vec::new();
+    let mut t_cold_levels = Vec::new();
+    let mut t_cold_bignats = Vec::new();
+    let mut t_cold_strings = Vec::new();
+
+    for (i, &st) in expr_state.iter().enumerate() {
+        if st == 0 {
+            continue;
+        }
+        let mut e = raw.expr_hot[i];
+        let uses = raw.expr_uses[i];
+        let (dst_hot, dst_uses, dst_binders, dst_levels, dst_bignats, dst_strings) = if st == 1 {
+            (
+                &mut p_expr_hot,
+                &mut p_expr_uses,
+                &mut p_cold_binders,
+                &mut p_cold_levels,
+                &mut p_cold_bignats,
+                &mut p_cold_strings,
+            )
+        } else {
+            (
+                &mut t_expr_hot,
+                &mut t_expr_uses,
+                &mut t_cold_binders,
+                &mut t_cold_levels,
+                &mut t_cold_bignats,
+                &mut t_cold_strings,
+            )
+        };
+        match e.tag {
+            ExprTag::BVar | ExprTag::FVar => {}
+            ExprTag::Sort => {
+                e.a = level_remap[e.a as usize];
+            }
+            ExprTag::Const => {
+                e.a = name_remap[e.a as usize];
+                if e.c > 0 {
+                    let old_s = e.b as usize;
+                    let old_e = old_s + e.c as usize;
+                    e.b = dst_levels.len() as u32;
+                    dst_levels.extend(
+                        raw.cold_levels[old_s..old_e]
+                            .iter()
+                            .map(|u| LevelId(level_remap[u.0 as usize])),
+                    );
+                }
+            }
+            ExprTag::App => {
+                e.a = expr_remap[e.a as usize];
+                e.b = expr_remap[e.b as usize];
+            }
+            ExprTag::Lam | ExprTag::ForallE => {
+                let b = raw.cold_binders[e.c as usize];
+                e.a = expr_remap[e.a as usize];
+                e.b = expr_remap[e.b as usize];
+                e.c = dst_binders.len() as u32;
+                dst_binders.push(ColdBinder {
+                    name: NameId(name_remap[b.name.0 as usize]),
+                    info: b.info,
+                });
+            }
+            ExprTag::LetE => {
+                e.a = expr_remap[e.a as usize];
+                e.b = expr_remap[e.b as usize];
+                e.c = expr_remap[e.c as usize];
+            }
+            ExprTag::LitNat => {
+                if e.c > 0 {
+                    let slot = (e.c - 1) as usize;
+                    let v = if bignat_refs[slot] <= 1 {
+                        std::mem::take(&mut raw.cold_bignats[slot])
+                    } else {
+                        bignat_refs[slot] -= 1;
+                        raw.cold_bignats[slot].clone()
+                    };
+                    dst_bignats.push(v);
+                    e.c = dst_bignats.len() as u32;
+                }
+            }
+            ExprTag::LitStr => {
+                let slot = e.a as usize;
+                let s = if string_refs[slot] <= 1 {
+                    std::mem::take(&mut raw.cold_strings[slot])
+                } else {
+                    string_refs[slot] -= 1;
+                    raw.cold_strings[slot].clone()
+                };
+                e.a = dst_strings.len() as u32;
+                dst_strings.push(s);
+            }
+            ExprTag::MData => {
+                e.a = expr_remap[e.a as usize];
+            }
+            ExprTag::Proj => {
+                e.a = name_remap[e.a as usize];
+                e.c = expr_remap[e.c as usize];
+            }
+        }
+        dst_hot.push(e);
+        dst_uses.push(uses);
+    }
+
+    // Remap all declaration indices in-place without cloning `Box<[NameId]>`.
+    let mut decls = std::mem::take(&mut raw.decls);
+    let remap_names_in_place = |xs: &mut [NameId]| {
+        for n in xs.iter_mut() {
+            *n = NameId(name_remap[n.0 as usize]);
+        }
+    };
+    for d in &mut decls {
+        match d {
+            Decl::Theorem {
+                name,
+                level_params,
+                ty,
+                val,
+                all,
+            } => {
+                *name = NameId(name_remap[name.0 as usize]);
+                remap_names_in_place(level_params);
+                *ty = ExprId(expr_remap[ty.0 as usize]);
+                *val = ExprId(expr_remap[val.0 as usize]);
+                remap_names_in_place(all);
+            }
+            Decl::Axiom {
+                name,
+                level_params,
+                ty,
+                ..
+            }
+            | Decl::Quot {
+                name,
+                level_params,
+                ty,
+                ..
+            } => {
+                *name = NameId(name_remap[name.0 as usize]);
+                remap_names_in_place(level_params);
+                *ty = ExprId(expr_remap[ty.0 as usize]);
+            }
+            Decl::Definition {
+                name,
+                level_params,
+                ty,
+                val,
+                all,
+                ..
+            }
+            | Decl::Opaque {
+                name,
+                level_params,
+                ty,
+                val,
+                all,
+                ..
+            } => {
+                *name = NameId(name_remap[name.0 as usize]);
+                remap_names_in_place(level_params);
+                *ty = ExprId(expr_remap[ty.0 as usize]);
+                *val = ExprId(expr_remap[val.0 as usize]);
+                remap_names_in_place(all);
+            }
+            Decl::Inductive(info) => {
+                info.name = NameId(name_remap[info.name.0 as usize]);
+                remap_names_in_place(&mut info.level_params);
+                info.ty = ExprId(expr_remap[info.ty.0 as usize]);
+                remap_names_in_place(&mut info.all);
+                remap_names_in_place(&mut info.ctors);
+            }
+            Decl::Constructor(info) => {
+                info.name = NameId(name_remap[info.name.0 as usize]);
+                remap_names_in_place(&mut info.level_params);
+                info.ty = ExprId(expr_remap[info.ty.0 as usize]);
+                info.indep_ind = NameId(name_remap[info.indep_ind.0 as usize]);
+            }
+            Decl::Recursor(info) => {
+                info.name = NameId(name_remap[info.name.0 as usize]);
+                remap_names_in_place(&mut info.level_params);
+                info.ty = ExprId(expr_remap[info.ty.0 as usize]);
+                remap_names_in_place(&mut info.all);
+                for r in info.rules.iter_mut() {
+                    r.ctor = NameId(name_remap[r.ctor.0 as usize]);
+                    r.rhs = ExprId(expr_remap[r.rhs.0 as usize]);
+                }
+            }
+        }
+    }
+    let inductive_blocks = std::mem::take(&mut raw.inductive_blocks);
+
+    let persist = PersistShard {
+        names: p_names,
+        levels: p_levels,
+        expr_hot: p_expr_hot,
+        expr_uses: p_expr_uses,
+        cold_binders: p_cold_binders,
+        cold_levels: p_cold_levels,
+        cold_bignats: p_cold_bignats,
+        cold_strings: p_cold_strings,
+        decls,
+        inductive_blocks,
+    };
+    let proof_tail = if t_expr_hot.is_empty() && t_names.is_empty() && t_levels.is_empty() {
+        None
+    } else {
+        Some(ProofTailShard {
+            extra_names: t_names,
+            extra_levels: t_levels,
+            expr_hot: t_expr_hot,
+            expr_uses: t_expr_uses,
+            cold_binders: t_cold_binders,
+            cold_levels: t_cold_levels,
+            cold_bignats: t_cold_bignats,
+            cold_strings: t_cold_strings,
+        })
+    };
+    (persist, proof_tail, p_exprs_len)
 }
 
 fn decode_lazy_module(
@@ -628,32 +1407,59 @@ fn decode_lazy_module(
         let srv_bytes = server;
         let (arena, _constants, _upgrades) =
             lower_private_parts(&pub_bytes, srv_bytes.as_deref(), &priv_bytes)?;
+        let total_bytes = (pub_bytes.len() as u64)
+            .saturating_add(priv_bytes.len() as u64)
+            .saturating_add(srv_bytes.as_ref().map_or(0, |v| v.len() as u64));
+        drop(pub_bytes);
+        drop(priv_bytes);
+        drop(srv_bytes);
+        let (persist, proof_tail, persist_exprs_len) = split_lazy_module(arena);
         return Ok(DecodedLazyModule {
-            arena,
+            persist: Some(persist),
+            proof_tail,
+            persist_exprs_len,
+            persist_base: 0,
+            name_map: Vec::new(),
+            level_map: Vec::new(),
             has_private: true,
-            total_bytes: (pub_bytes.len() as u64)
-                .saturating_add(priv_bytes.len() as u64)
-                .saturating_add(srv_bytes.as_ref().map_or(0, |v| v.len() as u64)),
+            total_bytes,
             digests,
         });
     }
     if let Some(srv_bytes) = server {
         let (arena, _constants, _upgrades) = lower_private_parts(&pub_bytes, None, &srv_bytes)?;
+        let total_bytes = (pub_bytes.len() as u64).saturating_add(srv_bytes.len() as u64);
+        drop(pub_bytes);
+        drop(srv_bytes);
+        let (persist, proof_tail, persist_exprs_len) = split_lazy_module(arena);
         return Ok(DecodedLazyModule {
-            arena,
+            persist: Some(persist),
+            proof_tail,
+            persist_exprs_len,
+            persist_base: 0,
+            name_map: Vec::new(),
+            level_map: Vec::new(),
             has_private: false,
-            total_bytes: (pub_bytes.len() as u64).saturating_add(srv_bytes.len() as u64),
+            total_bytes,
             digests,
         });
     }
+    let total_bytes = pub_bytes.len() as u64;
     // `load_olean_into_arena` immediately allocates an exact-sized staged arena for
     // empty targets, so avoid redundant upfront preallocation here.
     let mut arena = GlobalArena::new();
     load_olean_into_arena(&pub_bytes, &mut arena)?;
+    drop(pub_bytes);
+    let (persist, proof_tail, persist_exprs_len) = split_lazy_module(arena);
     Ok(DecodedLazyModule {
-        arena,
+        persist: Some(persist),
+        proof_tail,
+        persist_exprs_len,
+        persist_base: 0,
+        name_map: Vec::new(),
+        level_map: Vec::new(),
         has_private: false,
-        total_bytes: pub_bytes.len() as u64,
+        total_bytes,
         digests,
     })
 }
@@ -722,7 +1528,9 @@ struct PendingTheoremProof {
     name: NameId,
     level_params: Box<[NameId]>,
     ty: ExprId,
-    all: Box<[NameId]>,
+    /// `None` encodes the >99.9% singleton case `all == [name]`; `Some` holds mutual blocks.
+    all: Option<Box<[NameId]>>,
+    /// Expression ID in the shard's split `(0..persist_exprs_len || persist_exprs_len..)` space.
     src_val: ExprId,
 }
 
@@ -731,49 +1539,106 @@ struct UndoTheoremSlot {
     stub_decl: Decl,
     stub_meta: DeclMeta,
     name: NameId,
-    all: Box<[NameId]>,
+    all: Option<Box<[NameId]>>,
+}
+
+#[inline]
+fn remap_names_slice(name_map: &[NameId], xs: &mut [NameId]) {
+    for n in xs.iter_mut() {
+        *n = name_map[n.0 as usize];
+    }
+}
+
+#[inline]
+fn remap_all_compact(name_map: &[NameId], r_name: NameId, all: &[NameId]) -> Option<Box<[NameId]>> {
+    if all.len() == 1 && name_map[all[0].0 as usize] == r_name {
+        None
+    } else {
+        Some(all.iter().map(|&n| name_map[n.0 as usize]).collect())
+    }
+}
+
+#[inline]
+fn intern_name_nodes_into(
+    nodes: Vec<NameNode>,
+    name_map: &mut Vec<NameId>,
+    arena: &mut GlobalArena,
+) {
+    name_map.reserve(nodes.len());
+    for node in nodes {
+        let id = match node {
+            NameNode::Anonymous => NameId::ANONYMOUS,
+            NameNode::Num { parent, n } => arena.intern_name_num(name_map[parent.0 as usize], n),
+            NameNode::Str { parent, s } => arena.intern_name(NameNode::Str {
+                parent: name_map[parent.0 as usize],
+                s,
+            }),
+        };
+        name_map.push(id);
+    }
+}
+
+#[inline]
+fn intern_level_nodes_into(
+    nodes: &[LevelNode],
+    name_map: &[NameId],
+    level_map: &mut Vec<LevelId>,
+    arena: &mut GlobalArena,
+) {
+    level_map.reserve(nodes.len());
+    for &l in nodes {
+        let remapped = match l {
+            LevelNode::Zero => LevelNode::Zero,
+            LevelNode::Succ(u) => LevelNode::Succ(level_map[u.0 as usize]),
+            LevelNode::Max(u, v) => {
+                LevelNode::Max(level_map[u.0 as usize], level_map[v.0 as usize])
+            }
+            LevelNode::IMax(u, v) => {
+                LevelNode::IMax(level_map[u.0 as usize], level_map[v.0 as usize])
+            }
+            LevelNode::Param(n) => LevelNode::Param(name_map[n.0 as usize]),
+        };
+        level_map.push(arena.intern_level(remapped));
+    }
 }
 
 /// Phase A shared by single-phase and two-phase lazy loaders:
-/// 1. Pre-scan all `Decl::Theorem` in this wave into `pending_theorem_all`, checking `all`
-///    consistency against previously verified theorems and other theorems in the wave so
-///    same-wave `[Axiom, Axiom, Theorem]` orderings are never spuriously rejected;
-/// 2. Selectively copy persistent declarations and proof-stripped theorem stubs into `arena`,
-///    enforcing `all == orig_all` for duplicate theorems and `all == [name]` for axiom upgrades.
+/// 1. Intern each shard's persistent names once and pre-scan all `Decl::Theorem` in this wave into
+///    `pending_theorem_all`, checking `all` consistency against previously verified theorems and
+///    other theorems in the wave so same-wave `[Axiom, Axiom, Theorem]` orderings are never
+///    spuriously rejected;
+/// 2. Bulk-append each shard's pre-split persistent expressions into `arena`, stage persistent
+///    declarations and proof-stripped theorem stubs, and IMMEDIATELY drop each shard's
+///    `PersistShard` before moving on to the next shard / `merge_reexports` / `verify_wave_durable`.
 fn stage_wave_persistent(
-    shards: &[DecodedLazyModule],
-    remaps: &mut [SelectiveRemap],
+    shards: &mut [DecodedLazyModule],
     arena: &mut GlobalArena,
-    verified_theorem_all: &FxHashMap<NameId, Box<[NameId]>>,
+    verified_theorem_all: &VerifiedTheoremAll,
 ) -> Result<Vec<PendingTheoremProof>> {
-    let mut pending_theorem_all: FxHashMap<NameId, Box<[NameId]>> = FxHashMap::default();
-    for (shard_idx, shard) in shards.iter().enumerate() {
-        let src = &shard.arena;
-        let remap = &mut remaps[shard_idx];
-        for d in &src.decls {
+    let mut pending_theorem_all = VerifiedTheoremAll::default();
+    for shard in shards.iter_mut() {
+        let persist = shard.persist.as_mut().expect("persist shard present");
+        let p_names = std::mem::take(&mut persist.names);
+        intern_name_nodes_into(p_names, &mut shard.name_map, arena);
+        for d in &persist.decls {
             if let Decl::Theorem { name, all, .. } = d {
-                let r_name = remap.copy_name(src, arena, *name);
-                let r_all = remap.copy_names(src, arena, all);
-                if let Some(orig_all) = verified_theorem_all.get(&r_name) {
-                    if orig_all.as_ref() != r_all.as_ref() {
+                let r_name = shard.name_map[name.0 as usize];
+                let r_all = remap_all_compact(&shard.name_map, r_name, all);
+                if verified_theorem_all.matches_compact(r_name, r_all.as_deref()) == Some(false) {
+                    return Err(KernelError::new(
+                        "olean_duplicate_constant",
+                        arena.format_name(r_name),
+                    ));
+                }
+                match pending_theorem_all.matches_compact(r_name, r_all.as_deref()) {
+                    Some(true) => {}
+                    Some(false) => {
                         return Err(KernelError::new(
                             "olean_duplicate_constant",
                             arena.format_name(r_name),
                         ));
                     }
-                }
-                match pending_theorem_all.entry(r_name) {
-                    std::collections::hash_map::Entry::Occupied(entry) => {
-                        if entry.get().as_ref() != r_all.as_ref() {
-                            return Err(KernelError::new(
-                                "olean_duplicate_constant",
-                                arena.format_name(r_name),
-                            ));
-                        }
-                    }
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        entry.insert(r_all);
-                    }
+                    None => pending_theorem_all.insert_compact(r_name, r_all),
                 }
             }
         }
@@ -782,24 +1647,45 @@ fn stage_wave_persistent(
     let mut pending_proofs: Vec<PendingTheoremProof> = Vec::new();
     let mut wave_theorem_origin: FxHashSet<NameId> = FxHashSet::default();
 
-    for (shard_idx, shard) in shards.iter().enumerate() {
-        let src = &shard.arena;
-        let remap = &mut remaps[shard_idx];
-        let mut boundaries = Vec::with_capacity(src.num_decls() + 1);
-        for d in &src.decls {
+    for (shard_idx, shard) in shards.iter_mut().enumerate() {
+        let mut persist = shard.persist.take().expect("persist shard present");
+        intern_level_nodes_into(
+            &persist.levels,
+            &shard.name_map,
+            &mut shard.level_map,
+            arena,
+        );
+        let persist_base = arena.append_uninterned_exprs_split_bulk(
+            &mut persist.expr_hot,
+            &mut persist.expr_uses,
+            &mut persist.cold_binders,
+            &mut persist.cold_levels,
+            &mut persist.cold_bignats,
+            &mut persist.cold_strings,
+            0,
+            0,
+            &shard.name_map,
+            &shard.level_map,
+        )?;
+        shard.persist_base = persist_base;
+        let name_map = &shard.name_map;
+        let mut had_theorem = false;
+        let mut boundaries = Vec::with_capacity(persist.decls.len() + 1);
+        for d in persist.decls {
             boundaries.push(arena.num_decls() as u32);
             match d {
                 Decl::Theorem {
                     name,
-                    level_params,
+                    mut level_params,
                     ty,
                     val,
                     all,
                 } => {
-                    let r_name = remap.copy_name(src, arena, *name);
-                    let r_lps = remap.copy_names(src, arena, level_params);
-                    let r_ty = remap.copy_expr(src, arena, *ty);
-                    let r_all = remap.copy_names(src, arena, all);
+                    had_theorem = true;
+                    let r_name = name_map[name.0 as usize];
+                    remap_names_slice(name_map, &mut level_params);
+                    let r_ty = ExprId(persist_base + ty.0);
+                    let r_all = remap_all_compact(name_map, r_name, &all);
                     if let Some(id) = arena.get_decl_id(r_name) {
                         let sig_matches = matches!(
                             arena.get_decl(id),
@@ -808,7 +1694,8 @@ fn stage_wave_persistent(
                                 ty: ex_ty,
                                 is_unsafe: false,
                                 ..
-                            } if ex_lps.as_ref() == r_lps.as_ref() && lazy_expr_eq(arena, *ex_ty, r_ty)
+                            } if ex_lps.as_ref() == level_params.as_ref()
+                                && lazy_expr_eq(arena, *ex_ty, r_ty)
                         );
                         if !sig_matches {
                             return Err(KernelError::new(
@@ -816,16 +1703,16 @@ fn stage_wave_persistent(
                                 arena.format_name(r_name),
                             ));
                         }
-                        if let Some(orig_all) = verified_theorem_all.get(&r_name) {
-                            if orig_all.as_ref() != r_all.as_ref() {
+                        if let Some(matches) =
+                            verified_theorem_all.matches_compact(r_name, r_all.as_deref())
+                        {
+                            if !matches {
                                 return Err(KernelError::new(
                                     "olean_duplicate_constant",
                                     arena.format_name(r_name),
                                 ));
                             }
-                        } else if !wave_theorem_origin.contains(&r_name)
-                            && r_all.as_ref() != [r_name]
-                        {
+                        } else if !wave_theorem_origin.contains(&r_name) && r_all.is_some() {
                             // Upgrading a real public Axiom requires `all == [name]`.
                             return Err(KernelError::new(
                                 "olean_duplicate_constant",
@@ -836,7 +1723,7 @@ fn stage_wave_persistent(
                         // Push proof-stripped persistent stub before checkpoint!
                         arena.push_decl(Decl::Axiom {
                             name: r_name,
-                            level_params: r_lps.clone(),
+                            level_params: level_params.clone(),
                             ty: r_ty,
                             is_unsafe: false,
                         });
@@ -845,26 +1732,26 @@ fn stage_wave_persistent(
                     pending_proofs.push(PendingTheoremProof {
                         shard_idx,
                         name: r_name,
-                        level_params: r_lps,
+                        level_params,
                         ty: r_ty,
                         all: r_all,
-                        src_val: *val,
+                        src_val: val,
                     });
                 }
                 Decl::Axiom {
                     name,
-                    level_params,
+                    mut level_params,
                     ty,
                     is_unsafe,
                 } => {
-                    let r_name = remap.copy_name(src, arena, *name);
-                    let r_lps = remap.copy_names(src, arena, level_params);
-                    let r_ty = remap.copy_expr(src, arena, *ty);
-                    if let Some(thm_all) = verified_theorem_all
-                        .get(&r_name)
-                        .or_else(|| pending_theorem_all.get(&r_name))
+                    let r_name = name_map[name.0 as usize];
+                    remap_names_slice(name_map, &mut level_params);
+                    let r_ty = ExprId(persist_base + ty.0);
+                    if let Some(is_singleton) = verified_theorem_all
+                        .is_singleton(r_name)
+                        .or_else(|| pending_theorem_all.is_singleton(r_name))
                     {
-                        if *is_unsafe || thm_all.as_ref() != [r_name] {
+                        if is_unsafe || !is_singleton {
                             return Err(KernelError::new(
                                 "olean_duplicate_constant",
                                 arena.format_name(r_name),
@@ -878,7 +1765,7 @@ fn stage_wave_persistent(
                                     ty: ex_ty,
                                     is_unsafe: false,
                                     ..
-                                } if ex_lps.as_ref() == r_lps.as_ref()
+                                } if ex_lps.as_ref() == level_params.as_ref()
                                     && lazy_expr_eq(arena, *ex_ty, r_ty)
                             );
                             if !sig_matches {
@@ -890,7 +1777,7 @@ fn stage_wave_persistent(
                         } else {
                             arena.push_decl(Decl::Axiom {
                                 name: r_name,
-                                level_params: r_lps,
+                                level_params,
                                 ty: r_ty,
                                 is_unsafe: false,
                             });
@@ -898,132 +1785,99 @@ fn stage_wave_persistent(
                     } else {
                         arena.push_decl(Decl::Axiom {
                             name: r_name,
-                            level_params: r_lps,
+                            level_params,
                             ty: r_ty,
-                            is_unsafe: *is_unsafe,
+                            is_unsafe,
                         });
                     }
                 }
                 Decl::Definition {
                     name,
-                    level_params,
+                    mut level_params,
                     ty,
                     val,
                     hints,
                     safety,
-                    all,
+                    mut all,
                 } => {
-                    let r_name = remap.copy_name(src, arena, *name);
-                    let r_lps = remap.copy_names(src, arena, level_params);
-                    let r_ty = remap.copy_expr(src, arena, *ty);
-                    let r_val = remap.copy_expr(src, arena, *val);
-                    let r_all = remap.copy_names(src, arena, all);
+                    let r_name = name_map[name.0 as usize];
+                    remap_names_slice(name_map, &mut level_params);
+                    remap_names_slice(name_map, &mut all);
                     arena.push_decl(Decl::Definition {
                         name: r_name,
-                        level_params: r_lps,
-                        ty: r_ty,
-                        val: r_val,
-                        hints: *hints,
-                        safety: *safety,
-                        all: r_all,
+                        level_params,
+                        ty: ExprId(persist_base + ty.0),
+                        val: ExprId(persist_base + val.0),
+                        hints,
+                        safety,
+                        all,
                     });
                 }
                 Decl::Opaque {
                     name,
-                    level_params,
+                    mut level_params,
                     ty,
                     val,
                     is_unsafe,
-                    all,
+                    mut all,
                 } => {
-                    let r_name = remap.copy_name(src, arena, *name);
-                    let r_lps = remap.copy_names(src, arena, level_params);
-                    let r_ty = remap.copy_expr(src, arena, *ty);
-                    let r_val = remap.copy_expr(src, arena, *val);
-                    let r_all = remap.copy_names(src, arena, all);
+                    let r_name = name_map[name.0 as usize];
+                    remap_names_slice(name_map, &mut level_params);
+                    remap_names_slice(name_map, &mut all);
                     arena.push_decl(Decl::Opaque {
                         name: r_name,
-                        level_params: r_lps,
-                        ty: r_ty,
-                        val: r_val,
-                        is_unsafe: *is_unsafe,
-                        all: r_all,
+                        level_params,
+                        ty: ExprId(persist_base + ty.0),
+                        val: ExprId(persist_base + val.0),
+                        is_unsafe,
+                        all,
                     });
                 }
                 Decl::Quot {
                     name,
-                    level_params,
+                    mut level_params,
                     ty,
                     kind,
                 } => {
-                    let r_name = remap.copy_name(src, arena, *name);
-                    let r_lps = remap.copy_names(src, arena, level_params);
-                    let r_ty = remap.copy_expr(src, arena, *ty);
+                    let r_name = name_map[name.0 as usize];
+                    remap_names_slice(name_map, &mut level_params);
                     arena.push_decl(Decl::Quot {
                         name: r_name,
-                        level_params: r_lps,
-                        ty: r_ty,
-                        kind: *kind,
+                        level_params,
+                        ty: ExprId(persist_base + ty.0),
+                        kind,
                     });
                 }
-                Decl::Inductive(info) => {
-                    let r_info = InductiveInfo {
-                        name: remap.copy_name(src, arena, info.name),
-                        level_params: remap.copy_names(src, arena, &info.level_params),
-                        ty: remap.copy_expr(src, arena, info.ty),
-                        num_params: info.num_params,
-                        num_indices: info.num_indices,
-                        all: remap.copy_names(src, arena, &info.all),
-                        ctors: remap.copy_names(src, arena, &info.ctors),
-                        num_nested: info.num_nested,
-                        is_rec: info.is_rec,
-                        is_unsafe: info.is_unsafe,
-                        is_reflexive: info.is_reflexive,
-                    };
-                    arena.push_decl(Decl::Inductive(r_info));
+                Decl::Inductive(mut info) => {
+                    info.name = name_map[info.name.0 as usize];
+                    remap_names_slice(name_map, &mut info.level_params);
+                    info.ty = ExprId(persist_base + info.ty.0);
+                    remap_names_slice(name_map, &mut info.all);
+                    remap_names_slice(name_map, &mut info.ctors);
+                    arena.push_decl(Decl::Inductive(info));
                 }
-                Decl::Constructor(info) => {
-                    let r_info = ConstructorInfo {
-                        name: remap.copy_name(src, arena, info.name),
-                        level_params: remap.copy_names(src, arena, &info.level_params),
-                        ty: remap.copy_expr(src, arena, info.ty),
-                        indep_ind: remap.copy_name(src, arena, info.indep_ind),
-                        cidx: info.cidx,
-                        num_params: info.num_params,
-                        num_fields: info.num_fields,
-                        is_unsafe: info.is_unsafe,
-                    };
-                    arena.push_decl(Decl::Constructor(r_info));
+                Decl::Constructor(mut info) => {
+                    info.name = name_map[info.name.0 as usize];
+                    remap_names_slice(name_map, &mut info.level_params);
+                    info.ty = ExprId(persist_base + info.ty.0);
+                    info.indep_ind = name_map[info.indep_ind.0 as usize];
+                    arena.push_decl(Decl::Constructor(info));
                 }
-                Decl::Recursor(info) => {
-                    let rules = info
-                        .rules
-                        .iter()
-                        .map(|r| RecursorRule {
-                            ctor: remap.copy_name(src, arena, r.ctor),
-                            nfields: r.nfields,
-                            rhs: remap.copy_expr(src, arena, r.rhs),
-                        })
-                        .collect();
-                    let r_info = RecursorInfo {
-                        name: remap.copy_name(src, arena, info.name),
-                        level_params: remap.copy_names(src, arena, &info.level_params),
-                        ty: remap.copy_expr(src, arena, info.ty),
-                        all: remap.copy_names(src, arena, &info.all),
-                        num_params: info.num_params,
-                        num_indices: info.num_indices,
-                        num_motives: info.num_motives,
-                        num_minors: info.num_minors,
-                        rules,
-                        k: info.k,
-                        is_unsafe: info.is_unsafe,
-                    };
-                    arena.push_decl(Decl::Recursor(r_info));
+                Decl::Recursor(mut info) => {
+                    info.name = name_map[info.name.0 as usize];
+                    remap_names_slice(name_map, &mut info.level_params);
+                    info.ty = ExprId(persist_base + info.ty.0);
+                    remap_names_slice(name_map, &mut info.all);
+                    for r in info.rules.iter_mut() {
+                        r.ctor = name_map[r.ctor.0 as usize];
+                        r.rhs = ExprId(persist_base + r.rhs.0);
+                    }
+                    arena.push_decl(Decl::Recursor(info));
                 }
             }
         }
         boundaries.push(arena.num_decls() as u32);
-        for &(mut span) in &src.inductive_blocks {
+        for mut span in persist.inductive_blocks {
             for edge in [
                 &mut span.types_start,
                 &mut span.types_end,
@@ -1036,19 +1890,26 @@ fn stage_wave_persistent(
             }
             arena.inductive_blocks.push(span);
         }
+        // Release persistent shard storage immediately; if no proof tail will be needed in Phase B,
+        // drop `name_map` / `level_map` right away too.
+        if !had_theorem || shard.proof_tail.is_none() {
+            shard.proof_tail = None;
+            shard.name_map = Vec::new();
+            shard.level_map = Vec::new();
+        }
     }
 
     Ok(pending_proofs)
 }
 
-/// Phase B shared helper: materialize pending theorem proof bodies strictly above `proof_ckpt`.
+/// Phase B shared helper: bulk-append each shard's pre-split `ProofTailShard` strictly above
+/// `proof_ckpt` with O(1) proof-root remapping and immediately drop each tail before Phase C.
 #[allow(clippy::too_many_arguments)]
 fn materialize_wave_proofs(
     pending_proofs: Vec<PendingTheoremProof>,
-    shards: &[DecodedLazyModule],
-    remaps: &mut [SelectiveRemap],
+    shards: &mut [DecodedLazyModule],
     arena: &mut GlobalArena,
-    verified_theorem_all: &FxHashMap<NameId, Box<[NameId]>>,
+    verified_theorem_all: &VerifiedTheoremAll,
     wave_decl_start: usize,
     undo_slots: &mut Vec<UndoTheoremSlot>,
     materialized_slots: Option<&mut Vec<usize>>,
@@ -1058,14 +1919,75 @@ fn materialize_wave_proofs(
     let mut materialized_slots = materialized_slots;
     let mut upgraded_base_slots = upgraded_base_slots;
     let mut seen_slot_in_wave: FxHashSet<usize> = FxHashSet::default();
+    let mut tail_bases: Vec<u32> = vec![u32::MAX; shards.len()];
+
+    if !pending_proofs.is_empty() {
+        let mut total_exprs = 0usize;
+        let mut total_binders = 0usize;
+        let mut total_levels = 0usize;
+        for shard in shards.iter() {
+            if let Some(tail) = shard.proof_tail.as_ref() {
+                total_exprs = total_exprs.saturating_add(tail.expr_hot.len());
+                total_binders = total_binders.saturating_add(tail.cold_binders.len());
+                total_levels = total_levels.saturating_add(tail.cold_levels.len());
+            }
+        }
+        arena.reserve_ephemeral_tail(total_exprs, total_binders, total_levels);
+    }
+
+    let ensure_tail_expr = |shard_idx: usize,
+                            src_val: ExprId,
+                            shards: &mut [DecodedLazyModule],
+                            tail_bases: &mut [u32],
+                            arena: &mut GlobalArena|
+     -> Result<ExprId> {
+        let shard = &mut shards[shard_idx];
+        if src_val.0 < shard.persist_exprs_len {
+            return Ok(ExprId(shard.persist_base + src_val.0));
+        }
+        let tail_base = if tail_bases[shard_idx] != u32::MAX {
+            tail_bases[shard_idx]
+        } else {
+            let base = if let Some(mut tail) = shard.proof_tail.take() {
+                intern_name_nodes_into(tail.extra_names, &mut shard.name_map, arena);
+                intern_level_nodes_into(
+                    &tail.extra_levels,
+                    &shard.name_map,
+                    &mut shard.level_map,
+                    arena,
+                );
+                let b = arena.append_uninterned_exprs_split_bulk(
+                    &mut tail.expr_hot,
+                    &mut tail.expr_uses,
+                    &mut tail.cold_binders,
+                    &mut tail.cold_levels,
+                    &mut tail.cold_bignats,
+                    &mut tail.cold_strings,
+                    shard.persist_exprs_len,
+                    shard.persist_base,
+                    &shard.name_map,
+                    &shard.level_map,
+                )?;
+                shard.name_map = Vec::new();
+                shard.level_map = Vec::new();
+                b
+            } else {
+                shard.name_map = Vec::new();
+                shard.level_map = Vec::new();
+                arena.num_exprs() as u32
+            };
+            tail_bases[shard_idx] = base;
+            base
+        };
+        Ok(ExprId(tail_base + (src_val.0 - shard.persist_exprs_len)))
+    };
 
     for pt in pending_proofs {
         let Some(slot_id) = arena.get_decl_id(pt.name) else {
             continue;
         };
         let slot = slot_id.0 as usize;
-        let is_primary =
-            !verified_theorem_all.contains_key(&pt.name) && seen_slot_in_wave.insert(slot);
+        let is_primary = !verified_theorem_all.contains(pt.name) && seen_slot_in_wave.insert(slot);
         if is_primary {
             if !matches!(arena.decls[slot], Decl::Axiom { .. }) {
                 return Err(KernelError::new(
@@ -1073,15 +1995,17 @@ fn materialize_wave_proofs(
                     arena.format_name(pt.name),
                 ));
             }
-            let r_val =
-                remaps[pt.shard_idx].copy_expr(&shards[pt.shard_idx].arena, arena, pt.src_val);
-            let orig_all = pt.all.clone();
+            let r_val = ensure_tail_expr(pt.shard_idx, pt.src_val, shards, &mut tail_bases, arena)?;
+            let thm_all = match &pt.all {
+                Some(slice) => slice.clone(),
+                None => Box::new([pt.name]),
+            };
             let thm_decl = Decl::Theorem {
                 name: pt.name,
                 level_params: pt.level_params,
                 ty: pt.ty,
                 val: r_val,
-                all: pt.all,
+                all: thm_all,
             };
             // Push computes exact DeclMeta without modifying decl_by_name (already mapped to `slot`),
             // then swap_remove moves the old stub into the undo log without cloning its levels.
@@ -1093,7 +2017,7 @@ fn materialize_wave_proofs(
                 stub_decl,
                 stub_meta,
                 name: pt.name,
-                all: orig_all,
+                all: pt.all,
             });
             if let Some(slots) = materialized_slots.as_deref_mut() {
                 slots.push(slot);
@@ -1111,9 +2035,13 @@ fn materialize_wave_proofs(
                     all: cur_all,
                     ..
                 } => {
+                    let all_ok = match pt.all.as_deref() {
+                        Some(slice) => cur_all.as_ref() == slice,
+                        None => cur_all.as_ref() == [pt.name],
+                    };
                     cur_lps.as_ref() == pt.level_params.as_ref()
                         && lazy_expr_eq(arena, *cur_ty, pt.ty)
-                        && cur_all.as_ref() == pt.all.as_ref()
+                        && all_ok
                 }
                 Decl::Axiom {
                     level_params: cur_lps,
@@ -1121,9 +2049,7 @@ fn materialize_wave_proofs(
                     is_unsafe: false,
                     ..
                 } => {
-                    verified_theorem_all
-                        .get(&pt.name)
-                        .is_some_and(|orig_all| orig_all.as_ref() == pt.all.as_ref())
+                    verified_theorem_all.matches_compact(pt.name, pt.all.as_deref()) == Some(true)
                         && cur_lps.as_ref() == pt.level_params.as_ref()
                         && lazy_expr_eq(arena, *cur_ty, pt.ty)
                 }
@@ -1141,8 +2067,7 @@ fn materialize_wave_proofs(
                     arena.format_name(pt.name),
                 ));
             }
-            let r_val =
-                remaps[pt.shard_idx].copy_expr(&shards[pt.shard_idx].arena, arena, pt.src_val);
+            let r_val = ensure_tail_expr(pt.shard_idx, pt.src_val, shards, &mut tail_bases, arena)?;
             let same_as_materialized = matches!(
                 &arena.decls[slot],
                 Decl::Theorem {
@@ -1154,7 +2079,10 @@ fn materialize_wave_proofs(
                 } if cur_lps.as_ref() == pt.level_params.as_ref()
                     && lazy_expr_eq(arena, *cur_ty, pt.ty)
                     && lazy_expr_eq(arena, *cur_val, r_val)
-                    && cur_all.as_ref() == pt.all.as_ref()
+                    && match pt.all.as_deref() {
+                        Some(slice) => cur_all.as_ref() == slice,
+                        None => cur_all.as_ref() == [pt.name],
+                    }
             );
             if !same_as_materialized {
                 let already_queued = extra_theorems.iter().any(|ex| {
@@ -1170,16 +2098,20 @@ fn materialize_wave_proofs(
                             && ex_lps.as_ref() == pt.level_params.as_ref()
                             && lazy_expr_eq(arena, *ex_ty, pt.ty)
                             && lazy_expr_eq(arena, *ex_val, r_val)
-                            && ex_all.as_ref() == pt.all.as_ref()
+                            && match pt.all.as_deref() {
+                                Some(slice) => ex_all.as_ref() == slice,
+                                None => ex_all.as_ref() == [pt.name],
+                            }
                     )
                 });
                 if !already_queued {
+                    let thm_all = pt.all.unwrap_or_else(|| Box::new([pt.name]));
                     extra_theorems.push(Decl::Theorem {
                         name: pt.name,
                         level_params: pt.level_params,
                         ty: pt.ty,
                         val: r_val,
-                        all: pt.all,
+                        all: thm_all,
                     });
                 }
             }
@@ -1277,7 +2209,7 @@ where
     let waves = partition_into_waves(&plan.load_order, options.wave_budget_bytes);
 
     let mut arena = GlobalArena::new_uninterned();
-    let mut verified_theorem_all: FxHashMap<NameId, Box<[NameId]>> = FxHashMap::default();
+    let mut verified_theorem_all = VerifiedTheoremAll::default();
     let mut hook_time = Duration::ZERO;
     let mut summary = LazyClosureSummary {
         modules: plan.load_order.len(),
@@ -1287,8 +2219,12 @@ where
     };
 
     let use_prefetch = options.prefetch_next_wave && threads >= 2 && waves.len() >= 2;
-    let prefetch_threads = (threads / 2).max(1);
     let collect_digests = digests.is_some();
+    let prefetch_threads = if collect_digests {
+        (threads / 2).clamp(1, 2)
+    } else {
+        1
+    };
     let mut prefetched: Option<Result<Vec<DecodedLazyModule>>> = None;
 
     for (wave_index, range) in waves.iter().cloned().enumerate() {
@@ -1327,13 +2263,10 @@ where
             let wave_decl_start = arena.num_decls();
             let wave_block_start = arena.inductive_blocks.len();
 
-            // Phase A: Selective-copy ONLY persistent declarations & theorem stubs (NO theorem `val`s!).
-            let mut remaps: Vec<SelectiveRemap> = shards
-                .iter()
-                .map(|s| SelectiveRemap::new(&s.arena))
-                .collect();
+            // Phase A: Bulk-append pre-split persistent shards & drop them immediately BEFORE
+            // `merge_reexports`, `topo_sort_arena_range`, and Phase A2 `verify_wave_durable`.
             let pending_proofs =
-                stage_wave_persistent(&shards, &mut remaps, &mut arena, &verified_theorem_all)?;
+                stage_wave_persistent(&mut shards, &mut arena, &verified_theorem_all)?;
 
             merge_reexports(&mut arena, wave_decl_start, wave_block_start)?;
             if two_phase {
@@ -1356,15 +2289,14 @@ where
                 durable_res?;
             }
 
-            // Phase B: Materialize wave theorem proof bodies strictly ABOVE `proof_ckpt`.
+            // Phase B: Bulk-append wave theorem proof tails strictly ABOVE `proof_ckpt`.
             let mut undo_slots: Vec<UndoTheoremSlot> = Vec::with_capacity(pending_proofs.len());
             let mut materialized_slots: Vec<usize> = Vec::with_capacity(pending_proofs.len());
             let mut extra_theorems: Vec<Decl> = Vec::new();
             let mut upgraded_base_slots: Vec<usize> = Vec::new();
             materialize_wave_proofs(
                 pending_proofs,
-                &shards,
-                &mut remaps,
+                &mut shards,
                 &mut arena,
                 &verified_theorem_all,
                 wave_decl_start,
@@ -1374,8 +2306,7 @@ where
                 &mut extra_theorems,
             )?;
 
-            // Release all decoded wave shards and remap tables BEFORE verification runs!
-            drop(remaps);
+            // Release all decoded wave shards BEFORE theorem verification runs!
             drop(shards);
 
             let exprs_peak_in_wave = arena.num_exprs();
@@ -1437,7 +2368,7 @@ where
                 arena.decls[u.slot] = u.stub_decl;
                 arena.decl_meta[u.slot] = u.stub_meta;
                 if verify_res.is_ok() {
-                    verified_theorem_all.insert(u.name, u.all);
+                    verified_theorem_all.insert_compact(u.name, u.all);
                 }
             }
             arena.rollback(proof_ckpt);
@@ -1547,5 +2478,141 @@ mod tests {
         assert_eq!(dst.num_exprs(), 2);
         assert!(dst.lookup_name_path(&["f", "proof"]).is_none());
         assert_eq!(dst.get_const_levels(mapped_sig).len(), 3);
+    }
+
+    #[test]
+    fn split_lazy_module_preserves_shared_dag_literals_and_proof_checkpoint() {
+        let mut raw = GlobalArena::new_uninterned();
+        let n_f = raw.intern_name_str(NameId::ANONYMOUS, "f");
+        let n_u = raw.intern_name_num(n_f, 7);
+        let n_proof = raw.intern_name_str(n_f, "proof_only");
+        let n_dead = raw.intern_name_str(NameId::ANONYMOUS, "dead_name");
+        let l_param = raw.intern_level(LevelNode::Param(n_u));
+        let l_succ = raw.intern_level(LevelNode::Succ(l_param));
+        let l_proof_only = raw.intern_level(LevelNode::Param(n_proof));
+
+        let big_val = num_bigint::BigUint::from(1u128 << 100);
+        let e_big_shared = raw.push_uninterned_nat_big(&big_val);
+        let e_str_shared = raw.push_uninterned_str("shared_lit");
+        let e_sig = raw.push_uninterned_const(n_f, &[l_succ, LevelId::ZERO]);
+        let e_ty = raw.push_uninterned_app(e_sig, e_big_shared);
+        let _e_dead = raw.push_uninterned_const(n_dead, &[]);
+
+        let e_proof_leaf = raw.push_uninterned_const(n_proof, &[l_proof_only]);
+        let e_proof_str = raw.push_uninterned_str("proof_only_lit");
+        let e_proj = raw.push_uninterned_proj(n_proof, 1, e_proof_leaf);
+        let e_mdata = raw.push_uninterned_mdata(e_proj);
+        let mut body = raw.push_uninterned_let(n_f, e_ty, e_mdata, e_str_shared, true);
+        body = raw.push_uninterned_app(body, e_proof_str);
+        for _ in 0..8_192 {
+            body = raw.push_uninterned_app(body, body);
+        }
+        let lam = raw.push_uninterned_lam(n_u, e_ty, body, BinderInfo::Implicit);
+
+        raw.push_decl(Decl::Theorem {
+            name: n_f,
+            level_params: Box::new([n_u]),
+            ty: e_ty,
+            val: lam,
+            all: Box::new([n_f]),
+        });
+
+        let (mut persist, mut proof_tail_opt, persist_exprs_len) = split_lazy_module(raw);
+        assert!(proof_tail_opt.is_some());
+        assert_eq!(persist.decls.len(), 1);
+
+        let mut dst = GlobalArena::new_uninterned();
+        dst.intern_name_str(NameId::ANONYMOUS, "unrelated");
+        dst.intern_level(LevelNode::Succ(LevelId::ZERO));
+        dst.push_uninterned_bvar(0);
+
+        let mut name_map = Vec::new();
+        let mut level_map = Vec::new();
+        intern_name_nodes_into(std::mem::take(&mut persist.names), &mut name_map, &mut dst);
+        intern_level_nodes_into(&persist.levels, &name_map, &mut level_map, &mut dst);
+        let persist_base = dst
+            .append_uninterned_exprs_split_bulk(
+                &mut persist.expr_hot,
+                &mut persist.expr_uses,
+                &mut persist.cold_binders,
+                &mut persist.cold_levels,
+                &mut persist.cold_bignats,
+                &mut persist.cold_strings,
+                0,
+                0,
+                &name_map,
+                &level_map,
+            )
+            .expect("persist bulk append");
+
+        // Zero proof-only or dead names exist before checkpoint.
+        assert!(dst.lookup_name_path(&["f", "proof_only"]).is_none());
+        assert!(dst.lookup_name_path(&["dead_name"]).is_none());
+        let exprs_at_ckpt = dst.num_exprs();
+        let ckpt = dst.checkpoint();
+
+        let Decl::Theorem {
+            ty: p_ty,
+            val: split_val,
+            ..
+        } = &persist.decls[0]
+        else {
+            panic!("expected theorem");
+        };
+        let mapped_ty = ExprId(persist_base + p_ty.0);
+        assert!(mapped_ty.0 < exprs_at_ckpt as u32);
+        assert!(split_val.0 >= persist_exprs_len);
+
+        let mut tail = proof_tail_opt.take().unwrap();
+        intern_name_nodes_into(tail.extra_names, &mut name_map, &mut dst);
+        intern_level_nodes_into(&tail.extra_levels, &name_map, &mut level_map, &mut dst);
+        let tail_base = dst
+            .append_uninterned_exprs_split_bulk(
+                &mut tail.expr_hot,
+                &mut tail.expr_uses,
+                &mut tail.cold_binders,
+                &mut tail.cold_levels,
+                &mut tail.cold_bignats,
+                &mut tail.cold_strings,
+                persist_exprs_len,
+                persist_base,
+                &name_map,
+                &level_map,
+            )
+            .expect("proof tail bulk append");
+        let mapped_val = ExprId(tail_base + (split_val.0 - persist_exprs_len));
+        assert!(mapped_val.0 >= exprs_at_ckpt as u32);
+        assert!(dst.lookup_name_path(&["f", "proof_only"]).is_some());
+        assert!(dst.lookup_name_path(&["dead_name"]).is_none());
+        // Persistent domain type referenced from proof-tail Lam points strictly below checkpoint.
+        let lam_hot = dst.get_expr(mapped_val);
+        assert_eq!(lam_hot.tag, ExprTag::Lam);
+        assert_eq!(ExprId(lam_hot.a), mapped_ty);
+
+        dst.rollback(ckpt);
+        assert_eq!(dst.num_exprs(), exprs_at_ckpt);
+        assert!(dst.lookup_name_path(&["f", "proof_only"]).is_none());
+    }
+
+    #[test]
+    fn verified_theorem_all_singleton_and_mutual() {
+        let mut arena = GlobalArena::new();
+        let a = arena.intern_name_str(NameId::ANONYMOUS, "a");
+        let b = arena.intern_name_str(NameId::ANONYMOUS, "b");
+        let mut v = VerifiedTheoremAll::default();
+
+        v.insert_compact(a, None);
+        assert!(v.contains(a));
+        assert_eq!(v.is_singleton(a), Some(true));
+        assert_eq!(v.matches_compact(a, None), Some(true));
+        assert_eq!(v.matches_compact(a, Some(&[a, b])), Some(false));
+        assert!(v.mutual.is_empty());
+
+        v.insert_compact(b, Some(Box::new([a, b])));
+        assert!(v.contains(b));
+        assert_eq!(v.is_singleton(b), Some(false));
+        assert_eq!(v.matches_compact(b, Some(&[a, b])), Some(true));
+        assert_eq!(v.matches_compact(b, None), Some(false));
+        assert_eq!(v.mutual.len(), 1);
     }
 }
