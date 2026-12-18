@@ -3562,6 +3562,56 @@ fn direct_ndjson_adversarial_dedup_bvar_level_policy_parity() {
     let (out, _) = assert_direct_vs_arena_parity(&loose_high_prec, strict);
     assert!(matches!(out, KernelOutcome::Rejected(ref e) if e.code == "LOOSE_BVAR"));
 
+    // 3c. Saturated `max_loose == 255` fallback (`#260` escaping 260 binders) with pre-check
+    //     precedence over decl #1's checking-phase `TYPE_MISMATCH` -> LOOSE_BVAR via
+    //     `pending_high_roots` (also kills `v2_direct_loose_bvar_exact` guard mutation).
+    let mut loose_sat_lines = vec![
+        r#"{"in":1,"str":{"pre":0,"str":"P"}}"#.to_string(),
+        r#"{"in":2,"str":{"pre":0,"str":"x"}}"#.to_string(),
+        r#"{"in":3,"str":{"pre":0,"str":"BadSat"}}"#.to_string(),
+        r#"{"in":4,"str":{"pre":0,"str":"BadBody"}}"#.to_string(),
+        r#"{"ie":0,"sort":0}"#.to_string(),
+        r#"{"const":{"name":1,"us":[]},"ie":1}"#.to_string(),
+        r#"{"axiom":{"isUnsafe":false,"levelParams":[],"name":1,"type":0}}"#.to_string(),
+        r#"{"thm":{"all":[4],"levelParams":[],"name":4,"type":1,"value":0}}"#.to_string(),
+        r#"{"bvar":260,"ie":2}"#.to_string(),
+    ];
+    let mut cur_s = 2u32;
+    for next_s in 3u32..263 {
+        loose_sat_lines.push(format!(
+            r#"{{"forallE":{{"binderInfo":"default","body":{cur_s},"name":2,"type":1}},"ie":{next_s}}}"#
+        ));
+        cur_s = next_s;
+    }
+    loose_sat_lines.push(format!(
+        r#"{{"axiom":{{"isUnsafe":false,"levelParams":[],"name":3,"type":{cur_s}}}}}"#
+    ));
+    let loose_sat = loose_sat_lines.join("\n") + "\n";
+    let (out, _) = assert_direct_vs_arena_parity(&loose_sat, strict);
+    assert!(matches!(out, KernelOutcome::Rejected(ref e) if e.code == "LOOSE_BVAR"));
+
+    // 3d. Saturated `max_loose == 255` closed valid deep binder (`#259` bound under 260
+    //     `forallE (x : Prop)` binders) -> Accepted via exact `verify_pending_high_roots`.
+    let mut closed_sat_lines = vec![
+        r#"{"in":1,"str":{"pre":0,"str":"x"}}"#.to_string(),
+        r#"{"in":2,"str":{"pre":0,"str":"OkSat"}}"#.to_string(),
+        r#"{"ie":0,"sort":0}"#.to_string(),
+        r#"{"bvar":259,"ie":1}"#.to_string(),
+    ];
+    let mut cur_ok = 1u32;
+    for next_ok in 2u32..262 {
+        closed_sat_lines.push(format!(
+            r#"{{"forallE":{{"binderInfo":"default","body":{cur_ok},"name":1,"type":0}},"ie":{next_ok}}}"#
+        ));
+        cur_ok = next_ok;
+    }
+    closed_sat_lines.push(format!(
+        r#"{{"axiom":{{"isUnsafe":false,"levelParams":[],"name":2,"type":{cur_ok}}}}}"#
+    ));
+    let closed_sat = closed_sat_lines.join("\n") + "\n";
+    let (out, _) = assert_direct_vs_arena_parity(&closed_sat, strict);
+    assert!(matches!(out, KernelOutcome::Accepted));
+
     // 4. Undeclared level parameter with empty `levelParams` -> UNDECLARED_LEVEL_PARAM
     //    (also verified to precede an earlier decl's checking-phase `TYPE_MISMATCH`).
     let undecl_lvl = concat!(
