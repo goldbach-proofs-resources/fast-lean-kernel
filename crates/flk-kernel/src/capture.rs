@@ -107,14 +107,31 @@ impl WordMask {
     }
 }
 
+const FREE_TABLE_LEN: usize = 1 << 15;
+const FREE_TABLE_MASK: u32 = (FREE_TABLE_LEN - 1) as u32;
+const FREE_DEPTH_LIMIT: u16 = 192;
+const FREE_BUDGET_LIMIT: u32 = 4096;
+
+#[derive(Clone, Copy)]
+struct FreeFrame {
+    e: E,
+    depth: u16,
+    children: [(E, bool); 3],
+    next_child: u8,
+    child_len: u8,
+    acc: u128,
+}
+
+#[derive(Default)]
 pub(crate) struct Captures {
-    // Persistent direct-mapped free-bvar bitset table for depths < 126.
+    // Lazily allocated single-cache-line direct-mapped free-bvar bitset table for depths < 126
+    // (zero bytes until first HIGH_USE encounter).
     // Free slots depend solely on immutable `SrcExpr`, so this survives `Heap::clear()`
-    // within one immutable `ProgramView` and is explicitly wiped by `clear_all()` when
+    // within one immutable `ProgramView` and is explicitly dropped by `clear_all()` when
     // a `V2Transaction` invalidates or rolls back the underlying arena.
     // Tag `0` means empty; occupied slots store `e + 1`.
-    free: Vec<(E, u128)>,
-    free_budget: u32,
+    pub(crate) free: Vec<(E, u128)>,
+    free_stack: Vec<FreeFrame>,
     // Sparse-word fallback for rare terms with binder depth >= 126.
     masks: Map<E, u32>,
     wide: Vec<WordMask>,
@@ -122,34 +139,35 @@ pub(crate) struct Captures {
     slots: Vec<V>,
 }
 
-impl Default for Captures {
-    fn default() -> Self {
-        Self {
-            free: vec![(0, 0); 1 << 15],
-            free_budget: 0,
-            masks: Map::default(),
-            wide: Vec::new(),
-            pending: Vec::new(),
-            slots: Vec::new(),
-        }
-    }
-}
-
 const SPARSE: u32 = 1 << 31;
-/// Budget/depth exhausted in `free_mask`: retain `env` conservatively.
+/// Budget/depth exhausted in `free_mask_iter`: retain `env` conservatively.
 const MASK_RETAIN_ENV: u128 = 1u128 << 127;
 /// Term references `BVar(k)` with `k >= 126`: fall back to exact sparse-word resolution.
 const MASK_WIDE_BVAR: u128 = 1u128 << 126;
 const MASK_FLAGS: u128 = MASK_RETAIN_ENV | MASK_WIDE_BVAR;
 
+#[inline(always)]
+fn shift_under_binder(m: u128) -> u128 {
+    (m & MASK_FLAGS) | ((m & !MASK_FLAGS) >> 1)
+}
+
 impl Captures {
-    /// Bounds the rare `>= 126`-depth sparse fallback tables across `Heap::clear()` while
-    /// keeping the direct-mapped `free` table and moderate-sized `masks`/`wide` warm
-    /// within one immutable `ProgramView`.
+    #[cold]
+    #[inline(never)]
+    fn init_free_table(&mut self) {
+        self.free = vec![(0, 0); FREE_TABLE_LEN];
+    }
+
+    /// Bounds the rare `>= 126`-depth sparse fallback tables and scratch stacks across
+    /// `Heap::clear()` while keeping the direct-mapped `free` table and moderate-sized
+    /// `masks`/`wide` warm within one immutable `ProgramView`.
     pub(crate) fn clear_sparse(&mut self) {
         if self.masks.len() > 4_096 || self.wide.len() > 1_024 {
             self.masks = Map::default();
             self.wide = Vec::new();
+        }
+        if self.free_stack.capacity() > 512 {
+            self.free_stack = Vec::new();
         }
         if self.pending.capacity() > 4_096 {
             self.pending = Vec::new();
@@ -162,8 +180,8 @@ impl Captures {
     /// Full invalidation used when a `Heap` may be reused against a mutated/rolled-back
     /// `GlobalArena` (e.g., `V2Transaction` invalidation) so stale `ExprId` masks never leak.
     pub(crate) fn clear_all(&mut self) {
-        self.free.fill((0, 0));
-        self.free_budget = 0;
+        self.free = Vec::new();
+        self.free_stack = Vec::new();
         self.masks = Map::default();
         self.wide = Vec::new();
         self.pending = Vec::new();
@@ -290,45 +308,131 @@ impl Captures {
 }
 
 impl Check<'_> {
-    #[inline(never)]
-    fn free_mask(&mut self, e: E, depth: u16) -> u128 {
-        let small = self.p.uses[e as usize] & BVAR_MASK;
+    #[inline(always)]
+    fn free_step(
+        p: &ProgramView<'_>,
+        free: &mut [(E, u128)],
+        e: E,
+        depth: u16,
+        budget: &mut u32,
+    ) -> Result<u128, FreeFrame> {
+        let small = p.uses[e as usize] & BVAR_MASK;
         if (small & HIGH_USE) == 0 {
-            return u128::from(small);
+            return Ok(u128::from(small));
         }
-        if depth == 0 || self.h.captures.free_budget == 0 {
-            return MASK_RETAIN_ENV;
+        if depth == 0 || *budget == 0 {
+            return Ok(MASK_RETAIN_ENV);
         }
-        self.h.captures.free_budget -= 1;
-        let bucket = (e & 32_767) as usize;
-        let (prior, m) = self.h.captures.free[bucket];
+        *budget -= 1;
+        let bucket = (e & FREE_TABLE_MASK) as usize;
+        let (prior, cached) = free[bucket];
         if prior == e + 1 {
-            return m;
+            return Ok(cached);
         }
-        let node = self.p.expr(e);
+        let node = p.expr(e);
         let (a, b) = (node.a(), node.b());
-        let outer = |m: u128| (m & MASK_FLAGS) | ((m & !MASK_FLAGS) >> 1);
-        let mask = match node.tag() {
+        match node.tag() {
             TAG_BVAR => {
-                if b < 126 {
-                    1u128 << b
+                let m = if b < 126 { 1u128 << b } else { MASK_WIDE_BVAR };
+                free[bucket] = (e + 1, m);
+                Ok(m)
+            }
+            TAG_APP => Err(FreeFrame {
+                e,
+                depth,
+                children: [(a, false), (b, false), (0, false)],
+                next_child: 0,
+                child_len: 2,
+                acc: 0,
+            }),
+            TAG_PI | TAG_LAM => Err(FreeFrame {
+                e,
+                depth,
+                children: [(a, false), (b, true), (0, false)],
+                next_child: 0,
+                child_len: 2,
+                acc: 0,
+            }),
+            TAG_PROJ => Err(FreeFrame {
+                e,
+                depth,
+                children: [(b, false), (0, false), (0, false)],
+                next_child: 0,
+                child_len: 1,
+                acc: 0,
+            }),
+            TAG_LET => {
+                let (t, x) = p.lets[a as usize];
+                Err(FreeFrame {
+                    e,
+                    depth,
+                    children: [(t, false), (x, false), (b, true)],
+                    next_child: 0,
+                    child_len: 3,
+                    acc: 0,
+                })
+            }
+            _ => {
+                free[bucket] = (e + 1, 0);
+                Ok(0)
+            }
+        }
+    }
+
+    /// Iterative explicit-stack free-variable bitmask computation (O(1) OS stack),
+    /// eliminating any recursive stack growth when `capture()` is entered near
+    /// `NATIVE_DEPTH_LIMIT`.
+    #[inline(never)]
+    fn free_mask_iter(&mut self, root: E) -> u128 {
+        let mut budget = FREE_BUDGET_LIMIT;
+        let p = self.p;
+        let captures = &mut self.h.captures;
+        let free = &mut captures.free;
+        let first = match Self::free_step(p, free, root, FREE_DEPTH_LIMIT, &mut budget) {
+            Ok(m) => return m,
+            Err(frame) => frame,
+        };
+        let stack = &mut captures.free_stack;
+        stack.clear();
+        stack.push(first);
+        while let Some(frame) = stack.last_mut() {
+            if frame.next_child < frame.child_len {
+                let idx = frame.next_child as usize;
+                frame.next_child += 1;
+                let (child, bind) = frame.children[idx];
+                let child_depth = frame.depth - 1;
+                match Self::free_step(p, free, child, child_depth, &mut budget) {
+                    Ok(m) => {
+                        frame.acc |= if bind { shift_under_binder(m) } else { m };
+                        if (frame.acc & MASK_RETAIN_ENV) != 0 {
+                            stack.clear();
+                            return MASK_RETAIN_ENV;
+                        }
+                    }
+                    Err(child_frame) => {
+                        stack.push(child_frame);
+                    }
+                }
+            } else {
+                let done = stack.pop().expect("non-empty free_stack");
+                let m = done.acc;
+                if (m & MASK_RETAIN_ENV) == 0 {
+                    let bucket = (done.e & FREE_TABLE_MASK) as usize;
+                    free[bucket] = (done.e + 1, m);
+                }
+                if let Some(parent) = stack.last_mut() {
+                    let bind = parent.children[(parent.next_child - 1) as usize].1;
+                    parent.acc |= if bind { shift_under_binder(m) } else { m };
+                    if (parent.acc & MASK_RETAIN_ENV) != 0 {
+                        stack.clear();
+                        return MASK_RETAIN_ENV;
+                    }
                 } else {
-                    MASK_WIDE_BVAR
+                    return m;
                 }
             }
-            TAG_APP => self.free_mask(a, depth - 1) | self.free_mask(b, depth - 1),
-            TAG_PI | TAG_LAM => self.free_mask(a, depth - 1) | outer(self.free_mask(b, depth - 1)),
-            TAG_PROJ => self.free_mask(b, depth - 1),
-            TAG_LET => {
-                let (t, x) = self.p.lets[a as usize];
-                self.free_mask(t, depth - 1)
-                    | self.free_mask(x, depth - 1)
-                    | outer(self.free_mask(b, depth - 1))
-            }
-            _ => 0,
-        };
-        self.h.captures.free[bucket] = (e + 1, mask);
-        mask
+        }
+        MASK_RETAIN_ENV
     }
 
     #[inline]
@@ -350,8 +454,16 @@ impl Check<'_> {
         if (needs & HIGH_USE) == 0 {
             return self.capture_mask::<13>(e, env, root, u128::from((needs & BVAR_MASK) >> 1));
         }
-        self.h.captures.free_budget = 4096;
-        let mask = self.free_mask(e, 192);
+        if self.h.captures.free.is_empty() {
+            self.h.captures.init_free_table();
+        }
+        let bucket = (e & FREE_TABLE_MASK) as usize;
+        let (prior, cached) = self.h.captures.free[bucket];
+        let mask = if prior == e + 1 {
+            cached
+        } else {
+            self.free_mask_iter(e)
+        };
         if (mask & MASK_RETAIN_ENV) != 0 {
             return Ok(Scope(e, env));
         }
@@ -451,6 +563,7 @@ impl Check<'_> {
         } else if last == 0 {
             return Ok(Scope(e, env));
         }
+        self.check_env_room(last)?;
         for i in (0..last).rev() {
             let slot = self.h.captures.slots[i];
             scope = self.push(scope, slot);
@@ -534,5 +647,38 @@ mod tests {
             }
             c.h.clear();
         }
+    }
+
+    #[test]
+    fn capture_sparse_declines_cleanly_when_env_room_exceeded() {
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_expr(ExprInput::Sort(LevelId::ZERO));
+        let b140 = arena.intern_expr(ExprInput::BVar(140));
+        let wide = arena.intern_expr(ExprInput::App {
+            fn_id: prop,
+            arg_id: b140,
+        });
+        let owned = OwnedProgram::from_arena(&arena, CheckPolicy::StrictArena, 1).unwrap();
+        let p = owned.view(&arena);
+        let ns = SharedNaturals::default();
+        let mut c = Check::new(&p, Primitives::new(&p), &ns);
+        let mut env = 0;
+        for i in 0..145u64 {
+            let x = c.v(Val::Small(100 + i));
+            env = c.push(env, x);
+        }
+        // Set tight override cap right above current env len so the 140-binding sparse push
+        // declines cleanly instead of crossing the heap limit.
+        c.heap_cap_override = Some(c.h.env.len() + 32);
+        let err = c
+            .capture(wide.0, env)
+            .expect_err("capture_sparse exceeding env cap must decline cleanly");
+        assert!(
+            matches!(
+                err.into_outcome(),
+                crate::types::KernelOutcome::Declined(ref msg) if msg.contains("heap capacity")
+            ),
+            "expected Declined(heap capacity)"
+        );
     }
 }
