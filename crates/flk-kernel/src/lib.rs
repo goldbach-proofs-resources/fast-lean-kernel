@@ -580,23 +580,11 @@ impl Heap {
         self.eval.clear();
         self.roots.clear();
         self.captures.clear_sparse();
-        if self.replaced.capacity() > 32_768 {
-            self.replaced = Map::default();
-        } else {
-            self.replaced.clear();
-        }
+        self.replaced.clear();
         self.big_bytes = 0;
         self.big.clear();
-        if self.equal.capacity() > 65_536 {
-            self.equal = Map::default();
-        } else {
-            self.equal.clear();
-        }
-        if self.checked_binders.capacity() > 32_768 {
-            self.checked_binders = Map::default();
-        } else {
-            self.checked_binders.clear();
-        }
+        self.equal.clear();
+        self.checked_binders.clear();
         self.levels.clear();
         self.unique = 0;
         self.init();
@@ -3005,7 +2993,7 @@ fn run_dual_queue_worker(
     } else if q2_len < 80_000 {
         512
     } else {
-        (q2_len / workers.saturating_mul(32).max(1)).clamp(512, 2048)
+        (q2_len / workers.saturating_mul(32).max(1)).clamp(512, 4096)
     };
     let denom = workers.saturating_mul(16).max(1);
     loop {

@@ -150,7 +150,7 @@ impl Index {
         hash: u32,
         same: impl Fn(usize) -> bool,
     ) -> Option<u32> {
-        if (self.len + 1) * 4 >= self.entries.len() * 3 {
+        if next_id * 4 >= self.entries.len() * 3 {
             self.grow();
         }
         let mask = self.entries.len() - 1;
@@ -159,7 +159,6 @@ impl Index {
             let slot = self.entries[pos];
             if slot == 0 {
                 self.entries[pos] = u64::from(hash) | ((next_id as u64) << 32);
-                self.len += 1;
                 return None;
             }
             if (slot as u32) == hash && same((slot >> 32) as usize) {
