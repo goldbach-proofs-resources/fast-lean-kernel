@@ -16,11 +16,11 @@ use super::decl::{CheckConfig, CheckStats};
 use super::index::{fold, mix, Index};
 use super::nat::Primitives;
 use super::source::{
-    detect_simple_rec_minor, ColdNames, CtorEntry, DeclEntry, DeclKind, Group, IndEntry, List,
-    Lists, Name, OwnedProgram, ProgramView, RecEntry, RecRuleEntry, SrcExpr, BVAR_MASK, E,
-    HIGH_USE, MAX_28BIT, NAT_COLD_BIG, NAT_INLINE_U32, NAT_TABLE_U64, OPEN_LEVELS, PARTIAL_BIT,
-    SKIPPED_UNSAFE, TAG_APP, TAG_BVAR, TAG_CONST, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ,
-    TAG_SORT, TAG_STR,
+    classify_ind_sort, detect_simple_rec_minor, ColdNames, CtorEntry, DeclEntry, DeclKind, Group,
+    IndEntry, List, Lists, Name, OwnedProgram, ProgramView, RecEntry, RecRuleEntry, SrcExpr,
+    BVAR_MASK, E, HIGH_USE, MAX_28BIT, NAT_COLD_BIG, NAT_INLINE_U32, NAT_TABLE_U64, OPEN_LEVELS,
+    PARTIAL_BIT, SKIPPED_UNSAFE, TAG_APP, TAG_BVAR, TAG_CONST, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI,
+    TAG_PROJ, TAG_SORT, TAG_STR,
 };
 use super::{resolve_threads, run_program_phases, CheckPolicy, Timer, V2Error, R};
 use crate::arena::intern::{expr_uses, WellKnownNames};
@@ -1050,16 +1050,100 @@ impl DirectProgramBuilder {
     }
 
     #[inline(always)]
+    pub fn push_const_0_fast(&mut self, name: u32) -> Option<u32> {
+        let id = self.owned.exprs.len();
+        if id >= MAX_28BIT || (name as usize) >= self.names.len() {
+            return None;
+        }
+        self.owned
+            .exprs
+            .push(SrcExpr::new(TAG_CONST, name, 0).raw());
+        self.uses.push(0);
+        self.max_loose.push(0);
+        Some(id as u32)
+    }
+
+    #[inline(always)]
+    pub fn push_const_1_fast(&mut self, name: u32, l0: u32) -> Option<u32> {
+        let id = self.owned.exprs.len();
+        if id >= MAX_28BIT
+            || (name as usize) >= self.names.len()
+            || (l0 as usize) >= self.level_has_param.len()
+        {
+            return None;
+        }
+        let has_param = self.level_has_param[l0 as usize];
+        let list_id = self.owned.lists.intern(&[l0]);
+        let uses = if has_param { OPEN_LEVELS } else { 0 };
+        self.owned
+            .exprs
+            .push(SrcExpr::new(TAG_CONST, name, list_id).raw());
+        self.uses.push(uses);
+        self.max_loose.push(0);
+        Some(id as u32)
+    }
+
+    #[inline(always)]
     pub fn push_app_fast(&mut self, fn_id: u32, arg_id: u32) -> Option<u32> {
         let id = self.owned.exprs.len();
         if self.has_mdata || id >= MAX_28BIT || (fn_id as usize) >= id || (arg_id as usize) >= id {
             return None;
         }
         let uses = self.uses[fn_id as usize] | self.uses[arg_id as usize];
-        let ml = self.max_loose[fn_id as usize].max(self.max_loose[arg_id as usize]);
+        let ml = if (uses & HIGH_USE) == 0 {
+            expr_uses::exact_loose_range(uses) as u8
+        } else {
+            self.max_loose[fn_id as usize].max(self.max_loose[arg_id as usize])
+        };
         self.owned
             .exprs
             .push(SrcExpr::new(TAG_APP, fn_id, arg_id).raw());
+        self.uses.push(uses);
+        self.max_loose.push(ml);
+        Some(id as u32)
+    }
+
+    #[inline(always)]
+    pub fn push_lam_fast(&mut self, domain_ty: u32, body: u32) -> Option<u32> {
+        let id = self.owned.exprs.len();
+        if self.has_mdata || id >= MAX_28BIT || (domain_ty as usize) >= id || (body as usize) >= id
+        {
+            return None;
+        }
+        let uses =
+            self.uses[domain_ty as usize] | expr_uses::under_binder(self.uses[body as usize]);
+        let ml = if (uses & HIGH_USE) == 0 {
+            expr_uses::exact_loose_range(uses) as u8
+        } else {
+            self.max_loose[domain_ty as usize]
+                .max(Self::max_loose_under_binder(self.max_loose[body as usize]))
+        };
+        self.owned
+            .exprs
+            .push(SrcExpr::new(TAG_LAM, domain_ty, body).raw());
+        self.uses.push(uses);
+        self.max_loose.push(ml);
+        Some(id as u32)
+    }
+
+    #[inline(always)]
+    pub fn push_forall_fast(&mut self, domain_ty: u32, body: u32) -> Option<u32> {
+        let id = self.owned.exprs.len();
+        if self.has_mdata || id >= MAX_28BIT || (domain_ty as usize) >= id || (body as usize) >= id
+        {
+            return None;
+        }
+        let uses =
+            self.uses[domain_ty as usize] | expr_uses::under_binder(self.uses[body as usize]);
+        let ml = if (uses & HIGH_USE) == 0 {
+            expr_uses::exact_loose_range(uses) as u8
+        } else {
+            self.max_loose[domain_ty as usize]
+                .max(Self::max_loose_under_binder(self.max_loose[body as usize]))
+        };
+        self.owned
+            .exprs
+            .push(SrcExpr::new(TAG_PI, domain_ty, body).raw());
         self.uses.push(uses);
         self.max_loose.push(ml);
         Some(id as u32)
@@ -1080,7 +1164,11 @@ impl DirectProgramBuilder {
             ));
         }
         let uses = self.uses[f as usize] | self.uses[a as usize];
-        let ml = self.max_loose[f as usize].max(self.max_loose[a as usize]);
+        let ml = if (uses & HIGH_USE) == 0 {
+            expr_uses::exact_loose_range(uses) as u8
+        } else {
+            self.max_loose[f as usize].max(self.max_loose[a as usize])
+        };
         self.push_expr_raw(SrcExpr::new(TAG_APP, f, a), uses, ml)
     }
 
@@ -1099,8 +1187,11 @@ impl DirectProgramBuilder {
             ));
         }
         let uses = self.uses[d as usize] | expr_uses::under_binder(self.uses[b as usize]);
-        let ml = self.max_loose[d as usize]
-            .max(Self::max_loose_under_binder(self.max_loose[b as usize]));
+        let ml = if (uses & HIGH_USE) == 0 {
+            expr_uses::exact_loose_range(uses) as u8
+        } else {
+            self.max_loose[d as usize].max(Self::max_loose_under_binder(self.max_loose[b as usize]))
+        };
         self.push_expr_raw(SrcExpr::new(TAG_LAM, d, b), uses, ml)
     }
 
@@ -1119,8 +1210,11 @@ impl DirectProgramBuilder {
             ));
         }
         let uses = self.uses[d as usize] | expr_uses::under_binder(self.uses[b as usize]);
-        let ml = self.max_loose[d as usize]
-            .max(Self::max_loose_under_binder(self.max_loose[b as usize]));
+        let ml = if (uses & HIGH_USE) == 0 {
+            expr_uses::exact_loose_range(uses) as u8
+        } else {
+            self.max_loose[d as usize].max(Self::max_loose_under_binder(self.max_loose[b as usize]))
+        };
         self.push_expr_raw(SrcExpr::new(TAG_PI, d, b), uses, ml)
     }
 
@@ -1154,9 +1248,13 @@ impl DirectProgramBuilder {
         let uses = self.uses[t as usize]
             | self.uses[v as usize]
             | expr_uses::under_binder(self.uses[b as usize]);
-        let ml = self.max_loose[t as usize]
-            .max(self.max_loose[v as usize])
-            .max(Self::max_loose_under_binder(self.max_loose[b as usize]));
+        let ml = if (uses & HIGH_USE) == 0 {
+            expr_uses::exact_loose_range(uses) as u8
+        } else {
+            self.max_loose[t as usize]
+                .max(self.max_loose[v as usize])
+                .max(Self::max_loose_under_binder(self.max_loose[b as usize]))
+        };
         let id = self.push_expr_raw(SrcExpr::new(TAG_LET, let_idx as u32, b), uses, ml)?;
         self.owned.lets.push((t, v));
         Ok(id)
@@ -1864,12 +1962,20 @@ impl DirectProgramBuilder {
             };
             let params = self.intern_name_list(&info.level_params);
             let ind_id = self.owned.inds.len() as u32;
+            let (returns_prop, returns_type) = info
+                .num_params
+                .checked_add(info.num_indices)
+                .map_or((false, false), |n| {
+                    classify_ind_sort(&self.owned.exprs, &self.levels, ty, n)
+                });
             self.owned.inds.push(IndEntry {
                 params: info.num_params,
                 indices: info.num_indices,
                 nested: info.num_nested,
                 rec: info.is_rec,
                 reflexive: info.is_reflexive,
+                returns_prop,
+                returns_type,
                 ctors: info.ctors.iter().map(|c| c.0).collect(),
                 all: info.all.iter().map(|a| a.0).collect(),
             });
@@ -2323,5 +2429,67 @@ mod tests {
             matches!(outcome, KernelOutcome::Rejected(ref e) if e.code == "INVALID_NAME"),
             "expected INVALID_NAME for forged decl NameId, got {outcome:?}"
         );
+    }
+
+    #[test]
+    fn direct_fast_push_and_max_loose_parity_low_and_high_use() {
+        let mut fast = DirectProgramBuilder::with_input_len(0, CheckPolicy::StrictArena);
+        let mut slow = DirectProgramBuilder::with_input_len(0, CheckPolicy::StrictArena);
+        for b in [&mut fast, &mut slow] {
+            let n_u = b.intern_name_str(NameId::ANONYMOUS, "u").unwrap();
+            let n_f = b.intern_name_str(NameId::ANONYMOUS, "f").unwrap();
+            let l_u = b.intern_level(LevelNode::Param(n_u)).unwrap();
+            let l_1 = b.intern_level(LevelNode::Succ(LevelId::ZERO)).unwrap();
+            assert_eq!(n_f.0, 2);
+            assert_eq!(l_u.0, 1);
+            assert_eq!(l_1.0, 2);
+        }
+
+        // Push identical leaf expressions on both builders.
+        let mut ids_fast = Vec::new();
+        let mut ids_slow = Vec::new();
+        for idx in [0u32, 1, 7, 13, 14, 25, 260] {
+            ids_fast.push(fast.push_bvar(idx).unwrap().0);
+            ids_slow.push(slow.push_bvar(idx).unwrap().0);
+        }
+        // Zero-level & 1-level constants (closed and open-level).
+        let c0_f = fast.push_const_0_fast(2).unwrap();
+        let c0_s = slow.push_const(NameId(2), &[]).unwrap().0;
+        assert_eq!(c0_f, c0_s);
+        let c1_open_f = fast.push_const_1_fast(2, 1).unwrap();
+        let c1_open_s = slow.push_const(NameId(2), &[LevelId(1)]).unwrap().0;
+        assert_eq!(c1_open_f, c1_open_s);
+        let c1_closed_f = fast.push_const_1_fast(2, 2).unwrap();
+        let c1_closed_s = slow.push_const(NameId(2), &[LevelId(2)]).unwrap().0;
+        assert_eq!(c1_closed_f, c1_closed_s);
+
+        // App / Lam / Forall combining low-use (<14) and high-use (>=14, saturated 255) children.
+        for &(a, b) in &[
+            (ids_fast[0], ids_fast[3]), // BVar(0), BVar(13) -> !HIGH_USE
+            (ids_fast[3], ids_fast[4]), // BVar(13), BVar(14) -> HIGH_USE
+            (ids_fast[1], ids_fast[5]), // BVar(1), BVar(25) -> HIGH_USE
+            (ids_fast[2], ids_fast[6]), // BVar(7), BVar(260) -> saturated 255
+            (c0_f, c1_open_f),          // closed + open levels
+        ] {
+            let af = fast.push_app_fast(a, b).unwrap();
+            let as_ = slow.push_app(ExprId(a), ExprId(b)).unwrap().0;
+            assert_eq!(af, as_);
+            let lf = fast.push_lam_fast(a, af).unwrap();
+            let ls = slow.push_lam(ExprId(a), ExprId(as_)).unwrap().0;
+            assert_eq!(lf, ls);
+            let pf = fast.push_forall_fast(b, lf).unwrap();
+            let ps = slow.push_forall(ExprId(b), ExprId(ls)).unwrap().0;
+            assert_eq!(pf, ps);
+        }
+
+        // OOB name/level on fast paths must cleanly return None without mutating state.
+        assert_eq!(fast.push_const_0_fast(999), None);
+        assert_eq!(fast.push_const_1_fast(2, 999), None);
+        assert_eq!(fast.push_lam_fast(999, 0), None);
+        assert_eq!(fast.push_forall_fast(0, 999), None);
+
+        assert_eq!(fast.owned.exprs, slow.owned.exprs);
+        assert_eq!(fast.uses, slow.uses);
+        assert_eq!(fast.max_loose, slow.max_loose);
     }
 }

@@ -278,8 +278,61 @@ pub(crate) struct IndEntry {
     pub(crate) nested: u32,
     pub(crate) rec: bool,
     pub(crate) reflexive: bool,
+    /// True iff `ty` is syntactically `∀ (params + indices binders), Sort(0)`.
+    pub(crate) returns_prop: bool,
+    /// True iff `ty` is syntactically `∀ (params + indices binders), Sort(l)` with `l` syntactically non-zero.
+    pub(crate) returns_type: bool,
     pub(crate) ctors: Box<[Name]>,
     pub(crate) all: Box<[Name]>,
+}
+
+pub(crate) fn level_syntactically_nonzero(levels: &[LevelNode], l: u32, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    match levels.get(l as usize).copied() {
+        Some(LevelNode::Succ(_)) => true,
+        Some(LevelNode::Max(a, b)) => {
+            level_syntactically_nonzero(levels, a.0, depth + 1)
+                || level_syntactically_nonzero(levels, b.0, depth + 1)
+        }
+        Some(LevelNode::IMax(_, b)) => level_syntactically_nonzero(levels, b.0, depth + 1),
+        Some(LevelNode::Zero | LevelNode::Param(_)) | None => false,
+    }
+}
+
+/// Classify whether an inductive family type `ty` syntactically ends in `Sort(0)` (`returns_prop`)
+/// or a syntactically non-zero `Sort(l)` (`returns_type`) after peeling exact `expected_pis`
+/// (`num_params + num_indices`) `Pi` binders. Conservative: returns `(false, false)` otherwise.
+pub(crate) fn classify_ind_sort(
+    exprs: &[u64],
+    levels: &[LevelNode],
+    mut e: E,
+    expected_pis: u32,
+) -> (bool, bool) {
+    let mut n_pis = 0u32;
+    while n_pis < expected_pis {
+        let Some(&raw) = exprs.get(e as usize) else {
+            return (false, false);
+        };
+        let node = SrcExpr::from_raw(raw);
+        if node.tag() != TAG_PI {
+            return (false, false);
+        }
+        e = node.b();
+        n_pis += 1;
+    }
+    let Some(&raw) = exprs.get(e as usize) else {
+        return (false, false);
+    };
+    let node = SrcExpr::from_raw(raw);
+    if node.tag() != TAG_SORT {
+        return (false, false);
+    }
+    let lvl = node.b();
+    let returns_prop = matches!(levels.get(lvl as usize), Some(LevelNode::Zero));
+    let returns_type = !returns_prop && level_syntactically_nonzero(levels, lvl, 0);
+    (returns_prop, returns_type)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1723,12 +1776,20 @@ impl OwnedProgram {
                                     &info.level_params,
                                 );
                                 let ind_id = self.inds.len() as u32;
+                                let (returns_prop, returns_type) = info
+                                    .num_params
+                                    .checked_add(info.num_indices)
+                                    .map_or((false, false), |n| {
+                                        classify_ind_sort(&self.exprs, &arena.levels, ty, n)
+                                    });
                                 self.inds.push(IndEntry {
                                     params: info.num_params,
                                     indices: info.num_indices,
                                     nested: info.num_nested,
                                     rec: info.is_rec,
                                     reflexive: info.is_reflexive,
+                                    returns_prop,
+                                    returns_type,
                                     ctors: info.ctors.iter().map(|c| c.0).collect(),
                                     all: info.all.iter().map(|a| a.0).collect(),
                                 });
@@ -2719,12 +2780,20 @@ impl OwnedProgram {
                     let params =
                         intern_name_list(&mut owned.lists, &mut lvl_buf, &info.level_params);
                     let ind_id = owned.inds.len() as u32;
+                    let (returns_prop, returns_type) = info
+                        .num_params
+                        .checked_add(info.num_indices)
+                        .map_or((false, false), |n| {
+                            classify_ind_sort(&owned.exprs, &arena.levels, ty_e, n)
+                        });
                     owned.inds.push(IndEntry {
                         params: info.num_params,
                         indices: info.num_indices,
                         nested: info.num_nested,
                         rec: info.is_rec,
                         reflexive: info.is_reflexive,
+                        returns_prop,
+                        returns_type,
                         ctors: info.ctors.iter().map(|c| c.0).collect(),
                         all: info.all.iter().map(|a| a.0).collect(),
                     });
@@ -2915,22 +2984,7 @@ impl<'a> ProgramView<'a> {
         if node.tag() != TAG_SORT {
             return false;
         }
-        self.level_syntactically_nonzero(node.b(), 0)
-    }
-
-    fn level_syntactically_nonzero(&self, l: u32, depth: usize) -> bool {
-        if depth > 64 {
-            return false;
-        }
-        match self.levels.get(l as usize).copied() {
-            Some(LevelNode::Succ(_)) => true,
-            Some(LevelNode::Max(a, b)) => {
-                self.level_syntactically_nonzero(a.0, depth + 1)
-                    || self.level_syntactically_nonzero(b.0, depth + 1)
-            }
-            Some(LevelNode::IMax(_, b)) => self.level_syntactically_nonzero(b.0, depth + 1),
-            Some(LevelNode::Zero | LevelNode::Param(_)) | None => false,
-        }
+        level_syntactically_nonzero(self.levels, node.b(), 0)
     }
 
     #[inline]

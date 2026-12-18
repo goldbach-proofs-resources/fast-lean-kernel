@@ -52,6 +52,17 @@ impl IdMap {
         }
     }
 
+    #[inline(always)]
+    fn get_dense(&self, ext: u64) -> Option<u32> {
+        if ext < self.dense.len() as u64 {
+            let v = self.dense[ext as usize];
+            if v != UNSET_ID {
+                return Some(v);
+            }
+        }
+        None
+    }
+
     #[inline]
     fn get(&self, ext: u64, line_no: usize) -> Result<u32, KernelError> {
         if ext < self.dense.len() as u64 {
@@ -820,13 +831,29 @@ impl<'a> Compact<'a> {
     /// to JsonCursor, including a newline before the closing quote.
     #[inline]
     fn unescaped_str(&mut self) -> Option<&'a str> {
-        let end = memchr2(b'"', b'\\', self.0)?;
-        let raw = &self.0[..end];
-        if self.0[end] != b'"' || raw.iter().any(|&b| b < 0x20) {
+        let bytes = self.0;
+        let fast_limit = bytes.len().min(32);
+        let mut i = 0usize;
+        while i < fast_limit {
+            let b = bytes[i];
+            if b == b'"' {
+                let s = std::str::from_utf8(&bytes[..i]).ok()?;
+                self.0 = &bytes[i + 1..];
+                return Some(s);
+            }
+            if b < 0x20 || b == b'\\' {
+                return None;
+            }
+            i += 1;
+        }
+        let tail = &bytes[i..];
+        let rel = memchr2(b'"', b'\\', tail)?;
+        if tail[rel] != b'"' || tail[..rel].iter().any(|&b| b < 0x20) {
             return None;
         }
-        let s = std::str::from_utf8(raw).ok()?;
-        self.0 = &self.0[end + 1..];
+        let end = i + rel;
+        let s = std::str::from_utf8(&bytes[..end]).ok()?;
+        self.0 = &bytes[end + 1..];
         Some(s)
     }
 
@@ -946,6 +973,8 @@ trait NdjsonSink {
     fn push_bvar(&mut self, idx: u32) -> Result<ExprId, KernelError>;
     fn push_sort(&mut self, level: LevelId) -> Result<ExprId, KernelError>;
     fn push_const(&mut self, name: NameId, levels: &[LevelId]) -> Result<ExprId, KernelError>;
+    fn push_const_0_fast(&mut self, name: u32) -> Option<u32>;
+    fn push_const_1_fast(&mut self, name: u32, l0: u32) -> Option<u32>;
     fn push_app(&mut self, fn_id: ExprId, arg_id: ExprId) -> Result<ExprId, KernelError>;
     fn push_app_fast(&mut self, fn_id: u32, arg_id: u32) -> Option<u32>;
     fn push_lam(
@@ -955,6 +984,13 @@ trait NdjsonSink {
         body: ExprId,
         info: BinderInfo,
     ) -> Result<ExprId, KernelError>;
+    fn push_lam_fast(
+        &mut self,
+        binder_name: NameId,
+        domain_ty: u32,
+        body: u32,
+        info: BinderInfo,
+    ) -> Option<u32>;
     fn push_forall(
         &mut self,
         binder_name: NameId,
@@ -962,6 +998,13 @@ trait NdjsonSink {
         body: ExprId,
         info: BinderInfo,
     ) -> Result<ExprId, KernelError>;
+    fn push_forall_fast(
+        &mut self,
+        binder_name: NameId,
+        domain_ty: u32,
+        body: u32,
+        info: BinderInfo,
+    ) -> Option<u32>;
     fn push_let(
         &mut self,
         binder_name: NameId,
@@ -1054,6 +1097,16 @@ impl NdjsonSink for GlobalArena {
         Ok(self.push_uninterned_const(name, levels))
     }
 
+    #[inline(always)]
+    fn push_const_0_fast(&mut self, name: u32) -> Option<u32> {
+        Some(self.push_uninterned_const(NameId(name), &[]).0)
+    }
+
+    #[inline(always)]
+    fn push_const_1_fast(&mut self, name: u32, l0: u32) -> Option<u32> {
+        Some(self.push_uninterned_const(NameId(name), &[LevelId(l0)]).0)
+    }
+
     #[inline]
     fn push_app(&mut self, fn_id: ExprId, arg_id: ExprId) -> Result<ExprId, KernelError> {
         Ok(self.push_uninterned_app(fn_id, arg_id))
@@ -1075,6 +1128,20 @@ impl NdjsonSink for GlobalArena {
         Ok(self.push_uninterned_lam(binder_name, domain_ty, body, info))
     }
 
+    #[inline(always)]
+    fn push_lam_fast(
+        &mut self,
+        binder_name: NameId,
+        domain_ty: u32,
+        body: u32,
+        info: BinderInfo,
+    ) -> Option<u32> {
+        Some(
+            self.push_uninterned_lam(binder_name, ExprId(domain_ty), ExprId(body), info)
+                .0,
+        )
+    }
+
     #[inline]
     fn push_forall(
         &mut self,
@@ -1084,6 +1151,20 @@ impl NdjsonSink for GlobalArena {
         info: BinderInfo,
     ) -> Result<ExprId, KernelError> {
         Ok(self.push_uninterned_forall(binder_name, domain_ty, body, info))
+    }
+
+    #[inline(always)]
+    fn push_forall_fast(
+        &mut self,
+        binder_name: NameId,
+        domain_ty: u32,
+        body: u32,
+        info: BinderInfo,
+    ) -> Option<u32> {
+        Some(
+            self.push_uninterned_forall(binder_name, ExprId(domain_ty), ExprId(body), info)
+                .0,
+        )
     }
 
     #[inline]
@@ -1255,6 +1336,16 @@ impl NdjsonSink for DirectProgramBuilder {
         DirectProgramBuilder::push_const(self, name, levels)
     }
 
+    #[inline(always)]
+    fn push_const_0_fast(&mut self, name: u32) -> Option<u32> {
+        DirectProgramBuilder::push_const_0_fast(self, name)
+    }
+
+    #[inline(always)]
+    fn push_const_1_fast(&mut self, name: u32, l0: u32) -> Option<u32> {
+        DirectProgramBuilder::push_const_1_fast(self, name, l0)
+    }
+
     #[inline]
     fn push_app(&mut self, fn_id: ExprId, arg_id: ExprId) -> Result<ExprId, KernelError> {
         DirectProgramBuilder::push_app(self, fn_id, arg_id)
@@ -1276,6 +1367,17 @@ impl NdjsonSink for DirectProgramBuilder {
         DirectProgramBuilder::push_lam(self, domain_ty, body)
     }
 
+    #[inline(always)]
+    fn push_lam_fast(
+        &mut self,
+        _binder_name: NameId,
+        domain_ty: u32,
+        body: u32,
+        _info: BinderInfo,
+    ) -> Option<u32> {
+        DirectProgramBuilder::push_lam_fast(self, domain_ty, body)
+    }
+
     #[inline]
     fn push_forall(
         &mut self,
@@ -1285,6 +1387,17 @@ impl NdjsonSink for DirectProgramBuilder {
         _info: BinderInfo,
     ) -> Result<ExprId, KernelError> {
         DirectProgramBuilder::push_forall(self, domain_ty, body)
+    }
+
+    #[inline(always)]
+    fn push_forall_fast(
+        &mut self,
+        _binder_name: NameId,
+        domain_ty: u32,
+        body: u32,
+        _info: BinderInfo,
+    ) -> Option<u32> {
+        DirectProgramBuilder::push_forall_fast(self, domain_ty, body)
     }
 
     #[inline]
@@ -1494,6 +1607,80 @@ impl<S: NdjsonSink> NdjsonParser<S> {
             return None;
         }
         let pushed = self.sink.push_app_fast(fun as u32, arg as u32)?;
+        debug_assert_eq!(pushed, cur);
+        self.expr_map.direct_len = Some(cur + 1);
+        Some(c.0)
+    }
+
+    #[inline(always)]
+    fn fast_const<'a>(&mut self, input: &'a [u8]) -> Option<&'a [u8]> {
+        let cur = self.expr_map.direct_len?;
+        let mut c = Compact(input.strip_prefix(br#"{"const":{"name":"#)?);
+        let name = c.number()?;
+        let name_id = self.name_map.get_dense(name)?;
+        if c.take(br#","us":[]},"ie":"#).is_some() {
+            let id = c.number()?;
+            c.take(b"}\n")?;
+            if id != u64::from(cur) {
+                return None;
+            }
+            let pushed = self.sink.push_const_0_fast(name_id)?;
+            debug_assert_eq!(pushed, cur);
+            self.expr_map.direct_len = Some(cur + 1);
+            return Some(c.0);
+        }
+        c.take(br#","us":["#)?;
+        let u0 = c.number()?;
+        c.take(br#"]},"ie":"#)?;
+        let id = c.number()?;
+        c.take(b"}\n")?;
+        if id != u64::from(cur) {
+            return None;
+        }
+        let l0 = self.level_map.get_dense(u0)?;
+        let pushed = self.sink.push_const_1_fast(name_id, l0)?;
+        debug_assert_eq!(pushed, cur);
+        self.expr_map.direct_len = Some(cur + 1);
+        Some(c.0)
+    }
+
+    #[inline(always)]
+    fn fast_forall<'a>(&mut self, input: &'a [u8]) -> Option<&'a [u8]> {
+        let cur = self.expr_map.direct_len?;
+        let mut c = Compact(input.strip_prefix(br#"{"forallE":"#)?);
+        let (info, body, name, ty) = c.binder()?;
+        c.take(br#","ie":"#)?;
+        let id = c.number()?;
+        c.take(b"}\n")?;
+        let cur64 = u64::from(cur);
+        if id != cur64 || ty >= cur64 || body >= cur64 {
+            return None;
+        }
+        let name_id = self.name_map.get_dense(name)?;
+        let pushed = self
+            .sink
+            .push_forall_fast(NameId(name_id), ty as u32, body as u32, info)?;
+        debug_assert_eq!(pushed, cur);
+        self.expr_map.direct_len = Some(cur + 1);
+        Some(c.0)
+    }
+
+    #[inline(always)]
+    fn fast_ie_lam<'a>(&mut self, input: &'a [u8]) -> Option<&'a [u8]> {
+        let cur = self.expr_map.direct_len?;
+        let mut c = Compact(input.strip_prefix(br#"{"ie":"#)?);
+        let id = c.number()?;
+        c.take(br#","lam":"#)?;
+        let (info, body, name, ty) = c.binder()?;
+        c.take(b"}\n")?;
+        let cur64 = u64::from(cur);
+        if id != cur64 || ty >= cur64 || body >= cur64 {
+            return None;
+        }
+        let name_id = self.name_map.get_dense(name)?;
+        let pushed = self
+            .sink
+            .push_lam_fast(NameId(name_id), ty as u32, body as u32, info)?;
         debug_assert_eq!(pushed, cur);
         self.expr_map.direct_len = Some(cur + 1);
         Some(c.0)
@@ -1785,84 +1972,6 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                 c.end()?;
                 (id, self.compact_binder(binder, false, line))
             }
-            b'i' if input.starts_with(br#"{"ie":"#) => {
-                c.take(br#"{"ie":"#)?;
-                let id = c.number()?;
-                c.take(br#",""#)?;
-                match c.0.first()? {
-                    b'l' if c.take(br#"lam":"#).is_some() => {
-                        let binder = c.binder()?;
-                        c.end()?;
-                        (id, self.compact_binder(binder, true, line))
-                    }
-                    b'l' => {
-                        c.take(br#"letE":{"body":"#)?;
-                        let body = c.number()?;
-                        c.take(br#","name":"#)?;
-                        let name = c.number()?;
-                        c.take(br#","nondep":"#)?;
-                        let non_dep = if c.take(b"false").is_some() {
-                            false
-                        } else if c.take(b"true").is_some() {
-                            true
-                        } else {
-                            return None;
-                        };
-                        c.take(br#","type":"#)?;
-                        let ty = c.number()?;
-                        c.take(br#","value":"#)?;
-                        let value = c.number()?;
-                        c.take(b"}")?;
-                        c.end()?;
-                        let expr = (|| {
-                            let n = self.get_name(name, line)?;
-                            let t = self.get_expr(ty, line)?;
-                            let v = self.get_expr(value, line)?;
-                            let b = self.get_expr(body, line)?;
-                            self.sink.push_let(n, t, v, b, non_dep)
-                        })();
-                        (id, expr)
-                    }
-                    b'p' => {
-                        c.take(br#"proj":{"idx":"#)?;
-                        let field_idx = u32::try_from(c.number()?).ok()?;
-                        c.take(br#","struct":"#)?;
-                        let struct_expr = c.number()?;
-                        c.take(br#","typeName":"#)?;
-                        let type_name = c.number()?;
-                        c.take(b"}")?;
-                        c.end()?;
-                        let expr = (|| {
-                            let tn = self.get_name(type_name, line)?;
-                            let se = self.get_expr(struct_expr, line)?;
-                            self.sink.push_proj(tn, field_idx, se)
-                        })();
-                        (id, expr)
-                    }
-                    b'n' => {
-                        c.take(br#"natVal":""#)?;
-                        let v = c.number()?;
-                        c.take(b"\"")?;
-                        c.end()?;
-                        (id, self.sink.push_nat_u64(v))
-                    }
-                    b's' if c.take(br#"strVal":""#).is_some() => {
-                        let s = c.unescaped_str()?;
-                        c.end()?;
-                        (id, self.sink.push_str(s))
-                    }
-                    b's' => {
-                        c.take(br#"sort":"#)?;
-                        let u = c.number()?;
-                        c.end()?;
-                        (
-                            id,
-                            self.get_level(u, line).and_then(|l| self.sink.push_sort(l)),
-                        )
-                    }
-                    _ => return None,
-                }
-            }
             b'b' => {
                 c.take(br#"{"bvar":"#)?;
                 let index = u32::try_from(c.number()?).ok()?;
@@ -1871,62 +1980,101 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                 c.end()?;
                 (id, self.sink.push_bvar(index))
             }
-            b'i' if input.starts_with(br#"{"il":"#) => {
-                c.take(br#"{"il":"#)?;
-                let id = c.number()?;
-                c.take(br#",""#)?;
-                let level_res = match c.0.first()? {
-                    b'm' => {
-                        c.take(br#"max":["#)?;
-                        let u = c.number()?;
-                        c.take(b",")?;
-                        let v = c.number()?;
-                        c.take(b"]")?;
-                        c.end()?;
-                        (|| {
-                            let lu = self.get_level(u, line)?;
-                            let lv = self.get_level(v, line)?;
-                            self.sink.intern_level(LevelNode::Max(lu, lv))
-                        })()
+            b'i' => match input.get(3)? {
+                b'e' => {
+                    c.take(br#"{"ie":"#)?;
+                    let id = c.number()?;
+                    c.take(br#",""#)?;
+                    match c.0.first()? {
+                        b'l' if c.take(br#"lam":"#).is_some() => {
+                            let binder = c.binder()?;
+                            c.end()?;
+                            (id, self.compact_binder(binder, true, line))
+                        }
+                        b'l' => {
+                            c.take(br#"letE":{"body":"#)?;
+                            let body = c.number()?;
+                            c.take(br#","name":"#)?;
+                            let name = c.number()?;
+                            c.take(br#","nondep":"#)?;
+                            let non_dep = if c.take(b"false").is_some() {
+                                false
+                            } else if c.take(b"true").is_some() {
+                                true
+                            } else {
+                                return None;
+                            };
+                            c.take(br#","type":"#)?;
+                            let ty = c.number()?;
+                            c.take(br#","value":"#)?;
+                            let value = c.number()?;
+                            c.take(b"}")?;
+                            c.end()?;
+                            let expr = (|| {
+                                let n = self.get_name(name, line)?;
+                                let t = self.get_expr(ty, line)?;
+                                let v = self.get_expr(value, line)?;
+                                let b = self.get_expr(body, line)?;
+                                self.sink.push_let(n, t, v, b, non_dep)
+                            })();
+                            (id, expr)
+                        }
+                        b'p' => {
+                            c.take(br#"proj":{"idx":"#)?;
+                            let field_idx = u32::try_from(c.number()?).ok()?;
+                            c.take(br#","struct":"#)?;
+                            let struct_expr = c.number()?;
+                            c.take(br#","typeName":"#)?;
+                            let type_name = c.number()?;
+                            c.take(b"}")?;
+                            c.end()?;
+                            let expr = (|| {
+                                let tn = self.get_name(type_name, line)?;
+                                let se = self.get_expr(struct_expr, line)?;
+                                self.sink.push_proj(tn, field_idx, se)
+                            })();
+                            (id, expr)
+                        }
+                        b'n' => {
+                            c.take(br#"natVal":""#)?;
+                            let v = c.number()?;
+                            c.take(b"\"")?;
+                            c.end()?;
+                            (id, self.sink.push_nat_u64(v))
+                        }
+                        b's' if c.take(br#"strVal":""#).is_some() => {
+                            let s = c.unescaped_str()?;
+                            c.end()?;
+                            (id, self.sink.push_str(s))
+                        }
+                        b's' => {
+                            c.take(br#"sort":"#)?;
+                            let u = c.number()?;
+                            c.end()?;
+                            (
+                                id,
+                                self.get_level(u, line).and_then(|l| self.sink.push_sort(l)),
+                            )
+                        }
+                        _ => return None,
                     }
-                    b's' => {
-                        c.take(br#"succ":"#)?;
-                        let u = c.number()?;
+                }
+                b'n' => {
+                    c.take(br#"{"in":"#)?;
+                    let id = c.number()?;
+                    if c.take(br#","str":{"pre":"#).is_some() {
+                        let pre = c.number()?;
+                        c.take(br#","str":""#)?;
+                        let name = c.unescaped_str()?;
+                        c.take(b"}")?;
                         c.end()?;
-                        self.get_level(u, line)
-                            .and_then(|lu| self.sink.intern_level(LevelNode::Succ(lu)))
+                        return Some(self.get_name(pre, line).and_then(|parent| {
+                            let name = self.sink.intern_name_str(parent, name)?;
+                            self.name_map.set(id, name.0, line)?;
+                            Ok(c.0)
+                        }));
                     }
-                    b'i' => {
-                        c.take(br#"imax":["#)?;
-                        let u = c.number()?;
-                        c.take(b",")?;
-                        let v = c.number()?;
-                        c.take(b"]")?;
-                        c.end()?;
-                        (|| {
-                            let lu = self.get_level(u, line)?;
-                            let lv = self.get_level(v, line)?;
-                            self.sink.intern_level(LevelNode::IMax(lu, lv))
-                        })()
-                    }
-                    b'p' => {
-                        c.take(br#"param":"#)?;
-                        let n = c.number()?;
-                        c.end()?;
-                        self.get_name(n, line)
-                            .and_then(|ln| self.sink.intern_level(LevelNode::Param(ln)))
-                    }
-                    _ => return None,
-                };
-                return Some(level_res.and_then(|lvl| {
-                    self.level_map.set(id, lvl.0, line)?;
-                    Ok(c.0)
-                }));
-            }
-            b'i' => {
-                c.take(br#"{"in":"#)?;
-                let id = c.number()?;
-                if c.take(br#","num":{"i":"#).is_some() {
+                    c.take(br#","num":{"i":"#)?;
                     let number = c.number()?;
                     c.take(br#","pre":"#)?;
                     let parent = c.number()?;
@@ -1938,18 +2086,60 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                         Ok(c.0)
                     }));
                 }
-                c.take(br#","str":{"pre":"#)?;
-                let pre = c.number()?;
-                c.take(br#","str":""#)?;
-                let name = c.unescaped_str()?;
-                c.take(b"}")?;
-                c.end()?;
-                return Some(self.get_name(pre, line).and_then(|parent| {
-                    let name = self.sink.intern_name_str(parent, name)?;
-                    self.name_map.set(id, name.0, line)?;
-                    Ok(c.0)
-                }));
-            }
+                b'l' => {
+                    c.take(br#"{"il":"#)?;
+                    let id = c.number()?;
+                    c.take(br#",""#)?;
+                    let level_res = match c.0.first()? {
+                        b'm' => {
+                            c.take(br#"max":["#)?;
+                            let u = c.number()?;
+                            c.take(b",")?;
+                            let v = c.number()?;
+                            c.take(b"]")?;
+                            c.end()?;
+                            (|| {
+                                let lu = self.get_level(u, line)?;
+                                let lv = self.get_level(v, line)?;
+                                self.sink.intern_level(LevelNode::Max(lu, lv))
+                            })()
+                        }
+                        b's' => {
+                            c.take(br#"succ":"#)?;
+                            let u = c.number()?;
+                            c.end()?;
+                            self.get_level(u, line)
+                                .and_then(|lu| self.sink.intern_level(LevelNode::Succ(lu)))
+                        }
+                        b'i' => {
+                            c.take(br#"imax":["#)?;
+                            let u = c.number()?;
+                            c.take(b",")?;
+                            let v = c.number()?;
+                            c.take(b"]")?;
+                            c.end()?;
+                            (|| {
+                                let lu = self.get_level(u, line)?;
+                                let lv = self.get_level(v, line)?;
+                                self.sink.intern_level(LevelNode::IMax(lu, lv))
+                            })()
+                        }
+                        b'p' => {
+                            c.take(br#"param":"#)?;
+                            let n = c.number()?;
+                            c.end()?;
+                            self.get_name(n, line)
+                                .and_then(|ln| self.sink.intern_level(LevelNode::Param(ln)))
+                        }
+                        _ => return None,
+                    };
+                    return Some(level_res.and_then(|lvl| {
+                        self.level_map.set(id, lvl.0, line)?;
+                        Ok(c.0)
+                    }));
+                }
+                _ => return None,
+            },
             _ => return None,
         };
         Some(expr.and_then(|e| {
@@ -3045,7 +3235,14 @@ fn parse_complete_slice<S: NdjsonSink>(
     let mut offset = 0usize;
     while offset < slice.len() {
         let rest = &slice[offset..];
-        if let Some(after) = parser.fast_app(rest) {
+        let fast = match rest.get(2) {
+            Some(b'a') => parser.fast_app(rest),
+            Some(b'c') => parser.fast_const(rest),
+            Some(b'f') => parser.fast_forall(rest),
+            Some(b'i') if rest.get(3) == Some(&b'e') => parser.fast_ie_lam(rest),
+            _ => None,
+        };
+        if let Some(after) = fast {
             *line_no += 1;
             *saw_non_ws = true;
             offset = slice.len() - after.len();
@@ -4213,5 +4410,76 @@ mod tests {
                 .code,
             "PARSE_ERROR"
         );
+    }
+
+    #[test]
+    fn ndjson_fast_const_lam_forall_and_unescaped_str_parity() {
+        let long_name = "long_identifier_exceeding_32_bytes_for_simd_tail_check";
+        assert!(long_name.len() > 32);
+        let doc = format!(
+            concat!(
+                "{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"u\"}}}}\n",
+                "{{\"in\":2,\"str\":{{\"pre\":0,\"str\":\"{long}\"}}}}\n",
+                "{{\"in\":3,\"str\":{{\"pre\":0,\"str\":\"αβγ\"}}}}\n",
+                "{{\"in\":4,\"num\":{{\"i\":42,\"pre\":2}}}}\n",
+                "{{\"il\":1,\"param\":1}}\n",
+                "{{\"il\":2,\"succ\":0}}\n",
+                "{{\"ie\":0,\"sort\":0}}\n",
+                "{{\"ie\":1,\"sort\":2}}\n",
+                "{{\"const\":{{\"name\":2,\"us\":[]}},\"ie\":2}}\n",
+                "{{\"const\":{{\"name\":3,\"us\":[0]}},\"ie\":3}}\n",
+                "{{\"bvar\":0,\"ie\":4}}\n",
+                "{{\"forallE\":{{\"binderInfo\":\"default\",\"body\":3,\"name\":4,\"type\":3}},\"ie\":5}}\n",
+                "{{\"ie\":6,\"lam\":{{\"binderInfo\":\"default\",\"body\":4,\"name\":4,\"type\":3}}}}\n",
+                "{{\"app\":{{\"arg\":2,\"fn\":6}},\"ie\":7}}\n",
+                "{{\"axiom\":{{\"isUnsafe\":false,\"levelParams\":[],\"name\":2,\"type\":1}}}}\n",
+                "{{\"axiom\":{{\"isUnsafe\":false,\"levelParams\":[1],\"name\":3,\"type\":0}}}}\n",
+                "{{\"thm\":{{\"all\":[4],\"levelParams\":[],\"name\":4,\"type\":5,\"value\":6}}}}\n",
+            ),
+            long = long_name
+        );
+        let arena = parse_ndjson(doc.as_bytes()).expect("GlobalArena parse must succeed");
+        let direct = parse_ndjson_direct(doc.as_bytes(), CheckPolicy::StrictArena)
+            .expect("DirectProgram parse must succeed");
+        assert_eq!(arena.num_decls(), 3);
+        let (o_arena, _) =
+            flk_kernel::check_arena_v2(&arena, flk_kernel::decl::CheckConfig::default());
+        let (o_direct, _) =
+            flk_kernel::check_direct_program(&direct, flk_kernel::decl::CheckConfig::default());
+        assert!(matches!(o_arena, flk_ir::types::KernelOutcome::Accepted));
+        assert!(matches!(o_direct, flk_ir::types::KernelOutcome::Accepted));
+
+        // `unescaped_str` edge cases: empty, <=32B ASCII, >32B ASCII, UTF-8, escape, control char.
+        for (raw, expected) in [
+            (b"\"rest".as_slice(), Some("")),
+            (b"abc\"rest".as_slice(), Some("abc")),
+            (
+                b"0123456789012345678901234567890123456789\"rest".as_slice(),
+                Some("0123456789012345678901234567890123456789"),
+            ),
+            ("αβγ\"rest".as_bytes(), Some("αβγ")),
+            (b"ab\\nc\"rest".as_slice(), None),
+            (b"ab\x01c\"rest".as_slice(), None),
+            (
+                b"0123456789012345678901234567890123\x07\"rest".as_slice(),
+                None,
+            ),
+            (b"unterminated".as_slice(), None),
+        ] {
+            let mut c = Compact(raw);
+            assert_eq!(c.unescaped_str(), expected);
+        }
+
+        // Unknown name ID inside fast_const / fast_forall / fast_ie_lam must fall back and reject cleanly.
+        for bad in [
+            "{\"const\":{\"name\":999,\"us\":[]},\"ie\":0}\n",
+            "{\"ie\":0,\"sort\":0}\n{\"forallE\":{\"binderInfo\":\"default\",\"body\":0,\"name\":999,\"type\":0},\"ie\":1}\n",
+            "{\"ie\":0,\"sort\":0}\n{\"ie\":1,\"lam\":{\"binderInfo\":\"default\",\"body\":0,\"name\":999,\"type\":0}}\n",
+        ] {
+            assert_eq!(
+                parse_ndjson(bad.as_bytes()).unwrap_err().code,
+                "PARSE_ERROR"
+            );
+        }
     }
 }

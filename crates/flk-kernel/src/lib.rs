@@ -115,7 +115,7 @@ use crate::types::{
 
 use self::capture::Captures;
 use self::compute::{ComputeScratch, SharedNaturals};
-use self::index::{fold, mix, DenseIndex, Index, ValueCache};
+use self::index::{fold, mix, DenseIndex, EqCache, Index, ValueCache};
 use self::level::{Levels, U};
 use self::locals::{absent, mark, merge};
 use self::nat::Primitives;
@@ -229,28 +229,6 @@ impl SmallArgs {
                 }
             }
             Self::Heap(vec) => vec.push(v),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn extend_from_slice(&mut self, xs: &[V]) {
-        if xs.is_empty() {
-            return;
-        }
-        match self {
-            Self::Inline { buf, len } => {
-                let l = *len as usize;
-                if l + xs.len() <= 8 {
-                    buf[l..l + xs.len()].copy_from_slice(xs);
-                    *len = (l + xs.len()) as u8;
-                } else {
-                    let mut vec = Vec::with_capacity((l + xs.len()).max(16));
-                    vec.extend_from_slice(&buf[..l]);
-                    vec.extend_from_slice(xs);
-                    *self = Self::Heap(vec);
-                }
-            }
-            Self::Heap(vec) => vec.extend_from_slice(xs),
         }
     }
 
@@ -410,26 +388,58 @@ impl Binding {
     }
 }
 
-/// Zero-hash flat per-value memoization slot indexed directly by `V`,
-/// co-locating `top` with `ty`/`core`/`wh`/`delta` in one Vec (eliminates a
-/// separate `top` Vec push/bounds check and cache line on every `v()`/`reg()`).
+/// Zero-hash flat 16-byte per-value memoization slot indexed directly by `V`,
+/// co-locating `top` with `ty`/`step`/`wh` in one cache-line-aligned Vec (4 slots per 64B line).
+///
+/// `step` merges `core` and `delta` via the `ABS` bit (`1 << 31`):
+/// - `step == 0`: neither `core` nor `delta` is cached.
+/// - `(step & ABS) == 0` (`step != 0`): `core(v) == step`, `delta(v)` uncached.
+/// - `(step & ABS) != 0`: `v` is `Def`/`Thm`-headed (so `core(v) == v` identically),
+///   and `delta(v) == step & !ABS`.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Memo {
     pub(crate) ty: V,
-    pub(crate) core: V,
+    pub(crate) step: V,
     pub(crate) wh: V,
-    pub(crate) delta: V,
     pub(crate) top: u32,
 }
 
-pub(crate) const MAX_EQUAL_CACHE: usize = 262_144;
-pub(crate) const MAX_CHECKED_BINDERS: usize = 65_536;
+const _: () = assert!(std::mem::size_of::<Memo>() == 16);
 
-#[inline(always)]
-pub(crate) fn eq_key(a: V, b: V) -> u64 {
-    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-    (u64::from(lo) << 32) | u64::from(hi)
+impl Memo {
+    #[inline(always)]
+    pub(crate) fn core(self, self_v: V) -> V {
+        if (self.step & ABS) != 0 {
+            self_v
+        } else {
+            self.step
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn delta(self) -> V {
+        if (self.step & ABS) != 0 {
+            self.step & !ABS
+        } else {
+            0
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_core(&mut self, v: V) {
+        if (self.step & ABS) == 0 {
+            self.step = v;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_delta(&mut self, v: V) {
+        debug_assert!(v != 0 && (v & ABS) == 0);
+        self.step = v | ABS;
+    }
 }
+
+pub(crate) const MAX_CHECKED_BINDERS: usize = 65_536;
 
 enum EvalFrame {
     App {
@@ -498,7 +508,7 @@ pub(crate) struct Heap {
     pub(crate) replaced: Map<(V, V, V), V>,
     pub(crate) big: Vec<BigUint>,
     pub(crate) big_bytes: usize,
-    pub(crate) equal: Map<u64, bool>,
+    pub(crate) equal: EqCache,
     pub(crate) checked_binders: Map<V, V>,
     pub(crate) levels: Levels,
     pub(crate) unique: u32,
@@ -529,7 +539,7 @@ impl Heap {
             replaced: Map::default(),
             big: Vec::new(),
             big_bytes: 0,
-            equal: Map::default(),
+            equal: EqCache::default(),
             checked_binders: Map::default(),
             levels: Levels::new(),
             unique: 0,
@@ -547,7 +557,12 @@ impl Heap {
         // ID 1: canonical `Sort(0)` (`Prop`), also used as the closed unused-slot pad.
         let _ = self.ids.insert(&self.val, Val::Sort(0));
         self.val.push(Val::Sort(0));
-        self.memo.push(Memo::default());
+        self.memo.push(Memo {
+            ty: 0,
+            step: 1,
+            wh: 1,
+            top: 0,
+        });
         // Env 0: empty root environment with empty universe substitution `sub = 0`.
         self.roots.push(0);
         self.env.push(Binding {
@@ -602,11 +617,7 @@ impl Heap {
         if self.big.capacity() > 1_024 {
             self.big.shrink_to(64);
         }
-        if self.equal.capacity() > MAX_EQUAL_CACHE {
-            self.equal = Map::default();
-        } else {
-            self.equal.clear();
-        }
+        self.equal.clear();
         if self.checked_binders.capacity() > MAX_CHECKED_BINDERS {
             self.checked_binders = Map::default();
         } else {
@@ -774,15 +785,16 @@ impl<'a> Check<'a> {
         }
         let id = self.h.val.len();
         assert!(id < ABS as usize, "value ID overlaps abstraction tag");
-        let top = match t {
-            Val::Local(i, ty) => merge(self.top(ty), mark(i)),
+        let (ty, top) = match t {
+            Val::Local(i, ty) => (ty, merge(self.top(ty), mark(i))),
             Val::App(..) => unreachable!("App nodes must be created via reg()"),
-            Val::Proj(_, _, x) => self.top(x),
-            Val::Pi(d, s) | Val::Lam(d, s) => merge(self.top(d), self.scope_top(s)),
-            Val::Let(d, x, b) => merge(merge(self.top(d), self.top(x)), self.top(b)),
-            Val::Sort(_) | Val::Const(..) | Val::Small(_) | Val::Big(_) | Val::Str(_) => 0,
+            Val::Proj(_, _, x) => (0, self.top(x)),
+            Val::Pi(d, s) | Val::Lam(d, s) => (0, merge(self.top(d), self.scope_top(s))),
+            Val::Let(d, x, b) => (0, merge(merge(self.top(d), self.top(x)), self.top(b))),
+            Val::Sort(_) | Val::Const(..) | Val::Small(_) | Val::Big(_) | Val::Str(_) => (0, 0),
         };
         self.h.memo.push(Memo {
+            ty,
             top,
             ..Default::default()
         });
@@ -800,10 +812,44 @@ impl<'a> Check<'a> {
         if xs.is_empty() {
             return f;
         }
-        if let Val::App(g, ..) = self.node(f) {
-            let mut args = self.args(f);
-            args.extend_from_slice(xs);
-            return self.reg(g, &args);
+        if let Val::App(g, f_start, f_len) = self.node(f) {
+            let f_s = f_start as usize;
+            let f_n = f_len as usize;
+            let total = f_n + xs.len();
+            let mut h = g;
+            for &x in &self.h.args[f_s..f_s + f_n] {
+                h = fold(h, x);
+            }
+            for &x in xs {
+                h = fold(h, x);
+            }
+            let n = u32::try_from(total).expect("application arity overflow");
+            let vals = &self.h.val;
+            let args = &self.h.args;
+            let id = vals.len();
+            if let Some(existing) = self.h.ids.register(id, mix(h, n), |j| {
+                matches!(vals[j], Val::App(h_g, start, k)
+                    if g == h_g && n == k
+                        && args[f_s..f_s + f_n] == args[start as usize..][..f_n]
+                        && *xs == args[start as usize + f_n..][..xs.len()])
+            }) {
+                return existing;
+            }
+            let mut top = self.top(f);
+            for &x in xs {
+                top = merge(top, self.top(x));
+            }
+            assert!(id < ABS as usize, "value ID overlaps abstraction tag");
+            let start = u32::try_from(self.h.args.len()).expect("argument slice offset overflow");
+            self.h.args.reserve(total);
+            self.h.args.extend_from_within(f_s..f_s + f_n);
+            self.h.args.extend_from_slice(xs);
+            self.h.val.push(Val::App(g, start, n));
+            self.h.memo.push(Memo {
+                top,
+                ..Default::default()
+            });
+            return id as V;
         }
         self.reg(f, xs)
     }
@@ -1438,14 +1484,19 @@ impl<'a> Check<'a> {
         let res: R<Val> = (|| match node.tag() {
             TAG_CONST => {
                 let d = self.decl(a)?;
-                let sub = self.h.env[env as usize].sub;
                 if self.p.lists.get(d.params).len() != self.p.lists.get(b).len() {
                     return Err(V2Error::invalid(
                         "LEVEL_ARITY",
                         format!("incorrect universe arity for {}", self.p.display_name(a)),
                     ));
                 }
-                let us = self.h.levels.apply(self.p, b, sub)?;
+                let us = if b == 0 {
+                    0
+                } else {
+                    self.h
+                        .levels
+                        .apply(self.p, b, self.h.env[env as usize].sub)?
+                };
                 Ok(Val::Const(a, us))
             }
             TAG_SORT => {
@@ -7591,9 +7642,10 @@ mod eval_workspace_tests {
 
     #[test]
     fn heap_lazy_captures_maybe_clear_env_bound_and_spike_shrink() {
-        // 1. Fresh Heap must not eagerly allocate the direct-mapped capture table.
+        // 1. Fresh Heap must not eagerly allocate capture or equality caches.
         let mut h = Heap::new();
         assert_eq!(h.captures.free.capacity(), 0);
+        assert_eq!(h.equal.capacity_slots(), 0);
 
         // 2. `Heap::maybe_clear()` must bound cross-declaration `env` growth even when
         //    `val.len() <= 350_000` and `eval.len() <= 700_000`.
@@ -7623,13 +7675,13 @@ mod eval_workspace_tests {
         );
 
         // 3. `Heap::clear()` must shrink peak capacities across `val`, `memo`, `roots`, `big`,
-        //    `replaced`, `equal`, and `checked_binders` even when `val.len() <= 700_000`.
+        //    `replaced`, and `checked_binders` even when `val.len() <= 700_000`, and clear `equal`.
         h.val.reserve(650_000);
         h.memo.reserve(650_000);
         h.roots.reserve(4_096);
         h.big.reserve(4_096);
         h.replaced.reserve(65_536);
-        h.equal.reserve(MAX_EQUAL_CACHE + 16_384);
+        h.equal.put(1, 2, true);
         h.checked_binders.reserve(MAX_CHECKED_BINDERS + 8_192);
         h.clear();
         assert!(h.val.capacity() <= 262_144);
@@ -7637,7 +7689,7 @@ mod eval_workspace_tests {
         assert!(h.roots.capacity() <= 256);
         assert!(h.big.capacity() <= 256);
         assert_eq!(h.replaced.capacity(), 0);
-        assert_eq!(h.equal.capacity(), 0);
+        assert_eq!(h.equal.get(1, 2), None);
         assert_eq!(h.checked_binders.capacity(), 0);
     }
 

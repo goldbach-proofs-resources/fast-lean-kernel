@@ -1604,3 +1604,39 @@ replacement = '''        self.writes = self.writes.wrapping_add(1);'''
 target = "lib"
 positive_test = "index::tests::index_sparse_next_id_does_not_bloat_table_and_tracks_len"
 negative_test = "index::tests::value_cache_o1_clear_and_generation_wraparound"
+
+[[guards]]
+id = "v2_eq_cache_clear_bumps_gen"
+category = "mod"
+file = "crates/flk-kernel/src/index.rs"
+description = "EqCache::clear must invalidate prior entries by advancing gen_tag when dirty"
+anchor = '''        self.dirty = false;
+        self.gen_tag = self.gen_tag.wrapping_add(Self::GEN_STEP);'''
+replacement = '''        self.dirty = false;'''
+target = "lib"
+positive_test = "index::tests::index_sparse_next_id_does_not_bloat_table_and_tracks_len"
+negative_test = "index::tests::eq_cache_lazy_4way_eviction_gen_clear_wraparound_and_val_bound"
+
+[[guards]]
+id = "v2_memo_delta_only_on_def_thm"
+category = "reduce"
+file = "crates/flk-kernel/src/reduce.rs"
+description = "Check::delta must only write ABS-tagged Memo::step on Def/Thm so Rec/Quot core reduction is never clobbered"
+anchor = '''            DeclKind::Axiom
+            | DeclKind::Opaque(_)
+            | DeclKind::Quot(_)
+            | DeclKind::Ind(_)
+            | DeclKind::Ctor(_)
+            | DeclKind::Rec(_) => Ok(t),'''
+replacement = '''            DeclKind::Axiom
+            | DeclKind::Opaque(_)
+            | DeclKind::Quot(_)
+            | DeclKind::Ind(_)
+            | DeclKind::Ctor(_)
+            | DeclKind::Rec(_) => {
+                self.h.memo[t as usize].set_delta(t);
+                Ok(t)
+            }'''
+target = "lib"
+positive_test = "reduce::tests::reduce_app_abs_lambda_charges_step_budget"
+negative_test = "reduce::tests::memo_16b_core_and_delta_do_not_clobber_rec_or_def"

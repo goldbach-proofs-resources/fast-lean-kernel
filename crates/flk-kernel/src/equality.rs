@@ -6,10 +6,7 @@ use rustc_hash::FxHashSet as Set;
 use super::locals::merge;
 use super::nat::{NatOp, NatStep};
 use super::source::{DeclKind, TAG_APP, TAG_BVAR, TAG_CONST, TAG_LAM};
-use super::{
-    eq_key, Check, Scope, V2Error, Val, MAX_EQUAL_CACHE, MAX_SEMANTIC_DEPTH, NATIVE_DEPTH_LIMIT, R,
-    V,
-};
+use super::{Check, Scope, V2Error, Val, MAX_SEMANTIC_DEPTH, NATIVE_DEPTH_LIMIT, R, V};
 
 impl Check<'_> {
     /// Strict alpha comparison without unfolding or proof irrelevance.
@@ -144,8 +141,7 @@ impl Check<'_> {
         if a == b {
             return Ok(true);
         }
-        let key = eq_key(a, b);
-        if let Some(&v) = self.h.equal.get(&key) {
+        if let Some(v) = self.h.equal.get(a, b) {
             return Ok(v);
         }
         if self.depth >= NATIVE_DEPTH_LIMIT {
@@ -155,10 +151,7 @@ impl Check<'_> {
         let res = self.compare(a, b);
         self.depth -= 1;
         let yes = res?;
-        if self.h.equal.len() >= MAX_EQUAL_CACHE {
-            self.h.equal.clear();
-        }
-        self.h.equal.insert(key, yes);
+        self.h.equal.put(a, b, yes);
         Ok(yes)
     }
 
@@ -447,8 +440,9 @@ impl Check<'_> {
     fn eq_args(&mut self, a: V, b: V) -> R<bool> {
         let f = self.head(a);
         let g = self.head(b);
-        let n = self.slice(a).len();
-        if n != self.slice(b).len() {
+        let (sa, n) = self.arg_span(a);
+        let (sb, nb) = self.arg_span(b);
+        if n != nb {
             return Ok(false);
         }
         if f != g {
@@ -463,8 +457,8 @@ impl Check<'_> {
         // O(1) trailing cheap-refutation peek (handles `refute-cheap-last` without scanning
         // or sorting all arguments on every multi-arg congruence check).
         if n >= 2 {
-            let x = self.slice(a)[n - 1];
-            let y = self.slice(b)[n - 1];
+            let x = self.h.args[sa + n - 1];
+            let y = self.h.args[sb + n - 1];
             if x != y
                 && matches!(
                     (self.node(x), self.node(y)),
@@ -480,8 +474,8 @@ impl Check<'_> {
             }
         }
         for i in 0..n {
-            let x = self.slice(a)[i];
-            let y = self.slice(b)[i];
+            let x = self.h.args[sa + i];
+            let y = self.h.args[sb + i];
             if x == y || self.proof_argument(x)? {
                 continue;
             }
@@ -679,13 +673,6 @@ impl Check<'_> {
                 }
             }
 
-            let (mut ha, mut hb) = (self.delta_height(a), self.delta_height(b));
-            if (ha.is_some() && self.literal_eta(b, a)?)
-                || (hb.is_some() && self.literal_eta(a, b)?)
-            {
-                return Ok(true);
-            }
-
             if self.in_speculate {
                 if let Some(v) = self.matching_projection(a, b)? {
                     b = v;
@@ -703,6 +690,13 @@ impl Check<'_> {
                 a = left;
                 b = right;
                 continue;
+            }
+
+            let (mut ha, mut hb) = (self.delta_height(a), self.delta_height(b));
+            if (ha.is_some() && self.literal_eta(b, a)?)
+                || (hb.is_some() && self.literal_eta(a, b)?)
+            {
+                return Ok(true);
             }
 
             match (self.node(a), self.node(b)) {
@@ -1038,11 +1032,10 @@ impl Check<'_> {
         if cur_a == cur_b {
             return Ok(EqDrive::Deliver(true));
         }
-        let key = eq_key(cur_a, cur_b);
-        if let Some(&cached) = self.h.equal.get(&key) {
+        if let Some(cached) = self.h.equal.get(cur_a, cur_b) {
             return Ok(EqDrive::Deliver(cached));
         }
-        stack.push(EqFrame::Memo { key });
+        stack.push(EqFrame::Memo { a: cur_a, b: cur_b });
         if self.steps >= 3072
             && !self.in_speculate
             && self.has_compute_budget()
@@ -1555,11 +1548,8 @@ impl Check<'_> {
     fn eq_iter_deliver(&mut self, stack: &mut Vec<EqFrame>, mut result: bool) -> R<EqDrive> {
         while let Some(frame) = stack.pop() {
             match frame {
-                EqFrame::Memo { key } => {
-                    if self.h.equal.len() >= MAX_EQUAL_CACHE {
-                        self.h.equal.clear();
-                    }
-                    self.h.equal.insert(key, result);
+                EqFrame::Memo { a, b } => {
+                    self.h.equal.put(a, b, result);
                 }
                 EqFrame::SpecResume(spec) => {
                     if spec.owns_budget {
@@ -1877,7 +1867,8 @@ enum EqDrive {
 
 enum EqFrame {
     Memo {
-        key: u64,
+        a: V,
+        b: V,
     },
     SpecResume(Box<SpecResume>),
     SpecArgs {
