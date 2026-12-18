@@ -915,6 +915,7 @@ impl OwnedProgram {
             )));
         }
         let n_u32 = n as u32;
+        let num_names = arena.names.len();
         let num_levels = arena.levels.len();
         let num_bignats = arena.cold_bignats.len();
         let num_strings = arena.cold_strings.len();
@@ -978,6 +979,15 @@ impl OwnedProgram {
                                 SrcExpr::new(TAG_SORT, 0, hot.a)
                             }
                             ExprTag::Const => {
+                                if (hot.a as usize) >= num_names {
+                                    return Err(V2Error::invalid(
+                                        "INVALID_NAME",
+                                        format!(
+                                            "NameId({}) out of bounds in Const expr {idx}",
+                                            hot.a
+                                        ),
+                                    ));
+                                }
                                 let list_id = if hot.c == 0 {
                                     0
                                 } else if hot.c == 1 {
@@ -1356,6 +1366,12 @@ impl OwnedProgram {
                     SrcExpr::new(TAG_SORT, 0, hot.a)
                 }
                 ExprTag::Const => {
+                    if (hot.a as usize) >= arena.names.len() {
+                        return Err(V2Error::invalid(
+                            "INVALID_NAME",
+                            format!("NameId({}) out of bounds in Const expr {idx}", hot.a),
+                        ));
+                    }
                     let list_id = if hot.c == 0 {
                         0
                     } else if hot.c == 1 {
@@ -2319,6 +2335,12 @@ impl OwnedProgram {
         arena: &GlobalArena,
         ordered_decls: &[DeclId],
     ) -> R<(Self, Vec<u16>, FxHashMap<u32, E>)> {
+        if arena.names.len() >= MAX_28BIT {
+            return Err(V2Error::declined(format!(
+                "name count {} exceeds 28-bit index limit",
+                arena.names.len()
+            )));
+        }
         let mut owned = Self::new();
         owned.lists = Lists::with_singletons(arena.levels.len());
         owned.by_name.resize(arena.names.len().max(1), u32::MAX);
@@ -2354,6 +2376,7 @@ impl OwnedProgram {
                 return Ok(e);
             }
             let mut work: Vec<(ExprId, bool)> = vec![(root, false)];
+            let mut visiting: FxHashSet<u32> = FxHashSet::default();
             while let Some((raw, done)) = work.pop() {
                 let id = strip_mdata_local(raw);
                 if expr_map.contains_key(&id.0) {
@@ -2368,12 +2391,24 @@ impl OwnedProgram {
                 if !done {
                     match hot.tag {
                         ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                            if !visiting.insert(id.0) {
+                                return Err(V2Error::invalid(
+                                    "CYCLIC_EXPR",
+                                    format!("cyclic expression graph at ExprId({})", id.0),
+                                ));
+                            }
                             work.push((id, true));
                             work.push((ExprId(hot.b), false));
                             work.push((ExprId(hot.a), false));
                             continue;
                         }
                         ExprTag::LetE => {
+                            if !visiting.insert(id.0) {
+                                return Err(V2Error::invalid(
+                                    "CYCLIC_EXPR",
+                                    format!("cyclic expression graph at ExprId({})", id.0),
+                                ));
+                            }
                             work.push((id, true));
                             work.push((ExprId(hot.c), false));
                             work.push((ExprId(hot.b), false));
@@ -2381,6 +2416,12 @@ impl OwnedProgram {
                             continue;
                         }
                         ExprTag::Proj => {
+                            if !visiting.insert(id.0) {
+                                return Err(V2Error::invalid(
+                                    "CYCLIC_EXPR",
+                                    format!("cyclic expression graph at ExprId({})", id.0),
+                                ));
+                            }
                             work.push((id, true));
                             work.push((ExprId(hot.c), false));
                             continue;
@@ -2398,6 +2439,8 @@ impl OwnedProgram {
                         | ExprTag::LitNat
                         | ExprTag::LitStr => {}
                     }
+                } else {
+                    visiting.remove(&id.0);
                 }
                 let src = match hot.tag {
                     ExprTag::BVar => SrcExpr::new(TAG_BVAR, 0, hot.a),
@@ -2412,6 +2455,12 @@ impl OwnedProgram {
                     }
                     ExprTag::FVar => SrcExpr::new(TAG_FVAR, 0, hot.a),
                     ExprTag::Const => {
+                        if (hot.a as usize) >= arena.names.len() {
+                            return Err(V2Error::invalid(
+                                "INVALID_NAME",
+                                format!("Const NameId({}) out of bounds", hot.a),
+                            ));
+                        }
                         let lid = if hot.c == 0 {
                             0
                         } else {
@@ -2887,5 +2936,191 @@ impl<'a> ProgramView<'a> {
     #[inline]
     pub(crate) fn display_name(&self, n: Name) -> String {
         format_name(self.arena, NameId(n))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{ExprHot, KernelOutcome, LevelId};
+
+    #[test]
+    fn ind205_const_name_out_of_bounds_28bit_alias_rejected() {
+        let mut a = GlobalArena::new();
+        let n_valid = a.intern_name_str(NameId::ANONYMOUS, "ValidAx");
+        let prop = a.intern_sort(LevelId::ZERO);
+        let d0 = a.push_decl(Decl::Axiom {
+            name: n_valid,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        // Positive baseline: valid Const passes all three translation paths.
+        let valid_const = a.intern_const(n_valid, &[]);
+        let n_ok = a.intern_name_str(NameId::ANONYMOUS, "UsesValid");
+        let d_ok = a.push_decl(Decl::Axiom {
+            name: n_ok,
+            level_params: Box::new([]),
+            ty: valid_const,
+            is_unsafe: false,
+        });
+        assert!(OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 2).is_ok());
+        assert!(OwnedProgram::from_arena_subset(&a, &[d0, d_ok]).is_ok());
+
+        // Forge a Const whose `hot.a` sets bit 28 on top of `n_valid.0`; without bounds checking
+        // `SrcExpr::new` would silently mask `hot.a & A_MASK` back to `n_valid.0`.
+        let forged_name = (1u32 << 28) | n_valid.0;
+        let forged_id = ExprId(a.expr_hot.len() as u32);
+        a.expr_hot.push(ExprHot {
+            tag: ExprTag::Const,
+            flags: 0,
+            loose_bvar_range: 0,
+            a: forged_name,
+            b: 0,
+            c: 0,
+        });
+        if a.expr_uses.len() + 1 == a.expr_hot.len() {
+            a.expr_uses.push(0);
+        }
+        let n_bad = a.intern_name_str(NameId::ANONYMOUS, "UsesForged");
+        let d_bad = a.push_decl(Decl::Axiom {
+            name: n_bad,
+            level_params: Box::new([]),
+            ty: forged_id,
+            is_unsafe: false,
+        });
+
+        // 1. Parallel translation path (`translate_exprs_parallel` directly, plus `from_arena`).
+        #[cfg(feature = "native-io")]
+        {
+            let mut par = OwnedProgram::new();
+            let err_par_direct = par
+                .translate_exprs_parallel(&a, 2)
+                .expect_err("forged 28-bit aliasing Const must fail translate_exprs_parallel");
+            assert!(
+                matches!(err_par_direct.into_outcome(), KernelOutcome::Rejected(ref e) if e.code == "INVALID_NAME"),
+                "expected INVALID_NAME from translate_exprs_parallel"
+            );
+        }
+        let err_par = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 2)
+            .err()
+            .expect("forged 28-bit aliasing Const must fail from_arena");
+        assert!(
+            matches!(err_par.into_outcome(), KernelOutcome::Rejected(ref e) if e.code == "INVALID_NAME"),
+            "expected INVALID_NAME from from_arena"
+        );
+
+        // 2. Sequential incremental path (`sync_exprs`).
+        let mut inc = OwnedProgram::new();
+        let err_sync = inc
+            .sync_exprs(&a)
+            .expect_err("forged 28-bit aliasing Const must fail sync_exprs");
+        assert!(
+            matches!(err_sync.into_outcome(), KernelOutcome::Rejected(ref e) if e.code == "INVALID_NAME"),
+            "expected INVALID_NAME from sync_exprs"
+        );
+
+        // 3. Subset translation path (`from_arena_subset`).
+        let err_sub = OwnedProgram::from_arena_subset(&a, &[d0, d_bad])
+            .err()
+            .expect("forged 28-bit aliasing Const must fail from_arena_subset");
+        assert!(
+            matches!(err_sub.into_outcome(), KernelOutcome::Rejected(ref e) if e.code == "INVALID_NAME"),
+            "expected INVALID_NAME from from_arena_subset"
+        );
+    }
+
+    #[test]
+    fn ind205_from_arena_subset_rejects_cycles_and_accepts_diamonds() {
+        // 1. Valid shared DAG diamond: `App(d1, d1)` where `d1 = App(prop, prop)`.
+        {
+            let mut a = GlobalArena::new();
+            let prop = a.intern_sort(LevelId::ZERO);
+            let d1 = a.intern_app(prop, prop);
+            let d2 = a.intern_app(d1, d1);
+            let n = a.intern_name_str(NameId::ANONYMOUS, "Diamond");
+            let did = a.push_decl(Decl::Axiom {
+                name: n,
+                level_params: Box::new([]),
+                ty: d2,
+                is_unsafe: false,
+            });
+            let (owned, _, map) = OwnedProgram::from_arena_subset(&a, &[did])
+                .expect("valid shared DAG diamond must succeed");
+            assert!(map.contains_key(&d2.0));
+            assert_eq!(owned.decls.len(), 1);
+        }
+
+        // 2. Direct self-cycle: `e = App(e, e)`.
+        {
+            let mut a = GlobalArena::new();
+            let cyc_id = ExprId(a.expr_hot.len() as u32);
+            a.expr_hot.push(ExprHot {
+                tag: ExprTag::App,
+                flags: 0,
+                loose_bvar_range: 0,
+                a: cyc_id.0,
+                b: cyc_id.0,
+                c: 0,
+            });
+            if a.expr_uses.len() + 1 == a.expr_hot.len() {
+                a.expr_uses.push(0);
+            }
+            let n = a.intern_name_str(NameId::ANONYMOUS, "SelfCycle");
+            let did = a.push_decl(Decl::Axiom {
+                name: n,
+                level_params: Box::new([]),
+                ty: cyc_id,
+                is_unsafe: false,
+            });
+            let err = OwnedProgram::from_arena_subset(&a, &[did])
+                .err()
+                .expect("self-cyclic expression must be rejected");
+            assert!(
+                matches!(err.into_outcome(), KernelOutcome::Rejected(ref e) if e.code == "CYCLIC_EXPR"),
+                "expected CYCLIC_EXPR for self-cycle"
+            );
+        }
+
+        // 3. Mutual 2-cycle: `e0 = Lam(prop, e1)`, `e1 = App(e0, prop)`.
+        {
+            let mut a = GlobalArena::new();
+            let prop = a.intern_sort(LevelId::ZERO);
+            let e0 = ExprId(a.expr_hot.len() as u32);
+            let e1 = ExprId(e0.0 + 1);
+            a.expr_hot.push(ExprHot {
+                tag: ExprTag::Lam,
+                flags: 0,
+                loose_bvar_range: 0,
+                a: prop.0,
+                b: e1.0,
+                c: 0,
+            });
+            a.expr_hot.push(ExprHot {
+                tag: ExprTag::App,
+                flags: 0,
+                loose_bvar_range: 0,
+                a: e0.0,
+                b: prop.0,
+                c: 0,
+            });
+            while a.expr_uses.len() < a.expr_hot.len() {
+                a.expr_uses.push(0);
+            }
+            let n = a.intern_name_str(NameId::ANONYMOUS, "MutualCycle");
+            let did = a.push_decl(Decl::Axiom {
+                name: n,
+                level_params: Box::new([]),
+                ty: e0,
+                is_unsafe: false,
+            });
+            let err = OwnedProgram::from_arena_subset(&a, &[did])
+                .err()
+                .expect("mutual 2-cycle expression must be rejected");
+            assert!(
+                matches!(err.into_outcome(), KernelOutcome::Rejected(ref e) if e.code == "CYCLIC_EXPR"),
+                "expected CYCLIC_EXPR for mutual cycle"
+            );
+        }
     }
 }

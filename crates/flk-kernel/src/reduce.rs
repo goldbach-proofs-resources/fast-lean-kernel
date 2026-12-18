@@ -475,6 +475,7 @@ impl Check<'_> {
         match d.kind {
             DeclKind::Def { height, .. } => match self.transparency {
                 crate::TransparencyMode::All => Some(height),
+                // Kernel IR has no `@[instance]` extension table; `Instances` matches `Default`.
                 crate::TransparencyMode::Default | crate::TransparencyMode::Instances => {
                     (height > 0).then_some(height)
                 }

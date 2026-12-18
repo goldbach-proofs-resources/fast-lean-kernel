@@ -407,7 +407,6 @@ impl Check<'_> {
             return Ok(None);
         }
         b.rec = true;
-        b.reflexive |= matches!(self.node(t), Val::Pi(..));
         let (binders, target) = self.telescope(t)?;
         for &y in binders.iter() {
             if self.occurs(b, self.local_type(y), false)? {
@@ -420,6 +419,9 @@ impl Check<'_> {
         if !self.occurs(b, target, false)? {
             return Ok(None);
         }
+        // Detect reflexivity after `telescope` (`whnf`) so abbreviations/aliases like
+        // `abbrev F (X : Type) := Nat -> X` applied to `T` are not missed.
+        b.reflexive |= !binders.is_empty();
         let Val::Const(n, us) = self.node(self.head(target)) else {
             return Err(V2Error::invalid(
                 "BAD_REC_OCC",

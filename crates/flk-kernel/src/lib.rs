@@ -62,6 +62,15 @@ pub enum CheckPolicy {
 /// Delta-unfolding transparency mode for `V2Transaction` elaborator / LSP queries.
 ///
 /// Kernel declaration verification always executes in `TransparencyMode::All`.
+///
+/// Note on `Default` vs `Instances`: kernel IR declarations carry only
+/// `ReducibilityHints::{Abbrev, Regular(height), Opaque}` and do not carry Lean 4
+/// elaborator `@[instance]` environment extension metadata. Consequently, at the
+/// kernel query layer `TransparencyMode::Instances` intentionally behaves identically
+/// to `TransparencyMode::Default` (unfolding `Abbrev` and `Regular` definitions while
+/// keeping `Opaque`-hint definitions and theorems opaque). Callers requiring
+/// Lean-elaborator `@[instance]` filtering must manage that attribute table above the
+/// kernel.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum TransparencyMode {
     /// Full kernel transparency: unfold all definitions (`Abbrev`, `Regular`, `Opaque`-hint defs) and theorems.
@@ -69,7 +78,8 @@ pub enum TransparencyMode {
     All,
     /// Default elaborator transparency: unfold `Abbrev` and `Regular` definitions, keeping `Opaque`-hint defs and theorems opaque.
     Default,
-    /// Instance transparency: unfold `Abbrev` and `Regular` definitions, keeping `Opaque`-hint defs and theorems opaque.
+    /// Kernel-level instance transparency: identical to `Default` because kernel IR lacks
+    /// elaborator `@[instance]` metadata (unfolds `Abbrev` and `Regular`, keeps `Opaque` and theorems opaque).
     Instances,
     /// Reducible-only transparency: unfold only `ReducibilityHints::Abbrev` (`height == u32::MAX`) definitions.
     Reducible,
@@ -91,8 +101,9 @@ use rustc_hash::{FxHashMap as Map, FxHashSet as Set};
 use self::decl::{
     check_header_without_dup, check_reexport_and_upgrade_cycles, check_wave_theorem_cycles,
     check_wave_theorem_cycles_with_deps, collect_unit_direct_deps, collect_wave_theorem_deps,
-    decl_unit_span, map_kernel_outcome, prefix_decl_name, validate_extra_theorems_against_arena,
-    CacheStats, CheckConfig, CheckStats, ElidedDepsCheckpoint, ElidedProofDepGraph,
+    decl_unit_span, expr_has_loose_bvar_exact, map_kernel_outcome, prefix_decl_name,
+    validate_extra_theorems_against_arena, CacheStats, CheckConfig, CheckStats,
+    ElidedDepsCheckpoint, ElidedProofDepGraph,
 };
 use crate::arena::intern::{ArenaCheckpoint, GlobalArena, InductiveBlockSpan};
 use crate::types::{
@@ -675,6 +686,7 @@ impl<'a> Check<'a> {
     pub(crate) fn can_unfold_kind(&self, kind: DeclKind) -> bool {
         match self.transparency {
             TransparencyMode::All => matches!(kind, DeclKind::Def { .. } | DeclKind::Thm(_)),
+            // Kernel IR has no `@[instance]` extension table; `Instances` matches `Default`.
             TransparencyMode::Default | TransparencyMode::Instances => {
                 matches!(kind, DeclKind::Def { height, .. } if height > 0)
             }
@@ -5030,7 +5042,9 @@ fn validate_tx_expr(arena: &GlobalArena, expr: ExprId) -> R<()> {
             format!("expression id {} out of bounds", expr.0),
         ));
     };
-    if hot.loose_bvar_range > 0 {
+    if hot.loose_bvar_range > 0
+        && (hot.loose_bvar_range != u16::MAX || expr_has_loose_bvar_exact(arena, expr))
+    {
         return Err(V2Error::invalid(
             "LOOSE_BVAR",
             format!("expression {} contains loose bound variables", expr.0),
@@ -7406,5 +7420,54 @@ mod eval_workspace_tests {
             v = args[1];
         }
         assert_eq!(v, x);
+    }
+
+    #[test]
+    fn ind205_validate_tx_expr_saturated_u16_max_exact_fallback() {
+        use crate::types::{BinderInfo, LevelId};
+
+        // 1. Real 65,536-nested closed lambda saturating `loose_bvar_range` to `u16::MAX`
+        //    must be accepted by `validate_tx_expr` via `expr_has_loose_bvar_exact`.
+        let mut a = GlobalArena::new_uninterned();
+        let prop = a.push_uninterned_sort(LevelId::ZERO);
+        let mut closed = a.push_uninterned_bvar(65_535);
+        for _ in 0..65_536 {
+            closed = a.push_uninterned_lam(NameId::ANONYMOUS, prop, closed, BinderInfo::Default);
+        }
+        assert_eq!(a.loose_bvar_range(closed), u16::MAX);
+        validate_tx_expr(&a, closed).expect(
+            "closed 65,536-binder lambda with saturated u16::MAX must pass validate_tx_expr",
+        );
+
+        // 2. Real 65,536-nested OPEN lambda (`BVar(65_536)` escapes by 1) with saturated
+        //    `loose_bvar_range == u16::MAX` must still be rejected with `LOOSE_BVAR`.
+        let mut open = a.push_uninterned_bvar(65_536);
+        for _ in 0..65_536 {
+            open = a.push_uninterned_lam(NameId::ANONYMOUS, prop, open, BinderInfo::Default);
+        }
+        assert_eq!(a.loose_bvar_range(open), u16::MAX);
+        let err = validate_tx_expr(&a, open)
+            .expect_err("open 65,536-binder lambda must be rejected with LOOSE_BVAR");
+        assert!(
+            matches!(err.into_outcome(), KernelOutcome::Rejected(ref e) if e.code == "LOOSE_BVAR"),
+            "expected LOOSE_BVAR for escaping BVar(65_536)"
+        );
+
+        // 3. End-to-end through `V2Transaction::infer_expr`: a closed term whose `loose_bvar_range`
+        //    saturated to `u16::MAX` still typechecks cleanly.
+        let mut a2 = GlobalArena::new();
+        let prop2 = a2.intern_sort(LevelId::ZERO);
+        let mut session = V2Session::new(CheckConfig::default());
+        assert!(matches!(
+            session.verify_wave_durable(&a2, 0),
+            KernelOutcome::Accepted
+        ));
+        let mut tx = session.try_begin_tx(&mut a2).unwrap();
+        let lam_closed =
+            tx.arena_mut()
+                .intern_lam(NameId::ANONYMOUS, prop2, prop2, BinderInfo::Default);
+        tx.arena_mut().expr_hot[lam_closed.0 as usize].loose_bvar_range = u16::MAX;
+        let ctx = LocalCtx::new();
+        assert!(tx.infer_expr(&ctx, lam_closed, &[]).is_ok());
     }
 }
