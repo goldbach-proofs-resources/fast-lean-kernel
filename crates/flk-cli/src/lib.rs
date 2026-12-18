@@ -7,8 +7,9 @@ use flk_builtins_audit::{
 use flk_frontend::daemon::{serve_stdio, CheckOutcome, CheckRequest, CheckResponse, DaemonBackend};
 use flk_frontend::io::check_file_v2;
 use flk_frontend::parse::kproof::{
-    load_kproof_overlay_bytes, load_kproof_overlay_daemon_with_demoted_bytes,
-    read_kproof_file_bounded, DEFAULT_MAX_KPROOF_FILE_BYTES,
+    decode_kproof_decls_detached_with_scratch, load_kproof_overlay_bytes,
+    load_kproof_overlay_daemon_bytes_with_scratch, load_kproof_overlay_daemon_with_demoted_bytes,
+    read_kproof_file_bounded, KProofParseScratch, DEFAULT_MAX_KPROOF_FILE_BYTES,
 };
 use flk_frontend::parse::ndjson::{
     parse_ndjson_file_bounded, parse_ndjson_file_direct_bounded,
@@ -1550,122 +1551,195 @@ impl LazyAxiomTracker {
     }
 }
 
-/// Single shared transitive axiom-closure engine used by both one-shot CLI (`--kproof`,
-/// `--olean`, `--lazy-proofs`, NDJSON) and incremental `--serve-kproof` daemon auditing.
+/// Sparse two-level paged bitset (4096 bits / 512 B per page) with O(touched) reset.
+/// Eliminates the O(arena.expr_hot.len()) (~400 MiB on Mathlib) per-daemon / per-worker
+/// generation-array allocation while keeping dense local traversals cache-hot.
+#[derive(Default)]
+struct PagedBitset {
+    /// Maps `page_idx = idx >> 12` -> slot in `pages` (`u32::MAX` = untouched).
+    dir: Vec<u32>,
+    /// Reusable pool of 4096-bit pages (`[u64; 64]`).
+    pages: Vec<[u64; 64]>,
+    /// `(dir_idx, page_slot)` entries dirtied during the current traversal.
+    dirty: Vec<(u32, u32)>,
+    /// Distinct elements inserted since the last reset.
+    count: usize,
+}
+
+impl PagedBitset {
+    #[inline]
+    fn insert(&mut self, idx: usize) -> bool {
+        let page_idx = idx >> 12;
+        let word_idx = (idx >> 6) & 63;
+        let bit = 1u64 << (idx & 63);
+        if page_idx >= self.dir.len() {
+            self.dir.resize(page_idx + 1, u32::MAX);
+        }
+        let slot = match self.dir[page_idx] {
+            u32::MAX => {
+                let s = self.dirty.len();
+                if s == self.pages.len() {
+                    self.pages.push([0u64; 64]);
+                }
+                self.dir[page_idx] = s as u32;
+                self.dirty.push((page_idx as u32, s as u32));
+                s
+            }
+            s => s as usize,
+        };
+        let w = &mut self.pages[slot][word_idx];
+        if (*w & bit) != 0 {
+            return false;
+        }
+        *w |= bit;
+        self.count += 1;
+        true
+    }
+
+    fn clear_and_cap(&mut self) {
+        for &(dir_idx, slot) in &self.dirty {
+            self.pages[slot as usize] = [0u64; 64];
+            self.dir[dir_idx as usize] = u32::MAX;
+        }
+        self.dirty.clear();
+        self.count = 0;
+        const MAX_POOLED_PAGES: usize = 256; // 128 KiB warm cap
+        if self.pages.len() > MAX_POOLED_PAGES {
+            self.pages.truncate(MAX_POOLED_PAGES);
+            self.pages.shrink_to(MAX_POOLED_PAGES);
+        }
+        const MAX_DIR_CAP: usize = 65_536; // covers 268M exprs in 256 KiB
+        if self.dir.capacity() > MAX_DIR_CAP {
+            self.dir.clear();
+            self.dir.shrink_to(0);
+        }
+    }
+}
+
+/// Single shared transitive axiom-closure engine used by one-shot CLI (`--kproof`,
+/// `--olean`, `--lazy-proofs`, NDJSON), incremental `--serve-kproof` daemon auditing, and
+/// parallel `check_batch` workers.
+///
+/// `extra_decls` optionally supplies detached candidate declarations indexed virtually at
+/// `arena.decls.len() .. arena.decls.len() + extra_decls.len()` without mutating `arena.decls`.
 #[allow(clippy::too_many_arguments)]
 fn collect_transitive_axioms_core(
     arena: &GlobalArena,
+    extra_decls: &[Decl],
     wk: &WellKnownNames,
     roots: &[usize],
     lazy_axioms: Option<&LazyAxiomTracker>,
-    visited_decl_gen: &mut [u32],
-    visited_expr_gen: &mut [u32],
-    gen: u32,
+    visited_decls: &mut PagedBitset,
+    visited_exprs: &mut PagedBitset,
     mut for_each_decl_by_name: impl FnMut(NameId, &mut dyn FnMut(usize)),
     mut for_each_extra_theorem: impl FnMut(NameId, &mut dyn FnMut(ExprId, ExprId)),
 ) -> Vec<String> {
+    let base_decls_len = arena.decls.len();
+    let total_decls_len = base_decls_len + extra_decls.len();
+    let expr_len = arena.expr_hot.len();
+
     let mut decl_stack: Vec<usize> = Vec::with_capacity(roots.len());
     let mut expr_stack: Vec<ExprId> = Vec::new();
     let mut implicit_seen = ImplicitDepFlags::default();
     let mut used_axioms = Vec::new();
     let mut seen_axiom_names = HashSet::new();
 
-    let push_decl = |idx: usize, visited_decl: &mut [u32], stack: &mut Vec<usize>| {
-        if let Some(slot) = visited_decl.get_mut(idx) {
-            if *slot != gen {
-                *slot = gen;
-                stack.push(idx);
-            }
+    let push_decl = |idx: usize, visited: &mut PagedBitset, stack: &mut Vec<usize>| {
+        if idx < total_decls_len && visited.insert(idx) {
+            stack.push(idx);
         }
     };
 
-    let push_expr = |eid: ExprId, visited_expr: &mut [u32], stack: &mut Vec<ExprId>| {
-        if let Some(slot) = visited_expr.get_mut(eid.0 as usize) {
-            if *slot != gen {
-                *slot = gen;
-                stack.push(eid);
-            }
+    let push_expr = |eid: ExprId, visited: &mut PagedBitset, stack: &mut Vec<ExprId>| {
+        let idx = eid.0 as usize;
+        if idx < expr_len && visited.insert(idx) {
+            stack.push(eid);
         }
     };
 
     for &root in roots {
-        push_decl(root, visited_decl_gen, &mut decl_stack);
+        push_decl(root, visited_decls, &mut decl_stack);
     }
 
     while let Some(decl_idx) = decl_stack.pop() {
-        match &arena.decls[decl_idx] {
+        let decl = if decl_idx < base_decls_len {
+            &arena.decls[decl_idx]
+        } else {
+            &extra_decls[decl_idx - base_decls_len]
+        };
+        match decl {
             Decl::Axiom { name, ty, .. } => {
                 let is_demoted_theorem =
                     lazy_axioms.is_some_and(|la| la.demoted_theorem_slots.contains(&decl_idx));
                 if is_demoted_theorem {
-                    push_expr(*ty, visited_expr_gen, &mut expr_stack);
+                    push_expr(*ty, visited_exprs, &mut expr_stack);
                     if let Some(deps) =
                         lazy_axioms.and_then(|la| la.stripped_val_deps.get(&decl_idx))
                     {
                         for &dep_idx in deps {
-                            push_decl(dep_idx, visited_decl_gen, &mut decl_stack);
+                            push_decl(dep_idx, visited_decls, &mut decl_stack);
                         }
                     }
                     for_each_extra_theorem(*name, &mut |extra_ty, extra_val| {
-                        push_expr(extra_ty, visited_expr_gen, &mut expr_stack);
-                        push_expr(extra_val, visited_expr_gen, &mut expr_stack);
+                        push_expr(extra_ty, visited_exprs, &mut expr_stack);
+                        push_expr(extra_val, visited_exprs, &mut expr_stack);
                     });
                 } else {
                     let formatted = arena.format_name(*name);
                     if seen_axiom_names.insert(formatted.clone()) {
                         used_axioms.push(formatted);
                     }
-                    push_expr(*ty, visited_expr_gen, &mut expr_stack);
+                    push_expr(*ty, visited_exprs, &mut expr_stack);
                 }
             }
             Decl::Theorem { name, ty, val, .. } => {
-                push_expr(*ty, visited_expr_gen, &mut expr_stack);
-                push_expr(*val, visited_expr_gen, &mut expr_stack);
+                push_expr(*ty, visited_exprs, &mut expr_stack);
+                push_expr(*val, visited_exprs, &mut expr_stack);
                 if let Some(deps) = lazy_axioms.and_then(|la| la.stripped_val_deps.get(&decl_idx)) {
                     for &dep_idx in deps {
-                        push_decl(dep_idx, visited_decl_gen, &mut decl_stack);
+                        push_decl(dep_idx, visited_decls, &mut decl_stack);
                     }
                 }
                 for_each_extra_theorem(*name, &mut |extra_ty, extra_val| {
-                    push_expr(extra_ty, visited_expr_gen, &mut expr_stack);
-                    push_expr(extra_val, visited_expr_gen, &mut expr_stack);
+                    push_expr(extra_ty, visited_exprs, &mut expr_stack);
+                    push_expr(extra_val, visited_exprs, &mut expr_stack);
                 });
             }
             Decl::Definition { ty, val, .. } | Decl::Opaque { ty, val, .. } => {
-                push_expr(*ty, visited_expr_gen, &mut expr_stack);
-                push_expr(*val, visited_expr_gen, &mut expr_stack);
+                push_expr(*ty, visited_exprs, &mut expr_stack);
+                push_expr(*val, visited_exprs, &mut expr_stack);
             }
             Decl::Quot { ty, .. } => {
-                push_expr(*ty, visited_expr_gen, &mut expr_stack);
+                push_expr(*ty, visited_exprs, &mut expr_stack);
             }
             Decl::Inductive(info) => {
-                push_expr(info.ty, visited_expr_gen, &mut expr_stack);
+                push_expr(info.ty, visited_exprs, &mut expr_stack);
                 for &sibling_name in &info.all {
                     for_each_decl_by_name(sibling_name, &mut |idx| {
-                        push_decl(idx, visited_decl_gen, &mut decl_stack);
+                        push_decl(idx, visited_decls, &mut decl_stack);
                     });
                 }
                 for &ctor_name in &info.ctors {
                     for_each_decl_by_name(ctor_name, &mut |idx| {
-                        push_decl(idx, visited_decl_gen, &mut decl_stack);
+                        push_decl(idx, visited_decls, &mut decl_stack);
                     });
                 }
             }
             Decl::Constructor(info) => {
-                push_expr(info.ty, visited_expr_gen, &mut expr_stack);
+                push_expr(info.ty, visited_exprs, &mut expr_stack);
                 for_each_decl_by_name(info.indep_ind, &mut |idx| {
-                    push_decl(idx, visited_decl_gen, &mut decl_stack);
+                    push_decl(idx, visited_decls, &mut decl_stack);
                 });
             }
             Decl::Recursor(info) => {
-                push_expr(info.ty, visited_expr_gen, &mut expr_stack);
+                push_expr(info.ty, visited_exprs, &mut expr_stack);
                 for &ind_name in &info.all {
                     for_each_decl_by_name(ind_name, &mut |idx| {
-                        push_decl(idx, visited_decl_gen, &mut decl_stack);
+                        push_decl(idx, visited_decls, &mut decl_stack);
                     });
                 }
                 for rule in &info.rules {
-                    push_expr(rule.rhs, visited_expr_gen, &mut expr_stack);
+                    push_expr(rule.rhs, visited_exprs, &mut expr_stack);
                 }
             }
         }
@@ -1675,16 +1749,13 @@ fn collect_transitive_axioms_core(
             wk,
             &mut expr_stack,
             &mut implicit_seen,
-            |eid| match visited_expr_gen.get_mut(eid.0 as usize) {
-                Some(slot) if *slot != gen => {
-                    *slot = gen;
-                    true
-                }
-                _ => false,
+            |eid| {
+                let idx = eid.0 as usize;
+                idx < expr_len && visited_exprs.insert(idx)
             },
             |name| {
                 for_each_decl_by_name(name, &mut |idx| {
-                    push_decl(idx, visited_decl_gen, &mut decl_stack);
+                    push_decl(idx, visited_decls, &mut decl_stack);
                 });
             },
         );
@@ -1712,16 +1783,16 @@ fn collect_transitive_axioms_with_lazy(
     }
 
     let wk = WellKnownNames::from_arena(arena);
-    let mut visited_decl_gen = vec![0u32; arena.decls.len()];
-    let mut visited_expr_gen = vec![0u32; arena.expr_hot.len()];
+    let mut visited_decls = PagedBitset::default();
+    let mut visited_exprs = PagedBitset::default();
     collect_transitive_axioms_core(
         arena,
+        &[],
         &wk,
         roots,
         lazy_axioms,
-        &mut visited_decl_gen,
-        &mut visited_expr_gen,
-        1,
+        &mut visited_decls,
+        &mut visited_exprs,
         |name, push| {
             if let Some(indices) = name_to_decls.get(&name) {
                 for &idx in indices {
@@ -4160,12 +4231,664 @@ fn clamp_daemon_request_threads(requested: Option<usize>, ceiling: usize) -> usi
     requested.unwrap_or(max_threads).clamp(1, max_threads)
 }
 
+fn wk_has_all_audit_names(wk: &WellKnownNames) -> bool {
+    wk.nat.is_some()
+        && wk.nat_zero.is_some()
+        && wk.nat_succ.is_some()
+        && wk.nat_beq.is_some()
+        && wk.nat_ble.is_some()
+        && wk.bool_.is_some()
+        && wk.bool_true.is_some()
+        && wk.bool_false.is_some()
+        && wk.string.is_some()
+        && wk.string_of_list.is_some()
+        && wk.string_mk.is_some()
+        && wk.list.is_some()
+        && wk.list_nil.is_some()
+        && wk.list_cons.is_some()
+        && wk.char_.is_some()
+        && wk.char_of_nat.is_some()
+}
+
+fn is_audit_well_known_name(arena: &GlobalArena, nid: NameId) -> bool {
+    const AUDIT_WK_PATHS: &[&[&str]] = &[
+        &["Nat"],
+        &["Nat", "zero"],
+        &["Nat", "succ"],
+        &["Nat", "beq"],
+        &["Nat", "ble"],
+        &["Bool"],
+        &["Bool", "true"],
+        &["Bool", "false"],
+        &["String"],
+        &["String", "ofList"],
+        &["String", "mk"],
+        &["List"],
+        &["List", "nil"],
+        &["List", "cons"],
+        &["Char"],
+        &["Char", "ofNat"],
+    ];
+    AUDIT_WK_PATHS
+        .iter()
+        .any(|path| arena.lookup_name_path(path) == Some(nid))
+}
+
+/// Return `true` iff any `ty` or `val` inside `decls` references a constant/projection name
+/// declared in `decls` itself (self-reference or intra-bundle dependency).
+fn decls_have_internal_const_ref(arena: &GlobalArena, decls: &[Decl]) -> bool {
+    if decls.is_empty() {
+        return false;
+    }
+    let single_name = (decls.len() == 1).then(|| decls[0].name());
+    let multi_names: Option<FxHashSet<NameId>> = if decls.len() > 1 {
+        Some(decls.iter().map(Decl::name).collect())
+    } else {
+        None
+    };
+    let is_internal = |nid: NameId| -> bool {
+        if let Some(s) = single_name {
+            nid == s
+        } else {
+            multi_names.as_ref().is_some_and(|set| set.contains(&nid))
+        }
+    };
+
+    let expr_len = arena.expr_hot.len();
+    let mut stack: Vec<ExprId> = Vec::with_capacity(decls.len() * 2);
+    let mut seen: FxHashSet<ExprId> = FxHashSet::default();
+    for decl in decls {
+        if let Decl::Theorem { ty, val, .. } = decl {
+            if seen.insert(*ty) {
+                stack.push(*ty);
+            }
+            if seen.insert(*val) {
+                stack.push(*val);
+            }
+        }
+    }
+    while let Some(eid) = stack.pop() {
+        if (eid.0 as usize) >= expr_len {
+            continue;
+        }
+        let hot = arena.get_expr(eid);
+        match hot.tag {
+            ExprTag::Const => {
+                if is_internal(NameId(hot.a)) {
+                    return true;
+                }
+            }
+            ExprTag::Proj => {
+                if is_internal(NameId(hot.a)) {
+                    return true;
+                }
+                let child = ExprId(hot.c);
+                if seen.insert(child) {
+                    stack.push(child);
+                }
+            }
+            ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                let a = ExprId(hot.a);
+                let b = ExprId(hot.b);
+                if seen.insert(a) {
+                    stack.push(a);
+                }
+                if seen.insert(b) {
+                    stack.push(b);
+                }
+            }
+            ExprTag::LetE => {
+                let a = ExprId(hot.a);
+                let b = ExprId(hot.b);
+                let c = ExprId(hot.c);
+                if seen.insert(a) {
+                    stack.push(a);
+                }
+                if seen.insert(b) {
+                    stack.push(b);
+                }
+                if seen.insert(c) {
+                    stack.push(c);
+                }
+            }
+            ExprTag::MData => {
+                let a = ExprId(hot.a);
+                if seen.insert(a) {
+                    stack.push(a);
+                }
+            }
+            ExprTag::BVar | ExprTag::Sort | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => {}
+        }
+    }
+    false
+}
+
+/// Immutable shared view of a daemon backend's verified base indexes and axiom policy,
+/// safe to share across worker threads during parallel `check_batch` auditing.
+struct DaemonAuditBase<'a> {
+    arena: &'a GlobalArena,
+    base_decls_len: usize,
+    base_name_to_decls: &'a FxHashMap<NameId, Vec<usize>>,
+    base_special_formatted_names: &'a FxHashMap<String, Vec<usize>>,
+    base_extra_theorems_by_name: &'a FxHashMap<NameId, Vec<(ExprId, ExprId)>>,
+    base_lazy_axioms: Option<&'a LazyAxiomTracker>,
+    default_allowed_axioms: Option<&'a [String]>,
+    default_allowed_set: Option<&'a HashSet<String>>,
+    default_check_axioms_of: &'a [String],
+    base_taint_reasons: &'a [String],
+}
+
+impl<'a> DaemonAuditBase<'a> {
+    fn lookup_decls_by_name(
+        &self,
+        delta_name_to_decls: &FxHashMap<NameId, Vec<usize>>,
+        name: NameId,
+        out: &mut Vec<usize>,
+    ) {
+        if let Some(indices) = self.base_name_to_decls.get(&name) {
+            out.extend_from_slice(indices);
+        }
+        if let Some(indices) = delta_name_to_decls.get(&name) {
+            out.extend_from_slice(indices);
+        }
+    }
+
+    fn resolve_daemon_roots(
+        &self,
+        delta_name_to_decls: &FxHashMap<NameId, Vec<usize>>,
+        delta_special_formatted_names: &FxHashMap<String, Vec<usize>>,
+        targets: &[String],
+    ) -> (Vec<usize>, Vec<String>) {
+        let mut roots = Vec::new();
+        let mut missing = Vec::new();
+
+        for target in targets {
+            let before = roots.len();
+            if !target.is_empty() && target != "[anonymous]" {
+                let parts: Vec<&str> = target.split('.').collect();
+                if let Some(nid) = self.arena.lookup_name_path(&parts) {
+                    if self.arena.format_name(nid) == *target {
+                        self.lookup_decls_by_name(delta_name_to_decls, nid, &mut roots);
+                    }
+                }
+            }
+            if let Some(entries) = self.base_special_formatted_names.get(target.as_str()) {
+                roots.extend_from_slice(entries);
+            }
+            if let Some(entries) = delta_special_formatted_names.get(target.as_str()) {
+                roots.extend_from_slice(entries);
+            }
+            if roots.len() == before {
+                missing.push(target.clone());
+            }
+        }
+
+        (roots, missing)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn audit_axioms(
+        &self,
+        wk: &WellKnownNames,
+        delta_decls_slice: &[Decl],
+        extra_decls_for_core: &[Decl],
+        kproof_root_names: &[NameId],
+        req_allowed: Option<&[String]>,
+        req_roots: Option<&[String]>,
+        extra_theorems: &[Decl],
+        outcome: &mut KernelOutcome,
+        visited_decls: &mut PagedBitset,
+        visited_exprs: &mut PagedBitset,
+    ) -> (Vec<String>, Vec<String>, usize) {
+        let base_decls = self.base_decls_len;
+        let mut delta_name_to_decls: FxHashMap<NameId, Vec<usize>> = FxHashMap::default();
+        let mut delta_special_formatted_names: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+        for (off, decl) in delta_decls_slice.iter().enumerate() {
+            let nid = decl.name();
+            delta_name_to_decls
+                .entry(nid)
+                .or_default()
+                .push(base_decls + off);
+            if name_needs_formatted_fallback(self.arena, nid) {
+                delta_special_formatted_names
+                    .entry(self.arena.format_name(nid))
+                    .or_default()
+                    .push(base_decls + off);
+            }
+        }
+
+        let mut delta_extra_theorems_by_name: FxHashMap<NameId, Vec<(ExprId, ExprId)>> =
+            FxHashMap::default();
+        for extra in extra_theorems {
+            if let Decl::Theorem { name, ty, val, .. } = extra {
+                delta_extra_theorems_by_name
+                    .entry(*name)
+                    .or_default()
+                    .push((*ty, *val));
+            }
+        }
+
+        if matches!(req_roots, Some([])) {
+            if matches!(outcome, KernelOutcome::Accepted) {
+                *outcome = KernelOutcome::Rejected(KernelError::new(
+                    "INVALID_AXIOM_ROOTS",
+                    "empty roots array is not allowed in daemon audit request",
+                ));
+            }
+            return (Vec::new(), Vec::new(), 0);
+        }
+
+        let mut kproof_roots = Vec::new();
+        let mut seen_kproof_names = HashSet::with_capacity(kproof_root_names.len());
+        for &nid in kproof_root_names {
+            if seen_kproof_names.insert(nid) {
+                self.lookup_decls_by_name(&delta_name_to_decls, nid, &mut kproof_roots);
+            }
+        }
+        kproof_roots.sort_unstable();
+        kproof_roots.dedup();
+
+        let (mut roots, mut missing_roots, roots_cover_all_kproof) =
+            if self.default_allowed_axioms.is_some() {
+                let mut r = kproof_roots.clone();
+                let mut m = Vec::new();
+                if !self.default_check_axioms_of.is_empty() {
+                    let (dr, dm) = self.resolve_daemon_roots(
+                        &delta_name_to_decls,
+                        &delta_special_formatted_names,
+                        self.default_check_axioms_of,
+                    );
+                    r.extend(dr);
+                    m.extend(dm);
+                }
+                if let Some(explicit) = req_roots {
+                    let (er, em) = self.resolve_daemon_roots(
+                        &delta_name_to_decls,
+                        &delta_special_formatted_names,
+                        explicit,
+                    );
+                    r.extend(er);
+                    m.extend(em);
+                }
+                (r, m, true)
+            } else if !self.default_check_axioms_of.is_empty() {
+                let (mut r, mut m) = self.resolve_daemon_roots(
+                    &delta_name_to_decls,
+                    &delta_special_formatted_names,
+                    self.default_check_axioms_of,
+                );
+                if let Some(explicit) = req_roots {
+                    let (er, em) = self.resolve_daemon_roots(
+                        &delta_name_to_decls,
+                        &delta_special_formatted_names,
+                        explicit,
+                    );
+                    r.extend(er);
+                    m.extend(em);
+                }
+                (r, m, false)
+            } else if let Some(explicit) = req_roots {
+                let (r, m) = self.resolve_daemon_roots(
+                    &delta_name_to_decls,
+                    &delta_special_formatted_names,
+                    explicit,
+                );
+                (r, m, false)
+            } else {
+                (kproof_roots.clone(), Vec::new(), true)
+            };
+        missing_roots.sort();
+        missing_roots.dedup();
+        roots.sort_unstable();
+        roots.dedup();
+
+        let mut total_touched_decls = 0usize;
+        let run_collect = |root_slice: &[usize],
+                           v_decls: &mut PagedBitset,
+                           v_exprs: &mut PagedBitset|
+         -> (Vec<String>, usize) {
+            v_decls.clear_and_cap();
+            v_exprs.clear_and_cap();
+            let used = collect_transitive_axioms_core(
+                self.arena,
+                extra_decls_for_core,
+                wk,
+                root_slice,
+                self.base_lazy_axioms,
+                v_decls,
+                v_exprs,
+                |name, push| {
+                    for map in [self.base_name_to_decls, &delta_name_to_decls] {
+                        if let Some(indices) = map.get(&name) {
+                            for &idx in indices {
+                                push(idx);
+                            }
+                        }
+                    }
+                },
+                |name, push| {
+                    for map in [
+                        self.base_extra_theorems_by_name,
+                        &delta_extra_theorems_by_name,
+                    ] {
+                        if let Some(extras) = map.get(&name) {
+                            for &(extra_ty, extra_val) in extras {
+                                push(extra_ty, extra_val);
+                            }
+                        }
+                    }
+                },
+            );
+            (used, v_decls.count)
+        };
+
+        let (used_axioms, touched_main) = run_collect(&roots, visited_decls, visited_exprs);
+        total_touched_decls += touched_main;
+
+        // Server CLI `--allowed-axioms` is an un-widenable security ceiling: client requests may
+        // only narrow (intersect) it, never add axioms outside the server whitelist.
+        let disallowed_axioms = match (self.default_allowed_set, req_allowed) {
+            (Some(server_set), Some(client)) => {
+                let client_set: HashSet<&str> = client
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|ax| server_set.contains(*ax))
+                    .collect();
+                used_axioms
+                    .iter()
+                    .filter(|ax| !client_set.contains(ax.as_str()))
+                    .cloned()
+                    .collect()
+            }
+            (Some(server_set), None) => used_axioms
+                .iter()
+                .filter(|ax| !server_set.contains(ax.as_str()))
+                .cloned()
+                .collect(),
+            (None, Some(client)) => {
+                let client_set: HashSet<&str> = client.iter().map(String::as_str).collect();
+                used_axioms
+                    .iter()
+                    .filter(|ax| !client_set.contains(ax.as_str()))
+                    .cloned()
+                    .collect()
+            }
+            (None, None) => Vec::new(),
+        };
+
+        if matches!(outcome, KernelOutcome::Accepted) {
+            let roots_eq_kproof = roots == kproof_roots;
+            let kproof_compiler_ax = if kproof_roots.is_empty() {
+                None
+            } else if roots_eq_kproof {
+                used_axioms
+                    .iter()
+                    .find(|a| is_compiler_trust_axiom_name(a))
+                    .cloned()
+            } else if roots_cover_all_kproof
+                && !used_axioms.iter().any(|a| is_compiler_trust_axiom_name(a))
+            {
+                None
+            } else {
+                let (kp_used, touched_kp) =
+                    run_collect(&kproof_roots, visited_decls, visited_exprs);
+                total_touched_decls += touched_kp;
+                kp_used
+                    .iter()
+                    .find(|a| is_compiler_trust_axiom_name(a))
+                    .cloned()
+            };
+
+            if let Some(ax) = kproof_compiler_ax {
+                *outcome = KernelOutcome::Declined(format!("unsupported compiler axiom: {ax}"));
+            } else if !missing_roots.is_empty() {
+                *outcome = unknown_decl_roots_error(&missing_roots);
+            } else if !disallowed_axioms.is_empty() {
+                *outcome = disallowed_axioms_error(&disallowed_axioms);
+            } else if let Some(ax) = used_axioms.iter().find(|a| is_compiler_trust_axiom_name(a)) {
+                *outcome = KernelOutcome::Declined(format!("unsupported compiler axiom: {ax}"));
+            }
+        }
+
+        (used_axioms, disallowed_axioms, total_touched_decls)
+    }
+
+    fn build_response(
+        &self,
+        kernel_outcome: KernelOutcome,
+        decls: u64,
+        parse_ms: u64,
+        elapsed_ms: u64,
+        used_axioms: Vec<String>,
+        disallowed_axioms: Vec<String>,
+    ) -> CheckResponse {
+        let (outcome, error) = match kernel_outcome {
+            KernelOutcome::Accepted => (CheckOutcome::Accepted, None),
+            KernelOutcome::Rejected(err) => (CheckOutcome::Rejected, Some(err.to_string())),
+            KernelOutcome::Declined(reason) => (CheckOutcome::Declined, Some(reason)),
+        };
+        let mut taint_reasons = self.base_taint_reasons.to_vec();
+        let mut push_taint = |label: &'static str| {
+            if !taint_reasons.iter().any(|r| r == label) {
+                taint_reasons.push(label.to_string());
+            }
+        };
+        if used_axioms.iter().any(|a| is_compiler_trust_axiom(a)) {
+            push_taint(VerificationTaint::TrustCompilerAxiomsPresent.as_str());
+        }
+        if used_axioms.iter().any(|a| a == "sorryAx") {
+            push_taint(VerificationTaint::SorryAxiomsPresent.as_str());
+        }
+        if outcome == CheckOutcome::Accepted
+            && used_axioms.iter().any(|a| {
+                !is_standard_lean_axiom(a) && !is_compiler_trust_axiom(a) && a != "sorryAx"
+            })
+        {
+            push_taint(VerificationTaint::PermittedExtraAxioms.as_str());
+        }
+        CheckResponse {
+            outcome,
+            decls,
+            elapsed_ms,
+            parse_ms,
+            used_axioms,
+            disallowed_axioms,
+            taint_reasons,
+            error,
+        }
+    }
+}
+
+enum BatchPayload {
+    Inline,
+    Owned(Vec<u8>),
+    Deferred,
+    Error(Box<CheckResponse>),
+}
+
+fn load_daemon_request_bytes(
+    req: &CheckRequest,
+    kproof_roots: &[PathBuf],
+    base_taint_reasons: &[String],
+    started: Instant,
+) -> Result<Vec<u8>, Box<CheckResponse>> {
+    if let Some(inline) = req.kproof_bytes.as_ref() {
+        if inline.len() as u64 > DEFAULT_MAX_KPROOF_FILE_BYTES {
+            let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            return Err(Box::new(CheckResponse {
+                outcome: CheckOutcome::Rejected,
+                decls: 0,
+                elapsed_ms,
+                parse_ms: 0,
+                used_axioms: Vec::new(),
+                disallowed_axioms: Vec::new(),
+                taint_reasons: base_taint_reasons.to_vec(),
+                error: Some("kproof_limit: kproof payload exceeds maximum size limit".to_string()),
+            }));
+        }
+        return Ok(inline.clone());
+    }
+    let (resolved_path, kproof_file, kproof_meta) =
+        match open_daemon_kproof_file(&req.kproof, kproof_roots) {
+            Ok(opened) => opened,
+            Err(sanitized) => {
+                let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                return Err(Box::new(CheckResponse {
+                    outcome: CheckOutcome::Error,
+                    decls: 0,
+                    elapsed_ms,
+                    parse_ms: 0,
+                    used_axioms: Vec::new(),
+                    disallowed_axioms: Vec::new(),
+                    taint_reasons: base_taint_reasons.to_vec(),
+                    error: Some(sanitized.to_string()),
+                }));
+            }
+        };
+    read_open_regular_file_bounded(
+        kproof_file,
+        kproof_meta,
+        &resolved_path,
+        DEFAULT_MAX_KPROOF_FILE_BYTES,
+        "kproof_io",
+        "kproof_limit",
+    )
+    .map_err(|err| {
+        Box::new(map_daemon_kproof_load_error(
+            err,
+            kproof_roots,
+            base_taint_reasons,
+            started,
+        ))
+    })
+}
+
+fn load_batch_payload(
+    req: &CheckRequest,
+    kproof_roots: &[PathBuf],
+    base_taint_reasons: &[String],
+    started: Instant,
+    window_bytes_used: &std::sync::atomic::AtomicU64,
+    max_window_bytes: u64,
+) -> BatchPayload {
+    if let Some(inline) = req.kproof_bytes.as_deref() {
+        if inline.len() as u64 > DEFAULT_MAX_KPROOF_FILE_BYTES {
+            let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            BatchPayload::Error(Box::new(CheckResponse {
+                outcome: CheckOutcome::Rejected,
+                decls: 0,
+                elapsed_ms,
+                parse_ms: 0,
+                used_axioms: Vec::new(),
+                disallowed_axioms: Vec::new(),
+                taint_reasons: base_taint_reasons.to_vec(),
+                error: Some("kproof_limit: kproof payload exceeds maximum size limit".to_string()),
+            }))
+        } else {
+            BatchPayload::Inline
+        }
+    } else {
+        let (resolved_path, kproof_file, kproof_meta) =
+            match open_daemon_kproof_file(&req.kproof, kproof_roots) {
+                Ok(opened) => opened,
+                Err(sanitized) => {
+                    let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                    return BatchPayload::Error(Box::new(CheckResponse {
+                        outcome: CheckOutcome::Error,
+                        decls: 0,
+                        elapsed_ms,
+                        parse_ms: 0,
+                        used_axioms: Vec::new(),
+                        disallowed_axioms: Vec::new(),
+                        taint_reasons: base_taint_reasons.to_vec(),
+                        error: Some(sanitized.to_string()),
+                    }));
+                }
+            };
+        let file_len = kproof_meta.len();
+        if file_len <= DEFAULT_MAX_KPROOF_FILE_BYTES {
+            let mut cur = window_bytes_used.load(std::sync::atomic::Ordering::Relaxed);
+            loop {
+                let next = cur.saturating_add(file_len);
+                if cur > 0 && next > max_window_bytes {
+                    return BatchPayload::Deferred;
+                }
+                match window_bytes_used.compare_exchange_weak(
+                    cur,
+                    next,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(observed) => cur = observed,
+                }
+            }
+        }
+        match read_open_regular_file_bounded(
+            kproof_file,
+            kproof_meta,
+            &resolved_path,
+            DEFAULT_MAX_KPROOF_FILE_BYTES,
+            "kproof_io",
+            "kproof_limit",
+        ) {
+            Ok(bytes) => {
+                let actual_len = bytes.len() as u64;
+                if actual_len > file_len {
+                    window_bytes_used
+                        .fetch_add(actual_len - file_len, std::sync::atomic::Ordering::AcqRel);
+                }
+                BatchPayload::Owned(bytes)
+            }
+            Err(err) => BatchPayload::Error(Box::new(map_daemon_kproof_load_error(
+                err,
+                kproof_roots,
+                base_taint_reasons,
+                started,
+            ))),
+        }
+    }
+}
+
+fn map_daemon_kproof_load_error(
+    err: KernelError,
+    kproof_roots: &[PathBuf],
+    base_taint_reasons: &[String],
+    started: Instant,
+) -> CheckResponse {
+    let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    let (outcome, error_msg) = if err.code == "kproof_io" {
+        (CheckOutcome::Error, SANITIZED_KPROOF_IO_ERROR.to_string())
+    } else if err.code == "kproof_limit"
+        && !kproof_roots.is_empty()
+        && (err.detail.contains("file size") || err.detail.contains("file grew"))
+    {
+        (
+            CheckOutcome::Rejected,
+            "kproof_limit: kproof file exceeds maximum size limit".to_string(),
+        )
+    } else {
+        (CheckOutcome::Rejected, err.to_string())
+    };
+    CheckResponse {
+        outcome,
+        decls: 0,
+        elapsed_ms,
+        parse_ms: 0,
+        used_axioms: Vec::new(),
+        disallowed_axioms: Vec::new(),
+        taint_reasons: base_taint_reasons.to_vec(),
+        error: Some(error_msg),
+    }
+}
+
 struct KProofDaemonBackend {
     arena: GlobalArena,
     base_ckpt: ArenaCheckpoint,
     session: V2Session,
     default_threads: usize,
     default_allowed_axioms: Option<Vec<String>>,
+    default_allowed_set: Option<HashSet<String>>,
     default_check_axioms_of: Vec<String>,
     builtins_watchlist: Option<BuiltinsPinWatchlist>,
     base_taint_reasons: Vec<String>,
@@ -4174,9 +4897,12 @@ struct KProofDaemonBackend {
     base_special_formatted_names: FxHashMap<String, Vec<usize>>,
     base_extra_theorems_by_name: FxHashMap<NameId, Vec<(ExprId, ExprId)>>,
     base_lazy_axioms: Option<LazyAxiomTracker>,
-    visited_decl_gen: Vec<u32>,
-    visited_expr_gen: Vec<u32>,
-    audit_gen: u32,
+    base_wk: WellKnownNames,
+    base_wk_complete: bool,
+    kproof_scratch: KProofParseScratch,
+    visited_decls: PagedBitset,
+    visited_exprs: PagedBitset,
+    last_audit_touched_decls: usize,
     pending_merge_delta: Option<ReexportMergeDelta>,
 }
 
@@ -4215,8 +4941,11 @@ impl KProofDaemonBackend {
                     .push((*ty, *val));
             }
         }
-        let visited_decl_gen = vec![0u32; arena.decls.len()];
-        let visited_expr_gen = vec![0u32; arena.expr_hot.len()];
+        let base_wk = WellKnownNames::from_arena(&arena);
+        let base_wk_complete = wk_has_all_audit_names(&base_wk);
+        let default_allowed_set = default_allowed_axioms
+            .as_ref()
+            .map(|list| list.iter().cloned().collect());
         let builtins_watchlist = verify_builtins.then(|| BuiltinsPinWatchlist::from_arena(&arena));
         Self {
             arena,
@@ -4224,6 +4953,7 @@ impl KProofDaemonBackend {
             session,
             default_threads,
             default_allowed_axioms,
+            default_allowed_set,
             default_check_axioms_of,
             builtins_watchlist,
             base_taint_reasons,
@@ -4232,118 +4962,29 @@ impl KProofDaemonBackend {
             base_special_formatted_names,
             base_extra_theorems_by_name,
             base_lazy_axioms,
-            visited_decl_gen,
-            visited_expr_gen,
-            audit_gen: 0,
+            base_wk,
+            base_wk_complete,
+            kproof_scratch: KProofParseScratch::new(),
+            visited_decls: PagedBitset::default(),
+            visited_exprs: PagedBitset::default(),
+            last_audit_touched_decls: 0,
             pending_merge_delta: None,
         }
     }
 
-    fn next_audit_gen(&mut self) -> u32 {
-        self.audit_gen = self.audit_gen.wrapping_add(1);
-        if self.audit_gen == 0 {
-            self.visited_decl_gen.fill(0);
-            self.visited_expr_gen.fill(0);
-            self.audit_gen = 1;
+    fn audit_base(&self) -> DaemonAuditBase<'_> {
+        DaemonAuditBase {
+            arena: &self.arena,
+            base_decls_len: self.base_ckpt.decls_len,
+            base_name_to_decls: &self.base_name_to_decls,
+            base_special_formatted_names: &self.base_special_formatted_names,
+            base_extra_theorems_by_name: &self.base_extra_theorems_by_name,
+            base_lazy_axioms: self.base_lazy_axioms.as_ref(),
+            default_allowed_axioms: self.default_allowed_axioms.as_deref(),
+            default_allowed_set: self.default_allowed_set.as_ref(),
+            default_check_axioms_of: &self.default_check_axioms_of,
+            base_taint_reasons: &self.base_taint_reasons,
         }
-        if self.visited_decl_gen.len() < self.arena.decls.len() {
-            self.visited_decl_gen.resize(self.arena.decls.len(), 0);
-        }
-        if self.visited_expr_gen.len() < self.arena.expr_hot.len() {
-            self.visited_expr_gen.resize(self.arena.expr_hot.len(), 0);
-        }
-        self.audit_gen
-    }
-
-    fn lookup_decls_by_name(
-        &self,
-        delta_name_to_decls: &FxHashMap<NameId, Vec<usize>>,
-        name: NameId,
-        out: &mut Vec<usize>,
-    ) {
-        if let Some(indices) = self.base_name_to_decls.get(&name) {
-            out.extend_from_slice(indices);
-        }
-        if let Some(indices) = delta_name_to_decls.get(&name) {
-            out.extend_from_slice(indices);
-        }
-    }
-
-    fn resolve_daemon_roots(
-        &self,
-        delta_name_to_decls: &FxHashMap<NameId, Vec<usize>>,
-        delta_special_formatted_names: &FxHashMap<String, Vec<usize>>,
-        targets: &[String],
-    ) -> (Vec<usize>, Vec<String>) {
-        let mut roots = Vec::new();
-        let mut missing = Vec::new();
-
-        for target in targets {
-            let before = roots.len();
-            if !target.is_empty() && target != "[anonymous]" {
-                let parts: Vec<&str> = target.split('.').collect();
-                if let Some(nid) = self.arena.lookup_name_path(&parts) {
-                    if self.arena.format_name(nid) == *target {
-                        self.lookup_decls_by_name(delta_name_to_decls, nid, &mut roots);
-                    }
-                }
-            }
-            // Also check O(1) pre-indexed special-formatted names (numeric/dotted/anonymous) in
-            // base and delta so collisions with normal-segment names are never missed and
-            // missing/misspelled roots never scan the preloaded base.
-            if let Some(entries) = self.base_special_formatted_names.get(target.as_str()) {
-                roots.extend_from_slice(entries);
-            }
-            if let Some(entries) = delta_special_formatted_names.get(target.as_str()) {
-                roots.extend_from_slice(entries);
-            }
-            if roots.len() == before {
-                missing.push(target.clone());
-            }
-        }
-
-        (roots, missing)
-    }
-
-    fn collect_incremental_axioms(
-        &mut self,
-        wk: &WellKnownNames,
-        delta_name_to_decls: &FxHashMap<NameId, Vec<usize>>,
-        delta_extra_theorems_by_name: &FxHashMap<NameId, Vec<(ExprId, ExprId)>>,
-        roots: &[usize],
-    ) -> Vec<String> {
-        let gen = self.next_audit_gen();
-        let arena = &self.arena;
-        let base_map = &self.base_name_to_decls;
-        let base_extras = &self.base_extra_theorems_by_name;
-        let base_lazy = self.base_lazy_axioms.as_ref();
-        collect_transitive_axioms_core(
-            arena,
-            wk,
-            roots,
-            base_lazy,
-            &mut self.visited_decl_gen,
-            &mut self.visited_expr_gen,
-            gen,
-            |name, push| {
-                for map in [base_map, delta_name_to_decls] {
-                    if let Some(indices) = map.get(&name) {
-                        for &idx in indices {
-                            push(idx);
-                        }
-                    }
-                }
-            },
-            |name, push| {
-                for map in [base_extras, delta_extra_theorems_by_name] {
-                    if let Some(extras) = map.get(&name) {
-                        for &(extra_ty, extra_val) in extras {
-                            push(extra_ty, extra_val);
-                        }
-                    }
-                }
-            },
-        )
     }
 
     fn audit_daemon_axioms(
@@ -4354,267 +4995,110 @@ impl KProofDaemonBackend {
         extra_theorems: &[Decl],
         outcome: &mut KernelOutcome,
     ) -> (Vec<String>, Vec<String>) {
-        let base_decls = self.base_ckpt.decls_len;
-        let mut delta_name_to_decls: FxHashMap<NameId, Vec<usize>> = FxHashMap::default();
-        let mut delta_special_formatted_names: FxHashMap<String, Vec<usize>> = FxHashMap::default();
-        for (off, decl) in self.arena.decls[base_decls..].iter().enumerate() {
-            let nid = decl.name();
-            delta_name_to_decls
-                .entry(nid)
-                .or_default()
-                .push(base_decls + off);
-            if name_needs_formatted_fallback(&self.arena, nid) {
-                delta_special_formatted_names
-                    .entry(self.arena.format_name(nid))
-                    .or_default()
-                    .push(base_decls + off);
-            }
-        }
-
-        let mut delta_extra_theorems_by_name: FxHashMap<NameId, Vec<(ExprId, ExprId)>> =
-            FxHashMap::default();
-        for extra in extra_theorems {
-            if let Decl::Theorem { name, ty, val, .. } = extra {
-                delta_extra_theorems_by_name
-                    .entry(*name)
-                    .or_default()
-                    .push((*ty, *val));
-            }
-        }
-
-        if matches!(req_roots, Some([])) {
-            if matches!(outcome, KernelOutcome::Accepted) {
-                *outcome = KernelOutcome::Rejected(KernelError::new(
-                    "INVALID_AXIOM_ROOTS",
-                    "empty roots array is not allowed in daemon audit request",
-                ));
-            }
-            return (Vec::new(), Vec::new());
-        }
-
-        let mut kproof_roots = Vec::new();
-        let mut seen_kproof_names = HashSet::with_capacity(kproof_root_names.len());
-        for &nid in kproof_root_names {
-            if seen_kproof_names.insert(nid) {
-                self.lookup_decls_by_name(&delta_name_to_decls, nid, &mut kproof_roots);
-            }
-        }
-        kproof_roots.sort_unstable();
-        kproof_roots.dedup();
-
-        let (mut roots, mut missing_roots, roots_cover_all_kproof) =
-            if self.default_allowed_axioms.is_some() {
-                // Server `--allowed-axioms` is a mandatory ceiling: ALWAYS audit
-                // `kproof_root_names ∪ default_check_axioms_of`. Client `req.roots` may only
-                // extend (union) this set for additional inspection — never replace or narrow it.
-                let mut r = kproof_roots.clone();
-                let mut m = Vec::new();
-                if !self.default_check_axioms_of.is_empty() {
-                    let defaults = self.default_check_axioms_of.clone();
-                    let (dr, dm) = self.resolve_daemon_roots(
-                        &delta_name_to_decls,
-                        &delta_special_formatted_names,
-                        &defaults,
-                    );
-                    r.extend(dr);
-                    m.extend(dm);
-                }
-                if let Some(explicit) = req_roots {
-                    let (er, em) = self.resolve_daemon_roots(
-                        &delta_name_to_decls,
-                        &delta_special_formatted_names,
-                        explicit,
-                    );
-                    r.extend(er);
-                    m.extend(em);
-                }
-                (r, m, true)
-            } else if !self.default_check_axioms_of.is_empty() {
-                // Server CLI `--check-axioms-of` targets are mandatory and cannot be dropped by
-                // client `req.roots`; non-empty client roots are unioned on top.
-                let defaults = self.default_check_axioms_of.clone();
-                let (mut r, mut m) = self.resolve_daemon_roots(
-                    &delta_name_to_decls,
-                    &delta_special_formatted_names,
-                    &defaults,
-                );
-                if let Some(explicit) = req_roots {
-                    let (er, em) = self.resolve_daemon_roots(
-                        &delta_name_to_decls,
-                        &delta_special_formatted_names,
-                        explicit,
-                    );
-                    r.extend(er);
-                    m.extend(em);
-                }
-                (r, m, false)
-            } else if let Some(explicit) = req_roots {
-                let (r, m) = self.resolve_daemon_roots(
-                    &delta_name_to_decls,
-                    &delta_special_formatted_names,
-                    explicit,
-                );
-                (r, m, false)
-            } else {
-                (kproof_roots.clone(), Vec::new(), true)
-            };
-        missing_roots.sort();
-        missing_roots.dedup();
-        roots.sort_unstable();
-        roots.dedup();
-
-        let wk = WellKnownNames::from_arena(&self.arena);
-        let used_axioms = self.collect_incremental_axioms(
-            &wk,
-            &delta_name_to_decls,
-            &delta_extra_theorems_by_name,
-            &roots,
+        let computed_wk;
+        let wk = if self.base_wk_complete {
+            &self.base_wk
+        } else {
+            computed_wk = WellKnownNames::from_arena(&self.arena);
+            &computed_wk
+        };
+        let audit_base = DaemonAuditBase {
+            arena: &self.arena,
+            base_decls_len: self.base_ckpt.decls_len,
+            base_name_to_decls: &self.base_name_to_decls,
+            base_special_formatted_names: &self.base_special_formatted_names,
+            base_extra_theorems_by_name: &self.base_extra_theorems_by_name,
+            base_lazy_axioms: self.base_lazy_axioms.as_ref(),
+            default_allowed_axioms: self.default_allowed_axioms.as_deref(),
+            default_allowed_set: self.default_allowed_set.as_ref(),
+            default_check_axioms_of: &self.default_check_axioms_of,
+            base_taint_reasons: &self.base_taint_reasons,
+        };
+        let (used, disallowed, touched) = audit_base.audit_axioms(
+            wk,
+            &self.arena.decls[self.base_ckpt.decls_len..],
+            &[],
+            kproof_root_names,
+            req_allowed,
+            req_roots,
+            extra_theorems,
+            outcome,
+            &mut self.visited_decls,
+            &mut self.visited_exprs,
         );
-
-        // Server CLI `--allowed-axioms` is an un-widenable security ceiling: client requests may
-        // only narrow (intersect) it, never add axioms outside the server whitelist.
-        let effective_allowed: Option<Vec<String>> =
-            match (self.default_allowed_axioms.as_deref(), req_allowed) {
-                (Some(server), Some(client)) => {
-                    let server_set: HashSet<&str> = server.iter().map(String::as_str).collect();
-                    Some(
-                        client
-                            .iter()
-                            .filter(|ax| server_set.contains(ax.as_str()))
-                            .cloned()
-                            .collect(),
-                    )
-                }
-                (Some(server), None) => Some(server.to_vec()),
-                (None, Some(client)) => Some(client.to_vec()),
-                (None, None) => None,
-            };
-        let disallowed_axioms = effective_allowed
-            .as_deref()
-            .map(|allowed_list| {
-                let allowed_set: HashSet<&str> = allowed_list.iter().map(String::as_str).collect();
-                used_axioms
-                    .iter()
-                    .filter(|ax| !allowed_set.contains(ax.as_str()))
-                    .cloned()
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-
-        // Incremental O(delta) compiler-trust axiom gate: ensure no unaudited `.kproof`
-        // declaration can smuggle `Lean.trustCompiler` / `Lean.ofReduceBool` / `Lean.ofReduceNat`
-        // (even when `req.roots` selects a clean base declaration) without scanning the base arena.
-        // Compiler axioms reachable ONLY from non-kproof extra roots (`req.roots` /
-        // `default_check_axioms_of`) must NOT pre-empt `UNKNOWN_DECL` / `DISALLOWED_AXIOM`,
-        // matching one-shot CLI `enforce_kproof_compiler_axiom_gate`.
-        if matches!(outcome, KernelOutcome::Accepted) {
-            let roots_eq_kproof = roots == kproof_roots;
-            let kproof_compiler_ax = if kproof_roots.is_empty() {
-                None
-            } else if roots_eq_kproof {
-                used_axioms
-                    .iter()
-                    .find(|a| is_compiler_trust_axiom_name(a))
-                    .cloned()
-            } else if roots_cover_all_kproof
-                && !used_axioms.iter().any(|a| is_compiler_trust_axiom_name(a))
-            {
-                None
-            } else {
-                let kp_used = self.collect_incremental_axioms(
-                    &wk,
-                    &delta_name_to_decls,
-                    &delta_extra_theorems_by_name,
-                    &kproof_roots,
-                );
-                kp_used
-                    .iter()
-                    .find(|a| is_compiler_trust_axiom_name(a))
-                    .cloned()
-            };
-
-            if let Some(ax) = kproof_compiler_ax {
-                *outcome = KernelOutcome::Declined(format!("unsupported compiler axiom: {ax}"));
-            } else if !missing_roots.is_empty() {
-                *outcome = unknown_decl_roots_error(&missing_roots);
-            } else if !disallowed_axioms.is_empty() {
-                *outcome = disallowed_axioms_error(&disallowed_axioms);
-            } else if let Some(ax) = used_axioms.iter().find(|a| is_compiler_trust_axiom_name(a)) {
-                *outcome = KernelOutcome::Declined(format!("unsupported compiler axiom: {ax}"));
-            }
-        }
-
-        (used_axioms, disallowed_axioms)
+        self.last_audit_touched_decls = touched;
+        (used, disallowed)
     }
-}
 
-impl DaemonBackend for KProofDaemonBackend {
-    fn check_kproof(&mut self, req: &CheckRequest) -> CheckResponse {
+    fn check_kproof_with_threads(
+        &mut self,
+        req: &CheckRequest,
+        threads_override: Option<usize>,
+    ) -> CheckResponse {
         let started = Instant::now();
-        let (resolved_path, kproof_file, kproof_meta) =
-            match open_daemon_kproof_file(&req.kproof, &self.kproof_roots) {
-                Ok(opened) => opened,
-                Err(sanitized) => {
-                    let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-                    return CheckResponse {
-                        outcome: CheckOutcome::Error,
-                        decls: 0,
-                        elapsed_ms,
-                        parse_ms: 0,
-                        used_axioms: Vec::new(),
-                        disallowed_axioms: Vec::new(),
-                        taint_reasons: self.base_taint_reasons.clone(),
-                        error: Some(sanitized.to_string()),
-                    };
-                }
-            };
-
-        let mut kproof_root_names = Vec::new();
-        let load_res = read_open_regular_file_bounded(
-            kproof_file,
-            kproof_meta,
-            &resolved_path,
-            DEFAULT_MAX_KPROOF_FILE_BYTES,
-            "kproof_io",
-            "kproof_limit",
-        )
-        .and_then(|bytes| {
-            load_kproof_overlay_daemon_with_demoted_bytes(
-                &bytes,
-                &mut self.arena,
-                &mut kproof_root_names,
-                self.base_lazy_axioms
-                    .as_ref()
-                    .map(|t| &t.demoted_theorem_slots),
-            )
-        });
-        let (kp_stats, merge_delta) = match load_res {
-            Ok(loaded) => loaded,
-            Err(err) => {
+        if let Some(inline_bytes) = req.kproof_bytes.as_deref() {
+            if inline_bytes.len() as u64 > DEFAULT_MAX_KPROOF_FILE_BYTES {
                 let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-                let (outcome, error_msg) = if err.code == "kproof_io" {
-                    (CheckOutcome::Error, SANITIZED_KPROOF_IO_ERROR.to_string())
-                } else if err.code == "kproof_limit"
-                    && !self.kproof_roots.is_empty()
-                    && (err.detail.contains("file size") || err.detail.contains("file grew"))
-                {
-                    (
-                        CheckOutcome::Rejected,
-                        "kproof_limit: kproof file exceeds maximum size limit".to_string(),
-                    )
-                } else {
-                    (CheckOutcome::Rejected, err.to_string())
-                };
                 return CheckResponse {
-                    outcome,
+                    outcome: CheckOutcome::Rejected,
                     decls: 0,
                     elapsed_ms,
                     parse_ms: 0,
                     used_axioms: Vec::new(),
                     disallowed_axioms: Vec::new(),
                     taint_reasons: self.base_taint_reasons.clone(),
-                    error: Some(error_msg),
+                    error: Some(
+                        "kproof_limit: kproof payload exceeds maximum size limit".to_string(),
+                    ),
                 };
+            }
+            return self.check_kproof_from_bytes(req, inline_bytes, started, threads_override);
+        }
+
+        let bytes = match load_daemon_request_bytes(
+            req,
+            &self.kproof_roots,
+            &self.base_taint_reasons,
+            started,
+        ) {
+            Ok(b) => b,
+            Err(resp) => return *resp,
+        };
+        self.check_kproof_from_bytes(req, &bytes, started, threads_override)
+    }
+
+    fn check_kproof_from_bytes(
+        &mut self,
+        req: &CheckRequest,
+        bytes: &[u8],
+        started: Instant,
+        threads_override: Option<usize>,
+    ) -> CheckResponse {
+        let mut kproof_root_names = Vec::new();
+        let load_res = if let Some(lazy_tracker) = self.base_lazy_axioms.as_ref() {
+            load_kproof_overlay_daemon_with_demoted_bytes(
+                bytes,
+                &mut self.arena,
+                &mut kproof_root_names,
+                Some(&lazy_tracker.demoted_theorem_slots),
+            )
+        } else {
+            load_kproof_overlay_daemon_bytes_with_scratch(
+                bytes,
+                &mut self.arena,
+                &mut kproof_root_names,
+                &mut self.kproof_scratch,
+            )
+        };
+        let (kp_stats, merge_delta) = match load_res {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                return map_daemon_kproof_load_error(
+                    err,
+                    &self.kproof_roots,
+                    &self.base_taint_reasons,
+                    started,
+                );
             }
         };
 
@@ -4646,8 +5130,9 @@ impl DaemonBackend for KProofDaemonBackend {
             };
         }
 
-        let req_threads = clamp_daemon_request_threads(req.threads, self.default_threads);
-        let (mut kernel_outcome, _stats) = self.session.check_delta_with_policy(
+        let req_threads =
+            clamp_daemon_request_threads(req.threads.or(threads_override), self.default_threads);
+        let (mut kernel_outcome, _stats) = self.session.check_delta_ephemeral_with_policy(
             &self.arena,
             req_threads,
             &extra_theorems,
@@ -4672,43 +5157,516 @@ impl DaemonBackend for KProofDaemonBackend {
             &extra_theorems,
             &mut kernel_outcome,
         );
-
-        let (outcome, error) = match kernel_outcome {
-            KernelOutcome::Accepted => (CheckOutcome::Accepted, None),
-            KernelOutcome::Rejected(err) => (CheckOutcome::Rejected, Some(err.to_string())),
-            KernelOutcome::Declined(reason) => (CheckOutcome::Declined, Some(reason)),
-        };
-        let mut taint_reasons = self.base_taint_reasons.clone();
-        let mut push_taint = |label: &'static str| {
-            if !taint_reasons.iter().any(|r| r == label) {
-                taint_reasons.push(label.to_string());
-            }
-        };
-        if used_axioms.iter().any(|a| is_compiler_trust_axiom(a)) {
-            push_taint(VerificationTaint::TrustCompilerAxiomsPresent.as_str());
-        }
-        if used_axioms.iter().any(|a| a == "sorryAx") {
-            push_taint(VerificationTaint::SorryAxiomsPresent.as_str());
-        }
-        if outcome == CheckOutcome::Accepted
-            && used_axioms.iter().any(|a| {
-                !is_standard_lean_axiom(a) && !is_compiler_trust_axiom(a) && a != "sorryAx"
-            })
-        {
-            push_taint(VerificationTaint::PermittedExtraAxioms.as_str());
-        }
         let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-
-        CheckResponse {
-            outcome,
+        self.audit_base().build_response(
+            kernel_outcome,
             decls,
-            elapsed_ms,
             parse_ms,
+            elapsed_ms,
             used_axioms,
             disallowed_axioms,
-            taint_reasons,
-            error,
+        )
+    }
+
+    fn flush_parallel_batch_chunk(
+        &mut self,
+        reqs: &[CheckRequest],
+        staged_items: &mut Vec<(usize, u64, u64, std::ops::Range<usize>)>,
+        flat_theorems: &mut Vec<Decl>,
+        eff_threads: usize,
+        chunk_started: Instant,
+        responses: &mut [Option<CheckResponse>],
+    ) {
+        if staged_items.is_empty() {
+            return;
         }
+        let flat_outcomes =
+            self.session
+                .check_batch_theorems_parallel(&self.arena, flat_theorems, eff_threads);
+        let audit_base = self.audit_base();
+        let wk = &self.base_wk;
+        let audit_workers = eff_threads.min(staged_items.len()).max(1);
+        let flat_theorems_slice = flat_theorems.as_slice();
+        let flat_outcomes_slice = flat_outcomes.as_slice();
+        let staged_slice = staged_items.as_slice();
+
+        let audited: Vec<(usize, CheckResponse)> = if audit_workers <= 1 {
+            let mut v_decls = PagedBitset::default();
+            let mut v_exprs = PagedBitset::default();
+            let mut out = Vec::with_capacity(staged_slice.len());
+            for &(req_idx, decls_count, parse_ms, ref range) in staged_slice {
+                let mut item_outcome = flat_outcomes_slice[range.clone()]
+                    .iter()
+                    .find(|o| !matches!(o, KernelOutcome::Accepted))
+                    .cloned()
+                    .unwrap_or(KernelOutcome::Accepted);
+                let item_decls = &flat_theorems_slice[range.clone()];
+                let root_names: Vec<NameId> = item_decls.iter().map(Decl::name).collect();
+                let req = &reqs[req_idx];
+                let (used, disallowed, _) = audit_base.audit_axioms(
+                    wk,
+                    item_decls,
+                    item_decls,
+                    &root_names,
+                    req.allowed_axioms.as_deref(),
+                    req.roots.as_deref(),
+                    &[],
+                    &mut item_outcome,
+                    &mut v_decls,
+                    &mut v_exprs,
+                );
+                let elapsed_ms = chunk_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                let resp = audit_base.build_response(
+                    item_outcome,
+                    decls_count,
+                    parse_ms,
+                    elapsed_ms,
+                    used,
+                    disallowed,
+                );
+                out.push((req_idx, resp));
+            }
+            out
+        } else {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(audit_workers);
+                for worker_id in 0..audit_workers {
+                    let next = &next;
+                    let audit_base = &audit_base;
+                    let spawned = std::thread::Builder::new()
+                        .name(format!("daemon-audit-{worker_id}"))
+                        .spawn_scoped(scope, move || {
+                            let mut v_decls = PagedBitset::default();
+                            let mut v_exprs = PagedBitset::default();
+                            let mut local = Vec::new();
+                            loop {
+                                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some(&(req_idx, decls_count, parse_ms, ref range)) =
+                                    staged_slice.get(idx)
+                                else {
+                                    break;
+                                };
+                                let mut item_outcome = flat_outcomes_slice[range.clone()]
+                                    .iter()
+                                    .find(|o| !matches!(o, KernelOutcome::Accepted))
+                                    .cloned()
+                                    .unwrap_or(KernelOutcome::Accepted);
+                                let item_decls = &flat_theorems_slice[range.clone()];
+                                let root_names: Vec<NameId> =
+                                    item_decls.iter().map(Decl::name).collect();
+                                let req = &reqs[req_idx];
+                                let (used, disallowed, _) = audit_base.audit_axioms(
+                                    wk,
+                                    item_decls,
+                                    item_decls,
+                                    &root_names,
+                                    req.allowed_axioms.as_deref(),
+                                    req.roots.as_deref(),
+                                    &[],
+                                    &mut item_outcome,
+                                    &mut v_decls,
+                                    &mut v_exprs,
+                                );
+                                let elapsed_ms =
+                                    chunk_started.elapsed().as_millis().min(u64::MAX as u128)
+                                        as u64;
+                                let resp = audit_base.build_response(
+                                    item_outcome,
+                                    decls_count,
+                                    parse_ms,
+                                    elapsed_ms,
+                                    used,
+                                    disallowed,
+                                );
+                                local.push((req_idx, resp));
+                            }
+                            local
+                        });
+                    match spawned {
+                        Ok(h) => handles.push(h),
+                        Err(_) => break,
+                    }
+                }
+                let mut merged = Vec::with_capacity(staged_slice.len());
+                if handles.is_empty() {
+                    let mut v_decls = PagedBitset::default();
+                    let mut v_exprs = PagedBitset::default();
+                    for &(req_idx, decls_count, parse_ms, ref range) in staged_slice {
+                        let mut item_outcome = flat_outcomes_slice[range.clone()]
+                            .iter()
+                            .find(|o| !matches!(o, KernelOutcome::Accepted))
+                            .cloned()
+                            .unwrap_or(KernelOutcome::Accepted);
+                        let item_decls = &flat_theorems_slice[range.clone()];
+                        let root_names: Vec<NameId> = item_decls.iter().map(Decl::name).collect();
+                        let req = &reqs[req_idx];
+                        let (used, disallowed, _) = audit_base.audit_axioms(
+                            wk,
+                            item_decls,
+                            item_decls,
+                            &root_names,
+                            req.allowed_axioms.as_deref(),
+                            req.roots.as_deref(),
+                            &[],
+                            &mut item_outcome,
+                            &mut v_decls,
+                            &mut v_exprs,
+                        );
+                        let elapsed_ms =
+                            chunk_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                        let resp = audit_base.build_response(
+                            item_outcome,
+                            decls_count,
+                            parse_ms,
+                            elapsed_ms,
+                            used,
+                            disallowed,
+                        );
+                        merged.push((req_idx, resp));
+                    }
+                } else {
+                    for h in handles {
+                        if let Ok(part) = h.join() {
+                            merged.extend(part);
+                        }
+                    }
+                }
+                merged
+            })
+        };
+
+        for (req_idx, resp) in audited {
+            responses[req_idx] = Some(resp);
+        }
+        for &(req_idx, _, _, _) in staged_items.iter() {
+            if responses[req_idx].is_none() {
+                responses[req_idx] = Some(CheckResponse::error("batch audit worker panicked"));
+            }
+        }
+        staged_items.clear();
+        flat_theorems.clear();
+        self.arena.rollback(self.base_ckpt);
+    }
+}
+
+impl DaemonBackend for KProofDaemonBackend {
+    fn check_kproof(&mut self, req: &CheckRequest) -> CheckResponse {
+        self.check_kproof_with_threads(req, None)
+    }
+
+    fn check_kproof_batch(
+        &mut self,
+        reqs: &[CheckRequest],
+        batch_threads: Option<usize>,
+    ) -> Vec<CheckResponse> {
+        if reqs.is_empty() {
+            return Vec::new();
+        }
+        if reqs.len() == 1 {
+            let resp = self.check_kproof_with_threads(&reqs[0], batch_threads);
+            self.rollback_after_check();
+            return vec![resp];
+        }
+
+        const MAX_CHUNK_EXPRS: usize = 2_000_000;
+        const MAX_CHUNK_THEOREMS: usize = 512;
+        // Keep shared batch arena safely below `OwnedProgram`'s 28-bit `SrcExpr` index ceiling
+        // so a single oversized candidate never poisons sibling theorems in the same chunk.
+        const MAX_28BIT_SAFE_EXPR_LIMIT: usize = (1 << 28) - 1;
+        // Cap concurrently buffered file payloads in Phase 1 to at most one max kproof budget
+        // (`256 MiB`) and 64 files per window to prevent batch OOM DoS.
+        const MAX_IO_WINDOW_BYTES: u64 = DEFAULT_MAX_KPROOF_FILE_BYTES;
+        const MAX_IO_WINDOW_FILES: usize = 64;
+
+        let batch_started = Instant::now();
+        let eff_threads = clamp_daemon_request_threads(batch_threads, self.default_threads);
+        let mut responses: Vec<Option<CheckResponse>> = vec![None; reqs.len()];
+
+        let mut cursor = 0usize;
+        while cursor < reqs.len() {
+            let mut win_end = cursor;
+            let mut win_files = 0usize;
+            while win_end < reqs.len() {
+                let req = &reqs[win_end];
+                if req.kproof_bytes.is_some() {
+                    win_end += 1;
+                    continue;
+                }
+                if win_files >= MAX_IO_WINDOW_FILES {
+                    break;
+                }
+                win_files += 1;
+                win_end += 1;
+            }
+            let win_reqs = &reqs[cursor..win_end];
+            let win_len = win_reqs.len();
+
+            // Phase 1 (bounded window): Load bytes (parallel for multi-file windows; zero-I/O
+            // for inline `kproof_b64`). An `AtomicU64` byte budget guarantees even TOCTOU-grown
+            // files cannot exceed `MAX_IO_WINDOW_BYTES` concurrently held in RAM.
+            let window_bytes_used = std::sync::atomic::AtomicU64::new(0);
+            let loaded_payloads: Vec<BatchPayload> = if win_files >= 4 && eff_threads > 1 {
+                let kproof_roots = &self.kproof_roots;
+                let base_taints = &self.base_taint_reasons;
+                let io_workers = eff_threads.min(win_files);
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let mut results: Vec<Option<BatchPayload>> = (0..win_len).map(|_| None).collect();
+                let parts: Vec<Vec<(usize, BatchPayload)>> = std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(io_workers);
+                    for worker_id in 0..io_workers {
+                        let next = &next;
+                        let window_bytes_used = &window_bytes_used;
+                        let spawned = std::thread::Builder::new()
+                            .name(format!("daemon-io-{worker_id}"))
+                            .spawn_scoped(scope, move || {
+                                let mut local = Vec::new();
+                                loop {
+                                    let local_idx =
+                                        next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    let Some(req) = win_reqs.get(local_idx) else {
+                                        break;
+                                    };
+                                    local.push((
+                                        local_idx,
+                                        load_batch_payload(
+                                            req,
+                                            kproof_roots,
+                                            base_taints,
+                                            batch_started,
+                                            window_bytes_used,
+                                            MAX_IO_WINDOW_BYTES,
+                                        ),
+                                    ));
+                                }
+                                local
+                            });
+                        match spawned {
+                            Ok(h) => handles.push(h),
+                            Err(_) => break,
+                        }
+                    }
+                    if handles.is_empty() {
+                        let mut local = Vec::with_capacity(win_len);
+                        for (local_idx, req) in win_reqs.iter().enumerate() {
+                            local.push((
+                                local_idx,
+                                load_batch_payload(
+                                    req,
+                                    kproof_roots,
+                                    base_taints,
+                                    batch_started,
+                                    &window_bytes_used,
+                                    MAX_IO_WINDOW_BYTES,
+                                ),
+                            ));
+                        }
+                        vec![local]
+                    } else {
+                        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+                    }
+                });
+                for part in parts {
+                    for (local_idx, item) in part {
+                        results[local_idx] = Some(item);
+                    }
+                }
+                results
+                    .into_iter()
+                    .map(|opt| {
+                        opt.unwrap_or_else(|| {
+                            BatchPayload::Error(Box::new(CheckResponse::error(
+                                "batch I/O task missing",
+                            )))
+                        })
+                    })
+                    .collect()
+            } else {
+                win_reqs
+                    .iter()
+                    .map(|req| {
+                        load_batch_payload(
+                            req,
+                            &self.kproof_roots,
+                            &self.base_taint_reasons,
+                            batch_started,
+                            &window_bytes_used,
+                            MAX_IO_WINDOW_BYTES,
+                        )
+                    })
+                    .collect()
+            };
+
+            // Phase 2: Stage pure base-only `Decl::Theorem` bundles into bounded chunks for
+            // lock-free parallel verification; isolate oversized candidates and route multi-decl /
+            // helper / upgrade / re-export bundles to exact isolated sequential fallback.
+            let mut fallback_indices: Vec<usize> = Vec::new();
+            let mut deferred_indices: Vec<usize> = Vec::new();
+            let mut staged_items: Vec<(usize, u64, u64, std::ops::Range<usize>)> = Vec::new();
+            let mut flat_theorems: Vec<Decl> = Vec::new();
+            let mut chunk_started = Instant::now();
+
+            for (local_idx, payload) in loaded_payloads.iter().enumerate() {
+                let req_idx = cursor + local_idx;
+                let bytes: &[u8] = match payload {
+                    BatchPayload::Owned(owned) => owned.as_slice(),
+                    BatchPayload::Inline => reqs[req_idx].kproof_bytes.as_deref().unwrap_or(&[]),
+                    BatchPayload::Deferred => {
+                        deferred_indices.push(req_idx);
+                        continue;
+                    }
+                    BatchPayload::Error(err_resp) => {
+                        responses[req_idx] = Some((**err_resp).clone());
+                        continue;
+                    }
+                };
+
+                let item_ckpt = self.arena.checkpoint();
+                let decoded = decode_kproof_decls_detached_with_scratch(
+                    bytes,
+                    &mut self.arena,
+                    &mut self.kproof_scratch,
+                );
+                let (kp_stats, decls, has_inductive_decls) = match decoded {
+                    Ok(ok) => ok,
+                    Err(err) => {
+                        self.arena.rollback(item_ckpt);
+                        responses[req_idx] = Some(map_daemon_kproof_load_error(
+                            err,
+                            &self.kproof_roots,
+                            &self.base_taint_reasons,
+                            batch_started,
+                        ));
+                        continue;
+                    }
+                };
+
+                let eligible = !has_inductive_decls
+                    && !decls.is_empty()
+                    && decls.iter().all(|d| matches!(d, Decl::Theorem { .. }))
+                    && !decls
+                        .iter()
+                        .any(|d| self.base_name_to_decls.contains_key(&d.name()))
+                    && self.builtins_watchlist.as_ref().is_none_or(|wl| {
+                        !wl.delta_touches_builtins(
+                            &self.arena,
+                            self.base_ckpt.decls_len,
+                            &[],
+                            &decls,
+                        )
+                    })
+                    && (self.base_wk_complete
+                        || !decls
+                            .iter()
+                            .any(|d| is_audit_well_known_name(&self.arena, d.name())))
+                    && !decls_have_internal_const_ref(&self.arena, &decls);
+
+                if !eligible {
+                    self.arena.rollback(item_ckpt);
+                    fallback_indices.push(local_idx);
+                    continue;
+                }
+
+                let total_exprs = self.arena.expr_hot.len();
+                let total_names = self.arena.names.len();
+                let staged_exprs = total_exprs - self.base_ckpt.exprs_len;
+                let exceeds_28bit = total_exprs >= MAX_28BIT_SAFE_EXPR_LIMIT
+                    || total_names >= MAX_28BIT_SAFE_EXPR_LIMIT;
+                let pushes_over_chunk = !staged_items.is_empty()
+                    && (exceeds_28bit
+                        || staged_exprs >= MAX_CHUNK_EXPRS
+                        || flat_theorems.len().saturating_add(decls.len()) > MAX_CHUNK_THEOREMS);
+
+                if pushes_over_chunk {
+                    // Roll back ONLY this oversized candidate so previously staged innocent items
+                    // flush cleanly without being poisoned by `MAX_28BIT` or chunk overflow.
+                    self.arena.rollback(item_ckpt);
+                    self.flush_parallel_batch_chunk(
+                        reqs,
+                        &mut staged_items,
+                        &mut flat_theorems,
+                        eff_threads,
+                        chunk_started,
+                        &mut responses,
+                    );
+                    chunk_started = Instant::now();
+                    // Route the oversized candidate to isolated sequential fallback so it gets
+                    // exact single-request semantics without sharing `sync_exprs`.
+                    fallback_indices.push(local_idx);
+                    continue;
+                }
+
+                if exceeds_28bit {
+                    self.arena.rollback(item_ckpt);
+                    fallback_indices.push(local_idx);
+                    continue;
+                }
+
+                let start_idx = flat_theorems.len();
+                flat_theorems.extend(decls);
+                let end_idx = flat_theorems.len();
+                staged_items.push((
+                    req_idx,
+                    kp_stats.constants as u64,
+                    json_non_neg_f64(kp_stats.parse_ms).round() as u64,
+                    start_idx..end_idx,
+                ));
+
+                if flat_theorems.len() >= MAX_CHUNK_THEOREMS || staged_exprs >= MAX_CHUNK_EXPRS {
+                    self.flush_parallel_batch_chunk(
+                        reqs,
+                        &mut staged_items,
+                        &mut flat_theorems,
+                        eff_threads,
+                        chunk_started,
+                        &mut responses,
+                    );
+                    chunk_started = Instant::now();
+                }
+            }
+
+            // Flush remaining parallel items (also restores `self.arena` to `self.base_ckpt`).
+            self.flush_parallel_batch_chunk(
+                reqs,
+                &mut staged_items,
+                &mut flat_theorems,
+                eff_threads,
+                chunk_started,
+                &mut responses,
+            );
+
+            // Phase 3 (window-local): Isolated sequential fallback before dropping `loaded_payloads`.
+            for local_idx in fallback_indices {
+                let req_idx = cursor + local_idx;
+                let started = Instant::now();
+                let bytes: &[u8] = match &loaded_payloads[local_idx] {
+                    BatchPayload::Owned(owned) => owned.as_slice(),
+                    BatchPayload::Inline => reqs[req_idx].kproof_bytes.as_deref().unwrap_or(&[]),
+                    BatchPayload::Deferred | BatchPayload::Error(_) => continue,
+                };
+                let resp =
+                    self.check_kproof_from_bytes(&reqs[req_idx], bytes, started, batch_threads);
+                self.rollback_after_check();
+                responses[req_idx] = Some(resp);
+            }
+
+            // Drop all buffered file payloads from this window BEFORE reading any deferred files
+            // or advancing to the next window.
+            drop(loaded_payloads);
+
+            for req_idx in deferred_indices {
+                let resp = self.check_kproof_with_threads(&reqs[req_idx], batch_threads);
+                self.rollback_after_check();
+                responses[req_idx] = Some(resp);
+            }
+
+            cursor = win_end;
+        }
+
+        responses
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| CheckResponse::error("internal batch response missing")))
+            .collect()
     }
 
     fn rollback_after_check(&mut self) {
@@ -4717,24 +5675,8 @@ impl DaemonBackend for KProofDaemonBackend {
         }
         self.session.rollback_delta();
         self.arena.rollback(self.base_ckpt);
-        self.visited_decl_gen.truncate(self.base_ckpt.decls_len);
-        self.visited_expr_gen.truncate(self.base_ckpt.exprs_len);
-        let max_decl_cap = self
-            .base_ckpt
-            .decls_len
-            .saturating_mul(2)
-            .saturating_add(65_536);
-        if self.visited_decl_gen.capacity() > max_decl_cap {
-            self.visited_decl_gen.shrink_to(self.base_ckpt.decls_len);
-        }
-        let max_expr_cap = self
-            .base_ckpt
-            .exprs_len
-            .saturating_mul(2)
-            .saturating_add(65_536);
-        if self.visited_expr_gen.capacity() > max_expr_cap {
-            self.visited_expr_gen.shrink_to(self.base_ckpt.exprs_len);
-        }
+        self.visited_decls.clear_and_cap();
+        self.visited_exprs.clear_and_cap();
     }
 }
 
@@ -4910,8 +5852,6 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
         base_taint_reasons.push(VerificationTaint::SnapshotLoadedBase.as_str().to_string());
     }
 
-    let ready_rss_mib = if cli.stats { peak_rss_mib() } else { 0.0 };
-
     let mut backend = KProofDaemonBackend::new(
         arena,
         session,
@@ -4923,6 +5863,8 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
         kproof_roots,
         base_lazy_axioms,
     );
+
+    let ready_rss_mib = if cli.stats { peak_rss_mib() } else { 0.0 };
 
     if let Some(dir) = sandbox_dir {
         if let Err(msg) = sandbox_linux::apply_sandbox(dir) {
@@ -6607,12 +7549,12 @@ mod tests {
         );
 
         // Mathematical proof of O(delta): out of 20,002 base decls, ONLY the tiny reachable set
-        // (`True`, `DeltaGoal`, `Lean.trustCompiler`) was touched in `visited_decl_gen`!
-        let touched = backend.visited_decl_gen.iter().filter(|&&g| g != 0).count();
+        // (`True`, `DeltaGoal`, `Lean.trustCompiler`) was touched in the sparse `PagedBitset`!
+        let touched = backend.last_audit_touched_decls;
         assert!(
             touched <= 8,
             "daemon req.roots audit must stay O(delta), not scan base: touched {touched} of {}",
-            backend.visited_decl_gen.len()
+            backend.arena.decls.len()
         );
     }
 
@@ -6792,5 +7734,456 @@ mod tests {
             sorries.iter().any(|s| s == "ReexportedThm"),
             "must retain ReexportedThm in sorry_declarations, got {sorries:?}"
         );
+    }
+
+    #[test]
+    fn issue390_daemon_check_batch_concurrent_isolation_and_serial_parity() {
+        use flk_ir::types::{BinderInfo, LevelId};
+
+        fn put_var(out: &mut Vec<u8>, mut v: u64) {
+            while v >= 0x80 {
+                out.push(((v & 0x7f) as u8) | 0x80);
+                v >>= 7;
+            }
+            out.push(v as u8);
+        }
+        fn put_str(out: &mut Vec<u8>, s: &str) {
+            put_var(out, s.len() as u64);
+            out.extend_from_slice(s.as_bytes());
+        }
+        // Build minimal `"KPRF\x01"` binary payloads cleanly for test cases.
+        #[derive(Clone)]
+        enum KExpr {
+            BVar(u32),
+            Const0(u64),
+            Lam(u64, u64, u64),
+            Forall(u64, u64, u64),
+        }
+        enum KDecl {
+            Thm { name: u64, ty: u64, val: u64 },
+            Def { name: u64, ty: u64, val: u64 },
+        }
+        fn build_kproof(names: &[(u64, &str)], exprs: &[KExpr], decls: &[KDecl]) -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"KPRF\x01");
+            // Name table: idx 0 is Anonymous, followed by `names`.
+            put_var(&mut buf, (names.len() + 1) as u64);
+            for &(parent, seg) in names {
+                buf.push(1); // Name::Str
+                put_var(&mut buf, parent);
+                put_str(&mut buf, seg);
+            }
+            // Level table: just Zero.
+            put_var(&mut buf, 1);
+            // Expr table.
+            put_var(&mut buf, exprs.len() as u64);
+            for e in exprs {
+                match *e {
+                    KExpr::BVar(i) => {
+                        buf.push(0);
+                        put_var(&mut buf, i as u64);
+                    }
+                    KExpr::Const0(n) => {
+                        buf.push(2);
+                        put_var(&mut buf, n);
+                        put_var(&mut buf, 0);
+                    }
+                    KExpr::Lam(nm, ty, bd) => {
+                        buf.push(4);
+                        put_var(&mut buf, nm);
+                        put_var(&mut buf, ty);
+                        put_var(&mut buf, bd);
+                        buf.push(0); // Default
+                    }
+                    KExpr::Forall(nm, ty, bd) => {
+                        buf.push(5);
+                        put_var(&mut buf, nm);
+                        put_var(&mut buf, ty);
+                        put_var(&mut buf, bd);
+                        buf.push(0); // Default
+                    }
+                }
+            }
+            // Module metadata: anonymous module, 0 extras.
+            put_var(&mut buf, 0);
+            put_var(&mut buf, 0);
+            // Constant decls.
+            put_var(&mut buf, decls.len() as u64);
+            for d in decls {
+                match *d {
+                    KDecl::Thm { name, ty, val } => {
+                        buf.push(0); // Theorem
+                        put_var(&mut buf, name);
+                        put_var(&mut buf, 0); // level_params
+                        put_var(&mut buf, ty);
+                        put_var(&mut buf, val);
+                        put_var(&mut buf, 1); // all = [name]
+                        put_var(&mut buf, name);
+                    }
+                    KDecl::Def { name, ty, val } => {
+                        buf.push(1); // Definition
+                        put_var(&mut buf, name);
+                        put_var(&mut buf, 0); // level_params
+                        put_var(&mut buf, ty);
+                        put_var(&mut buf, val);
+                        buf.push(1); // Abbrev
+                        put_var(&mut buf, 0);
+                        buf.push(1); // Safe
+                        put_var(&mut buf, 1); // all = [name]
+                        put_var(&mut buf, name);
+                    }
+                }
+            }
+            buf
+        }
+
+        // Base arena: `P : Prop` (axiom), `True : P -> P` (theorem), `BaseAx : P -> P` (axiom),
+        // `sorryAx : Prop`, `Lean.trustCompiler : Prop`.
+        let mut arena = GlobalArena::new();
+        let e_prop = arena.intern_sort(LevelId::ZERO);
+        let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+        let n_p = arena.intern_name_str(NameId::ANONYMOUS, "P");
+        let n_true = arena.intern_name_str(NameId::ANONYMOUS, "True");
+        let n_base_ax = arena.intern_name_str(NameId::ANONYMOUS, "BaseAx");
+        let n_sorry = arena.intern_name_str(NameId::ANONYMOUS, "sorryAx");
+        let n_lean = arena.intern_name_str(NameId::ANONYMOUS, "Lean");
+        let n_tc = arena.intern_name_str(n_lean, "trustCompiler");
+        let e_b0 = arena.intern_bvar(0);
+        let e_p = arena.intern_const(n_p, &[]);
+        let e_id_p_ty = arena.intern_forall(n_x, e_p, e_p, BinderInfo::Default);
+        let e_id_p_val = arena.intern_lam(n_x, e_p, e_b0, BinderInfo::Default);
+
+        // Define `P : Prop := ∀ (q : Prop), q -> q` so referencing `P` introduces zero axioms.
+        let n_q = arena.intern_name_str(NameId::ANONYMOUS, "q");
+        let e_b1 = arena.intern_bvar(1);
+        let e_q_to_q = arena.intern_forall(n_x, e_b0, e_b1, BinderInfo::Default);
+        let e_p_val = arena.intern_forall(n_q, e_prop, e_q_to_q, BinderInfo::Default);
+        arena.push_decl(Decl::Definition {
+            name: n_p,
+            level_params: Box::default(),
+            ty: e_prop,
+            val: e_p_val,
+            hints: flk_ir::types::ReducibilityHints::Regular(1),
+            safety: flk_ir::types::DefinitionSafety::Safe,
+            all: vec![n_p].into(),
+        });
+        arena.push_decl(Decl::Theorem {
+            name: n_true,
+            level_params: Box::default(),
+            ty: e_id_p_ty,
+            val: e_id_p_val,
+            all: vec![n_true].into(),
+        });
+        arena.push_decl(Decl::Axiom {
+            name: n_base_ax,
+            level_params: Box::default(),
+            ty: e_id_p_ty,
+            is_unsafe: false,
+        });
+        arena.push_decl(Decl::Axiom {
+            name: n_sorry,
+            level_params: Box::default(),
+            ty: e_prop,
+            is_unsafe: false,
+        });
+        arena.push_decl(Decl::Axiom {
+            name: n_tc,
+            level_params: Box::default(),
+            ty: e_prop,
+            is_unsafe: false,
+        });
+
+        let (session_res, _) = V2Session::from_arena(
+            &arena,
+            CheckConfig {
+                num_threads: 2,
+                policy: CheckPolicy::OleanLibrary,
+                ..CheckConfig::default()
+            },
+        );
+        let session = session_res.expect("base session");
+        let mut backend = KProofDaemonBackend::new(
+            arena,
+            session,
+            4,
+            None,
+            Vec::new(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+
+        // 1. Valid pure theorem `Goal : P -> P := fun x => x`
+        let kp_valid_goal = build_kproof(
+            &[(0, "Goal"), (0, "P"), (0, "x")],
+            &[
+                KExpr::Const0(2),       // 0: P
+                KExpr::BVar(0),         // 1: b0
+                KExpr::Forall(3, 0, 0), // 2: P -> P
+                KExpr::Lam(3, 0, 1),    // 3: fun x : P => x
+            ],
+            &[KDecl::Thm {
+                name: 1,
+                ty: 2,
+                val: 3,
+            }],
+        );
+        // 2. Second valid proof with the EXACT SAME NAME `Goal` (via `True`)
+        let kp_valid_goal_alt = build_kproof(
+            &[(0, "Goal"), (0, "P"), (0, "True"), (0, "x")],
+            &[
+                KExpr::Const0(2),       // 0: P
+                KExpr::Forall(4, 0, 0), // 1: P -> P
+                KExpr::Const0(3),       // 2: True
+            ],
+            &[KDecl::Thm {
+                name: 1,
+                ty: 1,
+                val: 2,
+            }],
+        );
+        // 3. Ill-typed theorem `Goal : P -> P := P`
+        let kp_ill_typed_goal = build_kproof(
+            &[(0, "Goal"), (0, "P"), (0, "x")],
+            &[
+                KExpr::Const0(2),       // 0: P
+                KExpr::Forall(3, 0, 0), // 1: P -> P
+            ],
+            &[KDecl::Thm {
+                name: 1,
+                ty: 1,
+                val: 0,
+            }],
+        );
+        // 4 & 5. Valid theorem using `sorryAx` (`SorryGoal : sorryAx -> sorryAx := fun x => x`)
+        let kp_sorry = build_kproof(
+            &[(0, "SorryGoal"), (0, "sorryAx"), (0, "x")],
+            &[
+                KExpr::Const0(2),       // 0: sorryAx
+                KExpr::BVar(0),         // 1: b0
+                KExpr::Forall(3, 0, 0), // 2: sorryAx -> sorryAx
+                KExpr::Lam(3, 0, 1),    // 3: fun x => x
+            ],
+            &[KDecl::Thm {
+                name: 1,
+                ty: 2,
+                val: 3,
+            }],
+        );
+        // 6. Theorem smuggling `Lean.trustCompiler`
+        let kp_trust_compiler = build_kproof(
+            &[(0, "TcGoal"), (0, "Lean"), (2, "trustCompiler"), (0, "x")],
+            &[
+                KExpr::Const0(3),       // 0: Lean.trustCompiler
+                KExpr::BVar(0),         // 1: b0
+                KExpr::Forall(4, 0, 0), // 2: tc -> tc
+                KExpr::Lam(4, 0, 1),    // 3: fun x => x
+            ],
+            &[KDecl::Thm {
+                name: 1,
+                ty: 2,
+                val: 3,
+            }],
+        );
+        // 7. Distinct valid theorem `ThmB`
+        let kp_valid_b = build_kproof(
+            &[(0, "ThmB"), (0, "P"), (0, "x")],
+            &[
+                KExpr::Const0(2),
+                KExpr::BVar(0),
+                KExpr::Forall(3, 0, 0),
+                KExpr::Lam(3, 0, 1),
+            ],
+            &[KDecl::Thm {
+                name: 1,
+                ty: 2,
+                val: 3,
+            }],
+        );
+        // 8. Corrupt kproof
+        let kp_corrupt = b"KPRF\x01\xff\xff".to_vec();
+        // 10. Multi-decl helper Def + Theorem (routes to sequential fallback)
+        let kp_multi_def_thm = build_kproof(
+            &[(0, "HelperDef"), (0, "HelperThm"), (0, "P"), (0, "x")],
+            &[
+                KExpr::Const0(3),       // 0: P
+                KExpr::BVar(0),         // 1: b0
+                KExpr::Forall(4, 0, 0), // 2: P -> P
+                KExpr::Lam(4, 0, 1),    // 3: fun x => x
+                KExpr::Const0(1),       // 4: HelperDef
+            ],
+            &[
+                KDecl::Def {
+                    name: 1,
+                    ty: 2,
+                    val: 3,
+                },
+                KDecl::Thm {
+                    name: 2,
+                    ty: 2,
+                    val: 4,
+                },
+            ],
+        );
+        // 11. Base-axiom upgrade (`BaseAx` upgraded from Axiom to Theorem -> fallback, MUST roll back!)
+        let kp_upgrade_base_ax = build_kproof(
+            &[(0, "BaseAx"), (0, "P"), (0, "x")],
+            &[
+                KExpr::Const0(2),
+                KExpr::BVar(0),
+                KExpr::Forall(3, 0, 0),
+                KExpr::Lam(3, 0, 1),
+            ],
+            &[KDecl::Thm {
+                name: 1,
+                ty: 2,
+                val: 3,
+            }],
+        );
+        // 12. Pure theorem referencing `BaseAx` (must still report `used_axioms: ["BaseAx"]`!)
+        let kp_uses_base_ax = build_kproof(
+            &[(0, "UsesBaseAx"), (0, "BaseAx"), (0, "P"), (0, "x")],
+            &[
+                KExpr::Const0(3),       // 0: P
+                KExpr::Forall(4, 0, 0), // 1: P -> P
+                KExpr::Const0(2),       // 2: BaseAx
+            ],
+            &[KDecl::Thm {
+                name: 1,
+                ty: 1,
+                val: 2,
+            }],
+        );
+        // 13. Self-referential theorem (routes to fallback -> Rejected)
+        let kp_self_ref = build_kproof(
+            &[(0, "SelfRef"), (0, "P"), (0, "x")],
+            &[KExpr::Const0(2), KExpr::Forall(3, 0, 0), KExpr::Const0(1)],
+            &[KDecl::Thm {
+                name: 1,
+                ty: 1,
+                val: 2,
+            }],
+        );
+        // 16. Two independent theorems `[GoodT1, BadT2]` (parallel path, first-failure parity)
+        let kp_two_thms_second_bad = build_kproof(
+            &[(0, "GoodT1"), (0, "BadT2"), (0, "P"), (0, "x")],
+            &[
+                KExpr::Const0(3),       // 0: P
+                KExpr::BVar(0),         // 1: b0
+                KExpr::Forall(4, 0, 0), // 2: P -> P
+                KExpr::Lam(4, 0, 1),    // 3: fun x => x
+            ],
+            &[
+                KDecl::Thm {
+                    name: 1,
+                    ty: 2,
+                    val: 3,
+                },
+                KDecl::Thm {
+                    name: 2,
+                    ty: 2,
+                    val: 0,
+                },
+            ],
+        );
+
+        let mk_inline = |id: &str, bytes: &[u8]| CheckRequest {
+            id: Some(id.into()),
+            kproof: String::new(),
+            kproof_bytes: Some(bytes.to_vec()),
+            allowed_axioms: None,
+            roots: None,
+            threads: None,
+        };
+        let reqs = vec![
+            mk_inline("r01_valid_goal", &kp_valid_goal),
+            mk_inline("r02_same_name_goal", &kp_valid_goal_alt),
+            mk_inline("r03_ill_typed_goal", &kp_ill_typed_goal),
+            CheckRequest {
+                allowed_axioms: Some(vec!["propext".into()]),
+                ..mk_inline("r04_sorry_disallowed", &kp_sorry)
+            },
+            mk_inline("r05_sorry_allowed", &kp_sorry),
+            CheckRequest {
+                roots: Some(vec!["True".into()]),
+                ..mk_inline("r06_trust_compiler_dodge", &kp_trust_compiler)
+            },
+            mk_inline("r07_valid_after_bad", &kp_valid_b),
+            mk_inline("r08_corrupt", &kp_corrupt),
+            CheckRequest {
+                id: Some("r09_missing_file".into()),
+                kproof: "/nonexistent/path/definitely_missing_issue390.kproof".into(),
+                kproof_bytes: None,
+                allowed_axioms: None,
+                roots: None,
+                threads: None,
+            },
+            mk_inline("r10_multi_def_thm", &kp_multi_def_thm),
+            mk_inline("r11_upgrade_base_ax", &kp_upgrade_base_ax),
+            mk_inline("r12_uses_base_ax", &kp_uses_base_ax),
+            mk_inline("r13_self_ref", &kp_self_ref),
+            CheckRequest {
+                roots: Some(vec![]),
+                ..mk_inline("r14_empty_roots", &kp_valid_goal)
+            },
+            CheckRequest {
+                roots: Some(vec!["NoSuchDecl".into()]),
+                ..mk_inline("r15_missing_root", &kp_valid_goal)
+            },
+            mk_inline("r16_two_thms_second_bad", &kp_two_thms_second_bad),
+        ];
+
+        // Baseline: sequential one-by-one execution.
+        let serial: Vec<CheckResponse> = reqs
+            .iter()
+            .map(|r| {
+                let resp = backend.check_kproof(r);
+                backend.rollback_after_check();
+                resp
+            })
+            .collect();
+
+        // Sanity-check key expected verdicts in the adversarial mix.
+        assert_eq!(serial[0].outcome, CheckOutcome::Accepted);
+        assert_eq!(serial[1].outcome, CheckOutcome::Accepted);
+        assert_eq!(serial[2].outcome, CheckOutcome::Rejected);
+        assert_eq!(serial[3].outcome, CheckOutcome::Rejected);
+        assert_eq!(serial[3].disallowed_axioms, vec!["sorryAx".to_string()]);
+        assert_eq!(serial[4].outcome, CheckOutcome::Accepted);
+        assert_eq!(serial[4].used_axioms, vec!["sorryAx".to_string()]);
+        assert_eq!(serial[5].outcome, CheckOutcome::Declined);
+        assert_eq!(serial[6].outcome, CheckOutcome::Accepted);
+        assert_eq!(serial[7].outcome, CheckOutcome::Rejected);
+        assert_eq!(serial[8].outcome, CheckOutcome::Error);
+        assert_eq!(serial[9].outcome, CheckOutcome::Accepted);
+        assert_eq!(serial[10].outcome, CheckOutcome::Accepted);
+        assert_eq!(serial[11].outcome, CheckOutcome::Accepted);
+        assert_eq!(serial[11].used_axioms, vec!["BaseAx".to_string()]);
+        assert_eq!(serial[12].outcome, CheckOutcome::Rejected);
+        assert_eq!(serial[13].outcome, CheckOutcome::Rejected);
+        assert_eq!(serial[14].outcome, CheckOutcome::Rejected);
+        assert_eq!(serial[15].outcome, CheckOutcome::Rejected);
+
+        // Concurrent 4-thread `check_kproof_batch` run twice to prove zero cross-batch leakage.
+        for run_idx in 0..2 {
+            let batch = backend.check_kproof_batch(&reqs, Some(4));
+            assert_eq!(batch.len(), serial.len());
+            for (i, (s, b)) in serial.iter().zip(batch.iter()).enumerate() {
+                assert_eq!(
+                    b.outcome, s.outcome,
+                    "run={run_idx} req={i} ({:?})",
+                    reqs[i].id
+                );
+                assert_eq!(b.decls, s.decls, "run={run_idx} req={i}");
+                assert_eq!(b.used_axioms, s.used_axioms, "run={run_idx} req={i}");
+                assert_eq!(
+                    b.disallowed_axioms, s.disallowed_axioms,
+                    "run={run_idx} req={i}"
+                );
+                assert_eq!(b.taint_reasons, s.taint_reasons, "run={run_idx} req={i}");
+                assert_eq!(b.error, s.error, "run={run_idx} req={i}");
+            }
+        }
     }
 }

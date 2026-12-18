@@ -757,55 +757,105 @@ impl Check<'_> {
             Val::Str(i) => format!("{:?}", self.p.strings[i as usize]),
         }
     }
+}
 
+enum RbFrame {
+    Memo {
+        key: (V, u32),
+    },
+    App {
+        args: super::SmallArgs,
+        next_idx: usize,
+        acc: u32,
+    },
+    BinderDom {
+        is_lam: bool,
+        name: NameId,
+        info: BinderInfo,
+        dom: V,
+        scope: super::Scope,
+    },
+    BinderBody {
+        is_lam: bool,
+        name: NameId,
+        info: BinderInfo,
+        dom_idx: u32,
+    },
+    Proj {
+        name: NameId,
+        idx: u32,
+    },
+}
+
+/// Reusable scratch buffers for `Check::readback_val_with_scratch` so repeated
+/// `V2Transaction::{infer_expr, whnf}` queries avoid per-call map/stack heap allocations.
+#[derive(Default)]
+pub(crate) struct ReadbackScratch {
+    level_memo: Map<U, u32>,
+    expr_memo: Map<(V, u32), u32>,
+    binders: Vec<u32>,
+    stack: Vec<RbFrame>,
+}
+
+impl ReadbackScratch {
+    pub(crate) fn prepare(&mut self) {
+        if self.level_memo.capacity() > 4_096 {
+            self.level_memo = Map::default();
+        } else {
+            self.level_memo.clear();
+        }
+        if self.expr_memo.capacity() > 16_384 {
+            self.expr_memo = Map::default();
+        } else {
+            self.expr_memo.clear();
+        }
+        self.binders.clear();
+        if self.binders.capacity() > 1_024 {
+            self.binders.shrink_to(128);
+        }
+        self.stack.clear();
+        if self.stack.capacity() > 4_096 {
+            self.stack.shrink_to(256);
+        }
+    }
+}
+
+impl Check<'_> {
     /// Cold-path iterative, DAG-memoized readback of a kernel `Val` into a flat
     /// bottom-up `ReadbackGraph` (O(1) OS stack for construction, interning, and drop).
     #[cold]
+    #[cfg(test)]
     pub(crate) fn readback_val(
         &mut self,
         root_v: V,
         level_params: &[NameId],
         local_to_fvar: &Map<u32, FVarId>,
     ) -> R<ReadbackGraph> {
+        let mut scratch = ReadbackScratch::default();
+        self.readback_val_with_scratch(root_v, level_params, local_to_fvar, &mut scratch)
+    }
+
+    /// Cold-path iterative, DAG-memoized readback reusing `scratch` across `V2Transaction` queries.
+    #[cold]
+    pub(crate) fn readback_val_with_scratch(
+        &mut self,
+        root_v: V,
+        level_params: &[NameId],
+        local_to_fvar: &Map<u32, FVarId>,
+        scratch: &mut ReadbackScratch,
+    ) -> R<ReadbackGraph> {
         const MAX_READBACK_NODES: usize = 2_000_000;
 
-        enum RbFrame {
-            Memo {
-                key: (V, u32),
-            },
-            App {
-                args: super::SmallArgs,
-                next_idx: usize,
-                acc: u32,
-            },
-            BinderDom {
-                is_lam: bool,
-                name: NameId,
-                info: BinderInfo,
-                dom: V,
-                scope: super::Scope,
-            },
-            BinderBody {
-                is_lam: bool,
-                name: NameId,
-                info: BinderInfo,
-                dom_idx: u32,
-            },
-            Proj {
-                name: NameId,
-                idx: u32,
-            },
-        }
-
+        scratch.prepare();
         let mut graph = ReadbackGraph {
             levels: Vec::new(),
             exprs: Vec::new(),
             root: 0,
         };
-        let mut level_memo: Map<U, u32> = Map::default();
-        let mut expr_memo: Map<(V, u32), u32> = Map::default();
-        let mut binders: Vec<u32> = Vec::new();
-        let mut stack: Vec<RbFrame> = Vec::new();
+        let level_memo = &mut scratch.level_memo;
+        let expr_memo = &mut scratch.expr_memo;
+        let binders = &mut scratch.binders;
+        let stack = &mut scratch.stack;
         let mut cur_v = root_v;
 
         let push_expr = |exprs: &mut Vec<RbExprNode>, node: RbExprNode| -> R<u32> {
@@ -839,7 +889,7 @@ impl Check<'_> {
                 match self.node(cur_v) {
                     Val::Sort(u) => {
                         let lv_idx =
-                            self.readback_level_into(u, level_params, &mut graph, &mut level_memo)?;
+                            self.readback_level_into(u, level_params, &mut graph, level_memo)?;
                         let idx = push_expr(&mut graph.exprs, RbExprNode::Sort(lv_idx))?;
                         expr_memo.insert(memo_key, idx);
                         idx
@@ -868,7 +918,7 @@ impl Check<'_> {
                                 u,
                                 level_params,
                                 &mut graph,
-                                &mut level_memo,
+                                level_memo,
                             )?);
                         }
                         let idx =
