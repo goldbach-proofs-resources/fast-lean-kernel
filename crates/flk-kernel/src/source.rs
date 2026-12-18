@@ -2965,6 +2965,11 @@ impl<'a> ProgramView<'a> {
         }
     }
 
+    #[inline(always)]
+    pub(crate) fn has_cold_binders(&self) -> bool {
+        matches!(self.cold, ColdNames::Arena(_))
+    }
+
     #[cold]
     pub(crate) fn cold_binder_prefix(
         &self,

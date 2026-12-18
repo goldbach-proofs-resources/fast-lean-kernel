@@ -728,8 +728,11 @@ impl<'a> Check<'a> {
         self.h.memo_src.get(v as usize).copied().unwrap_or(u32::MAX)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn record_memo_src(&mut self, v: V, e: E) {
+        if !self.p.has_cold_binders() {
+            return;
+        }
         let idx = v as usize;
         if idx >= self.h.memo_src.len() {
             self.h.memo_src.resize(idx + 1, u32::MAX);
