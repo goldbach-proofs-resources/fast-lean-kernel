@@ -1624,6 +1624,151 @@ impl ElidedProofDepGraph {
         }
     }
 
+    pub(crate) fn export_entries(&self) -> Vec<(u32, Vec<u32>)> {
+        let mut out = Vec::new();
+        for (slot, &head) in self.heads.iter().enumerate() {
+            if head == u32::MAX {
+                continue;
+            }
+            let mut deps = Vec::new();
+            let mut cur = head;
+            while cur != u32::MAX {
+                let chunk = self.chunks[cur as usize];
+                let start = chunk.start as usize;
+                let end = start + chunk.len as usize;
+                deps.extend_from_slice(&self.pool[start..end]);
+                cur = chunk.next;
+            }
+            deps.sort_unstable();
+            deps.dedup();
+            if !deps.is_empty() {
+                out.push((slot as u32, deps));
+            }
+        }
+        out
+    }
+
+    pub(crate) fn from_entries(
+        arena: &GlobalArena,
+        entries: &[(u32, Vec<u32>)],
+    ) -> Result<Self, KernelError> {
+        let decl_count = arena.decls.len();
+        let mut graph = Self::default();
+        let mut max_slot = 0usize;
+        let mut total_deps = 0usize;
+        let mut upward_count = 0usize;
+        for (slot, deps) in entries {
+            let slot_u32 = *slot;
+            let slot_usize = slot_u32 as usize;
+            if slot_usize >= decl_count {
+                return Err(KernelError::new(
+                    "SNAPSHOT_CORRUPT",
+                    "elided proof dependency slot out of bounds",
+                ));
+            }
+            if decl_unit_span(arena, slot_usize).2 {
+                return Err(KernelError::new(
+                    "SNAPSHOT_CORRUPT",
+                    format!(
+                        "elided proof dependency slot {slot_u32} lies inside an inductive block"
+                    ),
+                ));
+            }
+            for &dep in deps {
+                let dep_usize = dep as usize;
+                if dep_usize >= decl_count {
+                    return Err(KernelError::new(
+                        "SNAPSHOT_CORRUPT",
+                        "elided proof dependency target out of bounds",
+                    ));
+                }
+                if dep == slot_u32 {
+                    return Err(KernelError::new(
+                        "SNAPSHOT_CORRUPT",
+                        format!("elided proof dependency self-loop at slot {slot_u32}"),
+                    ));
+                }
+                if decl_unit_span(arena, dep_usize).0 != dep_usize {
+                    return Err(KernelError::new(
+                        "SNAPSHOT_CORRUPT",
+                        format!(
+                            "elided proof dependency target {dep} is not a canonical declaration unit start"
+                        ),
+                    ));
+                }
+                if dep > slot_u32 {
+                    upward_count = upward_count.checked_add(1).ok_or_else(|| {
+                        KernelError::new(
+                            "SNAPSHOT_CORRUPT",
+                            "elided proof upward edge count overflow",
+                        )
+                    })?;
+                }
+            }
+            if !deps.is_empty() {
+                max_slot = max_slot.max(slot_usize + 1);
+                total_deps = total_deps.checked_add(deps.len()).ok_or_else(|| {
+                    KernelError::new("SNAPSHOT_CORRUPT", "elided proof dependency count overflow")
+                })?;
+            }
+        }
+        if max_slot == 0 {
+            return Ok(graph);
+        }
+        graph.heads.try_reserve_exact(max_slot).map_err(|_| {
+            KernelError::new("SNAPSHOT_CORRUPT", "elided proof heads allocation failed")
+        })?;
+        graph.heads.resize(max_slot, u32::MAX);
+        graph.chunks.try_reserve_exact(entries.len()).map_err(|_| {
+            KernelError::new("SNAPSHOT_CORRUPT", "elided proof chunks allocation failed")
+        })?;
+        graph.pool.try_reserve_exact(total_deps).map_err(|_| {
+            KernelError::new("SNAPSHOT_CORRUPT", "elided proof pool allocation failed")
+        })?;
+        graph
+            .upward_edges
+            .try_reserve_exact(upward_count)
+            .map_err(|_| {
+                KernelError::new(
+                    "SNAPSHOT_CORRUPT",
+                    "elided proof upward edges allocation failed",
+                )
+            })?;
+        for (slot, deps) in entries {
+            if deps.is_empty() {
+                continue;
+            }
+            let slot_u32 = *slot;
+            let start = u32::try_from(graph.pool.len()).map_err(|_| {
+                KernelError::new("SNAPSHOT_CORRUPT", "elided proof dependency pool overflow")
+            })?;
+            let len = u32::try_from(deps.len()).map_err(|_| {
+                KernelError::new("SNAPSHOT_CORRUPT", "elided proof dependency count overflow")
+            })?;
+            let _end = start.checked_add(len).ok_or_else(|| {
+                KernelError::new("SNAPSHOT_CORRUPT", "elided proof dependency span overflow")
+            })?;
+            for &dep in deps {
+                if dep > slot_u32 {
+                    graph.upward_edges.push((slot_u32, dep));
+                }
+            }
+            graph.pool.extend_from_slice(deps);
+            let chunk_idx = u32::try_from(graph.chunks.len()).map_err(|_| {
+                KernelError::new("SNAPSHOT_CORRUPT", "elided proof chunk index overflow")
+            })?;
+            let prev = graph.heads[slot_u32 as usize];
+            graph.chunks.push(ElidedDepChunk {
+                slot: slot_u32,
+                start,
+                len,
+                next: prev,
+            });
+            graph.heads[slot_u32 as usize] = chunk_idx;
+        }
+        Ok(graph)
+    }
+
     pub(crate) fn checkpoint(&self) -> ElidedDepsCheckpoint {
         ElidedDepsCheckpoint {
             heads_len: self.heads.len(),

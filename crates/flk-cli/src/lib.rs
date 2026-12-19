@@ -5,9 +5,8 @@ use flk_builtins_audit::{extract_builtins_audit_subset, verify_builtins, Builtin
 use flk_frontend::daemon::{serve_stdio, CheckOutcome, CheckRequest, CheckResponse, DaemonBackend};
 use flk_frontend::io::check_file_v2;
 use flk_frontend::parse::kproof::{
-    load_kproof_overlay_bytes, load_kproof_overlay_daemon_bytes,
-    load_kproof_overlay_daemon_with_demoted_bytes, read_kproof_file_bounded,
-    DEFAULT_MAX_KPROOF_FILE_BYTES,
+    load_kproof_overlay_bytes, load_kproof_overlay_daemon_with_demoted_bytes,
+    read_kproof_file_bounded, DEFAULT_MAX_KPROOF_FILE_BYTES,
 };
 use flk_frontend::parse::ndjson::{
     parse_ndjson_file_bounded, parse_ndjson_file_direct_bounded,
@@ -35,9 +34,9 @@ use flk_frontend::receipt::{
     VerifierInfo,
 };
 use flk_frontend::snapshot::{
-    load_snapshot_file, load_snapshot_file_with_digest, save_snapshot_file,
-    verify_snapshot_inputs_with_roots, SnapshotInputProvenance, SnapshotSaveOptions,
-    SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS, SNAPSHOT_FLAG_PUBLIC_ONLY,
+    load_snapshot_file, load_snapshot_file_with_digest, save_snapshot_file, save_snapshot_v2_file,
+    verify_snapshot_inputs_with_roots, SnapshotInputProvenance, SnapshotLazyMeta,
+    SnapshotSaveOptions, SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS, SNAPSHOT_FLAG_PUBLIC_ONLY,
 };
 use flk_ir::arena::intern::{ArenaCheckpoint, GlobalArena, WellKnownNames};
 use flk_ir::types::{Decl, ExprId, ExprTag, KernelError, KernelOutcome, NameId, NameNode};
@@ -1477,6 +1476,63 @@ impl LazyAxiomTracker {
             }
         }
     }
+
+    fn export_snapshot_meta(&self, elided_proof_deps: Vec<(u32, Vec<u32>)>) -> SnapshotLazyMeta {
+        let mut demoted_theorem_slots: Vec<u32> = self
+            .demoted_theorem_slots
+            .iter()
+            .map(|&s| u32::try_from(s).expect("decl slot fits in u32"))
+            .collect();
+        demoted_theorem_slots.sort_unstable();
+        demoted_theorem_slots.dedup();
+
+        let mut stripped_val_deps: Vec<(u32, Vec<u32>)> = self
+            .stripped_val_deps
+            .iter()
+            .filter_map(|(&slot, deps)| {
+                if deps.is_empty() {
+                    return None;
+                }
+                let mut out: Vec<u32> = deps
+                    .iter()
+                    .map(|&d| u32::try_from(d).expect("dep slot fits in u32"))
+                    .collect();
+                out.sort_unstable();
+                out.dedup();
+                Some((u32::try_from(slot).expect("decl slot fits in u32"), out))
+            })
+            .collect();
+        stripped_val_deps.sort_unstable_by_key(|(slot, _)| *slot);
+
+        SnapshotLazyMeta {
+            demoted_theorem_slots,
+            elided_proof_deps,
+            stripped_val_deps,
+        }
+    }
+
+    fn from_snapshot_meta(meta: &SnapshotLazyMeta) -> Self {
+        let mut demoted_theorem_slots = FxHashSet::with_capacity_and_hasher(
+            meta.demoted_theorem_slots.len(),
+            Default::default(),
+        );
+        for &slot in &meta.demoted_theorem_slots {
+            demoted_theorem_slots.insert(slot as usize);
+        }
+        let mut stripped_val_deps =
+            FxHashMap::with_capacity_and_hasher(meta.stripped_val_deps.len(), Default::default());
+        for (slot, deps) in &meta.stripped_val_deps {
+            stripped_val_deps.insert(
+                *slot as usize,
+                deps.iter().map(|&d| d as usize).collect::<Vec<usize>>(),
+            );
+        }
+        Self {
+            track_theorem_val_deps: true,
+            demoted_theorem_slots,
+            stripped_val_deps,
+        }
+    }
 }
 
 /// Single shared transitive axiom-closure engine used by both one-shot CLI (`--kproof`,
@@ -2482,6 +2538,7 @@ fn fail_loaded_arena(
     upgraded_indices: &[usize],
     allowed: Option<&[String]>,
     check_axioms_of: &[String],
+    lazy_axioms: Option<&LazyAxiomTracker>,
     extra_theorems: &[Decl],
     receipt_summary_needed: bool,
     receipt_opts: ReceiptCollectOpts,
@@ -2505,7 +2562,7 @@ fn fail_loaded_arena(
         upgraded_indices,
         allowed,
         check_axioms_of,
-        None,
+        lazy_axioms,
         extra_theorems,
         None,
         &mut outcome,
@@ -2518,7 +2575,7 @@ fn fail_loaded_arena(
             delta_decl_start,
             upgraded_indices,
             check_axioms_of,
-            None,
+            lazy_axioms,
             extra_theorems,
             audit.as_ref(),
             receipt_opts,
@@ -2559,8 +2616,10 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
     let capture_olean_digests = full_receipt || cli.snapshot_out.is_some();
     let receipt_summary_needed = full_receipt || cli.json;
     let target_hashing_needed = full_receipt || !cli.check_axioms_of.is_empty();
-    let track_theorem_val_deps =
-        receipt_summary_needed || !cli.check_axioms_of.is_empty() || !cli.kproof_files.is_empty();
+    let track_theorem_val_deps = receipt_summary_needed
+        || !cli.check_axioms_of.is_empty()
+        || !cli.kproof_files.is_empty()
+        || cli.snapshot_out.is_some();
     let receipt_opts = ReceiptCollectOpts {
         include_targets: target_hashing_needed,
         skip_sorry_scan: cli.lazy_proofs && !track_theorem_val_deps,
@@ -2581,6 +2640,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
     let mut kproof_provenance: Vec<SnapshotInputProvenance> = Vec::new();
     let mut loaded_snapshot_policy: Option<CheckPolicy> = None;
     let mut loaded_snapshot_flags: u32 = 0;
+    let mut lazy_snapshot_meta: Option<SnapshotLazyMeta> = None;
 
     let (mut outcome, stats, audit, receipt_data, total_wall) = (|| {
         if let Some(snap_path) = cli.snapshot_in.as_deref() {
@@ -2638,12 +2698,14 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 );
             }
             let is_lazy_snapshot = (loaded_snap.meta.flags & SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS) != 0;
-            if is_lazy_snapshot && !cli.kproof_files.is_empty() {
+            let loaded_lazy_meta = loaded_snap.lazy_meta;
+            let is_legacy_lazy_snapshot = is_lazy_snapshot && loaded_lazy_meta.is_none();
+            if is_legacy_lazy_snapshot && !cli.kproof_files.is_empty() {
                 let total_wall = wall_start.elapsed();
                 return (
                     KernelOutcome::Rejected(KernelError::new(
                         "SNAPSHOT_LAZY_UNSUPPORTED_WITH_KPROOF",
-                        "cannot overlay --kproof onto a --lazy-proofs .flksnap (elided proof dependency graph is not preserved in snapshots)",
+                        "cannot overlay --kproof onto a legacy v1 --lazy-proofs .flksnap (elided proof dependency graph is not preserved in v1 snapshots)",
                     )),
                     CheckStats::default(),
                     empty_audit_report(cli.allowed_axioms.as_deref(), &cli.check_axioms_of),
@@ -2651,13 +2713,14 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                     total_wall,
                 );
             }
-            if is_lazy_snapshot && (cli.allowed_axioms.is_some() || !cli.check_axioms_of.is_empty())
+            if is_legacy_lazy_snapshot
+                && (cli.allowed_axioms.is_some() || !cli.check_axioms_of.is_empty())
             {
                 let total_wall = wall_start.elapsed();
                 return (
                     KernelOutcome::Rejected(KernelError::new(
                         "SNAPSHOT_LAZY_UNSUPPORTED_WITH_AXIOM_AUDIT",
-                        "cannot run --allowed-axioms or --check-axioms-of on a --lazy-proofs .flksnap (elided proof dependency graph is not preserved in snapshots)",
+                        "cannot run --allowed-axioms or --check-axioms-of on a legacy v1 --lazy-proofs .flksnap (elided proof dependency graph is not preserved in v1 snapshots)",
                     )),
                     CheckStats::default(),
                     empty_audit_report(cli.allowed_axioms.as_deref(), &cli.check_axioms_of),
@@ -2689,36 +2752,52 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             effective_modules = loaded_snap.meta.modules;
             snapshot_provenance = loaded_snap.meta.provenance;
             arena = loaded_snap.arena;
+            lazy_snapshot_meta = loaded_lazy_meta;
 
             if cli.kproof_files.is_empty() {
+                let loaded_lazy_tracker = lazy_snapshot_meta
+                    .as_ref()
+                    .map(LazyAxiomTracker::from_snapshot_meta);
                 let base_config = CheckConfig {
                     num_threads: eff_threads,
                     policy,
                     ..CheckConfig::default()
                 };
-                let (session_res, stats) = V2Session::from_verified_snapshot(&arena, base_config);
+                let elided_deps_slice: &[(u32, Vec<u32>)] = lazy_snapshot_meta
+                    .as_ref()
+                    .map_or(&[], |m| m.elided_proof_deps.as_slice());
+                let (session_res, stats) = V2Session::from_verified_snapshot_with_elided_deps(
+                    &arena,
+                    base_config,
+                    elided_deps_slice,
+                );
                 let mut outcome = match session_res {
                     Ok(_) => KernelOutcome::Accepted,
                     Err(out) => out,
                 };
                 enforce_builtins_pin(&arena, cli.verify_builtins, &mut outcome);
-                let audit = if is_lazy_snapshot {
+                let audit = if is_legacy_lazy_snapshot {
                     None
                 } else {
-                    audit_axioms(
+                    audit_axioms_with_lazy(
                         &arena,
                         mode,
                         &[],
+                        None,
+                        &[],
                         cli.allowed_axioms.as_deref(),
                         &cli.check_axioms_of,
+                        loaded_lazy_tracker.as_ref(),
+                        &[],
+                        None,
                         &mut outcome,
                     )
                 };
                 let total_wall = wall_start.elapsed();
                 let receipt_data = if receipt_summary_needed {
-                    if is_lazy_snapshot {
-                        // A `--lazy-proofs` snapshot does not preserve `LazyAxiomTracker` edges or
-                        // demoted-theorem slot indices:
+                    if is_legacy_lazy_snapshot {
+                        // A legacy v1 `--lazy-proofs` snapshot does not preserve `LazyAxiomTracker`
+                        // edges or demoted-theorem slot indices:
                         // - Withhold `targets` rather than attesting unaudited target hashes.
                         // - Conservatively retain all `Decl::Axiom` entries (including genuine
                         //   `sorryAx`, compiler-trust, and custom axioms) and un-elided sorry
@@ -2750,7 +2829,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                             None,
                             &[],
                             &cli.check_axioms_of,
-                            None,
+                            loaded_lazy_tracker.as_ref(),
                             &[],
                             audit.as_ref(),
                             receipt_opts,
@@ -2779,9 +2858,11 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             };
             let mut session = StreamingV2Session::new(config);
             let audit_needed = cli.allowed_axioms.is_some() || !cli.check_axioms_of.is_empty();
-            let mut axiom_tracker =
-                (receipt_summary_needed || audit_needed || !cli.kproof_files.is_empty())
-                    .then(|| LazyAxiomTracker::new(track_theorem_val_deps));
+            let mut axiom_tracker = (receipt_summary_needed
+                || audit_needed
+                || !cli.kproof_files.is_empty()
+                || cli.snapshot_out.is_some())
+            .then(|| LazyAxiomTracker::new(track_theorem_val_deps));
             let mut hook_outcome: Option<KernelOutcome> = None;
             let mut partial_waves = 0usize;
             let mut partial_modules = 0usize;
@@ -3006,11 +3087,14 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             } else {
                 ReceiptData::default()
             };
-            if cli.snapshot_out.is_some()
-                && matches!(outcome, KernelOutcome::Accepted)
-                && !extra_theorems.is_empty()
-            {
-                arena.extra_theorems.extend(extra_theorems);
+            if cli.snapshot_out.is_some() && matches!(outcome, KernelOutcome::Accepted) {
+                if !extra_theorems.is_empty() {
+                    arena.extra_theorems.extend(extra_theorems);
+                }
+                if let Some(tracker) = axiom_tracker.as_ref() {
+                    lazy_snapshot_meta =
+                        Some(tracker.export_snapshot_meta(session.export_elided_proof_deps()));
+                }
             }
             return (outcome, session.stats(), audit, receipt_data, total_wall);
         }
@@ -3064,18 +3148,32 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 policy,
                 ..CheckConfig::default()
             };
+            let loaded_lazy_tracker = lazy_snapshot_meta
+                .as_ref()
+                .map(LazyAxiomTracker::from_snapshot_meta);
             let mut session = if loaded_snapshot_policy.is_some() {
-                let (session_res, base_stats) =
-                    V2Session::from_verified_snapshot(&arena, base_config);
+                let elided_deps_slice: &[(u32, Vec<u32>)] = lazy_snapshot_meta
+                    .as_ref()
+                    .map_or(&[], |m| m.elided_proof_deps.as_slice());
+                let (session_res, base_stats) = V2Session::from_verified_snapshot_with_elided_deps(
+                    &arena,
+                    base_config,
+                    elided_deps_slice,
+                );
                 match session_res {
                     Ok(v2) => v2,
                     Err(mut base_outcome) => {
-                        let audit = audit_axioms(
+                        let audit = audit_axioms_with_lazy(
                             &arena,
                             mode,
                             &kproof_root_names,
+                            None,
+                            &[],
                             cli.allowed_axioms.as_deref(),
                             &cli.check_axioms_of,
+                            loaded_lazy_tracker.as_ref(),
+                            &[],
+                            None,
                             &mut base_outcome,
                         );
                         let total_wall = wall_start.elapsed();
@@ -3087,7 +3185,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                                 None,
                                 &[],
                                 &cli.check_axioms_of,
-                                None,
+                                loaded_lazy_tracker.as_ref(),
                                 &[],
                                 audit.as_ref(),
                                 receipt_opts,
@@ -3113,6 +3211,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                         &[],
                         cli.allowed_axioms.as_deref(),
                         &cli.check_axioms_of,
+                        None,
                         &[],
                         receipt_summary_needed,
                         receipt_opts,
@@ -3180,10 +3279,13 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                                     sha256: sha256_hex(&kproof_bytes),
                                 });
                             }
-                            load_kproof_overlay_daemon_bytes(
+                            load_kproof_overlay_daemon_with_demoted_bytes(
                                 &kproof_bytes,
                                 &mut arena,
                                 &mut kproof_root_names,
+                                loaded_lazy_tracker
+                                    .as_ref()
+                                    .map(|t| &t.demoted_theorem_slots),
                             )
                         });
                 match load_res {
@@ -3207,6 +3309,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                             &all_upgraded_indices,
                             cli.allowed_axioms.as_deref(),
                             &cli.check_axioms_of,
+                            loaded_lazy_tracker.as_ref(),
                             &all_extra_theorems,
                             receipt_summary_needed,
                             receipt_opts,
@@ -3231,6 +3334,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                     &all_upgraded_indices,
                     cli.allowed_axioms.as_deref(),
                     &cli.check_axioms_of,
+                    loaded_lazy_tracker.as_ref(),
                     &all_extra_theorems,
                     receipt_summary_needed,
                     receipt_opts,
@@ -3255,7 +3359,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 &kproof_root_names,
                 Some(base_decl_len),
                 &all_upgraded_indices,
-                None,
+                loaded_lazy_tracker.as_ref(),
                 &all_extra_theorems,
                 &mut outcome,
             );
@@ -3267,7 +3371,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 &all_upgraded_indices,
                 cli.allowed_axioms.as_deref(),
                 &cli.check_axioms_of,
-                None,
+                loaded_lazy_tracker.as_ref(),
                 &all_extra_theorems,
                 Some(&name_to_decls),
                 &mut outcome,
@@ -3281,7 +3385,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                     Some(base_decl_len),
                     &all_upgraded_indices,
                     &cli.check_axioms_of,
-                    None,
+                    loaded_lazy_tracker.as_ref(),
                     &all_extra_theorems,
                     audit.as_ref(),
                     receipt_opts,
@@ -3289,11 +3393,14 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             } else {
                 ReceiptData::default()
             };
-            if matches!(outcome, KernelOutcome::Accepted)
-                && cli.snapshot_out.is_some()
-                && !all_extra_theorems.is_empty()
-            {
-                arena.extra_theorems.extend(all_extra_theorems);
+            if matches!(outcome, KernelOutcome::Accepted) && cli.snapshot_out.is_some() {
+                if !all_extra_theorems.is_empty() {
+                    arena.extra_theorems.extend(all_extra_theorems);
+                }
+                if let Some(tracker) = loaded_lazy_tracker.as_ref() {
+                    lazy_snapshot_meta =
+                        Some(tracker.export_snapshot_meta(session.export_elided_proof_deps()));
+                }
             }
             return (outcome, stats, audit, receipt_data, total_wall);
         }
@@ -3321,6 +3428,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                         &[],
                         cli.allowed_axioms.as_deref(),
                         &cli.check_axioms_of,
+                        None,
                         &[],
                         receipt_summary_needed,
                         receipt_opts,
@@ -3345,6 +3453,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 &[],
                 cli.allowed_axioms.as_deref(),
                 &cli.check_axioms_of,
+                None,
                 &[],
                 receipt_summary_needed,
                 receipt_opts,
@@ -3501,7 +3610,20 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 provenance: &prov,
                 threads: eff_threads,
             };
-            if let Err(err) = save_snapshot_file(Path::new(out_path), &arena, &save_opts) {
+            let save_res = if (snap_flags & SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS) != 0
+                && lazy_snapshot_meta.is_none()
+            {
+                // Preserve legacy v1 lazy-snapshot fail-closed guard when re-saving a v1 lazy snapshot.
+                save_snapshot_file(Path::new(out_path), &arena, &save_opts)
+            } else {
+                save_snapshot_v2_file(
+                    Path::new(out_path),
+                    &arena,
+                    &save_opts,
+                    lazy_snapshot_meta.as_ref(),
+                )
+            };
+            if let Err(err) = save_res {
                 outcome = KernelOutcome::Rejected(err);
             }
         }
@@ -3959,6 +4081,7 @@ struct KProofDaemonBackend {
     base_name_to_decls: FxHashMap<NameId, Vec<usize>>,
     base_special_formatted_names: FxHashMap<String, Vec<usize>>,
     base_extra_theorems_by_name: FxHashMap<NameId, Vec<(ExprId, ExprId)>>,
+    base_lazy_axioms: Option<LazyAxiomTracker>,
     visited_decl_gen: Vec<u32>,
     visited_expr_gen: Vec<u32>,
     audit_gen: u32,
@@ -3976,6 +4099,7 @@ impl KProofDaemonBackend {
         verify_builtins: bool,
         base_taint_reasons: Vec<String>,
         kproof_roots: Vec<PathBuf>,
+        base_lazy_axioms: Option<LazyAxiomTracker>,
     ) -> Self {
         let base_ckpt = arena.checkpoint();
         let base_name_to_decls = build_name_to_decls(&arena);
@@ -4015,6 +4139,7 @@ impl KProofDaemonBackend {
             base_name_to_decls,
             base_special_formatted_names,
             base_extra_theorems_by_name,
+            base_lazy_axioms,
             visited_decl_gen,
             visited_expr_gen,
             audit_gen: 0,
@@ -4099,11 +4224,12 @@ impl KProofDaemonBackend {
         let arena = &self.arena;
         let base_map = &self.base_name_to_decls;
         let base_extras = &self.base_extra_theorems_by_name;
+        let base_lazy = self.base_lazy_axioms.as_ref();
         collect_transitive_axioms_core(
             arena,
             wk,
             roots,
-            None,
+            base_lazy,
             &mut self.visited_decl_gen,
             &mut self.visited_expr_gen,
             gen,
@@ -4361,7 +4487,14 @@ impl DaemonBackend for KProofDaemonBackend {
             "kproof_limit",
         )
         .and_then(|bytes| {
-            load_kproof_overlay_daemon_bytes(&bytes, &mut self.arena, &mut kproof_root_names)
+            load_kproof_overlay_daemon_with_demoted_bytes(
+                &bytes,
+                &mut self.arena,
+                &mut kproof_root_names,
+                self.base_lazy_axioms
+                    .as_ref()
+                    .map(|t| &t.demoted_theorem_slots),
+            )
         });
         let (kp_stats, merge_delta) = match load_res {
             Ok(loaded) => loaded,
@@ -4546,6 +4679,7 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
     let mut load_summary: Option<ModuleClosureSummary> = None;
     let mut base_modules_label: Vec<String> = cli.olean_modules.clone();
     let mut loaded_snapshot_flags: u32 = 0;
+    let mut base_lazy_axioms: Option<LazyAxiomTracker> = None;
     let (session, base_stats) = if let Some(snap_path) = cli.snapshot_in.as_deref() {
         let loaded_snap = match load_snapshot_file(Path::new(snap_path), eff_threads) {
             Ok(s) => s,
@@ -4559,12 +4693,23 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
                 "cannot load an OleanLibrary .flksnap under --strict-arena",
             )));
         }
-        if (loaded_snap.meta.flags & SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS) != 0 {
-            exit_for_outcome(&KernelOutcome::Rejected(KernelError::new(
-                "SNAPSHOT_LAZY_UNSUPPORTED_IN_DAEMON",
-                "cannot load a --lazy-proofs .flksnap in --serve-kproof mode (elided proof dependency graph is not preserved in snapshots)",
-            )));
-        }
+        let is_lazy_snap = (loaded_snap.meta.flags & SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS) != 0;
+        let elided_deps_owned = if is_lazy_snap {
+            match loaded_snap.lazy_meta {
+                Some(lm) => {
+                    base_lazy_axioms = Some(LazyAxiomTracker::from_snapshot_meta(&lm));
+                    lm.elided_proof_deps
+                }
+                None => {
+                    exit_for_outcome(&KernelOutcome::Rejected(KernelError::new(
+                        "SNAPSHOT_LAZY_UNSUPPORTED_IN_DAEMON",
+                        "cannot load a legacy v1 --lazy-proofs .flksnap in --serve-kproof mode (elided proof dependency graph is not preserved in v1 snapshots)",
+                    )));
+                }
+            }
+        } else {
+            Vec::new()
+        };
         if cli.verify_snapshot_inputs {
             let search = build_search_path(&cli.lean_paths);
             if let Err(err) = verify_snapshot_inputs_with_roots(
@@ -4585,7 +4730,8 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
             policy,
             ..CheckConfig::default()
         };
-        let (session_res, base_stats) = V2Session::from_verified_snapshot(&arena, config);
+        let (session_res, base_stats) =
+            V2Session::from_verified_snapshot_with_elided_deps(&arena, config, &elided_deps_owned);
         let session = match session_res {
             Ok(s) => s,
             Err(outcome) => exit_for_outcome(&outcome),
@@ -4665,6 +4811,9 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
                 .to_string(),
         );
     }
+    if (loaded_snapshot_flags & SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS) != 0 {
+        base_taint_reasons.push(VerificationTaint::LazyProofsPartial.as_str().to_string());
+    }
     if cli.snapshot_in.is_some() {
         base_taint_reasons.push(VerificationTaint::SnapshotLoadedBase.as_str().to_string());
     }
@@ -4680,6 +4829,7 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
         cli.verify_builtins,
         base_taint_reasons.clone(),
         kproof_roots,
+        base_lazy_axioms,
     );
 
     if let Some(dir) = sandbox_dir {
@@ -6258,6 +6408,7 @@ mod tests {
             false,
             Vec::new(),
             Vec::new(),
+            None,
         );
 
         // Append a 1-decl delta referencing `Lean.trustCompiler`.
@@ -6343,6 +6494,7 @@ mod tests {
             true,
             Vec::new(),
             Vec::new(),
+            None,
         );
         let wl = backend
             .builtins_watchlist

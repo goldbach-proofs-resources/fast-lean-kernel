@@ -1095,10 +1095,28 @@ impl GlobalArena {
     }
 
     /// Reconstruct a `GlobalArena` directly from validated binary snapshot sections,
-    /// verifying all internal table bounds and rebuilding `name_table`, `level_table`,
-    /// `level_has_param`, and `decl_by_name` in linear time.
+    /// verifying all internal table bounds and cached semantic bits (`flags`,
+    /// `loose_bvar_range`, `expr_uses`, `decl_meta`) and rebuilding `name_table`,
+    /// `level_table`, `level_has_param`, and `decl_by_name` in linear time.
     pub fn from_snapshot_parts(
         parts: SnapshotArenaParts,
+    ) -> Result<Self, crate::types::KernelError> {
+        Self::from_snapshot_parts_inner(parts, true)
+    }
+
+    /// Reconstruct a `GlobalArena` from compact `FLKSNAP\x02` snapshot sections where
+    /// redundant semantic caches (`ExprHot::flags`, `ExprHot::loose_bvar_range`, `expr_uses`,
+    /// `decl_meta`) are omitted on disk and recomputed bottom-up while enforcing all table
+    /// and DAG bounds identically to [`Self::from_snapshot_parts`].
+    pub fn from_snapshot_parts_recomputed(
+        parts: SnapshotArenaParts,
+    ) -> Result<Self, crate::types::KernelError> {
+        Self::from_snapshot_parts_inner(parts, false)
+    }
+
+    fn from_snapshot_parts_inner(
+        mut parts: SnapshotArenaParts,
+        verify_cached_bits: bool,
     ) -> Result<Self, crate::types::KernelError> {
         use crate::types::KernelError;
         let bad = |msg: &str| KernelError::new("SNAPSHOT_CORRUPT", msg);
@@ -1120,11 +1138,27 @@ impl GlobalArena {
         {
             return Err(bad("snapshot table exceeds u32 index capacity"));
         }
-        if parts.expr_hot.len() != parts.expr_uses.len() {
-            return Err(bad("snapshot expr_hot/expr_uses length mismatch"));
-        }
-        if parts.decls.len() != parts.decl_meta.len() {
-            return Err(bad("snapshot decls/decl_meta length mismatch"));
+        if verify_cached_bits {
+            if parts.expr_hot.len() != parts.expr_uses.len() {
+                return Err(bad("snapshot expr_hot/expr_uses length mismatch"));
+            }
+            if parts.decls.len() != parts.decl_meta.len() {
+                return Err(bad("snapshot decls/decl_meta length mismatch"));
+            }
+        } else {
+            parts.expr_uses.clear();
+            parts
+                .expr_uses
+                .try_reserve_exact(parts.expr_hot.len())
+                .map_err(|_| bad("snapshot expr_uses allocation failed"))?;
+            parts.decl_meta.clear();
+            parts
+                .decl_meta
+                .try_reserve_exact(parts.decls.len())
+                .map_err(|_| bad("snapshot decl_meta allocation failed"))?;
+            parts
+                .decl_meta
+                .resize(parts.decls.len(), DeclMeta::default());
         }
 
         // Validate & index names (`parent < i` guarantees acyclic names).
@@ -1220,7 +1254,8 @@ impl GlobalArena {
         let n_clevels = parts.cold_levels.len();
         let n_bignats = parts.cold_bignats.len();
         let n_strings = parts.cold_strings.len();
-        for (i, &e) in parts.expr_hot.iter().enumerate() {
+        for i in 0..parts.expr_hot.len() {
+            let e = parts.expr_hot[i];
             let (expected_flags, expected_loose, expected_uses) = match e.tag {
                 ExprTag::BVar => (
                     0u8,
@@ -1345,16 +1380,22 @@ impl GlobalArena {
                     )
                 }
             };
-            if e.flags != expected_flags {
-                return Err(bad("snapshot expr_hot flags mismatch recomputed value"));
-            }
-            if e.loose_bvar_range != expected_loose {
-                return Err(bad(
-                    "snapshot expr_hot loose_bvar_range mismatch recomputed value",
-                ));
-            }
-            if parts.expr_uses[i] != expected_uses {
-                return Err(bad("snapshot expr_uses mismatch recomputed value"));
+            if verify_cached_bits {
+                if e.flags != expected_flags {
+                    return Err(bad("snapshot expr_hot flags mismatch recomputed value"));
+                }
+                if e.loose_bvar_range != expected_loose {
+                    return Err(bad(
+                        "snapshot expr_hot loose_bvar_range mismatch recomputed value",
+                    ));
+                }
+                if parts.expr_uses[i] != expected_uses {
+                    return Err(bad("snapshot expr_uses mismatch recomputed value"));
+                }
+            } else {
+                parts.expr_hot[i].flags = expected_flags;
+                parts.expr_hot[i].loose_bvar_range = expected_loose;
+                parts.expr_uses.push(expected_uses);
             }
         }
 

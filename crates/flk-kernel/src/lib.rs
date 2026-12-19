@@ -4075,11 +4075,29 @@ impl V2Session {
         arena: &GlobalArena,
         config: CheckConfig,
     ) -> (Result<Self, KernelOutcome>, CheckStats) {
+        Self::from_verified_snapshot_with_elided_deps(arena, config, &[])
+    }
+
+    /// Like [`Self::from_verified_snapshot`], additionally restoring `ElidedProofDepGraph` edges
+    /// persisted in a `--lazy-proofs` `FLKSNAP\x02` snapshot so subsequent `.kproof` overlays
+    /// and `--serve-kproof` requests retain full cross-wave cycle detection soundness.
+    pub fn from_verified_snapshot_with_elided_deps(
+        arena: &GlobalArena,
+        config: CheckConfig,
+        elided_proof_deps: &[(u32, Vec<u32>)],
+    ) -> (Result<Self, KernelOutcome>, CheckStats) {
         let mut stats = CheckStats {
             total_decls: arena.decls.len(),
             ..CheckStats::default()
         };
         let setup_start = Timer::now();
+        let elided_graph = match ElidedProofDepGraph::from_entries(arena, elided_proof_deps) {
+            Ok(g) => g,
+            Err(err) => {
+                stats.dag_time = setup_start.elapsed();
+                return (Err(KernelOutcome::Rejected(err)), stats);
+            }
+        };
         let workers = resolve_threads(config.num_threads);
         let owned = match OwnedProgram::from_arena_unfrozen(arena, config.policy, workers) {
             Ok(p) => p,
@@ -4105,7 +4123,7 @@ impl V2Session {
             config,
             owned,
             naturals: SharedNaturals::default(),
-            elided_proof_deps: ElidedProofDepGraph::default(),
+            elided_proof_deps: elided_graph,
             arena_id: Some(arena.arena_id()),
             verified_decl_len: arena.decls.len(),
             waves_verified: 0,
@@ -4114,6 +4132,12 @@ impl V2Session {
             pending_delta: None,
         };
         (Ok(session), stats)
+    }
+
+    /// Export sorted, deduplicated per-slot elided theorem proof unit dependencies recorded
+    /// during `--lazy-proofs` streaming verification for `FLKSNAP\x02` persistence.
+    pub fn export_elided_proof_deps(&self) -> Vec<(u32, Vec<u32>)> {
+        self.elided_proof_deps.export_entries()
     }
 
     #[inline]
