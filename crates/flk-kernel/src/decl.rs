@@ -789,22 +789,42 @@ pub fn topo_sort_arena_range_with_upgrades(
 
     let mut succs: Vec<Vec<usize>> = vec![Vec::new(); num_units];
     let mut in_deg: Vec<usize> = vec![0; num_units];
-    let mut stack: Vec<ExprId> = Vec::new();
-    let mut seen: FxHashSet<ExprId> = FxHashSet::default();
-    let mut deps: FxHashSet<usize> = FxHashSet::default();
+    let mut stack: Vec<ExprId> = Vec::with_capacity(256);
+    let num_exprs = arena.num_exprs();
+    let mut seen_expr_bits: Vec<u64> = vec![0u64; num_exprs.div_ceil(64)];
+    let mut dirty_expr_words: Vec<u32> = Vec::with_capacity(256);
+    let mut seen_dep_bits: Vec<u64> = vec![0u64; num_units.div_ceil(64)];
+    let mut dirty_dep_words: Vec<u32> = Vec::with_capacity(64);
+    let mut unit_deps: Vec<usize> = Vec::with_capacity(32);
+
+    #[inline(always)]
+    fn mark_bit_u32(bits: &mut [u64], dirty: &mut Vec<u32>, idx: usize) -> bool {
+        let w = idx >> 6;
+        let m = 1u64 << (idx & 63);
+        let slot = &mut bits[w];
+        if (*slot & m) != 0 {
+            return false;
+        }
+        if *slot == 0 {
+            dirty.push(w as u32);
+        }
+        *slot |= m;
+        true
+    }
 
     for (u_idx, unit) in units.iter().enumerate() {
         stack.clear();
-        seen.clear();
-        deps.clear();
+        for w in dirty_expr_words.drain(..) {
+            seen_expr_bits[w as usize] = 0;
+        }
+        for w in dirty_dep_words.drain(..) {
+            seen_dep_bits[w as usize] = 0;
+        }
+        unit_deps.clear();
 
-        let add_opt = |opt: Option<NameId>, deps: &mut FxHashSet<usize>| {
-            if let Some(n) = opt {
-                if let Some(&dep) = unit_of_name.get(&n) {
-                    if dep != u_idx {
-                        deps.insert(dep);
-                    }
-                }
+        let mut add_dep = |dep: usize| {
+            if dep != u_idx && mark_bit_u32(&mut seen_dep_bits, &mut dirty_dep_words, dep) {
+                unit_deps.push(dep);
             }
         };
 
@@ -834,17 +854,19 @@ pub fn topo_sort_arena_range_with_upgrades(
                 Decl::Theorem { ty, val, .. } => stack.extend([*ty, *val]),
                 Decl::Quot { ty, kind, .. } => {
                     stack.push(*ty);
-                    add_opt(wk.eq, &mut deps);
+                    if let Some(n) = wk.eq {
+                        if let Some(&dep) = unit_of_name.get(&n) {
+                            add_dep(dep);
+                        }
+                    }
                     let rank = match kind {
                         QuotKind::Type => 0,
                         QuotKind::Ctor => 1,
                         QuotKind::Lift => 2,
                         QuotKind::Ind => 3,
                     };
-                    for prev in quot_units[..rank].iter().flatten() {
-                        if *prev != u_idx {
-                            deps.insert(*prev);
-                        }
+                    for &prev in quot_units[..rank].iter().flatten() {
+                        add_dep(prev);
                     }
                 }
                 Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => {}
@@ -891,17 +913,19 @@ pub fn topo_sort_arena_range_with_upgrades(
         let mut saw_nat_cmp = false;
 
         while let Some(eid) = stack.pop() {
-            if (eid.0 as usize) >= arena.num_exprs() || !seen.insert(eid) {
+            let idx = eid.0 as usize;
+            if idx >= num_exprs {
                 continue;
             }
             let e = arena.get_expr(eid);
             match e.tag {
+                ExprTag::Sort | ExprTag::BVar | ExprTag::FVar => {}
+                ExprTag::LitNat => saw_lit_nat = true,
+                ExprTag::LitStr => saw_lit_str = true,
                 ExprTag::Const => {
                     let cname = NameId(e.a);
                     if let Some(&dep) = unit_of_name.get(&cname) {
-                        if dep != u_idx {
-                            deps.insert(dep);
-                        }
+                        add_dep(dep);
                     } else if min_upgraded_unit < base_decl_len {
                         if let Some(did) = arena.get_decl_id(cname) {
                             if (did.0 as usize) < base_decl_len {
@@ -916,9 +940,7 @@ pub fn topo_sort_arena_range_with_upgrades(
                                         &mut base_to_delta_memo,
                                         &mut base_visiting,
                                     ) {
-                                        if req_d != u_idx {
-                                            deps.insert(req_d);
-                                        }
+                                        add_dep(req_d);
                                     }
                                 }
                             }
@@ -929,64 +951,89 @@ pub fn topo_sort_arena_range_with_upgrades(
                     }
                 }
                 ExprTag::Proj => {
-                    let sname = NameId(e.a);
-                    if let Some(&dep) = unit_of_name.get(&sname) {
-                        if dep != u_idx {
-                            deps.insert(dep);
-                        }
-                    } else if min_upgraded_unit < base_decl_len {
-                        if let Some(did) = arena.get_decl_id(sname) {
-                            if (did.0 as usize) < base_decl_len {
-                                let (b_unit, _, _) = decl_unit_span(arena, did.0 as usize);
-                                if b_unit >= min_upgraded_unit {
-                                    for req_d in collect_delta_deps_through_base(
-                                        arena,
-                                        base_decl_len,
-                                        min_upgraded_unit,
-                                        &unit_of_name,
-                                        b_unit,
-                                        &mut base_to_delta_memo,
-                                        &mut base_visiting,
-                                    ) {
-                                        if req_d != u_idx {
-                                            deps.insert(req_d);
+                    if mark_bit_u32(&mut seen_expr_bits, &mut dirty_expr_words, idx) {
+                        let sname = NameId(e.a);
+                        if let Some(&dep) = unit_of_name.get(&sname) {
+                            add_dep(dep);
+                        } else if min_upgraded_unit < base_decl_len {
+                            if let Some(did) = arena.get_decl_id(sname) {
+                                if (did.0 as usize) < base_decl_len {
+                                    let (b_unit, _, _) = decl_unit_span(arena, did.0 as usize);
+                                    if b_unit >= min_upgraded_unit {
+                                        for req_d in collect_delta_deps_through_base(
+                                            arena,
+                                            base_decl_len,
+                                            min_upgraded_unit,
+                                            &unit_of_name,
+                                            b_unit,
+                                            &mut base_to_delta_memo,
+                                            &mut base_visiting,
+                                        ) {
+                                            add_dep(req_d);
                                         }
                                     }
                                 }
                             }
                         }
+                        stack.push(ExprId(e.c));
                     }
-                    stack.push(ExprId(e.c));
                 }
-                ExprTag::MData => stack.push(ExprId(e.a)),
+                ExprTag::MData => {
+                    if mark_bit_u32(&mut seen_expr_bits, &mut dirty_expr_words, idx) {
+                        stack.push(ExprId(e.a));
+                    }
+                }
                 ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
-                    stack.extend([ExprId(e.a), ExprId(e.b)]);
+                    if mark_bit_u32(&mut seen_expr_bits, &mut dirty_expr_words, idx) {
+                        stack.push(ExprId(e.a));
+                        stack.push(ExprId(e.b));
+                    }
                 }
-                ExprTag::LetE => stack.extend([ExprId(e.a), ExprId(e.b), ExprId(e.c)]),
-                ExprTag::LitNat => saw_lit_nat = true,
-                ExprTag::LitStr => saw_lit_str = true,
-                ExprTag::Sort | ExprTag::BVar | ExprTag::FVar => {}
+                ExprTag::LetE => {
+                    if mark_bit_u32(&mut seen_expr_bits, &mut dirty_expr_words, idx) {
+                        stack.push(ExprId(e.a));
+                        stack.push(ExprId(e.b));
+                        stack.push(ExprId(e.c));
+                    }
+                }
             }
         }
 
         if saw_lit_nat {
-            add_opt(wk.nat, &mut deps);
+            if let Some(n) = wk.nat {
+                if let Some(&dep) = unit_of_name.get(&n) {
+                    add_dep(dep);
+                }
+            }
         }
         if saw_lit_str {
-            add_opt(wk.string, &mut deps);
-            add_opt(wk.string_of_list, &mut deps);
-            add_opt(wk.string_mk, &mut deps);
-            add_opt(wk.list, &mut deps);
-            add_opt(wk.char_, &mut deps);
-            add_opt(wk.char_of_nat, &mut deps);
-            add_opt(wk.nat, &mut deps);
+            for n in [
+                wk.string,
+                wk.string_of_list,
+                wk.string_mk,
+                wk.list,
+                wk.char_,
+                wk.char_of_nat,
+                wk.nat,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Some(&dep) = unit_of_name.get(&n) {
+                    add_dep(dep);
+                }
+            }
         }
         if saw_nat_cmp {
-            add_opt(wk.bool_, &mut deps);
+            if let Some(n) = wk.bool_ {
+                if let Some(&dep) = unit_of_name.get(&n) {
+                    add_dep(dep);
+                }
+            }
         }
 
-        in_deg[u_idx] = deps.len();
-        for &dep in &deps {
+        in_deg[u_idx] = unit_deps.len();
+        for &dep in &unit_deps {
             succs[dep].push(u_idx);
         }
     }
@@ -1288,15 +1335,25 @@ pub(crate) struct ElidedDepsCheckpoint {
 pub(crate) struct WaveTheoremDeps {
     pub(crate) entries: Vec<(usize, Vec<u32>)>,
     pub(crate) upward_edges: Vec<(u32, u32)>,
+    /// Optional exact declaration-index dependencies per theorem slot (matching `LazyAxiomTracker`)
+    /// collected in the same pass when requested by the caller.
+    pub(crate) exact_decl_deps: Vec<(usize, Vec<usize>)>,
 }
 
 /// Collect direct unit dependencies of every materialized theorem slot and extra theorem
-/// in one pass (parallelized across `workers` when `native-io` is enabled).
-pub(crate) fn collect_wave_theorem_deps(
+/// in one pass (parallelized across `workers` when `native-io` is enabled), accepting optional
+/// dense `arena_decl_by_name` (`NameId -> decl_idx | u32::MAX`) and `decl_unit_start`
+/// (`decl_idx -> unit_start`) tables, and optionally capturing exact declaration-index
+/// dependencies (`exact_decl_deps`) in the same parallel pass for `LazyAxiomTracker`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect_wave_theorem_deps_indexed(
     arena: &GlobalArena,
     slots: &[usize],
     extra_theorems: &[Decl],
     workers: usize,
+    arena_decl_by_name: Option<&[u32]>,
+    decl_unit_start: Option<&[u32]>,
+    collect_exact_decl_deps: bool,
 ) -> WaveTheoremDeps {
     let mut tasks: Vec<(usize, ExprId)> = Vec::with_capacity(slots.len() + extra_theorems.len());
     for &slot in slots {
@@ -1315,35 +1372,107 @@ pub(crate) fn collect_wave_theorem_deps(
         return WaveTheoremDeps {
             entries: Vec::new(),
             upward_edges: Vec::new(),
+            exact_decl_deps: Vec::new(),
         };
     }
     let wk = WellKnownNames::from_arena(arena);
-    type DepScanChunk = (Vec<(usize, Vec<u32>)>, Vec<(u32, u32)>);
+    let num_decls = arena.decls.len();
+    let num_exprs = arena.num_exprs();
+    let expr_words = num_exprs.div_ceil(64);
+    let decl_words = num_decls.div_ceil(64);
+    type DepScanChunk = (
+        Vec<(usize, Vec<u32>)>,
+        Vec<(u32, u32)>,
+        Vec<(usize, Vec<usize>)>,
+    );
     let scan_slice = |slice: &[(usize, ExprId)]| -> DepScanChunk {
-        let mut expr_stack: Vec<ExprId> = Vec::new();
-        let mut seen_exprs: FxHashSet<ExprId> = FxHashSet::default();
-        let mut seen_units: FxHashSet<u32> = FxHashSet::default();
+        let mut expr_stack: Vec<ExprId> = Vec::with_capacity(256);
+        let mut seen_expr_bits: Vec<u64> = vec![0u64; expr_words];
+        let mut dirty_expr_words: Vec<u32> = Vec::with_capacity(256);
+        let mut seen_unit_bits: Vec<u64> = vec![0u64; decl_words];
+        let mut dirty_unit_words: Vec<u32> = Vec::with_capacity(64);
+        let mut seen_decl_bits: Vec<u64> = if collect_exact_decl_deps {
+            vec![0u64; decl_words]
+        } else {
+            Vec::new()
+        };
+        let mut dirty_decl_words: Vec<u32> = Vec::new();
         let mut out: Vec<(usize, Vec<u32>)> = Vec::with_capacity(slice.len());
         let mut upward_edges: Vec<(u32, u32)> = Vec::new();
-        let num_exprs = arena.num_exprs();
+        let mut exact_out: Vec<(usize, Vec<usize>)> = if collect_exact_decl_deps {
+            Vec::with_capacity(slice.len())
+        } else {
+            Vec::new()
+        };
+
+        let lookup_did = |cname: NameId| -> Option<usize> {
+            if let Some(by_name) = arena_decl_by_name {
+                let raw = by_name.get(cname.0 as usize).copied().unwrap_or(u32::MAX);
+                if raw != u32::MAX {
+                    Some(raw as usize)
+                } else {
+                    None
+                }
+            } else {
+                arena.get_decl_id(cname).map(|did| did.0 as usize)
+            }
+        };
+        let lookup_unit = |did: usize| -> u32 {
+            if let Some(units) = decl_unit_start {
+                units[did]
+            } else {
+                decl_unit_span(arena, did).0 as u32
+            }
+        };
+
+        #[inline(always)]
+        fn mark_bit(bits: &mut [u64], dirty: &mut Vec<u32>, idx: usize) -> bool {
+            let word_idx = idx >> 6;
+            let mask = 1u64 << (idx & 63);
+            let word = &mut bits[word_idx];
+            if (*word & mask) != 0 {
+                return false;
+            }
+            if *word == 0 {
+                dirty.push(word_idx as u32);
+            }
+            *word |= mask;
+            true
+        }
 
         for &(slot, val) in slice {
             expr_stack.clear();
-            seen_exprs.clear();
-            seen_units.clear();
+            for w in dirty_expr_words.drain(..) {
+                seen_expr_bits[w as usize] = 0;
+            }
+            for w in dirty_unit_words.drain(..) {
+                seen_unit_bits[w as usize] = 0;
+            }
+            if collect_exact_decl_deps {
+                for w in dirty_decl_words.drain(..) {
+                    seen_decl_bits[w as usize] = 0;
+                }
+            }
             let mut deps: Vec<u32> = Vec::new();
+            let mut exact_deps: Vec<usize> = Vec::new();
             expr_stack.push(val);
             let slot_u32 = slot as u32;
 
-            let mut add_name_dep = |cname: NameId| {
-                if let Some(did) = arena.get_decl_id(cname) {
-                    let (dep_unit, _, _) = decl_unit_span(arena, did.0 as usize);
-                    let dep_u32 = dep_unit as u32;
-                    if seen_units.insert(dep_u32) {
-                        if dep_u32 >= slot_u32 {
-                            upward_edges.push((slot_u32, dep_u32));
+            let mut add_name_dep = |cname: NameId, exact_only: bool| {
+                if let Some(did) = lookup_did(cname) {
+                    if !exact_only {
+                        let dep_u32 = lookup_unit(did);
+                        if mark_bit(&mut seen_unit_bits, &mut dirty_unit_words, dep_u32 as usize) {
+                            if dep_u32 >= slot_u32 {
+                                upward_edges.push((slot_u32, dep_u32));
+                            }
+                            deps.push(dep_u32);
                         }
-                        deps.push(dep_u32);
+                    }
+                    if collect_exact_decl_deps
+                        && mark_bit(&mut seen_decl_bits, &mut dirty_decl_words, did)
+                    {
+                        exact_deps.push(did);
                     }
                 }
             };
@@ -1352,37 +1481,56 @@ pub(crate) fn collect_wave_theorem_deps(
             let mut saw_lit_str = false;
             let mut saw_nat_cmp = false;
             while let Some(eid) = expr_stack.pop() {
-                if (eid.0 as usize) >= num_exprs || !seen_exprs.insert(eid) {
+                let idx = eid.0 as usize;
+                if idx >= num_exprs {
                     continue;
                 }
                 let e = arena.get_expr(eid);
                 match e.tag {
+                    ExprTag::BVar | ExprTag::Sort | ExprTag::FVar => {}
+                    ExprTag::LitNat => saw_lit_nat = true,
+                    ExprTag::LitStr => saw_lit_str = true,
                     ExprTag::Const => {
                         let cname = NameId(e.a);
-                        add_name_dep(cname);
+                        add_name_dep(cname, false);
                         if Some(cname) == wk.nat_beq || Some(cname) == wk.nat_ble {
                             saw_nat_cmp = true;
                         }
                     }
-                    ExprTag::Proj => {
-                        add_name_dep(NameId(e.a));
-                        expr_stack.push(ExprId(e.c));
-                    }
-                    ExprTag::MData => expr_stack.push(ExprId(e.a)),
                     ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
-                        expr_stack.extend([ExprId(e.a), ExprId(e.b)]);
+                        if mark_bit(&mut seen_expr_bits, &mut dirty_expr_words, idx) {
+                            expr_stack.push(ExprId(e.a));
+                            expr_stack.push(ExprId(e.b));
+                        }
                     }
                     ExprTag::LetE => {
-                        expr_stack.extend([ExprId(e.a), ExprId(e.b), ExprId(e.c)]);
+                        if mark_bit(&mut seen_expr_bits, &mut dirty_expr_words, idx) {
+                            expr_stack.push(ExprId(e.a));
+                            expr_stack.push(ExprId(e.b));
+                            expr_stack.push(ExprId(e.c));
+                        }
                     }
-                    ExprTag::LitNat => saw_lit_nat = true,
-                    ExprTag::LitStr => saw_lit_str = true,
-                    ExprTag::BVar | ExprTag::Sort | ExprTag::FVar => {}
+                    ExprTag::Proj => {
+                        if mark_bit(&mut seen_expr_bits, &mut dirty_expr_words, idx) {
+                            add_name_dep(NameId(e.a), false);
+                            expr_stack.push(ExprId(e.c));
+                        }
+                    }
+                    ExprTag::MData => {
+                        if mark_bit(&mut seen_expr_bits, &mut dirty_expr_words, idx) {
+                            expr_stack.push(ExprId(e.a));
+                        }
+                    }
                 }
             }
             if saw_lit_nat {
                 if let Some(n) = wk.nat {
-                    add_name_dep(n);
+                    add_name_dep(n, false);
+                }
+                if collect_exact_decl_deps {
+                    for n in [wk.nat_zero, wk.nat_succ].into_iter().flatten() {
+                        add_name_dep(n, true);
+                    }
                 }
             }
             if saw_lit_str {
@@ -1398,19 +1546,35 @@ pub(crate) fn collect_wave_theorem_deps(
                 .into_iter()
                 .flatten()
                 {
-                    add_name_dep(n);
+                    add_name_dep(n, false);
+                }
+                if collect_exact_decl_deps {
+                    for n in [wk.list_nil, wk.list_cons, wk.nat_zero, wk.nat_succ]
+                        .into_iter()
+                        .flatten()
+                    {
+                        add_name_dep(n, true);
+                    }
                 }
             }
             if saw_nat_cmp {
                 if let Some(n) = wk.bool_ {
-                    add_name_dep(n);
+                    add_name_dep(n, false);
+                }
+                if collect_exact_decl_deps {
+                    for n in [wk.bool_true, wk.bool_false].into_iter().flatten() {
+                        add_name_dep(n, true);
+                    }
                 }
             }
             if !deps.is_empty() {
                 out.push((slot, deps));
             }
+            if collect_exact_decl_deps && !exact_deps.is_empty() {
+                exact_out.push((slot, exact_deps));
+            }
         }
-        (out, upward_edges)
+        (out, upward_edges, exact_out)
     };
 
     #[cfg(feature = "native-io")]
@@ -1428,26 +1592,31 @@ pub(crate) fn collect_wave_theorem_deps(
                     .map(|h| h.join().expect("wave dep scan worker panicked"))
                     .collect()
             });
-            let total_entries: usize = parts.iter().map(|(v, _)| v.len()).sum();
+            let total_entries: usize = parts.iter().map(|(v, _, _)| v.len()).sum();
+            let total_exact: usize = parts.iter().map(|(_, _, e)| e.len()).sum();
             let mut entries = Vec::with_capacity(total_entries);
             let mut upward_edges = Vec::new();
-            for (part, part_upward) in parts {
+            let mut exact_decl_deps = Vec::with_capacity(total_exact);
+            for (part, part_upward, part_exact) in parts {
                 upward_edges.extend(part_upward);
                 entries.extend(part);
+                exact_decl_deps.extend(part_exact);
             }
             return WaveTheoremDeps {
                 entries,
                 upward_edges,
+                exact_decl_deps,
             };
         }
     }
     #[cfg(not(feature = "native-io"))]
     let _ = workers;
 
-    let (entries, upward_edges) = scan_slice(&tasks);
+    let (entries, upward_edges, exact_decl_deps) = scan_slice(&tasks);
     WaveTheoremDeps {
         entries,
         upward_edges,
+        exact_decl_deps,
     }
 }
 
@@ -1463,13 +1632,48 @@ pub(crate) struct ElidedProofDepGraph {
     chunks: Vec<ElidedDepChunk>,
     pool: Vec<u32>,
     upward_edges: Vec<(u32, u32)>,
+    /// Incrementally merged disjoint upward intervals from `upward_edges[..merged_upward_len]`,
+    /// avoiding O(waves²) re-sorting of all prior waves' upward edges on every wave.
+    merged_upward: Vec<(u32, u32)>,
+    merged_upward_len: usize,
+}
+
+fn merge_sorted_intervals(raw: &mut [(u32, u32)]) -> Vec<(u32, u32)> {
+    raw.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(raw.len().min(64));
+    for &(l, r) in raw.iter() {
+        if let Some(last) = merged.last_mut() {
+            if l <= last.1 {
+                if r > last.1 {
+                    last.1 = r;
+                }
+                continue;
+            }
+        }
+        merged.push((l, r));
+    }
+    merged
 }
 
 impl ElidedProofDepGraph {
     /// Record precomputed theorem proof dependencies from `collect_wave_theorem_deps`
     /// without re-traversing expression ASTs.
     pub(crate) fn record_precomputed(&mut self, wave: &WaveTheoremDeps) {
-        self.upward_edges.extend_from_slice(&wave.upward_edges);
+        if !wave.upward_edges.is_empty() {
+            let prev_len = self.upward_edges.len();
+            self.upward_edges.extend_from_slice(&wave.upward_edges);
+            if self.merged_upward_len == prev_len {
+                let mut combined =
+                    Vec::with_capacity(self.merged_upward.len() + wave.upward_edges.len());
+                combined.extend_from_slice(&self.merged_upward);
+                combined.extend_from_slice(&wave.upward_edges);
+                self.merged_upward = merge_sorted_intervals(&mut combined);
+            } else {
+                let mut all = self.upward_edges.clone();
+                self.merged_upward = merge_sorted_intervals(&mut all);
+            }
+            self.merged_upward_len = self.upward_edges.len();
+        }
         for (slot, deps) in &wave.entries {
             if deps.is_empty() {
                 continue;
@@ -1792,6 +1996,43 @@ impl ElidedProofDepGraph {
         self.heads.truncate(ckpt.heads_len);
         self.pool.truncate(ckpt.pool_len);
         self.upward_edges.truncate(ckpt.upward_edges_len);
+        if self.merged_upward_len != self.upward_edges.len() {
+            let mut raw = self.upward_edges.clone();
+            self.merged_upward = merge_sorted_intervals(&mut raw);
+            self.merged_upward_len = self.upward_edges.len();
+        }
+    }
+
+    fn extend_deps_for_decl_bits(
+        &self,
+        decl_idx: usize,
+        min_unit_start: usize,
+        seen_unit_bits: &mut [u64],
+        dirty_unit_words: &mut Vec<u32>,
+        out: &mut Vec<usize>,
+    ) {
+        let mut cur = self.heads.get(decl_idx).copied().unwrap_or(u32::MAX);
+        while cur != u32::MAX {
+            let chunk = self.chunks[cur as usize];
+            let start = chunk.start as usize;
+            let end = start + chunk.len as usize;
+            for &dep_u32 in &self.pool[start..end] {
+                let dep = dep_u32 as usize;
+                if dep >= min_unit_start {
+                    let w = dep >> 6;
+                    let m = 1u64 << (dep & 63);
+                    let slot = &mut seen_unit_bits[w];
+                    if (*slot & m) == 0 {
+                        if *slot == 0 {
+                            dirty_unit_words.push(w as u32);
+                        }
+                        *slot |= m;
+                        out.push(dep);
+                    }
+                }
+            }
+            cur = chunk.next;
+        }
     }
 
     fn extend_deps_for_decl(
@@ -1827,34 +2068,31 @@ impl ElidedProofDepGraph {
 ///   else `u`). No vertex `< lo(u)` can ever reach `u`.
 /// - Therefore, a wave theorem at `u` can only close a cycle if it has a new edge `(u -> v)`
 ///   with `v >= lo(u)`, and any cycle through `u` must remain strictly within `[lo(u), N)`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn check_wave_theorem_cycles_with_deps(
     arena: &GlobalArena,
+    materialized_theorem_slots: &[usize],
     extra_theorems: &[Decl],
     wave_deps: &WaveTheoremDeps,
     elided_proof_deps: &ElidedProofDepGraph,
+    arena_decl_by_name: Option<&[u32]>,
+    decl_unit_start: Option<&[u32]>,
 ) -> Result<(), KernelOutcome> {
-    let total_upward = elided_proof_deps.upward_edges.len() + wave_deps.upward_edges.len();
+    let base_intervals =
+        if elided_proof_deps.merged_upward_len == elided_proof_deps.upward_edges.len() {
+            &elided_proof_deps.merged_upward
+        } else {
+            &elided_proof_deps.upward_edges
+        };
+    let total_upward = base_intervals.len() + wave_deps.upward_edges.len();
     if total_upward == 0 || wave_deps.entries.is_empty() {
         return Ok(());
     }
 
     let mut raw_intervals: Vec<(u32, u32)> = Vec::with_capacity(total_upward);
-    raw_intervals.extend_from_slice(&elided_proof_deps.upward_edges);
+    raw_intervals.extend_from_slice(base_intervals);
     raw_intervals.extend_from_slice(&wave_deps.upward_edges);
-    raw_intervals.sort_unstable();
-
-    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(raw_intervals.len());
-    for (l, r) in raw_intervals {
-        if let Some(last) = merged.last_mut() {
-            if l <= last.1 {
-                if r > last.1 {
-                    last.1 = r;
-                }
-                continue;
-            }
-        }
-        merged.push((l, r));
-    }
+    let merged = merge_sorted_intervals(&mut raw_intervals);
 
     let lo_of = |u: u32| -> u32 {
         let pos = merged.partition_point(|&(l, _)| l <= u);
@@ -1880,6 +2118,26 @@ pub(crate) fn check_wave_theorem_cycles_with_deps(
         return Ok(());
     }
 
+    let num_decls = arena.decls.len();
+    let num_exprs = arena.num_exprs();
+    let wk = WellKnownNames::from_arena(arena);
+
+    // Index all already-scanned theorem `val` deps from `wave_deps.entries` so the cycle DFS
+    // NEVER re-traverses any wave theorem proof body (`val`) single-threaded!
+    let mut val_precomputed_bits: Vec<u64> = vec![0u64; num_decls.div_ceil(64)];
+    for &slot in materialized_theorem_slots {
+        if slot < num_decls {
+            val_precomputed_bits[slot >> 6] |= 1u64 << (slot & 63);
+        }
+    }
+    let mut wave_entry_head: Vec<u32> = vec![u32::MAX; num_decls];
+    let mut wave_entry_next: Vec<u32> = Vec::with_capacity(wave_deps.entries.len());
+    for (eidx, &(slot, _)) in wave_deps.entries.iter().enumerate() {
+        let prev = wave_entry_head[slot];
+        wave_entry_next.push(prev);
+        wave_entry_head[slot] = eidx as u32;
+    }
+
     let mut extra_by_idx: FxHashMap<usize, Vec<&Decl>> = FxHashMap::default();
     for extra in extra_theorems {
         if let Some(did) = arena.get_decl_id(extra.name()) {
@@ -1889,10 +2147,351 @@ pub(crate) fn check_wave_theorem_cycles_with_deps(
 
     let mut groups: Vec<(u32, Vec<usize>)> = suspects_by_lo.into_iter().collect();
     groups.sort_unstable_by_key(|&(lo, _)| lo);
+
+    // Reusable DFS scratch shared across ascending `lo` groups: any vertex proven acyclic (`color == 2`)
+    // under a smaller `lo_1` has no cycle in `[lo_1, N) ⊇ [lo_2, N)`, so `color == 2` stays valid!
+    let mut color: Vec<u8> = vec![0u8; num_decls];
+    let mut dfs_stack: Vec<(usize, Vec<usize>, usize)> = Vec::new();
+    let mut expr_stack: Vec<ExprId> = Vec::with_capacity(128);
+    let mut seen_expr_bits: Vec<u64> = vec![0u64; num_exprs.div_ceil(64)];
+    let mut dirty_expr_words: Vec<u32> = Vec::with_capacity(128);
+    let mut seen_unit_bits: Vec<u64> = vec![0u64; num_decls.div_ceil(64)];
+    let mut dirty_unit_words: Vec<u32> = Vec::with_capacity(64);
+
+    #[inline(always)]
+    fn mark_bit_fast(bits: &mut [u64], dirty: &mut Vec<u32>, idx: usize) -> bool {
+        let w = idx >> 6;
+        let m = 1u64 << (idx & 63);
+        let slot = &mut bits[w];
+        if (*slot & m) != 0 {
+            return false;
+        }
+        if *slot == 0 {
+            dirty.push(w as u32);
+        }
+        *slot |= m;
+        true
+    }
+
+    let lookup_did = |cname: NameId| -> Option<usize> {
+        if let Some(by_name) = arena_decl_by_name {
+            let raw = by_name.get(cname.0 as usize).copied().unwrap_or(u32::MAX);
+            if raw != u32::MAX {
+                Some(raw as usize)
+            } else {
+                None
+            }
+        } else {
+            arena.get_decl_id(cname).map(|did| did.0 as usize)
+        }
+    };
+    let lookup_unit = |did: usize| -> usize {
+        if let Some(units) = decl_unit_start {
+            units[did] as usize
+        } else {
+            decl_unit_span(arena, did).0
+        }
+    };
+
     for (lo, units) in groups {
-        run_wave_cycle_dfs(arena, &units, lo as usize, &extra_by_idx, elided_proof_deps)?;
+        let min_unit_start = lo as usize;
+        let mut collect_merged_unit_deps = |unit_start: usize| -> Vec<usize> {
+            let (u_start, u_end, is_ind_block) = decl_unit_span(arena, unit_start);
+            let skip_main_unit = unit_is_unsafe_block(arena, u_start, u_end, is_ind_block);
+            for w in dirty_unit_words.drain(..) {
+                seen_unit_bits[w as usize] = 0;
+            }
+            let mut deps = Vec::new();
+            for idx in u_start..u_end {
+                if !skip_main_unit {
+                    let decl = &arena.decls[idx];
+                    let val_precomputed =
+                        (val_precomputed_bits[idx >> 6] & (1u64 << (idx & 63))) != 0;
+                    collect_decl_unit_deps_fast(
+                        arena,
+                        &wk,
+                        decl,
+                        val_precomputed,
+                        u_start,
+                        is_ind_block,
+                        min_unit_start,
+                        &lookup_did,
+                        &lookup_unit,
+                        &mut expr_stack,
+                        &mut seen_expr_bits,
+                        &mut dirty_expr_words,
+                        &mut seen_unit_bits,
+                        &mut dirty_unit_words,
+                        &mut deps,
+                    );
+                }
+                // Merge precomputed wave theorem `val` deps (both primary and extra_theorems) in O(deg).
+                let mut cur = wave_entry_head[idx];
+                while cur != u32::MAX {
+                    for &dep_u32 in &wave_deps.entries[cur as usize].1 {
+                        let dep = dep_u32 as usize;
+                        if dep >= min_unit_start
+                            && !(is_ind_block && dep == u_start)
+                            && mark_bit_fast(&mut seen_unit_bits, &mut dirty_unit_words, dep)
+                        {
+                            deps.push(dep);
+                        }
+                    }
+                    cur = wave_entry_next[cur as usize];
+                }
+                elided_proof_deps.extend_deps_for_decl_bits(
+                    idx,
+                    min_unit_start,
+                    &mut seen_unit_bits,
+                    &mut dirty_unit_words,
+                    &mut deps,
+                );
+                if let Some(extras) = extra_by_idx.get(&idx) {
+                    for extra in extras {
+                        // `extra`'s `val` deps are already precomputed in `wave_deps.entries`;
+                        // scan only its type signature (`skip_theorem_val = true`).
+                        collect_decl_unit_deps_fast(
+                            arena,
+                            &wk,
+                            extra,
+                            true,
+                            u_start,
+                            false,
+                            min_unit_start,
+                            &lookup_did,
+                            &lookup_unit,
+                            &mut expr_stack,
+                            &mut seen_expr_bits,
+                            &mut dirty_expr_words,
+                            &mut seen_unit_bits,
+                            &mut dirty_unit_words,
+                            &mut deps,
+                        );
+                    }
+                }
+            }
+            deps
+        };
+
+        for &start_unit in &units {
+            if color[start_unit] == 2 {
+                continue;
+            }
+            color[start_unit] = 1;
+            dfs_stack.push((start_unit, collect_merged_unit_deps(start_unit), 0));
+            while let Some((node, deps, next_pos)) = dfs_stack.last_mut() {
+                if *next_pos < deps.len() {
+                    let dep = deps[*next_pos];
+                    *next_pos += 1;
+                    match color[dep] {
+                        1 => {
+                            let name = format_name(arena, arena.decls[start_unit].name());
+                            let mut err = KernelError::new(
+                                "CYCLIC_DECL",
+                                format!("cyclic dependency involving {name}"),
+                            );
+                            prefix_decl_name(&mut err, &name);
+                            return Err(KernelOutcome::Rejected(err));
+                        }
+                        2 => continue,
+                        _ => {
+                            color[dep] = 1;
+                            dfs_stack.push((dep, collect_merged_unit_deps(dep), 0));
+                        }
+                    }
+                } else {
+                    let finished = *node;
+                    color[finished] = 2;
+                    dfs_stack.pop();
+                }
+            }
+        }
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_decl_unit_deps_fast(
+    arena: &GlobalArena,
+    wk: &WellKnownNames,
+    decl: &Decl,
+    skip_theorem_val: bool,
+    unit_start: usize,
+    is_inductive_block: bool,
+    min_unit_start: usize,
+    lookup_did: &impl Fn(NameId) -> Option<usize>,
+    lookup_unit: &impl Fn(usize) -> usize,
+    stack: &mut Vec<ExprId>,
+    seen_expr_bits: &mut [u64],
+    dirty_expr_words: &mut Vec<u32>,
+    seen_unit_bits: &mut [u64],
+    dirty_unit_words: &mut Vec<u32>,
+    out: &mut Vec<usize>,
+) {
+    stack.clear();
+    for w in dirty_expr_words.drain(..) {
+        seen_expr_bits[w as usize] = 0;
+    }
+    match decl {
+        Decl::Axiom { ty, is_unsafe, .. } => {
+            if !*is_unsafe {
+                stack.push(*ty);
+            }
+        }
+        Decl::Quot { ty, .. } => stack.push(*ty),
+        Decl::Definition {
+            ty, val, safety, ..
+        } => match safety {
+            DefinitionSafety::Safe => stack.extend([*ty, *val]),
+            DefinitionSafety::Partial if !is_compiler_partial(arena, decl) => {
+                stack.extend([*ty, *val]);
+            }
+            DefinitionSafety::Partial | DefinitionSafety::Unsafe => {}
+        },
+        Decl::Opaque {
+            ty, val, is_unsafe, ..
+        } => {
+            if !*is_unsafe {
+                stack.extend([*ty, *val]);
+            }
+        }
+        Decl::Theorem { ty, val, .. } => {
+            stack.push(*ty);
+            if !skip_theorem_val {
+                stack.push(*val);
+            }
+        }
+        Decl::Inductive(info) => {
+            if !info.is_unsafe {
+                stack.push(info.ty);
+            }
+        }
+        Decl::Constructor(info) => {
+            if !info.is_unsafe {
+                stack.push(info.ty);
+            }
+        }
+        Decl::Recursor(info) => {
+            if !info.is_unsafe {
+                stack.push(info.ty);
+                stack.extend(info.rules.iter().map(|r| r.rhs));
+            }
+        }
+    }
+
+    let mut add_name_dep = |cname: NameId| {
+        if let Some(did) = lookup_did(cname) {
+            let dep_unit = lookup_unit(did);
+            if dep_unit >= min_unit_start && !(is_inductive_block && dep_unit == unit_start) {
+                let w = dep_unit >> 6;
+                let m = 1u64 << (dep_unit & 63);
+                let slot = &mut seen_unit_bits[w];
+                if (*slot & m) == 0 {
+                    if *slot == 0 {
+                        dirty_unit_words.push(w as u32);
+                    }
+                    *slot |= m;
+                    out.push(dep_unit);
+                }
+            }
+        }
+    };
+
+    if matches!(decl, Decl::Quot { .. }) {
+        if let Some(eq_name) = wk.eq {
+            add_name_dep(eq_name);
+        }
+    }
+
+    let num_exprs = arena.num_exprs();
+    let mut saw_lit_nat = false;
+    let mut saw_lit_str = false;
+    let mut saw_nat_cmp = false;
+    #[inline(always)]
+    fn mark_expr(bits: &mut [u64], dirty: &mut Vec<u32>, idx: usize) -> bool {
+        let w = idx >> 6;
+        let m = 1u64 << (idx & 63);
+        let slot = &mut bits[w];
+        if (*slot & m) != 0 {
+            return false;
+        }
+        if *slot == 0 {
+            dirty.push(w as u32);
+        }
+        *slot |= m;
+        true
+    }
+
+    while let Some(eid) = stack.pop() {
+        let idx = eid.0 as usize;
+        if idx >= num_exprs {
+            continue;
+        }
+        let e = arena.get_expr(eid);
+        match e.tag {
+            ExprTag::BVar | ExprTag::Sort | ExprTag::FVar => {}
+            ExprTag::LitNat => saw_lit_nat = true,
+            ExprTag::LitStr => saw_lit_str = true,
+            ExprTag::Const => {
+                let cname = NameId(e.a);
+                add_name_dep(cname);
+                if Some(cname) == wk.nat_beq || Some(cname) == wk.nat_ble {
+                    saw_nat_cmp = true;
+                }
+            }
+            ExprTag::Proj => {
+                if mark_expr(seen_expr_bits, dirty_expr_words, idx) {
+                    add_name_dep(NameId(e.a));
+                    stack.push(ExprId(e.c));
+                }
+            }
+            ExprTag::MData => {
+                if mark_expr(seen_expr_bits, dirty_expr_words, idx) {
+                    stack.push(ExprId(e.a));
+                }
+            }
+            ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                if mark_expr(seen_expr_bits, dirty_expr_words, idx) {
+                    stack.push(ExprId(e.a));
+                    stack.push(ExprId(e.b));
+                }
+            }
+            ExprTag::LetE => {
+                if mark_expr(seen_expr_bits, dirty_expr_words, idx) {
+                    stack.push(ExprId(e.a));
+                    stack.push(ExprId(e.b));
+                    stack.push(ExprId(e.c));
+                }
+            }
+        }
+    }
+
+    if saw_lit_nat {
+        if let Some(n) = wk.nat {
+            add_name_dep(n);
+        }
+    }
+    if saw_lit_str {
+        for n in [
+            wk.string,
+            wk.string_of_list,
+            wk.string_mk,
+            wk.list,
+            wk.char_,
+            wk.char_of_nat,
+            wk.nat,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            add_name_dep(n);
+        }
+    }
+    if saw_nat_cmp {
+        if let Some(n) = wk.bool_ {
+            add_name_dep(n);
+        }
+    }
 }
 
 pub(crate) fn check_wave_theorem_cycles(

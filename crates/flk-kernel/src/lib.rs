@@ -102,10 +102,10 @@ use rustc_hash::{FxHashMap as Map, FxHashSet as Set};
 
 use self::decl::{
     check_header_without_dup, check_reexport_and_upgrade_cycles, check_wave_theorem_cycles,
-    check_wave_theorem_cycles_with_deps, collect_unit_direct_deps, collect_wave_theorem_deps,
-    decl_unit_span, expr_has_loose_bvar_exact, map_kernel_outcome, prefix_decl_name,
-    validate_extra_theorems_against_arena, CacheStats, CheckConfig, CheckStats,
-    ElidedDepsCheckpoint, ElidedProofDepGraph,
+    check_wave_theorem_cycles_with_deps, collect_unit_direct_deps,
+    collect_wave_theorem_deps_indexed, decl_unit_span, expr_has_loose_bvar_exact,
+    map_kernel_outcome, prefix_decl_name, validate_extra_theorems_against_arena, CacheStats,
+    CheckConfig, CheckStats, ElidedDepsCheckpoint, ElidedProofDepGraph,
 };
 use crate::arena::intern::{ArenaCheckpoint, GlobalArena, InductiveBlockSpan};
 use crate::types::{
@@ -574,11 +574,7 @@ impl Heap {
         });
     }
 
-    pub(crate) fn clear(&mut self) {
-        if self.val.len() > 700_000 || self.env.len() > 1_048_576 {
-            *self = Self::new();
-            return;
-        }
+    fn clear_tables(&mut self, ids_cap: usize, eids_cap: usize) {
         self.env.clear();
         if self.env.capacity() > 1_048_576 {
             self.env.shrink_to(131_072);
@@ -599,8 +595,8 @@ impl Heap {
         if self.args.capacity() > 2_097_152 {
             self.args.shrink_to(262_144);
         }
-        self.ids.clear_and_shrink(1_048_576);
-        self.eids.clear_and_shrink(1_048_576);
+        self.ids.clear_and_shrink(ids_cap);
+        self.eids.clear_and_shrink(eids_cap);
         self.eval.clear();
         self.roots.clear();
         if self.roots.capacity() > 1_024 {
@@ -625,17 +621,61 @@ impl Heap {
         }
         self.levels.clear();
         self.unique = 0;
+    }
+
+    pub(crate) fn clear(&mut self) {
+        if self.val.len() > 700_000 || self.env.len() > 1_048_576 {
+            *self = Self::new();
+            return;
+        }
+        self.clear_tables(1_048_576, 1_048_576);
         self.init();
     }
 
     /// Clear all worker state including `SrcExpr`-keyed capture masks when a `Heap`
     /// may be reused against a mutated or rolled-back arena (`V2Transaction`).
     pub(crate) fn clear_for_new_program(&mut self) {
-        self.clear();
+        if self.val.len() > 700_000 || self.env.len() > 1_048_576 {
+            *self = Self::new();
+            return;
+        }
+        self.clear_tables(1_048_576, 1_048_576);
         if self.env.capacity() > 131_072 {
             self.env.shrink_to(65_536);
         }
         self.captures.clear_all();
+        self.init();
+    }
+
+    /// Compact reset for `V2Session` cross-wave `WorkerSlot` reuse: retains modest L2-friendly
+    /// capacities (~6 MiB total per worker) so large proof-wave spikes do not stay pinned in RSS
+    /// or inflate per-wave table clearing overhead.
+    pub(crate) fn clear_for_wave_reuse(&mut self) {
+        if self.val.len() > 700_000 || self.env.len() > 1_048_576 {
+            *self = Self::new();
+            return;
+        }
+        self.clear_tables(131_072, 131_072);
+        if self.val.capacity() > 65_536 {
+            self.val.shrink_to(16_384);
+        }
+        if self.memo.capacity() > 65_536 {
+            self.memo.shrink_to(16_384);
+        }
+        if self.memo_src.capacity() > 65_536 {
+            self.memo_src = Vec::new();
+        }
+        if self.env.capacity() > 32_768 {
+            self.env.shrink_to(16_384);
+        }
+        if self.args.capacity() > 131_072 {
+            self.args.shrink_to(32_768);
+        }
+        if self.checked_binders.capacity() > 16_384 {
+            self.checked_binders = Map::default();
+        }
+        self.captures.clear_all();
+        self.init();
     }
 
     #[inline]
@@ -2571,6 +2611,339 @@ fn run_theorems(
     }
 }
 
+/// Reusable per-worker `Heap` + `ComputeScratch` slot owned by `V2Session` across waves.
+struct WorkerSlot {
+    heap: Option<Heap>,
+    compute: Option<ComputeScratch>,
+    dirty: bool,
+}
+
+impl WorkerSlot {
+    fn new() -> Self {
+        Self {
+            heap: None,
+            compute: None,
+            dirty: false,
+        }
+    }
+
+    fn take_clean(&mut self) -> (Heap, Option<ComputeScratch>) {
+        let mut heap = self.heap.take().unwrap_or_default();
+        let mut compute = self.compute.take();
+        if self.dirty {
+            heap.clear_for_wave_reuse();
+            if let Some(c) = compute.as_mut() {
+                c.clear_for_new_program();
+            }
+            self.dirty = false;
+        }
+        (heap, compute)
+    }
+
+    fn put_back(&mut self, heap: Heap, compute: Option<ComputeScratch>, dirty: bool) {
+        self.heap = Some(heap);
+        self.compute = compute;
+        self.dirty = dirty;
+    }
+}
+
+fn run_durable_wave_with_slots(
+    program: &ProgramView<'_>,
+    groups: &[source::Group],
+    partials: &[DeclEntry],
+    prim: &Primitives,
+    naturals: &SharedNaturals,
+    slots: &mut [WorkerSlot],
+    workers: usize,
+) -> R<usize> {
+    let has_partials = program.first_decline.is_none() && !partials.is_empty();
+    if groups.is_empty() && !has_partials {
+        return Ok(0);
+    }
+    let max_work = groups
+        .len()
+        .max(if has_partials { partials.len() } else { 0 });
+    let eff = workers.min(max_work).min(slots.len()).max(1);
+    if eff <= 1 {
+        let (heap, compute) = slots[0].take_clean();
+        let mut checker = Check::with_heap(program, prim.clone(), naturals, heap, compute);
+        let res = (|| -> R<usize> {
+            let mut checked = 0usize;
+            for &g in groups {
+                checked += checker.check_group(g)?;
+            }
+            if has_partials {
+                for &d in partials {
+                    checker.check_partial_type(d)?;
+                }
+                for &d in partials {
+                    checker.check_partial_body(d)?;
+                }
+                // Phase 2b ran with `allow_partials = true`; clear cached partial
+                // constants before subsequent logical theorem verification.
+                checker.h.clear();
+                if let Some(c) = checker.compute.as_mut() {
+                    c.clear_for_new_program();
+                }
+                checked += partials.len();
+            }
+            Ok(checked)
+        })();
+        slots[0].put_back(checker.h, checker.compute, res.is_err());
+        return res;
+    }
+
+    #[cfg(feature = "native-io")]
+    {
+        const WORKER_STACK: usize = 8 * 1024 * 1024;
+        let has_groups = !groups.is_empty();
+        let plan = DualQueuePlan::build(program, groups, eff);
+        let q1_next = AtomicUsize::new(0);
+        let g_earliest_err = AtomicU32::new(u32::MAX);
+
+        let p2a_next = AtomicUsize::new(0);
+        let p2a_earliest_err = AtomicU32::new(u32::MAX);
+        let p2b_next = AtomicUsize::new(0);
+        let p2b_earliest_err = AtomicU32::new(u32::MAX);
+
+        let barrier = PhaseBarrier::new(eff);
+
+        std::thread::scope(|scope| {
+            let mut spawn_guard = BarrierAbortGuard {
+                barrier: &barrier,
+                armed: true,
+            };
+            let mut joins = Vec::with_capacity(eff);
+            for (worker_id, slot) in slots[..eff].iter_mut().enumerate() {
+                let plan = &plan;
+                let q1_next = &q1_next;
+                let g_earliest_err = &g_earliest_err;
+                let p2a_next = &p2a_next;
+                let p2a_earliest_err = &p2a_earliest_err;
+                let p2b_next = &p2b_next;
+                let p2b_earliest_err = &p2b_earliest_err;
+                let barrier = &barrier;
+                let prim = prim.clone();
+                let join = std::thread::Builder::new()
+                    .name(format!("kernel-v2-w-{worker_id}"))
+                    .stack_size(WORKER_STACK)
+                    .spawn_scoped(scope, move || -> (usize, Option<(u32, V2Error)>) {
+                        let mut guard = BarrierAbortGuard {
+                            barrier,
+                            armed: true,
+                        };
+                        let (heap, compute) = slot.take_clean();
+                        let mut checker = Check::with_heap(program, prim, naturals, heap, compute);
+
+                        let (checked_g, err_g) = if has_groups {
+                            run_dual_queue_worker(
+                                &mut checker,
+                                groups,
+                                plan,
+                                worker_id,
+                                q1_next,
+                                g_earliest_err,
+                            )
+                        } else {
+                            (0, None)
+                        };
+                        if !has_partials {
+                            slot.put_back(checker.h, checker.compute, err_g.is_some());
+                            guard.armed = false;
+                            return (checked_g, err_g);
+                        }
+                        if has_groups {
+                            if !barrier.wait() {
+                                slot.put_back(checker.h, checker.compute, true);
+                                guard.armed = false;
+                                return (checked_g, err_g);
+                            }
+                            if g_earliest_err.load(Ordering::Acquire) != u32::MAX {
+                                slot.put_back(checker.h, checker.compute, true);
+                                guard.armed = false;
+                                return (checked_g, err_g);
+                            }
+                        }
+
+                        let err_2a = run_tapered_entries_worker(
+                            &mut checker,
+                            partials,
+                            eff,
+                            p2a_next,
+                            p2a_earliest_err,
+                            &|c, d| c.check_partial_type(d),
+                        );
+                        if !barrier.wait() {
+                            slot.put_back(checker.h, checker.compute, true);
+                            guard.armed = false;
+                            return (checked_g, err_2a);
+                        }
+                        if p2a_earliest_err.load(Ordering::Acquire) != u32::MAX {
+                            slot.put_back(checker.h, checker.compute, true);
+                            guard.armed = false;
+                            return (checked_g, err_2a);
+                        }
+
+                        let err_2b = run_tapered_entries_worker(
+                            &mut checker,
+                            partials,
+                            eff,
+                            p2b_next,
+                            p2b_earliest_err,
+                            &|c, d| c.check_partial_body(d),
+                        );
+                        // Phase 2b ran with `allow_partials = true`; clear cached partial
+                        // constants before subsequent logical theorem verification.
+                        checker.h.clear();
+                        if let Some(c) = checker.compute.as_mut() {
+                            c.clear_for_new_program();
+                        }
+                        slot.put_back(checker.h, checker.compute, err_2b.is_some());
+                        guard.armed = false;
+                        (checked_g, err_2b)
+                    })
+                    .map_err(|e| {
+                        V2Error::declined(format!("failed to spawn worker thread: {e}"))
+                    })?;
+                joins.push(join);
+            }
+            spawn_guard.armed = false;
+
+            let mut best_err: Option<(u32, V2Error)> = None;
+            let mut total_checked = 0usize;
+            let mut panicked = false;
+            for join in joins {
+                match join.join() {
+                    Ok((n, err_opt)) => {
+                        total_checked += n;
+                        if let Some((idx, e)) = err_opt {
+                            record_earliest_err(&mut best_err, idx, e);
+                        }
+                    }
+                    Err(_) => {
+                        panicked = true;
+                    }
+                }
+            }
+            if let Some((_, err)) = best_err {
+                return Err(err);
+            }
+            if panicked {
+                return Err(V2Error::declined("kernel_v2 worker thread panicked"));
+            }
+            if has_partials {
+                total_checked += partials.len();
+            }
+            Ok(total_checked)
+        })
+    }
+    #[cfg(not(feature = "native-io"))]
+    {
+        unreachable!()
+    }
+}
+
+/// Run wave theorem verification using warm durable worker slots, then clear every used
+/// worker slot in parallel right before returning so zero ephemeral `ExprId`s survive
+/// `OwnedProgram::rollback_ephemeral` and peak RSS drops immediately.
+fn run_theorems_with_slots(
+    program: &ProgramView<'_>,
+    entries: &[DeclEntry],
+    prim: &Primitives,
+    naturals: &SharedNaturals,
+    slots: &mut [WorkerSlot],
+    workers: usize,
+) -> R<usize> {
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    let eff = if entries.len() < 8 {
+        1
+    } else {
+        workers.min(entries.len()).min(slots.len()).max(1)
+    };
+    for slot in &mut slots[eff..] {
+        slot.compute = None;
+    }
+    if eff <= 1 {
+        let (heap, compute) = slots[0].take_clean();
+        let mut checker = Check::with_heap(program, prim.clone(), naturals, heap, compute);
+        let res = (|| -> R<usize> {
+            for &d in entries {
+                checker.check_extra_theorem(d)?;
+            }
+            Ok(entries.len())
+        })();
+        checker.h.clear_for_wave_reuse();
+        slots[0].put_back(checker.h, None, false);
+        return res;
+    }
+
+    #[cfg(feature = "native-io")]
+    {
+        const WORKER_STACK: usize = 8 * 1024 * 1024;
+        let next = AtomicUsize::new(0);
+        let earliest_err = AtomicU32::new(u32::MAX);
+
+        std::thread::scope(|scope| {
+            let mut joins = Vec::with_capacity(eff);
+            for (worker_id, slot) in slots[..eff].iter_mut().enumerate() {
+                let next = &next;
+                let earliest_err = &earliest_err;
+                let prim = prim.clone();
+                let join = std::thread::Builder::new()
+                    .name(format!("kernel-v2-t-{worker_id}"))
+                    .stack_size(WORKER_STACK)
+                    .spawn_scoped(scope, move || -> Option<(u32, V2Error)> {
+                        let (heap, compute) = slot.take_clean();
+                        let mut checker = Check::with_heap(program, prim, naturals, heap, compute);
+                        let err_opt = run_tapered_entries_worker(
+                            &mut checker,
+                            entries,
+                            eff,
+                            next,
+                            earliest_err,
+                            &|c, d| c.check_extra_theorem(d),
+                        );
+                        checker.h.clear_for_wave_reuse();
+                        slot.put_back(checker.h, None, false);
+                        err_opt
+                    })
+                    .map_err(|e| {
+                        V2Error::declined(format!("failed to spawn worker thread: {e}"))
+                    })?;
+                joins.push(join);
+            }
+
+            let mut best_err: Option<(u32, V2Error)> = None;
+            let mut panicked = false;
+            for join in joins {
+                match join.join() {
+                    Ok(err_opt) => {
+                        if let Some((idx, e)) = err_opt {
+                            record_earliest_err(&mut best_err, idx, e);
+                        }
+                    }
+                    Err(_) => {
+                        panicked = true;
+                    }
+                }
+            }
+            if let Some((_, err)) = best_err {
+                return Err(err);
+            }
+            if panicked {
+                return Err(V2Error::declined("kernel_v2 worker thread panicked"));
+            }
+            Ok(entries.len())
+        })
+    }
+    #[cfg(not(feature = "native-io"))]
+    {
+        unreachable!()
+    }
+}
+
 /// Verify an immutable `GlobalArena` using the unified single-value-domain `kernel_v2`.
 /// One-shot arena verification that immediately releases `GlobalArena::expr_hot` and expression
 /// lookup tables right after lowering into compact 8-byte `SrcExpr` tables, cutting peak
@@ -3954,6 +4327,11 @@ pub struct V2Session {
     owned: OwnedProgram,
     naturals: SharedNaturals,
     elided_proof_deps: ElidedProofDepGraph,
+    worker_slots: Vec<WorkerSlot>,
+    arena_decl_by_name: Vec<u32>,
+    decl_unit_start: Vec<u32>,
+    synced_decl_index_len: usize,
+    synced_decl_blocks_len: usize,
     arena_id: Option<u64>,
     verified_decl_len: usize,
     waves_verified: usize,
@@ -3972,6 +4350,11 @@ impl V2Session {
             owned: OwnedProgram::new(),
             naturals: SharedNaturals::default(),
             elided_proof_deps: ElidedProofDepGraph::default(),
+            worker_slots: Vec::new(),
+            arena_decl_by_name: Vec::new(),
+            decl_unit_start: Vec::new(),
+            synced_decl_index_len: 0,
+            synced_decl_blocks_len: 0,
             arena_id: None,
             verified_decl_len: 0,
             waves_verified: 0,
@@ -4047,6 +4430,11 @@ impl V2Session {
                     owned,
                     naturals,
                     elided_proof_deps: ElidedProofDepGraph::default(),
+                    worker_slots: Vec::new(),
+                    arena_decl_by_name: Vec::new(),
+                    decl_unit_start: Vec::new(),
+                    synced_decl_index_len: 0,
+                    synced_decl_blocks_len: 0,
                     arena_id: Some(arena.arena_id()),
                     verified_decl_len: arena.decls.len(),
                     waves_verified: 0,
@@ -4124,6 +4512,11 @@ impl V2Session {
             owned,
             naturals: SharedNaturals::default(),
             elided_proof_deps: elided_graph,
+            worker_slots: Vec::new(),
+            arena_decl_by_name: Vec::new(),
+            decl_unit_start: Vec::new(),
+            synced_decl_index_len: 0,
+            synced_decl_blocks_len: 0,
             arena_id: Some(arena.arena_id()),
             verified_decl_len: arena.decls.len(),
             waves_verified: 0,
@@ -4173,10 +4566,74 @@ impl V2Session {
         self.owned
             .rollback_full(ckpt.owned, by_name_undo, decl_upgrade_undo);
         self.elided_proof_deps.rollback(ckpt.elided_deps);
+        self.mark_worker_slots_dirty();
+        self.invalidate_decl_index();
         self.verified_decl_len = ckpt.verified_decl_len;
         self.waves_verified = ckpt.waves_verified;
         self.stats = ckpt.stats;
         self.failed |= ckpt.failed;
+    }
+
+    fn ensure_worker_slots(&mut self, count: usize) {
+        if self.worker_slots.len() < count {
+            self.worker_slots.resize_with(count, WorkerSlot::new);
+        }
+    }
+
+    fn mark_worker_slots_dirty(&mut self) {
+        for slot in &mut self.worker_slots {
+            slot.dirty = true;
+        }
+    }
+
+    fn invalidate_decl_index(&mut self) {
+        self.arena_decl_by_name.clear();
+        self.decl_unit_start.clear();
+        self.synced_decl_index_len = 0;
+        self.synced_decl_blocks_len = 0;
+    }
+
+    fn sync_decl_index(&mut self, arena: &GlobalArena) {
+        let decl_len = arena.decls.len();
+        let blocks_len = arena.inductive_blocks.len();
+        if self.synced_decl_index_len > decl_len || self.synced_decl_blocks_len > blocks_len {
+            self.invalidate_decl_index();
+        }
+        if self.synced_decl_index_len == decl_len && self.synced_decl_blocks_len == blocks_len {
+            if self.arena_decl_by_name.len() < arena.names.len() {
+                self.arena_decl_by_name.resize(arena.names.len(), u32::MAX);
+            }
+            return;
+        }
+        if self.arena_decl_by_name.len() < arena.names.len() {
+            self.arena_decl_by_name.resize(arena.names.len(), u32::MAX);
+        }
+        let old_decls = self.synced_decl_index_len;
+        self.decl_unit_start.reserve(decl_len - old_decls);
+        for (idx, decl) in arena
+            .decls
+            .iter()
+            .enumerate()
+            .take(decl_len)
+            .skip(old_decls)
+        {
+            self.decl_unit_start.push(idx as u32);
+            let n = decl.name().0 as usize;
+            if self.arena_decl_by_name[n] == u32::MAX {
+                self.arena_decl_by_name[n] = idx as u32;
+            }
+        }
+        for &span in &arena.inductive_blocks[self.synced_decl_blocks_len..blocks_len] {
+            let start = span.types_start as usize;
+            let end = (span.recs_end as usize).min(self.decl_unit_start.len());
+            if start < end {
+                for slot in &mut self.decl_unit_start[start..end] {
+                    *slot = span.types_start;
+                }
+            }
+        }
+        self.synced_decl_index_len = decl_len;
+        self.synced_decl_blocks_len = blocks_len;
     }
 
     /// Begin an RAII transaction over `(self, arena)` that automatically rolls back both
@@ -4412,10 +4869,11 @@ impl V2Session {
         };
 
         let setup_start = Timer::now();
+        let workers = resolve_threads(self.config.num_threads);
         let wave_decls = arena.decls.len() - wave_decl_start;
         self.stats.total_decls += wave_decls;
 
-        if let Err(err) = self.owned.sync_exprs(arena) {
+        if let Err(err) = self.owned.sync_exprs_parallel(arena, workers) {
             rollback_wave(self, by_name_undo);
             return err.into_outcome();
         }
@@ -4438,28 +4896,20 @@ impl V2Session {
         self.stats.dag_time += setup_start.elapsed();
 
         let check_start = Timer::now();
-        let workers = resolve_threads(self.config.num_threads);
-        let checked_res: R<usize> = (|| {
+        self.ensure_worker_slots(workers);
+        let checked_res: R<usize> = {
             let program = self.owned.view(arena);
             let prim = Primitives::new(&program);
-            let mut checked = run_groups(
+            run_durable_wave_with_slots(
                 &program,
                 &program.groups[delta.groups_start..],
+                &program.compiler_partials[delta.partials_start..],
                 &prim,
                 &self.naturals,
+                &mut self.worker_slots,
                 workers,
-            )?;
-            if program.first_decline.is_none() {
-                checked += run_compiler_partials(
-                    &program,
-                    &program.compiler_partials[delta.partials_start..],
-                    &prim,
-                    &self.naturals,
-                    workers,
-                )?;
-            }
-            Ok(checked)
-        })();
+            )
+        };
         self.stats.check_time += check_start.elapsed();
 
         match checked_res {
@@ -4493,6 +4943,26 @@ impl V2Session {
         materialized_theorem_slots: &[usize],
         extra_theorems: &[Decl],
     ) -> KernelOutcome {
+        self.verify_wave_theorems_with_extras_and_deps(
+            arena,
+            wave_decl_start,
+            materialized_theorem_slots,
+            extra_theorems,
+            None,
+        )
+    }
+
+    /// Phase-C ephemeral theorem verification that optionally returns exact per-theorem
+    /// declaration-index dependencies collected in the same parallel pass as cycle checking,
+    /// eliminating duplicate AST traversals for CLI axiom/receipt auditing.
+    pub fn verify_wave_theorems_with_extras_and_deps(
+        &mut self,
+        arena: &GlobalArena,
+        wave_decl_start: usize,
+        materialized_theorem_slots: &[usize],
+        extra_theorems: &[Decl],
+        out_exact_deps: Option<&mut Vec<(usize, Vec<usize>)>>,
+    ) -> KernelOutcome {
         if self.failed {
             return KernelOutcome::Rejected(KernelError::new(
                 "SESSION_FAILED",
@@ -4520,6 +4990,12 @@ impl V2Session {
             ));
         }
         if materialized_theorem_slots.is_empty() && extra_theorems.is_empty() {
+            if let Some(out) = out_exact_deps {
+                out.clear();
+            }
+            for slot in &mut self.worker_slots {
+                slot.compute = None;
+            }
             self.waves_verified += 1;
             return KernelOutcome::Accepted;
         }
@@ -4593,13 +5069,24 @@ impl V2Session {
             self.failed = true;
             return outcome;
         }
-        let wave_deps =
-            collect_wave_theorem_deps(arena, materialized_theorem_slots, extra_theorems, workers);
+        self.sync_decl_index(arena);
+        let wave_deps = collect_wave_theorem_deps_indexed(
+            arena,
+            materialized_theorem_slots,
+            extra_theorems,
+            workers,
+            Some(&self.arena_decl_by_name),
+            Some(&self.decl_unit_start),
+            out_exact_deps.is_some(),
+        );
         if let Err(outcome) = check_wave_theorem_cycles_with_deps(
             arena,
+            materialized_theorem_slots,
             extra_theorems,
             &wave_deps,
             &self.elided_proof_deps,
+            Some(&self.arena_decl_by_name),
+            Some(&self.decl_unit_start),
         ) {
             self.stats.dag_time += setup_start.elapsed();
             self.failed = true;
@@ -4607,8 +5094,9 @@ impl V2Session {
         }
 
         let ckpt = self.owned.checkpoint();
-        if let Err(err) = self.owned.sync_exprs(arena) {
+        if let Err(err) = self.owned.sync_exprs_ephemeral_parallel(arena, workers) {
             self.owned.rollback_ephemeral(ckpt);
+            self.mark_worker_slots_dirty();
             self.stats.dag_time += setup_start.elapsed();
             self.failed = true;
             return err.into_outcome();
@@ -4671,16 +5159,28 @@ impl V2Session {
         self.stats.dag_time += setup_start.elapsed();
 
         let check_start = Timer::now();
+        self.ensure_worker_slots(workers);
         // Theorems live in `Prop` and remain opaque (`DeclKind::Axiom` stubs in `self.owned.decls`,
         // matching all earlier demoted waves), so every theorem proof in this wave is independent
-        // and runs in ONE parallel `run_theorems` pool without sequential topological level barriers.
+        // and runs in ONE parallel pool reusing warm durable `Heap`s from `verify_wave_durable`.
         let check_res: R<()> = match prep_res {
             Ok(()) => {
                 let program = self.owned.view(arena);
                 let prim = Primitives::new(&program);
-                run_theorems(&program, &all_entries, &prim, &self.naturals, workers).map(|_| ())
+                run_theorems_with_slots(
+                    &program,
+                    &all_entries,
+                    &prim,
+                    &self.naturals,
+                    &mut self.worker_slots,
+                    workers,
+                )
+                .map(|_| ())
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                self.mark_worker_slots_dirty();
+                Err(e)
+            }
         };
         self.stats.check_time += check_start.elapsed();
 
@@ -4691,10 +5191,14 @@ impl V2Session {
             Ok(()) => {
                 self.stats.safe_checked += extra_theorems.len();
                 self.elided_proof_deps.record_precomputed(&wave_deps);
+                if let Some(out) = out_exact_deps {
+                    *out = wave_deps.exact_decl_deps;
+                }
                 self.waves_verified += 1;
                 KernelOutcome::Accepted
             }
             Err(e) => {
+                self.mark_worker_slots_dirty();
                 self.failed = true;
                 e.into_outcome()
             }
@@ -5241,7 +5745,11 @@ impl V2Session {
                 self.owned.decls[v2_idx].kind = old_kind;
             }
             self.owned.rollback_ephemeral(ckpt);
+            self.mark_worker_slots_dirty();
+        } else if !upgraded_base_indices.is_empty() {
+            self.mark_worker_slots_dirty();
         }
+        self.invalidate_decl_index();
 
         match checked_res {
             Ok(checked) => {
@@ -8246,6 +8754,315 @@ mod eval_workspace_tests {
         assert!(
             matches!(err.into_outcome(), KernelOutcome::Rejected(ref d) if d.code == "UNKNOWN_CONST"),
             "expected UNKNOWN_CONST on forward ref"
+        );
+    }
+
+    #[test]
+    fn verify_wave_durable_atomic_rollback_and_exact_deps_parity() {
+        use crate::types::{BinderInfo, DefinitionSafety, LevelId, LevelNode, ReducibilityHints};
+
+        let mut a = GlobalArena::new_uninterned();
+        let prop = a.intern_expr(ExprInput::Sort(LevelId::ZERO));
+        let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = a.intern_expr(ExprInput::Sort(l1));
+
+        let n_p = a.intern_name_str(NameId::ANONYMOUS, "P");
+        let n_hp = a.intern_name_str(NameId::ANONYMOUS, "hp");
+        let n_t1 = a.intern_name_str(NameId::ANONYMOUS, "t1");
+        let n_t2 = a.intern_name_str(NameId::ANONYMOUS, "t2");
+        let n_bad = a.intern_name_str(NameId::ANONYMOUS, "bad_def");
+
+        let e_p = a.intern_expr(ExprInput::Const {
+            name: n_p,
+            levels: &[],
+        });
+        let e_hp = a.intern_expr(ExprInput::Const {
+            name: n_hp,
+            levels: &[],
+        });
+        let e_t1 = a.intern_expr(ExprInput::Const {
+            name: n_t1,
+            levels: &[],
+        });
+
+        // Wave 0: durable `P : Prop`, `hp : P`, and theorem stubs `t1 : P`, `t2 : P`.
+        a.push_decl(Decl::Axiom {
+            name: n_p,
+            level_params: Box::default(),
+            ty: prop,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: n_hp,
+            level_params: Box::default(),
+            ty: e_p,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: n_t1,
+            level_params: Box::default(),
+            ty: e_p,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: n_t2,
+            level_params: Box::default(),
+            ty: e_p,
+            is_unsafe: false,
+        });
+
+        let mut session = V2Session::new(CheckConfig {
+            num_threads: 2,
+            policy: CheckPolicy::OleanLibrary,
+            ..CheckConfig::default()
+        });
+        assert!(matches!(
+            session.verify_wave_durable(&a, 0),
+            KernelOutcome::Accepted
+        ));
+        assert_eq!(session.verified_decl_len(), 4);
+
+        // Materialize `t1` (depends forward on `t2`? No, `t2` depends on `t1` and `hp`) and capture exact deps.
+        let ckpt = a.checkpoint();
+        let b0 = a.intern_expr(ExprInput::BVar(0));
+        let e_lam_p = a.intern_expr(ExprInput::Lam {
+            binder_name: n_p,
+            binder_info: BinderInfo::Default,
+            domain_ty: e_p,
+            body: b0,
+        });
+        let e_val_t1 = a.intern_expr(ExprInput::App {
+            fn_id: e_lam_p,
+            arg_id: e_hp,
+        });
+        let e_val_t2 = a.intern_expr(ExprInput::App {
+            fn_id: e_lam_p,
+            arg_id: e_t1,
+        });
+
+        let stub_t1 = std::mem::replace(
+            &mut a.decls[2],
+            Decl::Theorem {
+                name: n_t1,
+                level_params: Box::default(),
+                ty: e_p,
+                val: e_val_t1,
+                all: Box::new([n_t1]),
+            },
+        );
+        let stub_t2 = std::mem::replace(
+            &mut a.decls[3],
+            Decl::Theorem {
+                name: n_t2,
+                level_params: Box::default(),
+                ty: e_p,
+                val: e_val_t2,
+                all: Box::new([n_t2]),
+            },
+        );
+
+        let mut exact_deps = Vec::new();
+        assert!(matches!(
+            session.verify_wave_theorems_with_extras_and_deps(
+                &a,
+                0,
+                &[2, 3],
+                &[],
+                Some(&mut exact_deps),
+            ),
+            KernelOutcome::Accepted
+        ));
+        exact_deps.sort_by_key(|(slot, _)| *slot);
+        assert_eq!(exact_deps.len(), 2);
+        let mut d2 = exact_deps[0].1.clone();
+        d2.sort_unstable();
+        assert_eq!(exact_deps[0].0, 2);
+        assert_eq!(d2, vec![0, 1]); // P (0), hp (1)
+        let mut d3 = exact_deps[1].1.clone();
+        d3.sort_unstable();
+        assert_eq!(exact_deps[1].0, 3);
+        assert_eq!(d3, vec![0, 2]); // P (0), t1 (2)
+
+        a.decls[2] = stub_t1;
+        a.decls[3] = stub_t2;
+        a.rollback(ckpt);
+
+        // Wave 1: ill-typed durable definition must fail `verify_wave_durable`, atomically
+        // roll back session state to wave 0, mark worker slots dirty, and poison the session.
+        let prev_stats = session.stats();
+        let prev_decls_len = session.owned.decls.len();
+        a.push_decl(Decl::Definition {
+            name: n_bad,
+            level_params: Box::default(),
+            ty: type0,
+            val: e_hp, // `hp : P`, NOT `Type 0`!
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_bad]),
+        });
+        let outcome = session.verify_wave_durable(&a, 4);
+        assert!(matches!(outcome, KernelOutcome::Rejected(_)));
+        assert_eq!(session.verified_decl_len(), 4);
+        assert_eq!(session.owned.decls.len(), prev_decls_len);
+        assert_eq!(session.stats().safe_checked, prev_stats.safe_checked);
+        assert!(session.worker_slots.iter().all(|s| s.dirty));
+        // Subsequent call must observe poisoned session state.
+        assert!(matches!(
+            session.verify_wave_durable(&a, 4),
+            KernelOutcome::Rejected(err) if err.code == "SESSION_FAILED"
+        ));
+    }
+
+    #[test]
+    fn issue389_p0_mixed_verify_wave_and_verify_wave_theorems_detects_cross_wave_cycle() {
+        let mut a = GlobalArena::new();
+        let prop = a.intern_sort(crate::types::LevelId::ZERO);
+        let n_p = a.intern_name_str(NameId::ANONYMOUS, "P");
+        let n_t0 = a.intern_name_str(NameId::ANONYMOUS, "T0");
+        let n_a = a.intern_name_str(NameId::ANONYMOUS, "A");
+        let n_t1 = a.intern_name_str(NameId::ANONYMOUS, "T1");
+        let n_b = a.intern_name_str(NameId::ANONYMOUS, "B");
+        let e_p = a.intern_const(n_p, &[]);
+        let e_t0 = a.intern_const(n_t0, &[]);
+        let e_a = a.intern_const(n_a, &[]);
+        let e_b = a.intern_const(n_b, &[]);
+
+        // Slot 0: P : Prop
+        a.push_decl(Decl::Axiom {
+            name: n_p,
+            level_params: Box::default(),
+            ty: prop,
+            is_unsafe: false,
+        });
+        // Slot 1: T0 : P := A (forward upward edge 1 -> 2)
+        a.push_decl(Decl::Theorem {
+            name: n_t0,
+            level_params: Box::default(),
+            ty: e_p,
+            val: e_a,
+            all: Box::new([n_t0]),
+        });
+        // Slot 2: A : P (axiom stub, later upgraded to a cyclic theorem)
+        a.push_decl(Decl::Axiom {
+            name: n_a,
+            level_params: Box::default(),
+            ty: e_p,
+            is_unsafe: false,
+        });
+
+        let mut session = V2Session::new(CheckConfig {
+            num_threads: 2,
+            policy: CheckPolicy::OleanLibrary,
+            ..CheckConfig::default()
+        });
+
+        // Wave 0 via `verify_wave_with_extras` -> calls `record_theorem_vals` (does NOT merge
+        // `merged_upward`, leaving `upward_edges = [(1, 2)]`, `merged_upward = []`,
+        // `merged_upward_len = 0`).
+        assert!(matches!(
+            session.verify_wave_with_extras(&a, 0, &[1], &[]),
+            KernelOutcome::Accepted
+        ));
+        // Demote T0 in arena back to Axiom stub as lazy wave Phase-D does.
+        a.decls[1] = Decl::Axiom {
+            name: n_t0,
+            level_params: Box::default(),
+            ty: e_p,
+            is_unsafe: false,
+        };
+
+        // Wave 1 via `verify_wave_durable` + `verify_wave_theorems`:
+        // Slot 3: T1 : P (axiom stub -> materialized as Theorem referencing slot 4 `B`),
+        // Slot 4: B : P (axiom). Calls `record_precomputed` with upward edge `(3, 4)`.
+        // Must NOT drop `(1, 2)` from `merged_upward`!
+        a.push_decl(Decl::Axiom {
+            name: n_t1,
+            level_params: Box::default(),
+            ty: e_p,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: n_b,
+            level_params: Box::default(),
+            ty: e_p,
+            is_unsafe: false,
+        });
+        assert!(matches!(
+            session.verify_wave_durable(&a, 3),
+            KernelOutcome::Accepted
+        ));
+        let stub_t1 = std::mem::replace(
+            &mut a.decls[3],
+            Decl::Theorem {
+                name: n_t1,
+                level_params: Box::default(),
+                ty: e_p,
+                val: e_b,
+                all: Box::new([n_t1]),
+            },
+        );
+        let mut stale_deps = vec![(999, vec![1, 2])];
+        assert!(matches!(
+            session.verify_wave_theorems_with_extras_and_deps(
+                &a,
+                3,
+                &[],
+                &[],
+                Some(&mut stale_deps),
+            ),
+            KernelOutcome::Accepted
+        ));
+        assert!(
+            stale_deps.is_empty(),
+            "empty theorem wave must clear caller's out_exact_deps buffer"
+        );
+        assert!(matches!(
+            session.verify_wave_theorems(&a, 3, &[3]),
+            KernelOutcome::Accepted
+        ));
+        a.decls[3] = stub_t1;
+
+        // Wave 2 via `verify_wave_theorems`: upgrade `A` (slot 2) to `Theorem A : P := T0`
+        // closing the cycle `1 (T0) -> 2 (A) -> 1 (T0)`. Must be REJECTED with `CYCLIC_DECL`!
+        a.decls[2] = Decl::Theorem {
+            name: n_a,
+            level_params: Box::default(),
+            ty: e_p,
+            val: e_t0,
+            all: Box::new([n_a]),
+        };
+        let cyc_outcome = session.verify_wave_theorems(&a, 5, &[2]);
+        assert!(
+            matches!(cyc_outcome, KernelOutcome::Rejected(ref err) if err.code == "CYCLIC_DECL"),
+            "cross-wave cycle after mixed record_theorem_vals + record_precomputed must be rejected, got {cyc_outcome:?}"
+        );
+    }
+
+    #[test]
+    fn issue389_p1_heap_clear_for_wave_reuse_preserves_canonical_sort0() {
+        let a = GlobalArena::new();
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).expect("empty arena");
+        let program = owned.view(&a);
+        let prim = Primitives::new(&program);
+        let naturals = SharedNaturals::default();
+        let mut heap = Heap::new();
+        // Force growth beyond wave-reuse shrink thresholds before resetting.
+        for i in 0..70_000u32 {
+            heap.val.push(Val::Sort(i));
+            heap.memo.push(Memo::default());
+        }
+        heap.clear_for_wave_reuse();
+        let mut checker = Check::with_heap(&program, prim, &naturals, heap, None);
+        assert_eq!(checker.h.val.len(), 2);
+        assert_eq!(
+            checker.v(Val::Sort(0)),
+            1,
+            "canonical Val::Sort(0) must map to V=1 after clear_for_wave_reuse"
+        );
+        assert_eq!(
+            checker.h.val.len(),
+            2,
+            "v(Val::Sort(0)) must hit existing ids entry instead of allocating duplicate V=2"
         );
     }
 }

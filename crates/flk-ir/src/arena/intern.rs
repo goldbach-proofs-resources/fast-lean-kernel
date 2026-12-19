@@ -1094,6 +1094,193 @@ impl GlobalArena {
         Ok(base_expr)
     }
 
+    /// Bulk-append a pre-split proof-tail expression chunk into an uninterned `self` with zero
+    /// `BigUint` / `Box<str>` clones and a single `extend_from_slice` for `expr_uses`.
+    ///
+    /// Child `ExprId`s strictly below `persist_exprs_len` are remapped to `persist_base + id`
+    /// (referencing the module's persistent expression prefix already appended in Phase A), while
+    /// child `ExprId`s `>= persist_exprs_len` are remapped to `tail_base + (id - persist_exprs_len)`.
+    /// Returns `tail_base` so any root `ExprId(r)` in the split space maps in O(1).
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_uninterned_exprs_split_bulk(
+        &mut self,
+        src_expr_hot: &mut Vec<ExprHot>,
+        src_expr_uses: &mut Vec<u16>,
+        src_cold_binders: &mut Vec<ColdBinder>,
+        src_cold_levels: &mut Vec<LevelId>,
+        src_cold_bignats: &mut Vec<BigUint>,
+        src_cold_strings: &mut Vec<Box<str>>,
+        persist_exprs_len: u32,
+        persist_base: u32,
+        name_map: &[NameId],
+        level_map: &[LevelId],
+    ) -> Result<u32, crate::types::KernelError> {
+        debug_assert!(self.skip_expr_side_caches);
+        if src_expr_hot.len() != src_expr_uses.len() {
+            return Err(crate::types::KernelError::new(
+                "olean_format",
+                "split proof tail expr_hot/expr_uses length mismatch",
+            ));
+        }
+        let new_expr_len = self
+            .expr_hot
+            .len()
+            .checked_add(src_expr_hot.len())
+            .ok_or_else(|| {
+                crate::types::KernelError::new("olean_format", "expression count overflow")
+            })?;
+        if new_expr_len >= MAX_GLOBAL_EXPR_ID {
+            return Err(crate::types::KernelError::new(
+                "olean_format",
+                "GlobalArena ExprId space exhausted (>= 2^31)",
+            ));
+        }
+        let tail_base = self.expr_hot.len() as u32;
+        if src_expr_hot.is_empty() {
+            return Ok(tail_base);
+        }
+        let base_binder = u32::try_from(self.cold_binders.len())
+            .map_err(|_| crate::types::KernelError::new("olean_format", "cold_binders overflow"))?;
+        let base_level = u32::try_from(self.cold_levels.len())
+            .map_err(|_| crate::types::KernelError::new("olean_format", "cold_levels overflow"))?;
+        let base_bignat = u32::try_from(self.cold_bignats.len())
+            .map_err(|_| crate::types::KernelError::new("olean_format", "cold_bignats overflow"))?;
+        let base_str = u32::try_from(self.cold_strings.len())
+            .map_err(|_| crate::types::KernelError::new("olean_format", "cold_strings overflow"))?;
+        if self
+            .cold_binders
+            .len()
+            .checked_add(src_cold_binders.len())
+            .is_none_or(|n| n > u32::MAX as usize)
+            || self
+                .cold_levels
+                .len()
+                .checked_add(src_cold_levels.len())
+                .is_none_or(|n| n > u32::MAX as usize)
+            || self
+                .cold_bignats
+                .len()
+                .checked_add(src_cold_bignats.len())
+                .is_none_or(|n| n >= u32::MAX as usize)
+            || self
+                .cold_strings
+                .len()
+                .checked_add(src_cold_strings.len())
+                .is_none_or(|n| n > u32::MAX as usize)
+        {
+            return Err(crate::types::KernelError::new(
+                "olean_format",
+                "cold table index space exhausted",
+            ));
+        }
+
+        for b in src_cold_binders.iter_mut() {
+            b.name = name_map[b.name.0 as usize];
+        }
+        self.cold_binders.append(src_cold_binders);
+
+        for l in src_cold_levels.iter_mut() {
+            *l = level_map[l.0 as usize];
+        }
+        self.cold_levels.append(src_cold_levels);
+
+        self.cold_bignats.append(src_cold_bignats);
+        self.cold_strings.append(src_cold_strings);
+
+        #[inline(always)]
+        fn remap_split_expr(
+            id: u32,
+            persist_exprs_len: u32,
+            persist_base: u32,
+            tail_base: u32,
+        ) -> u32 {
+            if id < persist_exprs_len {
+                persist_base + id
+            } else {
+                tail_base + (id - persist_exprs_len)
+            }
+        }
+
+        for e in src_expr_hot.iter_mut() {
+            match e.tag {
+                ExprTag::BVar | ExprTag::FVar => {}
+                ExprTag::Sort => {
+                    e.a = level_map[e.a as usize].0;
+                }
+                ExprTag::Const => {
+                    e.a = name_map[e.a as usize].0;
+                    if e.c > 0 {
+                        e.b += base_level;
+                    }
+                }
+                ExprTag::App => {
+                    e.a = remap_split_expr(e.a, persist_exprs_len, persist_base, tail_base);
+                    e.b = remap_split_expr(e.b, persist_exprs_len, persist_base, tail_base);
+                }
+                ExprTag::Lam | ExprTag::ForallE => {
+                    e.a = remap_split_expr(e.a, persist_exprs_len, persist_base, tail_base);
+                    e.b = remap_split_expr(e.b, persist_exprs_len, persist_base, tail_base);
+                    e.c += base_binder;
+                }
+                ExprTag::LetE => {
+                    e.a = remap_split_expr(e.a, persist_exprs_len, persist_base, tail_base);
+                    e.b = remap_split_expr(e.b, persist_exprs_len, persist_base, tail_base);
+                    e.c = remap_split_expr(e.c, persist_exprs_len, persist_base, tail_base);
+                }
+                ExprTag::LitNat => {
+                    if e.c > 0 {
+                        e.c += base_bignat;
+                    }
+                }
+                ExprTag::LitStr => {
+                    e.a += base_str;
+                }
+                ExprTag::MData => {
+                    e.a = remap_split_expr(e.a, persist_exprs_len, persist_base, tail_base);
+                }
+                ExprTag::Proj => {
+                    e.a = name_map[e.a as usize].0;
+                    e.c = remap_split_expr(e.c, persist_exprs_len, persist_base, tail_base);
+                }
+            }
+        }
+        self.expr_hot.append(src_expr_hot);
+        self.expr_uses.extend_from_slice(src_expr_uses);
+        src_expr_uses.clear();
+        self.has_uninterned_exprs = true;
+        Ok(tail_base)
+    }
+
+    /// Reserve capacity for an ephemeral wave proof tail with bounded headroom (avoiding both
+    /// 2x geometric Vec doubling AND wave-by-wave single-element realloc churn).
+    pub fn reserve_ephemeral_tail(
+        &mut self,
+        extra_exprs: usize,
+        extra_binders: usize,
+        extra_levels: usize,
+    ) {
+        let need_e = self.expr_hot.len().saturating_add(extra_exprs);
+        if self.expr_hot.capacity() < need_e {
+            self.expr_hot
+                .reserve_exact(extra_exprs.saturating_add(262_144));
+        }
+        let need_u = self.expr_uses.len().saturating_add(extra_exprs);
+        if self.expr_uses.capacity() < need_u {
+            self.expr_uses
+                .reserve_exact(extra_exprs.saturating_add(262_144));
+        }
+        let need_b = self.cold_binders.len().saturating_add(extra_binders);
+        if self.cold_binders.capacity() < need_b {
+            self.cold_binders
+                .reserve_exact(extra_binders.saturating_add(65_536));
+        }
+        let need_l = self.cold_levels.len().saturating_add(extra_levels);
+        if self.cold_levels.capacity() < need_l {
+            self.cold_levels
+                .reserve_exact(extra_levels.saturating_add(65_536));
+        }
+    }
+
     /// Reconstruct a `GlobalArena` directly from validated binary snapshot sections,
     /// verifying all internal table bounds and cached semantic bits (`flags`,
     /// `loose_bvar_range`, `expr_uses`, `decl_meta`) and rebuilding `name_table`,
@@ -3796,8 +3983,11 @@ impl GlobalArena {
         self.extra_theorems.truncate(ckpt.extra_theorems_len);
         #[inline]
         fn maybe_shrink_vec<T>(v: &mut Vec<T>, base_len: usize, slack: usize) {
-            let target = base_len.saturating_mul(2).saturating_add(slack);
-            if v.capacity() > target {
+            // Retain modest headroom (+50% + slack) so normal consecutive waves avoid realloc
+            // ping-pong and allocator huge-segment fragmentation, while reclaiming outlier spikes.
+            let max_cap = base_len.saturating_add(base_len / 2).saturating_add(slack);
+            if v.capacity() > max_cap {
+                let target = base_len.saturating_add(base_len / 4).saturating_add(slack);
                 v.shrink_to(target);
             }
         }
@@ -3817,8 +4007,15 @@ impl GlobalArena {
         maybe_shrink_vec(&mut self.inductive_blocks, ckpt.inductive_blocks_len, 4_096);
         maybe_shrink_vec(&mut self.extra_theorems, ckpt.extra_theorems_len, 4_096);
 
-        let decl_map_target = ckpt.decls_len.saturating_mul(2).saturating_add(4_096);
-        if self.decl_by_name.capacity() > decl_map_target {
+        let decl_map_max = ckpt
+            .decls_len
+            .saturating_add(ckpt.decls_len / 2)
+            .saturating_add(4_096);
+        if self.decl_by_name.capacity() > decl_map_max {
+            let decl_map_target = ckpt
+                .decls_len
+                .saturating_add(ckpt.decls_len / 4)
+                .saturating_add(4_096);
             self.decl_by_name.shrink_to(decl_map_target);
         }
 
