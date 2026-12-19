@@ -19,14 +19,15 @@ use super::source::{
     classify_ind_sort, detect_simple_rec_minor, ColdNames, CtorEntry, DeclEntry, DeclKind, Group,
     IndEntry, List, Lists, Name, OwnedProgram, ProgramView, RecEntry, RecRuleEntry, SrcExpr,
     BVAR_MASK, E, HIGH_USE, MAX_28BIT, NAT_COLD_BIG, NAT_INLINE_U32, NAT_TABLE_U64, OPEN_LEVELS,
-    PARTIAL_BIT, SKIPPED_UNSAFE, TAG_APP, TAG_BVAR, TAG_CONST, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI,
-    TAG_PROJ, TAG_SORT, TAG_STR,
+    PARTIAL_BIT, SKIPPED_UNSAFE, TAG_APP, TAG_BVAR, TAG_CONST, TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT,
+    TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
 };
 use super::{resolve_threads, run_program_phases, CheckPolicy, Timer, V2Error, R};
-use crate::arena::intern::{expr_uses, WellKnownNames};
+use crate::arena::intern::{expr_uses, GlobalArena, WellKnownNames};
 use crate::types::{
-    ConstructorInfo, DefinitionSafety, ExprId, InductiveInfo, KernelError, KernelOutcome, LevelId,
-    LevelNode, NameId, QuotKind, RecursorInfo, ReducibilityHints,
+    BinderInfo, ConstructorInfo, Decl, DefinitionSafety, ExprId, FVarId, InductiveInfo,
+    KernelError, KernelOutcome, LevelId, LevelNode, NameId, QuotKind, RecursorInfo, RecursorRule,
+    ReducibilityHints,
 };
 
 const NAME_NUM_BIT: u32 = 1 << 31;
@@ -394,6 +395,57 @@ impl CompactNames {
         (well_known, type_anns)
     }
 
+    #[inline]
+    fn matches_str_path(&self, id: u32, path: &[&str]) -> bool {
+        let mut cur = id;
+        for &seg in path.iter().rev() {
+            let Some((parent, bytes)) = self.str_seg_bytes(cur) else {
+                return false;
+            };
+            if bytes != seg.as_bytes() {
+                return false;
+            }
+            cur = parent;
+        }
+        cur == 0
+    }
+
+    /// Single-pass leaf-prefiltered lookup of all `paths` against `self.nodes` without requiring
+    /// the dropped parse-time full name index.
+    fn find_str_paths(&self, paths: &[&[&str]]) -> Vec<u32> {
+        let mut leaf_buckets: FxHashMap<&[u8], Vec<usize>> = FxHashMap::default();
+        let mut len_mask = 0u64;
+        for (pi, &path) in paths.iter().enumerate() {
+            if let Some(&leaf) = path.last() {
+                let lb = leaf.as_bytes();
+                len_mask |= 1u64 << lb.len().min(63);
+                leaf_buckets.entry(lb).or_default().push(pi);
+            }
+        }
+        let mut matched = Vec::with_capacity(paths.len());
+        for id in 1..self.nodes.len() {
+            let node = self.nodes[id];
+            if (node.parent_and_tag & NAME_NUM_BIT) != 0 {
+                continue;
+            }
+            let len = node.b as usize;
+            if (len_mask & (1u64 << len.min(63))) == 0 {
+                continue;
+            }
+            let start = node.a as usize;
+            let seg = &self.bytes[start..start + len];
+            if let Some(candidates) = leaf_buckets.get(seg) {
+                for &pi in candidates {
+                    if self.matches_str_path(id as u32, paths[pi]) {
+                        matched.push(id as u32);
+                        break;
+                    }
+                }
+            }
+        }
+        matched
+    }
+
     #[cold]
     pub(crate) fn format_name(&self, id: u32) -> String {
         let mut parts: Vec<String> = Vec::new();
@@ -465,6 +517,7 @@ pub struct DirectProgram {
     pub(crate) invalid_ind_block_err: Option<V2Error>,
     pub(crate) first_validation_err: Option<(usize, V2Error)>,
     pub(crate) pending_high_roots: Vec<(usize, NameId, E)>,
+    pub(crate) skipped_unsafe_axioms: Vec<Name>,
     pub(crate) format_version: Option<Box<str>>,
 }
 
@@ -514,6 +567,687 @@ impl DirectProgram {
             well_known: self.cold.well_known,
             type_anns: self.cold.type_anns,
         }
+    }
+
+    /// Materialize the minimal transitive declaration subgraph reachable from `watched_paths`
+    /// into a self-contained `GlobalArena` suitable for `flk_builtins_audit::verify_builtins`.
+    ///
+    /// - Rejects any watched built-in marked `SKIPPED_UNSAFE`, `PARTIAL_BIT`, or declared
+    ///   multiple times in `DirectProgram` with `BUILTIN_PIN_VIOLATION` so `--verify-builtins`
+    ///   on `DirectProgram` enforces identical safety invariants to `GlobalArena`.
+    /// - Touches only the ~150–300 built-in declarations (not all 250k+ declarations in Mathlib),
+    ///   so NDJSON `--verify-builtins` stays on the fast `DirectProgram` path.
+    pub fn extract_builtins_audit_arena(
+        &self,
+        watched_paths: &[&[&str]],
+    ) -> Result<GlobalArena, KernelError> {
+        if let Some(err) = &self.invalid_ind_block_err {
+            return Err(err.clone().into_kernel_error());
+        }
+        if let Some((_, err)) = &self.first_validation_err {
+            return Err(err.clone().into_kernel_error());
+        }
+        if let Some(decline_name) = self.owned.first_decline {
+            return Err(KernelError::new(
+                "DECLINED",
+                format!(
+                    "unsupported compiler axiom: {}",
+                    self.cold.names.format_name(decline_name.0)
+                ),
+            ));
+        }
+        let matched_names = self.cold.names.find_str_paths(watched_paths);
+        if matched_names.is_empty() {
+            return Ok(GlobalArena::new());
+        }
+
+        let mut seen_groups: FxHashSet<usize> = FxHashSet::default();
+        let mut group_queue: Vec<usize> = Vec::new();
+
+        let check_and_enqueue_name = |nid: u32,
+                                      strict_safe_msg: bool,
+                                      seen: &mut FxHashSet<usize>,
+                                      queue: &mut Vec<usize>|
+         -> Result<(), KernelError> {
+            let Some(&slot) = self.owned.by_name.get(nid as usize) else {
+                return Ok(());
+            };
+            if slot == u32::MAX {
+                return Ok(());
+            }
+            if slot == SKIPPED_UNSAFE {
+                if strict_safe_msg {
+                    return Err(KernelError::new(
+                        "BUILTIN_PIN_VIOLATION",
+                        format!(
+                            "pinned built-in `{}` must be safe (found unsafe declaration)",
+                            self.cold.names.format_name(nid)
+                        ),
+                    ));
+                }
+                return Ok(());
+            }
+            if (slot & PARTIAL_BIT) != 0 {
+                if strict_safe_msg {
+                    return Err(KernelError::new(
+                        "BUILTIN_PIN_VIOLATION",
+                        format!(
+                            "pinned built-in `{}` must be safe (found partial declaration)",
+                            self.cold.names.format_name(nid)
+                        ),
+                    ));
+                }
+                return Ok(());
+            }
+            if let Some(decl) = self.owned.decls.get(slot as usize) {
+                let gidx = decl.group as usize;
+                if gidx < self.owned.groups.len() && seen.insert(gidx) {
+                    queue.push(gidx);
+                }
+            }
+            Ok(())
+        };
+
+        for &nid in &matched_names {
+            check_and_enqueue_name(nid, true, &mut seen_groups, &mut group_queue)?;
+        }
+        if group_queue.is_empty() {
+            return Ok(GlobalArena::new());
+        }
+
+        // BFS transitive dependency closure over `self.owned.groups` / `self.owned.exprs`.
+        let mut visited_exprs: FxHashSet<E> = FxHashSet::default();
+        let mut expr_stack: Vec<E> = Vec::new();
+        let mut collected_groups: Vec<usize> = Vec::new();
+
+        while let Some(gidx) = group_queue.pop() {
+            collected_groups.push(gidx);
+            let grp = self.owned.groups[gidx];
+            for decl in &self.owned.decls[grp.first as usize..grp.end as usize] {
+                if visited_exprs.insert(decl.ty) {
+                    expr_stack.push(decl.ty);
+                }
+                match decl.kind {
+                    DeclKind::Axiom | DeclKind::Quot(_) => {}
+                    DeclKind::Def { rhs, .. } | DeclKind::Thm(rhs) | DeclKind::Opaque(rhs) => {
+                        if visited_exprs.insert(rhs) {
+                            expr_stack.push(rhs);
+                        }
+                    }
+                    DeclKind::Ind(ind_idx) => {
+                        let ind = &self.owned.inds[ind_idx as usize];
+                        for &nm in ind.all.iter().chain(ind.ctors.iter()) {
+                            check_and_enqueue_name(nm, false, &mut seen_groups, &mut group_queue)?;
+                        }
+                    }
+                    DeclKind::Ctor(ctor_idx) => {
+                        let ctor = self.owned.ctors[ctor_idx as usize];
+                        check_and_enqueue_name(
+                            ctor.induct,
+                            false,
+                            &mut seen_groups,
+                            &mut group_queue,
+                        )?;
+                    }
+                    DeclKind::Rec(rec_idx) => {
+                        let rec = &self.owned.recs[rec_idx as usize];
+                        for &nm in rec.all.iter() {
+                            check_and_enqueue_name(nm, false, &mut seen_groups, &mut group_queue)?;
+                        }
+                        for rule in rec.rules.iter() {
+                            check_and_enqueue_name(
+                                rule.ctor,
+                                false,
+                                &mut seen_groups,
+                                &mut group_queue,
+                            )?;
+                            if visited_exprs.insert(rule.rhs) {
+                                expr_stack.push(rule.rhs);
+                            }
+                        }
+                    }
+                }
+            }
+            while let Some(e) = expr_stack.pop() {
+                let Some(&raw) = self.owned.exprs.get(e as usize) else {
+                    continue;
+                };
+                let node = SrcExpr::from_raw(raw);
+                match node.tag() {
+                    TAG_CONST => {
+                        check_and_enqueue_name(
+                            node.a(),
+                            false,
+                            &mut seen_groups,
+                            &mut group_queue,
+                        )?;
+                    }
+                    TAG_PROJ => {
+                        if let Some(&(sname, _)) = self.owned.projs.get(node.a() as usize) {
+                            check_and_enqueue_name(
+                                sname,
+                                false,
+                                &mut seen_groups,
+                                &mut group_queue,
+                            )?;
+                        }
+                        let st = node.b();
+                        if visited_exprs.insert(st) {
+                            expr_stack.push(st);
+                        }
+                    }
+                    TAG_APP | TAG_LAM | TAG_PI => {
+                        let a = node.a();
+                        let b = node.b();
+                        if visited_exprs.insert(a) {
+                            expr_stack.push(a);
+                        }
+                        if visited_exprs.insert(b) {
+                            expr_stack.push(b);
+                        }
+                    }
+                    TAG_LET => {
+                        if let Some(&(ty, val)) = self.owned.lets.get(node.a() as usize) {
+                            if visited_exprs.insert(ty) {
+                                expr_stack.push(ty);
+                            }
+                            if visited_exprs.insert(val) {
+                                expr_stack.push(val);
+                            }
+                        }
+                        let body = node.b();
+                        if visited_exprs.insert(body) {
+                            expr_stack.push(body);
+                        }
+                    }
+                    TAG_BVAR | TAG_SORT | TAG_NAT | TAG_STR | TAG_FVAR => {}
+                    _ => {}
+                }
+            }
+        }
+
+        collected_groups.sort_unstable_by_key(|&gidx| self.owned.groups[gidx].first);
+
+        let mut arena = GlobalArena::new();
+        let mut name_map: FxHashMap<u32, NameId> = FxHashMap::default();
+        name_map.insert(0, NameId::ANONYMOUS);
+        let mut level_map: FxHashMap<u32, LevelId> = FxHashMap::default();
+        level_map.insert(0, LevelId::ZERO);
+        let mut expr_map: FxHashMap<E, ExprId> = FxHashMap::default();
+
+        let intern_name =
+            |src_id: u32, map: &mut FxHashMap<u32, NameId>, dst: &mut GlobalArena| -> NameId {
+                if let Some(&id) = map.get(&src_id) {
+                    return id;
+                }
+                let mut chain: Vec<u32> = Vec::new();
+                let mut cur = src_id;
+                while !map.contains_key(&cur) {
+                    if (cur as usize) >= self.cold.names.nodes.len() {
+                        break;
+                    }
+                    chain.push(cur);
+                    cur = self.cold.names.nodes[cur as usize].parent_and_tag & NAME_PARENT_MASK;
+                }
+                for nid in chain.into_iter().rev() {
+                    let node = self.cold.names.nodes[nid as usize];
+                    let parent_src = node.parent_and_tag & NAME_PARENT_MASK;
+                    let parent = map.get(&parent_src).copied().unwrap_or(NameId::ANONYMOUS);
+                    let out = if (node.parent_and_tag & NAME_NUM_BIT) != 0 {
+                        let v = u64::from(node.a) | (u64::from(node.b) << 32);
+                        dst.intern_name_num(parent, v)
+                    } else {
+                        let start = node.a as usize;
+                        let end = start + (node.b as usize);
+                        let s = self
+                            .cold
+                            .names
+                            .bytes
+                            .get(start..end)
+                            .and_then(|b| std::str::from_utf8(b).ok())
+                            .unwrap_or("");
+                        dst.intern_name_str(parent, s)
+                    };
+                    map.insert(nid, out);
+                }
+                map.get(&src_id).copied().unwrap_or(NameId::ANONYMOUS)
+            };
+
+        let intern_level = |src_lv: u32,
+                            lmap: &mut FxHashMap<u32, LevelId>,
+                            nmap: &mut FxHashMap<u32, NameId>,
+                            dst: &mut GlobalArena|
+         -> LevelId {
+            if let Some(&id) = lmap.get(&src_lv) {
+                return id;
+            }
+            let mut stack: Vec<(u32, bool)> = vec![(src_lv, false)];
+            while let Some((cur, done)) = stack.pop() {
+                if lmap.contains_key(&cur) {
+                    continue;
+                }
+                let Some(&node) = self.cold.levels.get(cur as usize) else {
+                    lmap.insert(cur, LevelId::ZERO);
+                    continue;
+                };
+                if !done {
+                    match node {
+                        LevelNode::Zero => {
+                            lmap.insert(cur, LevelId::ZERO);
+                        }
+                        LevelNode::Param(p) => {
+                            let pn = intern_name(p.0, nmap, dst);
+                            let id = dst.intern_level(LevelNode::Param(pn));
+                            lmap.insert(cur, id);
+                        }
+                        LevelNode::Succ(a) => {
+                            stack.push((cur, true));
+                            if !lmap.contains_key(&a.0) {
+                                stack.push((a.0, false));
+                            }
+                        }
+                        LevelNode::Max(a, b) | LevelNode::IMax(a, b) => {
+                            stack.push((cur, true));
+                            if !lmap.contains_key(&b.0) {
+                                stack.push((b.0, false));
+                            }
+                            if !lmap.contains_key(&a.0) {
+                                stack.push((a.0, false));
+                            }
+                        }
+                    }
+                } else {
+                    let mapped = match node {
+                        LevelNode::Succ(a) => LevelNode::Succ(lmap[&a.0]),
+                        LevelNode::Max(a, b) => LevelNode::Max(lmap[&a.0], lmap[&b.0]),
+                        LevelNode::IMax(a, b) => LevelNode::IMax(lmap[&a.0], lmap[&b.0]),
+                        LevelNode::Zero | LevelNode::Param(_) => unreachable!(),
+                    };
+                    let id = dst.intern_level(mapped);
+                    lmap.insert(cur, id);
+                }
+            }
+            lmap.get(&src_lv).copied().unwrap_or(LevelId::ZERO)
+        };
+
+        let mut lv_buf: Vec<LevelId> = Vec::new();
+        let mut copy_expr = |root: E,
+                             emap: &mut FxHashMap<E, ExprId>,
+                             lmap: &mut FxHashMap<u32, LevelId>,
+                             nmap: &mut FxHashMap<u32, NameId>,
+                             dst: &mut GlobalArena|
+         -> ExprId {
+            if let Some(&id) = emap.get(&root) {
+                return id;
+            }
+            let mut stack: Vec<(E, bool)> = vec![(root, false)];
+            while let Some((cur, done)) = stack.pop() {
+                if emap.contains_key(&cur) {
+                    continue;
+                }
+                let Some(&raw) = self.owned.exprs.get(cur as usize) else {
+                    let id = dst.intern_bvar(0);
+                    emap.insert(cur, id);
+                    continue;
+                };
+                let node = SrcExpr::from_raw(raw);
+                if !done {
+                    match node.tag() {
+                        TAG_BVAR => {
+                            let id = dst.intern_bvar(node.b());
+                            emap.insert(cur, id);
+                        }
+                        TAG_SORT => {
+                            let lv = intern_level(node.b(), lmap, nmap, dst);
+                            let id = dst.intern_sort(lv);
+                            emap.insert(cur, id);
+                        }
+                        TAG_CONST => {
+                            let nm = intern_name(node.a(), nmap, dst);
+                            lv_buf.clear();
+                            for &lv_raw in self.owned.lists.get(node.b()) {
+                                lv_buf.push(intern_level(lv_raw, lmap, nmap, dst));
+                            }
+                            let id = dst.intern_const(nm, &lv_buf);
+                            emap.insert(cur, id);
+                        }
+                        TAG_NAT => {
+                            let id = match node.a() {
+                                NAT_INLINE_U32 => dst.intern_nat_u64(u64::from(node.b())),
+                                NAT_TABLE_U64 => {
+                                    let v = self
+                                        .owned
+                                        .nat64s
+                                        .get(node.b() as usize)
+                                        .copied()
+                                        .unwrap_or(0);
+                                    dst.intern_nat_u64(v)
+                                }
+                                NAT_COLD_BIG => {
+                                    if let Some(big) = self.cold.bignats.get(node.b() as usize) {
+                                        dst.intern_nat_big(big)
+                                    } else {
+                                        dst.intern_nat_u64(0)
+                                    }
+                                }
+                                _ => dst.intern_nat_u64(0),
+                            };
+                            emap.insert(cur, id);
+                        }
+                        TAG_STR => {
+                            let s = self
+                                .cold
+                                .strings
+                                .get(node.b() as usize)
+                                .map(Box::as_ref)
+                                .unwrap_or("");
+                            let id = dst.intern_str(s);
+                            emap.insert(cur, id);
+                        }
+                        TAG_FVAR => {
+                            let id = dst.intern_fvar(FVarId(node.b()));
+                            emap.insert(cur, id);
+                        }
+                        TAG_APP | TAG_LAM | TAG_PI => {
+                            stack.push((cur, true));
+                            if !emap.contains_key(&node.b()) {
+                                stack.push((node.b(), false));
+                            }
+                            if !emap.contains_key(&node.a()) {
+                                stack.push((node.a(), false));
+                            }
+                        }
+                        TAG_LET => {
+                            stack.push((cur, true));
+                            if !emap.contains_key(&node.b()) {
+                                stack.push((node.b(), false));
+                            }
+                            if let Some(&(ty, val)) = self.owned.lets.get(node.a() as usize) {
+                                if !emap.contains_key(&val) {
+                                    stack.push((val, false));
+                                }
+                                if !emap.contains_key(&ty) {
+                                    stack.push((ty, false));
+                                }
+                            }
+                        }
+                        TAG_PROJ => {
+                            stack.push((cur, true));
+                            if !emap.contains_key(&node.b()) {
+                                stack.push((node.b(), false));
+                            }
+                        }
+                        _ => {
+                            let id = dst.intern_bvar(0);
+                            emap.insert(cur, id);
+                        }
+                    }
+                } else {
+                    let id = match node.tag() {
+                        TAG_APP => dst.intern_app(emap[&node.a()], emap[&node.b()]),
+                        TAG_LAM => dst.intern_lam(
+                            NameId::ANONYMOUS,
+                            emap[&node.a()],
+                            emap[&node.b()],
+                            BinderInfo::Default,
+                        ),
+                        TAG_PI => dst.intern_forall(
+                            NameId::ANONYMOUS,
+                            emap[&node.a()],
+                            emap[&node.b()],
+                            BinderInfo::Default,
+                        ),
+                        TAG_LET => {
+                            let (ty, val) = self.owned.lets[node.a() as usize];
+                            dst.intern_let(
+                                NameId::ANONYMOUS,
+                                emap[&ty],
+                                emap[&val],
+                                emap[&node.b()],
+                                false,
+                            )
+                        }
+                        TAG_PROJ => {
+                            let (sname, fidx) = self.owned.projs[node.a() as usize];
+                            let sn = intern_name(sname, nmap, dst);
+                            dst.intern_proj(sn, fidx, emap[&node.b()])
+                        }
+                        _ => unreachable!(),
+                    };
+                    emap.insert(cur, id);
+                }
+            }
+            emap[&root]
+        };
+
+        for gidx in collected_groups {
+            let grp = self.owned.groups[gidx];
+            let slice = &self.owned.decls[grp.first as usize..grp.end as usize];
+            if slice.is_empty() {
+                continue;
+            }
+            if matches!(
+                slice[0].kind,
+                DeclKind::Ind(_) | DeclKind::Ctor(_) | DeclKind::Rec(_)
+            ) {
+                let mut types: Vec<InductiveInfo> = Vec::new();
+                let mut ctors: Vec<ConstructorInfo> = Vec::new();
+                let mut recs: Vec<RecursorInfo> = Vec::new();
+                for d in slice {
+                    let name = intern_name(d.name, &mut name_map, &mut arena);
+                    let level_params: Box<[NameId]> = self
+                        .owned
+                        .lists
+                        .get(d.params)
+                        .iter()
+                        .map(|&p| intern_name(p, &mut name_map, &mut arena))
+                        .collect();
+                    let ty = copy_expr(
+                        d.ty,
+                        &mut expr_map,
+                        &mut level_map,
+                        &mut name_map,
+                        &mut arena,
+                    );
+                    match d.kind {
+                        DeclKind::Ind(ind_idx) => {
+                            let ind = &self.owned.inds[ind_idx as usize];
+                            let all: Box<[NameId]> = ind
+                                .all
+                                .iter()
+                                .map(|&n| intern_name(n, &mut name_map, &mut arena))
+                                .collect();
+                            let ind_ctors: Box<[NameId]> = ind
+                                .ctors
+                                .iter()
+                                .map(|&n| intern_name(n, &mut name_map, &mut arena))
+                                .collect();
+                            types.push(InductiveInfo {
+                                name,
+                                level_params,
+                                ty,
+                                num_params: ind.params,
+                                num_indices: ind.indices,
+                                all,
+                                ctors: ind_ctors,
+                                num_nested: ind.nested,
+                                is_rec: ind.rec,
+                                is_unsafe: false,
+                                is_reflexive: ind.reflexive,
+                            });
+                        }
+                        DeclKind::Ctor(ctor_idx) => {
+                            let c = self.owned.ctors[ctor_idx as usize];
+                            let indep_ind = intern_name(c.induct, &mut name_map, &mut arena);
+                            ctors.push(ConstructorInfo {
+                                name,
+                                level_params,
+                                ty,
+                                indep_ind,
+                                cidx: c.idx,
+                                num_params: c.params,
+                                num_fields: c.fields,
+                                is_unsafe: false,
+                            });
+                        }
+                        DeclKind::Rec(rec_idx) => {
+                            let r = &self.owned.recs[rec_idx as usize];
+                            let all: Box<[NameId]> = r
+                                .all
+                                .iter()
+                                .map(|&n| intern_name(n, &mut name_map, &mut arena))
+                                .collect();
+                            let mut rules = Vec::with_capacity(r.rules.len());
+                            for rule in r.rules.iter() {
+                                let ctor = intern_name(rule.ctor, &mut name_map, &mut arena);
+                                let rhs = copy_expr(
+                                    rule.rhs,
+                                    &mut expr_map,
+                                    &mut level_map,
+                                    &mut name_map,
+                                    &mut arena,
+                                );
+                                rules.push(RecursorRule {
+                                    ctor,
+                                    nfields: rule.fields,
+                                    rhs,
+                                });
+                            }
+                            recs.push(RecursorInfo {
+                                name,
+                                level_params,
+                                ty,
+                                all,
+                                num_params: r.params,
+                                num_indices: r.indices,
+                                num_motives: r.motives,
+                                num_minors: r.minors,
+                                rules: rules.into_boxed_slice(),
+                                k: r.k,
+                                is_unsafe: false,
+                            });
+                        }
+                        DeclKind::Axiom
+                        | DeclKind::Def { .. }
+                        | DeclKind::Thm(_)
+                        | DeclKind::Opaque(_)
+                        | DeclKind::Quot(_) => {}
+                    }
+                }
+                arena.push_inductive_block(types, ctors, recs);
+            } else {
+                let d = slice[0];
+                let name = intern_name(d.name, &mut name_map, &mut arena);
+                let level_params: Box<[NameId]> = self
+                    .owned
+                    .lists
+                    .get(d.params)
+                    .iter()
+                    .map(|&p| intern_name(p, &mut name_map, &mut arena))
+                    .collect();
+                let ty = copy_expr(
+                    d.ty,
+                    &mut expr_map,
+                    &mut level_map,
+                    &mut name_map,
+                    &mut arena,
+                );
+                let decl = match d.kind {
+                    DeclKind::Axiom => Decl::Axiom {
+                        name,
+                        level_params,
+                        ty,
+                        is_unsafe: false,
+                    },
+                    DeclKind::Def { rhs, height } => {
+                        let val = copy_expr(
+                            rhs,
+                            &mut expr_map,
+                            &mut level_map,
+                            &mut name_map,
+                            &mut arena,
+                        );
+                        let hints = match height {
+                            0 => ReducibilityHints::Opaque,
+                            u32::MAX => ReducibilityHints::Abbrev,
+                            h => ReducibilityHints::Regular(h),
+                        };
+                        Decl::Definition {
+                            name,
+                            level_params,
+                            ty,
+                            val,
+                            hints,
+                            safety: DefinitionSafety::Safe,
+                            all: Box::new([name]),
+                        }
+                    }
+                    DeclKind::Thm(rhs) => {
+                        let val = copy_expr(
+                            rhs,
+                            &mut expr_map,
+                            &mut level_map,
+                            &mut name_map,
+                            &mut arena,
+                        );
+                        Decl::Theorem {
+                            name,
+                            level_params,
+                            ty,
+                            val,
+                            all: Box::new([name]),
+                        }
+                    }
+                    DeclKind::Opaque(rhs) => {
+                        let val = copy_expr(
+                            rhs,
+                            &mut expr_map,
+                            &mut level_map,
+                            &mut name_map,
+                            &mut arena,
+                        );
+                        Decl::Opaque {
+                            name,
+                            level_params,
+                            ty,
+                            val,
+                            is_unsafe: false,
+                            all: Box::new([name]),
+                        }
+                    }
+                    DeclKind::Quot(kind) => Decl::Quot {
+                        name,
+                        level_params,
+                        ty,
+                        kind,
+                    },
+                    DeclKind::Ind(_) | DeclKind::Ctor(_) | DeclKind::Rec(_) => unreachable!(),
+                };
+                arena.push_decl(decl);
+            }
+        }
+
+        Ok(arena)
+    }
+
+    /// Return sorted, deduplicated display names of all `DeclKind::Axiom` declarations
+    /// (including `unsafe axiom`s skipped under `OleanLibrary`) registered in this `DirectProgram`.
+    pub fn collect_axioms(&self) -> Vec<String> {
+        let mut axioms: Vec<String> = self
+            .owned
+            .decls
+            .iter()
+            .filter(|d| matches!(d.kind, DeclKind::Axiom))
+            .map(|d| self.cold.names.format_name(d.name))
+            .chain(
+                self.skipped_unsafe_axioms
+                    .iter()
+                    .map(|&n| self.cold.names.format_name(n)),
+            )
+            .collect();
+        axioms.sort_unstable();
+        axioms.dedup();
+        axioms
     }
 }
 
@@ -786,6 +1520,7 @@ pub struct DirectProgramBuilder {
     invalid_ind_block_err: Option<V2Error>,
     first_validation_err: Option<(usize, V2Error)>,
     pending_high_roots: Vec<(usize, NameId, E)>,
+    skipped_unsafe_axioms: Vec<Name>,
     /// Exact maximum loose `BVar` binder depth (`0..=254`, sticky `255` = `>= 255`).
     /// Dropped at `finish()` before kernel checking begins (zero Peak RSS overhead).
     max_loose: Vec<u8>,
@@ -871,6 +1606,7 @@ impl DirectProgramBuilder {
             invalid_ind_block_err: None,
             first_validation_err: None,
             pending_high_roots: Vec::new(),
+            skipped_unsafe_axioms: Vec::new(),
             max_loose,
             prealloc_failed,
             format_version: None,
@@ -1539,6 +2275,7 @@ impl DirectProgramBuilder {
                         self.record_validation_err(err);
                     } else {
                         self.owned.unsafe_skipped += 1;
+                        self.skipped_unsafe_axioms.push(name.0);
                     }
                     return;
                 }
@@ -2169,6 +2906,7 @@ impl DirectProgramBuilder {
             invalid_ind_block_err: self.invalid_ind_block_err,
             first_validation_err: self.first_validation_err,
             pending_high_roots: self.pending_high_roots,
+            skipped_unsafe_axioms: self.skipped_unsafe_axioms,
             format_version: self.format_version,
         }
     }
@@ -2491,5 +3229,58 @@ mod tests {
         assert_eq!(fast.owned.exprs, slow.owned.exprs);
         assert_eq!(fast.uses, slow.uses);
         assert_eq!(fast.max_loose, slow.max_loose);
+    }
+
+    #[test]
+    fn issue391_p1_p2_direct_collect_axioms_includes_unsafe_and_audit_extract_fails_closed() {
+        // 1. OleanLibrary mode must still report skipped `unsafe axiom`s in `collect_axioms()`,
+        //    and MUST NOT misreport `unsafe opaque` or `unsafe def` as axioms.
+        let mut b = DirectProgramBuilder::with_input_len(0, CheckPolicy::OleanLibrary);
+        let n_sorry = b.intern_name_str(NameId::ANONYMOUS, "sorryAx").unwrap();
+        let n_p = b.intern_name_str(NameId::ANONYMOUS, "P").unwrap();
+        let n_uop = b.intern_name_str(NameId::ANONYMOUS, "UnsafeOp").unwrap();
+        let n_udef = b.intern_name_str(NameId::ANONYMOUS, "UnsafeDef").unwrap();
+        let prop = b.push_sort(LevelId::ZERO).unwrap();
+        b.push_axiom(n_p, &[], prop, false);
+        b.push_axiom(n_sorry, &[], prop, true);
+        b.push_opaque(n_uop, &[], prop, prop, true);
+        b.push_def(
+            n_udef,
+            &[],
+            prop,
+            prop,
+            crate::types::ReducibilityHints::Opaque,
+            crate::types::DefinitionSafety::Unsafe,
+        );
+        let prog = b.finish();
+        assert_eq!(
+            prog.collect_axioms(),
+            vec!["P".to_string(), "sorryAx".to_string()]
+        );
+
+        // 2. Deferred validation error must cause `extract_builtins_audit_arena` to fail closed.
+        let mut bad = DirectProgramBuilder::with_input_len(0, CheckPolicy::StrictArena);
+        let n_bad = bad.intern_name_str(NameId::ANONYMOUS, "BadUnsafe").unwrap();
+        let prop2 = bad.push_sort(LevelId::ZERO).unwrap();
+        bad.push_axiom(n_bad, &[], prop2, true); // records UNSAFE_AXIOM deferred error
+        let bad_prog = bad.finish();
+        let err = bad_prog
+            .extract_builtins_audit_arena(&[&["Nat"]])
+            .expect_err(
+                "deferred validation error must fail closed in extract_builtins_audit_arena",
+            );
+        assert_eq!(err.code, "UNSAFE_AXIOM");
+
+        // 3. Deferred decline axiom must also fail closed in `extract_builtins_audit_arena`.
+        let mut dec = DirectProgramBuilder::with_input_len(0, CheckPolicy::StrictArena);
+        let n_lean = dec.intern_name_str(NameId::ANONYMOUS, "Lean").unwrap();
+        let n_tc = dec.intern_name_str(n_lean, "trustCompiler").unwrap();
+        let prop3 = dec.push_sort(LevelId::ZERO).unwrap();
+        dec.push_axiom(n_tc, &[], prop3, false);
+        let dec_prog = dec.finish();
+        let err_dec = dec_prog
+            .extract_builtins_audit_arena(&[&["Nat"]])
+            .expect_err("deferred decline axiom must fail closed in extract_builtins_audit_arena");
+        assert_eq!(err_dec.code, "DECLINED");
     }
 }

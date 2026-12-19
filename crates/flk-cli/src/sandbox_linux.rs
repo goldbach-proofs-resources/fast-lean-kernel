@@ -76,7 +76,49 @@ pub fn apply_sandbox(_sandbox_dir: PinnedSandboxDir) -> Result<(), String> {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub fn apply_sandbox(sandbox_dir: PinnedSandboxDir) -> Result<(), String> {
-    linux_impl::apply_sandbox_inner(sandbox_dir.dir_fd)
+    linux_impl::apply_sandbox_inner(Some(sandbox_dir.dir_fd), true)
+}
+
+/// Apply strict zero-filesystem sandbox (`--sandbox-strict`): enforces single-threaded check,
+/// `RLIMIT_CORE=0`, `PR_SET_DUMPABLE=0`, `PR_SET_NO_NEW_PRIVS=1`, zero-path Landlock confinement,
+/// and a seccomp-BPF filter that denies all `open`/`openat`/`openat2` and write-side `prlimit64`.
+#[cfg(not(target_os = "linux"))]
+pub fn apply_strict_sandbox() -> Result<(), String> {
+    Err("--sandbox-strict is only supported on Linux".to_string())
+}
+
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+pub fn apply_strict_sandbox() -> Result<(), String> {
+    Err("--sandbox-strict is only supported on Linux x86_64 and aarch64".to_string())
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub fn apply_strict_sandbox() -> Result<(), String> {
+    linux_impl::apply_sandbox_inner(None, false)
+}
+
+/// Query process peak resident set size (`ru_maxrss`, in KiB) via `getrusage(RUSAGE_SELF)`.
+/// Works even inside `--sandbox-dir` and `--sandbox-strict` where `/proc/self/status` is blocked.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub fn peak_rss_kib_getrusage() -> Option<u64> {
+    linux_impl::peak_rss_kib_getrusage_inner()
+}
+
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+pub fn peak_rss_kib_getrusage() -> Option<u64> {
+    None
 }
 
 #[cfg(all(
@@ -91,11 +133,13 @@ mod linux_impl {
     use std::time::{Duration, Instant};
 
     // Linux UAPI constants (<linux/prctl.h>, <linux/seccomp.h>, <linux/landlock.h>, <linux/filter.h>)
+    const PR_SET_DUMPABLE: usize = 4;
     const PR_SET_NO_NEW_PRIVS: usize = 38;
     const SECCOMP_SET_MODE_FILTER: usize = 1;
     const SECCOMP_FILTER_FLAG_TSYNC: usize = 1;
 
     const RLIMIT_CORE: usize = 4;
+    const RUSAGE_SELF: usize = 0;
 
     const AT_FDCWD: usize = (-100_isize) as usize;
     const O_CLOEXEC: i32 = 0o02000000;
@@ -143,9 +187,11 @@ mod linux_impl {
     const SECCOMP_DATA_NR_OFFSET: u32 = 0;
     const SECCOMP_DATA_ARCH_OFFSET: u32 = 4;
     const SECCOMP_DATA_ARG0_LO_OFFSET: u32 = 16;
+    const SECCOMP_DATA_ARG0_HI_OFFSET: u32 = 20;
     #[cfg(target_arch = "x86_64")]
     const SECCOMP_DATA_ARG1_LO_OFFSET: u32 = 24;
     const SECCOMP_DATA_ARG2_LO_OFFSET: u32 = 32;
+    const SECCOMP_DATA_ARG2_HI_OFFSET: u32 = 36;
 
     #[cfg(target_arch = "x86_64")]
     mod arch {
@@ -153,6 +199,7 @@ mod linux_impl {
         pub const O_DIRECTORY: i32 = 0o0200000;
         pub const O_NOFOLLOW: i32 = 0o0400000;
         pub const SYS_CLOSE: usize = 3;
+        pub const SYS_GETRUSAGE: usize = 98;
         pub const SYS_PRCTL: usize = 157;
         pub const SYS_SETRLIMIT: usize = 160;
         pub const SYS_PRLIMIT64: usize = 302;
@@ -164,6 +211,7 @@ mod linux_impl {
         pub const SYS_MPROTECT: u32 = 10;
         pub const SYS_CLONE: u32 = 56;
         pub const SYS_CLONE3: u32 = 435;
+        pub const SYS_PRLIMIT64_U32: u32 = 302;
 
         pub const ALLOWED_SYSCALLS: &[u32] = &[
             0,   // read
@@ -194,6 +242,7 @@ mod linux_impl {
             79,  // getcwd
             89,  // readlink
             96,  // gettimeofday
+            98,  // getrusage
             102, // getuid
             104, // getgid
             107, // geteuid
@@ -217,7 +266,6 @@ mod linux_impl {
             273, // set_robust_list
             274, // get_robust_list
             292, // dup3
-            302, // prlimit64
             318, // getrandom
             332, // statx
             334, // rseq
@@ -233,6 +281,7 @@ mod linux_impl {
         pub const O_DIRECTORY: i32 = 0o0040000;
         pub const O_NOFOLLOW: i32 = 0o0100000;
         pub const SYS_CLOSE: usize = 57;
+        pub const SYS_GETRUSAGE: usize = 165;
         pub const SYS_PRCTL: usize = 167;
         pub const SYS_SETRLIMIT: usize = 164;
         pub const SYS_PRLIMIT64: usize = 261;
@@ -244,6 +293,7 @@ mod linux_impl {
         pub const SYS_MPROTECT: u32 = 226;
         pub const SYS_CLONE: u32 = 220;
         pub const SYS_CLONE3: u32 = 435;
+        pub const SYS_PRLIMIT64_U32: u32 = 261;
 
         pub const ALLOWED_SYSCALLS: &[u32] = &[
             17,  // getcwd
@@ -280,6 +330,7 @@ mod linux_impl {
             134, // rt_sigaction
             135, // rt_sigprocmask
             139, // rt_sigreturn
+            165, // getrusage
             169, // gettimeofday
             172, // getpid
             173, // getppid
@@ -292,7 +343,6 @@ mod linux_impl {
             215, // munmap
             216, // mremap
             233, // madvise
-            261, // prlimit64
             278, // getrandom
             291, // statx
             293, // rseq
@@ -300,6 +350,26 @@ mod linux_impl {
             439, // faccessat2
             449, // futex_waitv
         ];
+    }
+
+    #[repr(C)]
+    struct RUsage {
+        ru_utime: [i64; 2],
+        ru_stime: [i64; 2],
+        ru_maxrss: i64,
+        _rest: [i64; 13],
+    }
+
+    pub(super) fn peak_rss_kib_getrusage_inner() -> Option<u64> {
+        let mut usage = RUsage {
+            ru_utime: [0; 2],
+            ru_stime: [0; 2],
+            ru_maxrss: 0,
+            _rest: [0; 13],
+        };
+        let ptr = (&mut usage as *mut RUsage) as usize;
+        syscall(arch::SYS_GETRUSAGE, [RUSAGE_SELF, ptr, 0, 0, 0, 0]).ok()?;
+        u64::try_from(usage.ru_maxrss).ok()
     }
 
     #[repr(C)]
@@ -431,6 +501,12 @@ mod linux_impl {
             }
             Err(e) => Err(format!("failed to set RLIMIT_CORE=0: {e}")),
         }
+    }
+
+    fn set_non_dumpable() -> Result<(), String> {
+        syscall(arch::SYS_PRCTL, [PR_SET_DUMPABLE, 0, 0, 0, 0, 0])
+            .map(|_| ())
+            .map_err(|e| format!("failed to disable PR_SET_DUMPABLE: {e}"))
     }
 
     fn set_no_new_privs() -> Result<(), String> {
@@ -580,13 +656,13 @@ mod linux_impl {
         }
     }
 
-    fn apply_landlock(dir_fd: FdGuard) -> Result<(), String> {
+    fn apply_landlock(dir_fd: Option<FdGuard>) -> Result<(), String> {
         let abi = syscall(
             SYS_LANDLOCK_CREATE_RULESET,
             [0, 0, LANDLOCK_CREATE_RULESET_VERSION, 0, 0, 0],
         )
         .map_err(|e| {
-            format!("Landlock is unavailable on this kernel ({e}); cannot enforce --sandbox-dir")
+            format!("Landlock is unavailable on this kernel ({e}); cannot enforce sandbox")
         })?;
 
         let mut handled_fs = LANDLOCK_ACCESS_FS_ABI1_MASK;
@@ -635,25 +711,27 @@ mod linux_impl {
         .map_err(|e| format!("landlock_create_ruleset failed: {e}"))?;
         let ruleset_guard = FdGuard(ruleset_fd);
 
-        let parent_fd = i32::try_from(dir_fd.0)
-            .map_err(|_| "pinned --sandbox-dir descriptor out of i32 range".to_string())?;
-        let path_beneath = LandlockPathBeneathAttr {
-            allowed_access: LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR,
-            parent_fd,
-        };
-        syscall(
-            SYS_LANDLOCK_ADD_RULE,
-            [
-                ruleset_guard.0,
-                LANDLOCK_RULE_PATH_BENEATH,
-                (&path_beneath as *const LandlockPathBeneathAttr) as usize,
-                0,
-                0,
-                0,
-            ],
-        )
-        .map_err(|e| format!("landlock_add_rule failed: {e}"))?;
-        drop(dir_fd);
+        if let Some(dir_fd) = dir_fd {
+            let parent_fd = i32::try_from(dir_fd.0)
+                .map_err(|_| "pinned --sandbox-dir descriptor out of i32 range".to_string())?;
+            let path_beneath = LandlockPathBeneathAttr {
+                allowed_access: LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR,
+                parent_fd,
+            };
+            syscall(
+                SYS_LANDLOCK_ADD_RULE,
+                [
+                    ruleset_guard.0,
+                    LANDLOCK_RULE_PATH_BENEATH,
+                    (&path_beneath as *const LandlockPathBeneathAttr) as usize,
+                    0,
+                    0,
+                    0,
+                ],
+            )
+            .map_err(|e| format!("landlock_add_rule failed: {e}"))?;
+            drop(dir_fd);
+        }
 
         syscall(SYS_LANDLOCK_RESTRICT_SELF, [ruleset_guard.0, 0, 0, 0, 0, 0])
             .map_err(|e| format!("landlock_restrict_self failed: {e}"))?;
@@ -681,15 +759,15 @@ mod linux_impl {
         u8::try_from(dist).map_err(|_| format!("BPF jump offset overflow: {dist}"))
     }
 
-    fn build_seccomp_program() -> Result<Vec<SockFilter>, String> {
+    fn build_seccomp_program(allow_readonly_open: bool) -> Result<Vec<SockFilter>, String> {
         // Layout:
         // [0..2]: validate AUDIT_ARCH, else KILL_PROCESS
         // [3]: load syscall nr
-        // [4..7]: jump placeholders for clone3, clone, openat, (optional open)
+        // [4..]: conditional dispatch (clone3, clone, optional openat/open, mmap, mprotect, prlimit64)
         // [..]: allowlist JEQ jumps to RET_ALLOW
         // [..]: default jump/fallthrough to RET_EPERM
-        // check_clone / check_openat / (check_open) -> tail RET_ALLOW / RET_ENOSYS / RET_EPERM
-        let mut insns = Vec::with_capacity(96);
+        // conditional handlers -> tail RET_ALLOW / RET_ENOSYS / RET_EPERM
+        let mut insns = Vec::with_capacity(112);
 
         // 0..3: verify architecture
         insns.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARCH_OFFSET)); // 0
@@ -701,17 +779,26 @@ mod linux_impl {
         insns.push(bpf_stmt(BPF_JMP_JA, 0)); // placeholder clone3 -> RET_ENOSYS
         let clone_idx = insns.len();
         insns.push(bpf_stmt(BPF_JMP_JA, 0)); // placeholder clone -> check_clone
-        let openat_idx = insns.len();
-        insns.push(bpf_stmt(BPF_JMP_JA, 0)); // placeholder openat -> check_openat
-        let open_idx = arch::SYS_OPEN.map(|_| {
+        let openat_idx = allow_readonly_open.then(|| {
             let idx = insns.len();
-            insns.push(bpf_stmt(BPF_JMP_JA, 0));
+            insns.push(bpf_stmt(BPF_JMP_JA, 0)); // placeholder openat -> check_openat
             idx
         });
+        let open_idx = if allow_readonly_open {
+            arch::SYS_OPEN.map(|_| {
+                let idx = insns.len();
+                insns.push(bpf_stmt(BPF_JMP_JA, 0));
+                idx
+            })
+        } else {
+            None
+        };
         let mmap_idx = insns.len();
         insns.push(bpf_stmt(BPF_JMP_JA, 0)); // placeholder mmap -> check_prot_exec
         let mprotect_idx = insns.len();
         insns.push(bpf_stmt(BPF_JMP_JA, 0)); // placeholder mprotect -> check_prot_exec
+        let prlimit64_idx = insns.len();
+        insns.push(bpf_stmt(BPF_JMP_JA, 0)); // placeholder prlimit64 -> check_prlimit64
 
         let mut allow_patch_indices = Vec::with_capacity(arch::ALLOWED_SYSCALLS.len());
         for &nr in arch::ALLOWED_SYSCALLS {
@@ -729,19 +816,22 @@ mod linux_impl {
         let clone_jset_idx = insns.len();
         insns.push(bpf_jump(BPF_JMP_JSET_K, CLONE_THREAD, 0, 0));
 
-        let check_openat_idx = insns.len();
-        insns.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARG2_LO_OFFSET));
-        let openat_jset_idx = insns.len();
-        insns.push(bpf_jump(BPF_JMP_JSET_K, OPEN_WRITE_MASK, 0, 0));
+        let check_openat_pair = allow_readonly_open.then(|| {
+            let start = insns.len();
+            insns.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARG2_LO_OFFSET));
+            let jset = insns.len();
+            insns.push(bpf_jump(BPF_JMP_JSET_K, OPEN_WRITE_MASK, 0, 0));
+            (start, jset)
+        });
 
         #[cfg(target_arch = "x86_64")]
-        let check_open_pair = {
+        let check_open_pair = allow_readonly_open.then(|| {
             let start = insns.len();
             insns.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARG1_LO_OFFSET));
             let jset = insns.len();
             insns.push(bpf_jump(BPF_JMP_JSET_K, OPEN_WRITE_MASK, 0, 0));
-            Some((start, jset))
-        };
+            (start, jset)
+        });
         #[cfg(not(target_arch = "x86_64"))]
         let check_open_pair: Option<(usize, usize)> = None;
 
@@ -750,6 +840,23 @@ mod linux_impl {
         insns.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARG2_LO_OFFSET));
         let prot_exec_jset_idx = insns.len();
         insns.push(bpf_jump(BPF_JMP_JSET_K, PROT_EXEC, 0, 0));
+
+        // `prlimit64(pid [arg0], resource [arg1], new_limit [arg2], old_limit [arg3])`:
+        // allow read-only self-queries (`pid == 0 && new_limit == NULL`), deny any modification
+        // (`new_limit != NULL` or `pid != 0`) with `EPERM` so `RLIMIT_CORE=0` cannot be raised.
+        let check_prlimit_idx = insns.len();
+        insns.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARG0_LO_OFFSET));
+        let prlim_pid_lo_jeq = insns.len();
+        insns.push(bpf_jump(BPF_JMP_JEQ_K, 0, 0, 0));
+        insns.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARG0_HI_OFFSET));
+        let prlim_pid_hi_jeq = insns.len();
+        insns.push(bpf_jump(BPF_JMP_JEQ_K, 0, 0, 0));
+        insns.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARG2_LO_OFFSET));
+        let prlim_new_lo_jeq = insns.len();
+        insns.push(bpf_jump(BPF_JMP_JEQ_K, 0, 0, 0));
+        insns.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARG2_HI_OFFSET));
+        let prlim_new_hi_jeq = insns.len();
+        insns.push(bpf_jump(BPF_JMP_JEQ_K, 0, 0, 0));
 
         // Shared return tails
         let ret_allow_idx = insns.len();
@@ -772,12 +879,20 @@ mod linux_impl {
             rel_jump(clone_idx, check_clone_idx)?,
             0,
         );
-        insns[openat_idx] = bpf_jump(
-            BPF_JMP_JEQ_K,
-            arch::SYS_OPENAT,
-            rel_jump(openat_idx, check_openat_idx)?,
-            0,
-        );
+        if let (Some(idx), Some((openat_start, openat_jset))) = (openat_idx, check_openat_pair) {
+            insns[idx] = bpf_jump(
+                BPF_JMP_JEQ_K,
+                arch::SYS_OPENAT,
+                rel_jump(idx, openat_start)?,
+                0,
+            );
+            insns[openat_jset] = bpf_jump(
+                BPF_JMP_JSET_K,
+                OPEN_WRITE_MASK,
+                rel_jump(openat_jset, ret_eperm_idx)?,
+                rel_jump(openat_jset, ret_allow_idx)?,
+            );
+        }
         if let (Some(idx), Some(open_nr), Some((open_start, open_jset))) =
             (open_idx, arch::SYS_OPEN, check_open_pair)
         {
@@ -801,6 +916,12 @@ mod linux_impl {
             rel_jump(mprotect_idx, check_prot_exec_idx)?,
             0,
         );
+        insns[prlimit64_idx] = bpf_jump(
+            BPF_JMP_JEQ_K,
+            arch::SYS_PRLIMIT64_U32,
+            rel_jump(prlimit64_idx, check_prlimit_idx)?,
+            0,
+        );
 
         for idx in allow_patch_indices {
             insns[idx].jt = rel_jump(idx, ret_allow_idx)?;
@@ -815,17 +936,35 @@ mod linux_impl {
             rel_jump(clone_jset_idx, ret_allow_idx)?,
             rel_jump(clone_jset_idx, ret_eperm_idx)?,
         );
-        insns[openat_jset_idx] = bpf_jump(
-            BPF_JMP_JSET_K,
-            OPEN_WRITE_MASK,
-            rel_jump(openat_jset_idx, ret_eperm_idx)?,
-            rel_jump(openat_jset_idx, ret_allow_idx)?,
-        );
         insns[prot_exec_jset_idx] = bpf_jump(
             BPF_JMP_JSET_K,
             PROT_EXEC,
             rel_jump(prot_exec_jset_idx, ret_eperm_idx)?,
             rel_jump(prot_exec_jset_idx, ret_allow_idx)?,
+        );
+        insns[prlim_pid_lo_jeq] = bpf_jump(
+            BPF_JMP_JEQ_K,
+            0,
+            0,
+            rel_jump(prlim_pid_lo_jeq, ret_eperm_idx)?,
+        );
+        insns[prlim_pid_hi_jeq] = bpf_jump(
+            BPF_JMP_JEQ_K,
+            0,
+            0,
+            rel_jump(prlim_pid_hi_jeq, ret_eperm_idx)?,
+        );
+        insns[prlim_new_lo_jeq] = bpf_jump(
+            BPF_JMP_JEQ_K,
+            0,
+            0,
+            rel_jump(prlim_new_lo_jeq, ret_eperm_idx)?,
+        );
+        insns[prlim_new_hi_jeq] = bpf_jump(
+            BPF_JMP_JEQ_K,
+            0,
+            rel_jump(prlim_new_hi_jeq, ret_allow_idx)?,
+            rel_jump(prlim_new_hi_jeq, ret_eperm_idx)?,
         );
 
         Ok(insns)
@@ -844,8 +983,8 @@ mod linux_impl {
         }
     }
 
-    fn apply_seccomp_filter() -> Result<(), String> {
-        let filter = build_seccomp_program()?;
+    fn apply_seccomp_filter(allow_readonly_open: bool) -> Result<(), String> {
+        let filter = build_seccomp_program(allow_readonly_open)?;
         let len = u16::try_from(filter.len())
             .map_err(|_| "seccomp BPF filter length exceeds u16::MAX".to_string())?;
         let prog = SockFprog {
@@ -867,12 +1006,16 @@ mod linux_impl {
         check_seccomp_tsync_result(ret)
     }
 
-    pub(super) fn apply_sandbox_inner(dir_fd: FdGuard) -> Result<(), String> {
+    pub(super) fn apply_sandbox_inner(
+        dir_fd: Option<FdGuard>,
+        allow_readonly_open: bool,
+    ) -> Result<(), String> {
         verify_single_threaded()?;
         set_core_dump_limit_zero()?;
+        set_non_dumpable()?;
         set_no_new_privs()?;
         apply_landlock(dir_fd)?;
-        apply_seccomp_filter()?;
+        apply_seccomp_filter(allow_readonly_open)?;
         Ok(())
     }
 
@@ -923,7 +1066,7 @@ mod linux_impl {
 
         #[test]
         fn seccomp_program_enforces_exact_syscall_policy() {
-            let prog = build_seccomp_program().expect("seccomp BPF program must build cleanly");
+            let prog = build_seccomp_program(true).expect("seccomp BPF program must build cleanly");
             assert!(
                 prog.len() < 128,
                 "unexpectedly large BPF program: {}",
@@ -1271,7 +1414,7 @@ mod linux_impl {
                 t_b2.wait();
             });
             b1.wait();
-            let mt_err = apply_sandbox_inner(pinned)
+            let mt_err = apply_sandbox_inner(Some(pinned), true)
                 .expect_err("apply_sandbox must refuse when >1 thread is active");
             assert!(
                 mt_err.contains("single-threaded") || mt_err.contains("active threads"),
@@ -1281,6 +1424,84 @@ mod linux_impl {
             handle.join().unwrap();
 
             let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn issue391_prlimit64_bpf_filter_strict_zero_open_and_getrusage_rss() {
+            let eperm = SECCOMP_RET_ERRNO | EPERM;
+
+            // 1. Both `--sandbox-dir` and `--sandbox-strict` filters allow read-only self
+            //    `prlimit64(0, res, NULL, old_limit)` and block any `new_limit != NULL` or `pid != 0`.
+            for allow_open in [true, false] {
+                let prog = build_seccomp_program(allow_open).expect("build seccomp");
+                assert_eq!(
+                    eval_seccomp_bpf(
+                        &prog,
+                        arch::AUDIT_ARCH,
+                        arch::SYS_PRLIMIT64_U32,
+                        [0, RLIMIT_CORE as u64, 0, 0x7fff_1000, 0, 0]
+                    ),
+                    SECCOMP_RET_ALLOW,
+                    "read-only self prlimit64 must be allowed"
+                );
+                // Non-null `new_limit` in low 32 bits or high 32 bits must return EPERM!
+                for bad_new_lim in [1u64, 0x7fff_0000, 1u64 << 32, 0x0001_0000_0000_0000] {
+                    assert_eq!(
+                        eval_seccomp_bpf(
+                            &prog,
+                            arch::AUDIT_ARCH,
+                            arch::SYS_PRLIMIT64_U32,
+                            [0, RLIMIT_CORE as u64, bad_new_lim, 0, 0, 0]
+                        ),
+                        eperm,
+                        "prlimit64 with new_limit={bad_new_lim:#x} must return EPERM"
+                    );
+                }
+                // Non-zero `pid` in low 32 bits or high 32 bits must return EPERM!
+                for bad_pid in [1u64, 1234, 1u64 << 32] {
+                    assert_eq!(
+                        eval_seccomp_bpf(
+                            &prog,
+                            arch::AUDIT_ARCH,
+                            arch::SYS_PRLIMIT64_U32,
+                            [bad_pid, RLIMIT_CORE as u64, 0, 0x7fff_1000, 0, 0]
+                        ),
+                        eperm,
+                        "prlimit64 with pid={bad_pid:#x} must return EPERM"
+                    );
+                }
+                // `getrusage` must remain allowed in both sandbox modes for peak RSS accounting.
+                assert_eq!(
+                    eval_seccomp_bpf(
+                        &prog,
+                        arch::AUDIT_ARCH,
+                        arch::SYS_GETRUSAGE as u32,
+                        [RUSAGE_SELF as u64, 0, 0, 0, 0, 0]
+                    ),
+                    SECCOMP_RET_ALLOW,
+                    "getrusage must be allowed"
+                );
+            }
+
+            // 2. `--sandbox-strict` (`allow_readonly_open = false`) blocks ALL `open` / `openat`,
+            //    even with `O_RDONLY` / `O_PATH`!
+            let strict_prog = build_seccomp_program(false).expect("build strict seccomp");
+            assert_eq!(
+                eval_seccomp_bpf(&strict_prog, arch::AUDIT_ARCH, arch::SYS_OPENAT, [0; 6]),
+                eperm,
+                "strict sandbox must deny even O_RDONLY openat"
+            );
+            if let Some(open_nr) = arch::SYS_OPEN {
+                assert_eq!(
+                    eval_seccomp_bpf(&strict_prog, arch::AUDIT_ARCH, open_nr, [0; 6]),
+                    eperm,
+                    "strict sandbox must deny even O_RDONLY open"
+                );
+            }
+
+            // 3. `peak_rss_kib_getrusage_inner()` returns a positive KiB value on Linux.
+            let rss_kib = peak_rss_kib_getrusage_inner().expect("getrusage must succeed on Linux");
+            assert!(rss_kib > 0, "expected positive ru_maxrss, got {rss_kib}");
         }
     }
 }

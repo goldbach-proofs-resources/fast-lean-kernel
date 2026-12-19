@@ -33,13 +33,17 @@ fn read(cache: &ResolveCache<'_>, name: &str) -> Result<Buffered> {
 }
 
 type Files = HashMap<String, Result<Buffered>>;
-// Discovery can complete out of order. Keep errors with the module so that
-// the DFS below reports the same dependency chain as the serial reader.
-pub(super) fn discover(
+
+/// Generic parallel BFS discovery over a module import DAG.
+///
+/// Discovery can complete out of order; errors are retained per module so the subsequent
+/// deterministic postorder DFS reports the exact same dependency chain as the serial reader.
+pub(super) fn discover_generic<T: Send>(
     entries: &[impl AsRef<str>],
     threads: usize,
-    read: impl Fn(&str) -> Result<Buffered> + Sync,
-) -> Files {
+    read: impl Fn(&str) -> Result<T> + Sync,
+    imports_of: impl Fn(&T) -> &[String] + Sync,
+) -> HashMap<String, Result<T>> {
     let threads = clamp_loader_threads(threads);
     let mut scheduled = HashSet::new();
     let mut queue = VecDeque::new();
@@ -62,7 +66,7 @@ pub(super) fn discover(
         };
         let file = read(&name);
         if let Ok(f) = &file {
-            for imp in &f.meta.imports {
+            for imp in imports_of(f) {
                 if scheduled.insert(imp.clone()) {
                     queue.push_back(imp.clone());
                 }
@@ -74,18 +78,18 @@ pub(super) fn discover(
         return files;
     }
 
-    struct DiscoverState {
+    struct DiscoverState<T> {
         queue: VecDeque<String>,
         scheduled: HashSet<String>,
-        files: Files,
+        files: HashMap<String, Result<T>>,
         in_flight: usize,
     }
-    struct InFlightGuard<'a> {
-        state: &'a Mutex<DiscoverState>,
+    struct InFlightGuard<'a, T> {
+        state: &'a Mutex<DiscoverState<T>>,
         cv: &'a Condvar,
         active: bool,
     }
-    impl Drop for InFlightGuard<'_> {
+    impl<T> Drop for InFlightGuard<'_, T> {
         fn drop(&mut self) {
             if self.active {
                 if let Ok(mut s) = self.state.lock() {
@@ -129,7 +133,7 @@ pub(super) fn discover(
             guard.active = false;
             let mut added = 0usize;
             if let Ok(f) = &file {
-                for imp in &f.meta.imports {
+                for imp in imports_of(f) {
                     if s.scheduled.insert(imp.clone()) {
                         s.queue.push_back(imp.clone());
                         added += 1;
@@ -161,14 +165,29 @@ pub(super) fn discover(
     });
     state.into_inner().expect("discover queue").files
 }
+
+// Discovery can complete out of order. Keep errors with the module so that
+// the DFS below reports the same dependency chain as the serial reader.
+pub(super) fn discover(
+    entries: &[impl AsRef<str>],
+    threads: usize,
+    read: impl Fn(&str) -> Result<Buffered> + Sync,
+) -> Files {
+    discover_generic(entries, threads, read, |f| &f.meta.imports)
+}
+
 enum Visit<'a> {
     Enter(&'a str),
     Leave(&'a str),
 }
-pub(super) fn postorder<'a>(
-    files: &'a Files,
+
+/// Deterministic postorder DFS with complete `"A -> B -> A"` import-cycle chain reporting,
+/// parent-context error attribution, and optional strict toolchain homogeneity checking.
+pub(super) fn postorder_generic<'a, T>(
+    files: &'a HashMap<String, Result<T>>,
     entries: &'a [impl AsRef<str>],
-    options: LoadOptions,
+    strict_toolchain: bool,
+    meta_of: impl Fn(&'a T) -> &'a Metadata,
 ) -> Result<Vec<String>> {
     let mut todo: Vec<_> = entries
         .iter()
@@ -202,29 +221,47 @@ pub(super) fn postorder<'a>(
                         .join(" -> ");
                     return Err(KernelError::new("olean_import_cycle", cycle));
                 }
-                let file = files[n].as_ref().map_err(|e| {
-                    if let Some(parent) = path.last() {
-                        context(&format!("{parent} imports {n}"), e.clone())
-                    } else {
-                        context(n, e.clone())
+                let file = match files.get(n) {
+                    Some(Ok(f)) => f,
+                    Some(Err(e)) => {
+                        return Err(if let Some(parent) = path.last() {
+                            context(&format!("{parent} imports {n}"), e.clone())
+                        } else {
+                            context(n, e.clone())
+                        });
                     }
-                })?;
-                if options.strict_toolchain {
-                    let (first, expected) = *identity.get_or_insert((n, &file.meta.toolchain));
-                    if expected != &file.meta.toolchain {
+                    None => {
+                        return Err(context(
+                            n,
+                            KernelError::new("olean_missing", "module not discovered"),
+                        ));
+                    }
+                };
+                let meta = meta_of(file);
+                if strict_toolchain {
+                    let (first, expected) = *identity.get_or_insert((n, &meta.toolchain));
+                    if expected != &meta.toolchain {
                         return Err(KernelError::new(
                             "olean_toolchain_mismatch",
-                            format!("{first} {expected:?} and {n} {:?}", file.meta.toolchain),
+                            format!("{first} {expected:?} and {n} {:?}", meta.toolchain),
                         ));
                     }
                 }
                 path.push(n);
                 todo.push(Visit::Leave(n));
-                todo.extend(file.meta.imports.iter().rev().map(|i| Visit::Enter(i)));
+                todo.extend(meta.imports.iter().rev().map(|i| Visit::Enter(i)));
             }
         }
     }
     Ok(order)
+}
+
+pub(super) fn postorder<'a>(
+    files: &'a Files,
+    entries: &'a [impl AsRef<str>],
+    options: LoadOptions,
+) -> Result<Vec<String>> {
+    postorder_generic(files, entries, options.strict_toolchain, |f| &f.meta)
 }
 
 // A worker's arena contains only validated, child-first interned nodes. Replaying

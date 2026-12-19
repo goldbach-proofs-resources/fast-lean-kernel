@@ -3579,6 +3579,186 @@ pub fn parse_ndjson_direct(
     Ok(parser.sink.finish())
 }
 
+/// Incremental, zero-I/O push-based NDJSON stream parser lowering directly into `DirectProgram`.
+///
+/// Each [`Self::push`] parses complete newline-terminated lines immediately without buffering the
+/// full payload in memory, strictly enforcing `max_bytes` and `DEFAULT_MAX_NDJSON_LINE_BYTES`.
+pub struct DirectNdjsonStream {
+    parser: NdjsonParser<DirectProgramBuilder>,
+    carry: Vec<u8>,
+    line_no: usize,
+    saw_non_ws: bool,
+    total_bytes: u64,
+    max_bytes: u64,
+    max_line_bytes: usize,
+    failed: Option<KernelError>,
+}
+
+impl DirectNdjsonStream {
+    /// Create a new incremental NDJSON stream targeting `DirectProgram`.
+    pub fn new(policy: CheckPolicy, max_bytes: u64) -> Self {
+        Self {
+            parser: NdjsonParser::with_input_len_direct(0, policy),
+            carry: Vec::new(),
+            line_no: 0,
+            saw_non_ws: false,
+            total_bytes: 0,
+            max_bytes,
+            max_line_bytes: DEFAULT_MAX_NDJSON_LINE_BYTES,
+            failed: None,
+        }
+    }
+
+    fn record_err(&mut self, err: KernelError) -> KernelError {
+        self.failed = Some(err.clone());
+        err
+    }
+
+    fn validate_line_lengths(&self, complete: &[u8]) -> Result<(), KernelError> {
+        if complete.len() <= self.max_line_bytes {
+            return Ok(());
+        }
+        let mut pos = 0usize;
+        while pos < complete.len() {
+            let end = match memchr(b'\n', &complete[pos..]) {
+                Some(rel) => pos + rel,
+                None => complete.len(),
+            };
+            if end - pos > self.max_line_bytes {
+                return Err(KernelError::new(
+                    "NDJSON_LIMIT",
+                    format!(
+                        "<stream>: single NDJSON line exceeds limit {} bytes",
+                        self.max_line_bytes
+                    ),
+                ));
+            }
+            pos = end + 1;
+        }
+        Ok(())
+    }
+
+    fn append_carry(&mut self, slice: &[u8]) -> Result<(), KernelError> {
+        if self.carry.len().saturating_add(slice.len()) > self.max_line_bytes {
+            return Err(self.record_err(KernelError::new(
+                "NDJSON_LIMIT",
+                format!(
+                    "<stream>: single NDJSON line exceeds limit {} bytes",
+                    self.max_line_bytes
+                ),
+            )));
+        }
+        if self.carry.try_reserve(slice.len()).is_err() {
+            return Err(self.record_err(KernelError::new(
+                "NDJSON_LIMIT",
+                "<stream>: single NDJSON line exceeds available memory",
+            )));
+        }
+        self.carry.extend_from_slice(slice);
+        Ok(())
+    }
+
+    /// Push the next chunk of NDJSON bytes, parsing all complete lines immediately.
+    pub fn push(&mut self, mut chunk: &[u8]) -> Result<(), KernelError> {
+        if let Some(err) = &self.failed {
+            return Err(err.clone());
+        }
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let next_total = self.total_bytes.saturating_add(chunk.len() as u64);
+        if next_total > self.max_bytes {
+            return Err(self.record_err(KernelError::new(
+                "NDJSON_LIMIT",
+                format!("<stream>: stream exceeds limit {} bytes", self.max_bytes),
+            )));
+        }
+        self.total_bytes = next_total;
+
+        if !self.carry.is_empty() {
+            if let Some(first_nl) = memchr(b'\n', chunk) {
+                let line_tail = &chunk[..=first_nl];
+                if self.carry.len().saturating_add(first_nl) > self.max_line_bytes {
+                    return Err(self.record_err(KernelError::new(
+                        "NDJSON_LIMIT",
+                        format!(
+                            "<stream>: single NDJSON line exceeds limit {} bytes",
+                            self.max_line_bytes
+                        ),
+                    )));
+                }
+                if self.carry.try_reserve(line_tail.len()).is_err() {
+                    return Err(self.record_err(KernelError::new(
+                        "NDJSON_LIMIT",
+                        "<stream>: single NDJSON line exceeds available memory",
+                    )));
+                }
+                self.carry.extend_from_slice(line_tail);
+                if let Err(err) = parse_complete_slice(
+                    &mut self.parser,
+                    &self.carry,
+                    &mut self.line_no,
+                    &mut self.saw_non_ws,
+                ) {
+                    return Err(self.record_err(err));
+                }
+                self.carry.clear();
+                if self.carry.capacity() > 64 * 1024 {
+                    self.carry.shrink_to(4096);
+                }
+                chunk = &chunk[first_nl + 1..];
+            } else {
+                return self.append_carry(chunk);
+            }
+        }
+
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        if let Some(last_nl) = memrchr(b'\n', chunk) {
+            let split = last_nl + 1;
+            if let Err(err) = self.validate_line_lengths(&chunk[..split]) {
+                return Err(self.record_err(err));
+            }
+            if let Err(err) = parse_complete_slice(
+                &mut self.parser,
+                &chunk[..split],
+                &mut self.line_no,
+                &mut self.saw_non_ws,
+            ) {
+                return Err(self.record_err(err));
+            }
+            let rem = &chunk[split..];
+            if !rem.is_empty() {
+                self.append_carry(rem)?;
+            }
+            Ok(())
+        } else {
+            self.append_carry(chunk)
+        }
+    }
+
+    /// Finalize the stream, parsing any trailing unterminated line and returning `DirectProgram`.
+    pub fn finish(mut self) -> Result<DirectProgram, KernelError> {
+        if let Some(err) = self.failed.take() {
+            return Err(err);
+        }
+        if !self.carry.is_empty() {
+            parse_complete_slice(
+                &mut self.parser,
+                &self.carry,
+                &mut self.line_no,
+                &mut self.saw_non_ws,
+            )?;
+            self.carry.clear();
+        }
+        if !self.saw_non_ws {
+            return Err(KernelError::new("EMPTY_INPUT", "empty ndjson input"));
+        }
+        Ok(self.parser.sink.finish())
+    }
+}
+
 /// Stream-parse `lean4export` v3.1.0 NDJSON from any `Read` source in fixed-size chunks,
 /// enforcing `max_bytes` and optionally computing the incremental SHA-256 of the full stream.
 ///

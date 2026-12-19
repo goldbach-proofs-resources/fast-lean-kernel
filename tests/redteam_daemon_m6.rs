@@ -6803,3 +6803,325 @@ fn redteam_issue301_kproof_root_pinned_open_blocks_intermediate_dir_escape_and_f
         "both denials must return the same sanitized error"
     );
 }
+
+#[test]
+fn issue391_sandbox_strict_cli_validation_e2e_rss_and_direct_builtins() {
+    let dir = TempDir::new("issue391-sandbox-strict");
+    let valid_ndjson = dir.write_file(
+        "valid.ndjson",
+        concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"P\"}}\n",
+            "{\"ie\":0,\"sort\":0}\n",
+            "{\"axiom\":{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}\n",
+        )
+        .as_bytes(),
+    );
+    let forged_nat = dir.write_file(
+        "forged_nat.ndjson",
+        concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Nat\"}}\n",
+            "{\"ie\":0,\"sort\":0}\n",
+            "{\"axiom\":{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}\n",
+        )
+        .as_bytes(),
+    );
+    let sb = dir.path().join("sb");
+    fs::create_dir_all(&sb).unwrap();
+
+    // 1. CLI incompatibility rejections across all platforms.
+    for args in [
+        vec![
+            "--serve-kproof",
+            "--sandbox-strict",
+            "--sandbox-dir",
+            sb.to_str().unwrap(),
+        ],
+        vec!["--olean", "M", "--lazy-proofs", "--sandbox-strict"],
+        vec![
+            valid_ndjson.to_str().unwrap(),
+            "--sandbox-strict",
+            "--receipt-out",
+            dir.path().join("r.json").to_str().unwrap(),
+        ],
+        vec![
+            valid_ndjson.to_str().unwrap(),
+            "--sandbox-strict",
+            "--timing-sidecar-out",
+            dir.path().join("t.json").to_str().unwrap(),
+        ],
+        vec![
+            valid_ndjson.to_str().unwrap(),
+            "--sandbox-strict",
+            "--snapshot-out",
+            dir.path().join("s.flksnap").to_str().unwrap(),
+        ],
+    ] {
+        let out = run_bin(&args, None);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {args:?}, got {:?} stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        // 2. One-shot NDJSON under `--sandbox-strict --strict-arena --stats --verify-builtins`
+        //    at both `-j 1` and `-j 4`: proves zero-open/openat Landlock + seccomp allows full
+        //    multi-threaded verification AND `getrusage(RUSAGE_SELF)` reports non-zero peak RSS
+        //    even with `/proc` blocked.
+        for threads in ["1", "4"] {
+            let ok = run_bin(
+                &[
+                    valid_ndjson.to_str().unwrap(),
+                    "--strict-arena",
+                    "--verify-builtins",
+                    "--sandbox-strict",
+                    "--stats",
+                    "-j",
+                    threads,
+                ],
+                None,
+            );
+            let ok_stderr = String::from_utf8_lossy(&ok.stderr);
+            assert_eq!(
+                ok.status.code(),
+                Some(0),
+                "--sandbox-strict -j {threads} valid NDJSON failed: stderr={ok_stderr}"
+            );
+            let rss_mib = ok_stderr
+                .split_whitespace()
+                .find_map(|tok| tok.strip_prefix("rss="))
+                .and_then(|v| v.strip_suffix("MiB").unwrap_or(v).parse::<f64>().ok())
+                .unwrap_or_else(|| panic!("missing rss= in --stats stderr: {ok_stderr}"));
+            assert!(
+                rss_mib > 0.0,
+                "peak_rss_mib() must report > 0.0 MiB under --sandbox-strict -j {threads} via getrusage, got {rss_mib} ({ok_stderr})"
+            );
+        }
+
+        // 3. DirectProgram `--verify-builtins` under `--sandbox-strict` rejects forged `Nat`.
+        let bad = run_bin(
+            &[
+                forged_nat.to_str().unwrap(),
+                "--strict-arena",
+                "--verify-builtins",
+                "--sandbox-strict",
+                "-j",
+                "1",
+            ],
+            None,
+        );
+        let bad_stderr = String::from_utf8_lossy(&bad.stderr);
+        assert_eq!(
+            bad.status.code(),
+            Some(1),
+            "forged Nat must be rejected: stderr={bad_stderr}"
+        );
+        assert!(
+            bad_stderr.contains("BUILTIN_PIN_VIOLATION"),
+            "expected BUILTIN_PIN_VIOLATION, got: {bad_stderr}"
+        );
+
+        // 4. `--serve-kproof --sandbox-strict` blocks file-path `open`/`openat` while serving `ping`.
+        let kp = dir.write_file("blocked.kproof", &build_pure_kproof("Strict391", "ok"));
+        let q_kp = json_quote_path(&kp);
+        let script = format!(
+            "{{\"cmd\":\"ping\",\"id\":\"p1\"}}\n\
+             {{\"id\":\"open-blocked\",\"kproof\":{q_kp}}}\n\
+             {{\"cmd\":\"shutdown\"}}\n"
+        );
+        let srv = run_bin(
+            &["--serve-kproof", "--sandbox-strict", "-j", "1"],
+            Some(script.as_bytes()),
+        );
+        assert_eq!(
+            srv.status.code(),
+            Some(0),
+            "--serve-kproof --sandbox-strict failed: stderr={}",
+            String::from_utf8_lossy(&srv.stderr)
+        );
+        let lines = parse_jsonl(&srv);
+        assert_eq!(lines.len(), 3, "lines={lines:?}");
+        assert_eq!(lines[0].get("cmd").and_then(JsonVal::as_str), Some("ping"));
+        assert_error(
+            &lines[1],
+            "file-path open must be blocked under --sandbox-strict",
+        );
+
+        // 5. `--snapshot-in` (alone and + `--kproof`) and `--olean + --kproof` under
+        //    `--sandbox-strict` must enforce the sandbox without failing on post-sandbox opens.
+        let parse_stats_rss_mib = |stderr: &str| -> f64 {
+            stderr
+                .split_whitespace()
+                .find_map(|tok| tok.strip_prefix("rss="))
+                .and_then(|v| v.strip_suffix("MiB").unwrap_or(v).parse::<f64>().ok())
+                .unwrap_or_else(|| panic!("missing rss= in --stats stderr: {stderr}"))
+        };
+        let base_olean_dir = dir.path().join("olean_strict");
+        write_olean_bytes(
+            &base_olean_dir,
+            "StrictBase",
+            &OleanBuilder::new().finish_module(&[]),
+        );
+        let snap_file = dir.path().join("strict_base.flksnap");
+        let make_snap = run_bin(
+            &[
+                "--olean",
+                "StrictBase",
+                "--lean-path",
+                base_olean_dir.to_str().unwrap(),
+                "--snapshot-out",
+                snap_file.to_str().unwrap(),
+                "-j",
+                "1",
+            ],
+            None,
+        );
+        assert_eq!(
+            make_snap.status.code(),
+            Some(0),
+            "snapshot creation failed: stderr={}",
+            String::from_utf8_lossy(&make_snap.stderr)
+        );
+
+        let snap_only = run_bin(
+            &[
+                "--snapshot-in",
+                snap_file.to_str().unwrap(),
+                "--sandbox-strict",
+                "--stats",
+                "-j",
+                "1",
+            ],
+            None,
+        );
+        assert_eq!(
+            snap_only.status.code(),
+            Some(0),
+            "--snapshot-in --sandbox-strict failed: stderr={}",
+            String::from_utf8_lossy(&snap_only.stderr)
+        );
+        let snap_only_rss = parse_stats_rss_mib(&String::from_utf8_lossy(&snap_only.stderr));
+        assert!(snap_only_rss > 0.0, "expected getrusage RSS > 0");
+
+        let snap_kp = run_bin(
+            &[
+                "--snapshot-in",
+                snap_file.to_str().unwrap(),
+                "--kproof",
+                kp.to_str().unwrap(),
+                "--sandbox-strict",
+                "--stats",
+                "-j",
+                "1",
+            ],
+            None,
+        );
+        assert_eq!(
+            snap_kp.status.code(),
+            Some(0),
+            "--snapshot-in --kproof --sandbox-strict failed: stderr={}",
+            String::from_utf8_lossy(&snap_kp.stderr)
+        );
+        let snap_kp_rss = parse_stats_rss_mib(&String::from_utf8_lossy(&snap_kp.stderr));
+        assert!(snap_kp_rss > 0.0, "expected getrusage RSS > 0");
+
+        let olean_kp = run_bin(
+            &[
+                "--olean",
+                "StrictBase",
+                "--lean-path",
+                base_olean_dir.to_str().unwrap(),
+                "--kproof",
+                kp.to_str().unwrap(),
+                "--sandbox-strict",
+                "--stats",
+                "-j",
+                "1",
+            ],
+            None,
+        );
+        assert_eq!(
+            olean_kp.status.code(),
+            Some(0),
+            "--olean --kproof --sandbox-strict failed: stderr={}",
+            String::from_utf8_lossy(&olean_kp.stderr)
+        );
+        let olean_kp_rss = parse_stats_rss_mib(&String::from_utf8_lossy(&olean_kp.stderr));
+        assert!(olean_kp_rss > 0.0, "expected getrusage RSS > 0");
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let non_linux = run_bin(&[valid_ndjson.to_str().unwrap(), "--sandbox-strict"], None);
+        assert_eq!(non_linux.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&non_linux.stderr);
+        assert!(
+            stderr.contains("--sandbox-strict is only supported on Linux"),
+            "unexpected non-Linux stderr: {stderr}"
+        );
+
+        let base_olean_dir = dir.path().join("olean_strict_nonlinux");
+        write_olean_bytes(
+            &base_olean_dir,
+            "StrictBase",
+            &OleanBuilder::new().finish_module(&[]),
+        );
+        let snap_file = dir.path().join("strict_base_nl.flksnap");
+        let make_snap = run_bin(
+            &[
+                "--olean",
+                "StrictBase",
+                "--lean-path",
+                base_olean_dir.to_str().unwrap(),
+                "--snapshot-out",
+                snap_file.to_str().unwrap(),
+                "-j",
+                "1",
+            ],
+            None,
+        );
+        assert_eq!(make_snap.status.code(), Some(0));
+        let kp_nl = dir.write_file("nl.kproof", &build_pure_kproof("StrictNL", "ok"));
+        for args in [
+            vec![
+                "--snapshot-in",
+                snap_file.to_str().unwrap(),
+                "--sandbox-strict",
+            ],
+            vec![
+                "--snapshot-in",
+                snap_file.to_str().unwrap(),
+                "--kproof",
+                kp_nl.to_str().unwrap(),
+                "--sandbox-strict",
+            ],
+            vec![
+                "--olean",
+                "StrictBase",
+                "--lean-path",
+                base_olean_dir.to_str().unwrap(),
+                "--kproof",
+                kp_nl.to_str().unwrap(),
+                "--sandbox-strict",
+            ],
+        ] {
+            let out = run_bin(&args, None);
+            assert_eq!(
+                out.status.code(),
+                Some(2),
+                "non-Linux must fail closed for {args:?}"
+            );
+            let se = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                se.contains("--sandbox-strict is only supported on Linux"),
+                "unexpected stderr for {args:?}: {se}"
+            );
+        }
+    }
+}

@@ -10,3 +10,4 @@ pub mod olean_lazy;
 pub mod olean_loader;
 #[cfg(feature = "native-io")]
 pub mod olean_private;
+pub mod reexport;

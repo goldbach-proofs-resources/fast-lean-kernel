@@ -4007,3 +4007,24 @@ fn issue367_lazy_sidecar_same_size_atomic_replace_rejected_by_file_identity() {
         );
     }
 }
+
+#[test]
+fn issue391_lazy_plan_import_cycle_reports_full_cycle_chain() {
+    let dir = TempDir::new("issue391-lazy-cycle");
+    let lib = dir.path();
+    let mod_a = OleanBuilder::build_chain_module(&["CycleB"], None, "P", "ta", 0, 0);
+    let mod_b = OleanBuilder::build_chain_module(&["CycleA"], None, "P", "tb", 0, 0);
+    write_mod(lib, "CycleA", &mod_a);
+    write_mod(lib, "CycleB", &mod_b);
+
+    let search = OleanSearchPath::new(vec![lib.to_path_buf()]);
+    let opts = LazyLoadOptions::default();
+    let err = plan_lazy_closure(&search, &["CycleA"], &opts, 2)
+        .expect_err("import cycle must be rejected by plan_lazy_closure");
+    assert_eq!(err.code, "olean_import_cycle");
+    assert!(
+        err.detail.contains("CycleA -> CycleB -> CycleA"),
+        "expected full cycle chain in error detail, got: {}",
+        err.detail
+    );
+}
