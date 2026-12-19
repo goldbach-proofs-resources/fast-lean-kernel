@@ -26,8 +26,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use flk_ir::arena::intern::GlobalArena;
 use flk_ir::types::{
-    Decl, DeclId, DefinitionSafety, ExprId, ExprTag, KernelError, LevelId, LevelNode, NameId,
-    NameNode, QuotKind,
+    ConstructorInfo, Decl, DeclId, DefinitionSafety, ExprId, ExprTag, FVarId, InductiveInfo,
+    KernelError, LevelId, LevelNode, NameId, NameNode, QuotKind, RecursorInfo, RecursorRule,
 };
 use flk_kernel::audit_support::{
     format_name, AuditEval, AuditProgram, AuditScope as Scope, AuditVal as V, Levels, NatOp, U,
@@ -493,6 +493,575 @@ pub fn is_pinned_or_companion_name(arena: &GlobalArena, nid: NameId) -> bool {
     WATCHED_STATIC_PATHS
         .iter()
         .any(|path| name_matches_str_path(arena, nid, path))
+}
+
+const MAX_AUDIT_SUBSET_DECLS: usize = 16_384;
+const MAX_AUDIT_SUBSET_EXPRS: usize = 524_288;
+
+/// Pure-structural (zero symbolic evaluation) extraction of the tiny transitive declaration
+/// subgraph reachable from `WATCHED_STATIC_PATHS` into a self-contained `GlobalArena`.
+///
+/// Used to unlock consuming-mode verification (`check_arena_v2_consuming`) under
+/// `--verify-builtins` WITHOUT ever exposing an unverified arena to `AuditEval`:
+/// 1. Extract this tiny subset (< 1 MiB for canonical Lean 4) purely structurally before consuming.
+/// 2. Run `check_arena_v2_consuming(&mut arena, config)`.
+/// 3. ONLY if the kernel returns `Accepted`, run `verify_builtins(&mini_arena)`.
+///
+/// Returns `None` (causing callers to fall back to non-consuming verification + post-check) if
+/// the unverified input contains out-of-bounds indices, cycles, malformed inductive spans, or an
+/// unusually large watched-builtin closure (> 16k decls or > 512k exprs).
+pub fn extract_builtins_audit_subset(arena: &GlobalArena) -> Option<GlobalArena> {
+    let mut decl_stack: Vec<DeclId> = Vec::new();
+    for &path in WATCHED_STATIC_PATHS {
+        if let Some(nid) = arena.lookup_name_path(path) {
+            if let Some(did) = arena.get_decl_id(nid) {
+                decl_stack.push(did);
+            }
+        }
+    }
+    if decl_stack.is_empty() {
+        return Some(GlobalArena::new());
+    }
+
+    // Build decl -> inductive block map so any reachable member pulls its full inductive block.
+    let mut block_of_decl: FxHashMap<u32, usize> = FxHashMap::default();
+    for (bidx, span) in arena.inductive_blocks.iter().enumerate() {
+        if span.types_start >= span.types_end
+            || span.types_end != span.ctors_start
+            || span.ctors_start > span.ctors_end
+            || span.ctors_end != span.recs_start
+            || span.recs_start > span.recs_end
+            || (span.recs_end as usize) > arena.decls.len()
+        {
+            return None;
+        }
+        for d in span.types_start..span.recs_end {
+            if block_of_decl.insert(d, bidx).is_some() {
+                return None;
+            }
+        }
+    }
+
+    let mut seen_decls: FxHashSet<u32> = FxHashSet::default();
+    let mut seen_exprs: FxHashSet<u32> = FxHashSet::default();
+    let mut expr_stack: Vec<ExprId> = Vec::new();
+    let mut watched_names_scratch: FxHashSet<NameId> = FxHashSet::default();
+
+    while let Some(did) = decl_stack.pop() {
+        if (did.0 as usize) >= arena.decls.len() {
+            return None;
+        }
+        if !seen_decls.insert(did.0) {
+            continue;
+        }
+        if seen_decls.len() > MAX_AUDIT_SUBSET_DECLS {
+            return None;
+        }
+        if let Some(&bidx) = block_of_decl.get(&did.0) {
+            let span = arena.inductive_blocks[bidx];
+            for member in span.types_start..span.recs_end {
+                if !seen_decls.contains(&member) {
+                    decl_stack.push(DeclId(member));
+                }
+            }
+        }
+        let decl = &arena.decls[did.0 as usize];
+        push_decl_exprs_and_names(
+            decl,
+            &mut expr_stack,
+            &mut watched_names_scratch,
+            arena,
+            &mut decl_stack,
+        );
+        while let Some(eid) = expr_stack.pop() {
+            if (eid.0 as usize) >= arena.expr_hot.len() {
+                return None;
+            }
+            if !seen_exprs.insert(eid.0) {
+                continue;
+            }
+            if seen_exprs.len() > MAX_AUDIT_SUBSET_EXPRS {
+                return None;
+            }
+            let hot = arena.expr_hot[eid.0 as usize];
+            match hot.tag {
+                ExprTag::Const => {
+                    if let Some(cdid) = arena.get_decl_id(NameId(hot.a)) {
+                        if !seen_decls.contains(&cdid.0) {
+                            decl_stack.push(cdid);
+                        }
+                    }
+                }
+                ExprTag::Proj => {
+                    if let Some(sdid) = arena.get_decl_id(NameId(hot.a)) {
+                        if !seen_decls.contains(&sdid.0) {
+                            decl_stack.push(sdid);
+                        }
+                    }
+                    expr_stack.push(ExprId(hot.c));
+                }
+                ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                    expr_stack.push(ExprId(hot.a));
+                    expr_stack.push(ExprId(hot.b));
+                }
+                ExprTag::LetE => {
+                    expr_stack.push(ExprId(hot.a));
+                    expr_stack.push(ExprId(hot.b));
+                    expr_stack.push(ExprId(hot.c));
+                }
+                ExprTag::MData => expr_stack.push(ExprId(hot.a)),
+                ExprTag::BVar
+                | ExprTag::Sort
+                | ExprTag::LitNat
+                | ExprTag::LitStr
+                | ExprTag::FVar => {}
+            }
+        }
+    }
+
+    let mut ordered_decls: Vec<u32> = seen_decls.into_iter().collect();
+    ordered_decls.sort_unstable();
+
+    let mut dst = GlobalArena::new();
+    let mut name_map: FxHashMap<NameId, NameId> = FxHashMap::default();
+    name_map.insert(NameId::ANONYMOUS, NameId::ANONYMOUS);
+    let mut level_map: FxHashMap<LevelId, LevelId> = FxHashMap::default();
+    level_map.insert(LevelId::ZERO, LevelId::ZERO);
+    let mut expr_map: FxHashMap<ExprId, ExprId> = FxHashMap::default();
+
+    let copy_name = |src_id: NameId,
+                     map: &mut FxHashMap<NameId, NameId>,
+                     dst: &mut GlobalArena|
+     -> Option<NameId> {
+        if let Some(&mapped) = map.get(&src_id) {
+            return Some(mapped);
+        }
+        let mut chain: Vec<NameId> = Vec::new();
+        let mut visiting: FxHashSet<NameId> = FxHashSet::default();
+        let mut cur = src_id;
+        while !map.contains_key(&cur) {
+            if !visiting.insert(cur) || (cur.0 as usize) >= arena.names.len() {
+                return None;
+            }
+            chain.push(cur);
+            cur = match &arena.names[cur.0 as usize] {
+                NameNode::Anonymous => NameId::ANONYMOUS,
+                NameNode::Str { parent, .. } | NameNode::Num { parent, .. } => *parent,
+            };
+        }
+        for nid in chain.into_iter().rev() {
+            let out = match &arena.names[nid.0 as usize] {
+                NameNode::Anonymous => NameId::ANONYMOUS,
+                NameNode::Str { parent, s } => {
+                    let p = *map.get(parent)?;
+                    dst.intern_name_str(p, s)
+                }
+                NameNode::Num { parent, n } => {
+                    let p = *map.get(parent)?;
+                    dst.intern_name_num(p, *n)
+                }
+            };
+            map.insert(nid, out);
+        }
+        map.get(&src_id).copied()
+    };
+
+    let copy_level = |src_lv: LevelId,
+                      lmap: &mut FxHashMap<LevelId, LevelId>,
+                      nmap: &mut FxHashMap<NameId, NameId>,
+                      dst: &mut GlobalArena|
+     -> Option<LevelId> {
+        if let Some(&mapped) = lmap.get(&src_lv) {
+            return Some(mapped);
+        }
+        let mut stack: Vec<(LevelId, bool)> = vec![(src_lv, false)];
+        let mut visiting: FxHashSet<LevelId> = FxHashSet::default();
+        while let Some((cur, done)) = stack.pop() {
+            if lmap.contains_key(&cur) {
+                continue;
+            }
+            let &node = arena.levels.get(cur.0 as usize)?;
+            if !done {
+                if !visiting.insert(cur) {
+                    return None;
+                }
+                match node {
+                    LevelNode::Zero => {
+                        visiting.remove(&cur);
+                        lmap.insert(cur, LevelId::ZERO);
+                    }
+                    LevelNode::Param(p) => {
+                        visiting.remove(&cur);
+                        let pn = copy_name(p, nmap, dst)?;
+                        let id = dst.intern_level(LevelNode::Param(pn));
+                        lmap.insert(cur, id);
+                    }
+                    LevelNode::Succ(a) => {
+                        stack.push((cur, true));
+                        if !lmap.contains_key(&a) {
+                            stack.push((a, false));
+                        }
+                    }
+                    LevelNode::Max(a, b) | LevelNode::IMax(a, b) => {
+                        stack.push((cur, true));
+                        if !lmap.contains_key(&b) {
+                            stack.push((b, false));
+                        }
+                        if !lmap.contains_key(&a) {
+                            stack.push((a, false));
+                        }
+                    }
+                }
+            } else {
+                visiting.remove(&cur);
+                let out = match node {
+                    LevelNode::Zero => LevelId::ZERO,
+                    LevelNode::Param(p) => {
+                        let pn = copy_name(p, nmap, dst)?;
+                        dst.intern_level(LevelNode::Param(pn))
+                    }
+                    LevelNode::Succ(a) => dst.intern_level(LevelNode::Succ(*lmap.get(&a)?)),
+                    LevelNode::Max(a, b) => {
+                        dst.intern_level(LevelNode::Max(*lmap.get(&a)?, *lmap.get(&b)?))
+                    }
+                    LevelNode::IMax(a, b) => {
+                        dst.intern_level(LevelNode::IMax(*lmap.get(&a)?, *lmap.get(&b)?))
+                    }
+                };
+                lmap.insert(cur, out);
+            }
+        }
+        lmap.get(&src_lv).copied()
+    };
+
+    let copy_expr = |src_e: ExprId,
+                     emap: &mut FxHashMap<ExprId, ExprId>,
+                     lmap: &mut FxHashMap<LevelId, LevelId>,
+                     nmap: &mut FxHashMap<NameId, NameId>,
+                     dst: &mut GlobalArena|
+     -> Option<ExprId> {
+        if let Some(&mapped) = emap.get(&src_e) {
+            return Some(mapped);
+        }
+        let mut stack: Vec<(ExprId, bool)> = vec![(src_e, false)];
+        let mut visiting: FxHashSet<ExprId> = FxHashSet::default();
+        let mut lv_buf: Vec<LevelId> = Vec::new();
+        while let Some((cur, done)) = stack.pop() {
+            if emap.contains_key(&cur) {
+                continue;
+            }
+            let &hot = arena.expr_hot.get(cur.0 as usize)?;
+            if !done {
+                if !visiting.insert(cur) {
+                    return None;
+                }
+                match hot.tag {
+                    ExprTag::BVar => {
+                        visiting.remove(&cur);
+                        emap.insert(cur, dst.intern_bvar(hot.a));
+                    }
+                    ExprTag::FVar => {
+                        visiting.remove(&cur);
+                        emap.insert(cur, dst.intern_fvar(FVarId(hot.a)));
+                    }
+                    ExprTag::Sort => {
+                        visiting.remove(&cur);
+                        let lv = copy_level(LevelId(hot.a), lmap, nmap, dst)?;
+                        emap.insert(cur, dst.intern_sort(lv));
+                    }
+                    ExprTag::Const => {
+                        visiting.remove(&cur);
+                        let nm = copy_name(NameId(hot.a), nmap, dst)?;
+                        let start = hot.b as usize;
+                        let end = start.checked_add(hot.c as usize)?;
+                        let lvls = arena.cold_levels.get(start..end)?;
+                        lv_buf.clear();
+                        for &lv in lvls {
+                            lv_buf.push(copy_level(lv, lmap, nmap, dst)?);
+                        }
+                        emap.insert(cur, dst.intern_const(nm, &lv_buf));
+                    }
+                    ExprTag::LitNat => {
+                        visiting.remove(&cur);
+                        let id = if hot.c != 0 {
+                            let big = arena.cold_bignats.get((hot.c - 1) as usize)?;
+                            dst.intern_nat_big(big)
+                        } else {
+                            let v = ((hot.b as u64) << 32) | (hot.a as u64);
+                            dst.intern_nat_u64(v)
+                        };
+                        emap.insert(cur, id);
+                    }
+                    ExprTag::LitStr => {
+                        visiting.remove(&cur);
+                        let s = arena.cold_strings.get(hot.a as usize)?;
+                        emap.insert(cur, dst.intern_str(s));
+                    }
+                    ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                        stack.push((cur, true));
+                        if !emap.contains_key(&ExprId(hot.b)) {
+                            stack.push((ExprId(hot.b), false));
+                        }
+                        if !emap.contains_key(&ExprId(hot.a)) {
+                            stack.push((ExprId(hot.a), false));
+                        }
+                    }
+                    ExprTag::LetE => {
+                        stack.push((cur, true));
+                        if !emap.contains_key(&ExprId(hot.c)) {
+                            stack.push((ExprId(hot.c), false));
+                        }
+                        if !emap.contains_key(&ExprId(hot.b)) {
+                            stack.push((ExprId(hot.b), false));
+                        }
+                        if !emap.contains_key(&ExprId(hot.a)) {
+                            stack.push((ExprId(hot.a), false));
+                        }
+                    }
+                    ExprTag::Proj => {
+                        stack.push((cur, true));
+                        if !emap.contains_key(&ExprId(hot.c)) {
+                            stack.push((ExprId(hot.c), false));
+                        }
+                    }
+                    ExprTag::MData => {
+                        stack.push((cur, true));
+                        if !emap.contains_key(&ExprId(hot.a)) {
+                            stack.push((ExprId(hot.a), false));
+                        }
+                    }
+                }
+            } else {
+                visiting.remove(&cur);
+                let out = match hot.tag {
+                    ExprTag::App => {
+                        dst.intern_app(*emap.get(&ExprId(hot.a))?, *emap.get(&ExprId(hot.b))?)
+                    }
+                    ExprTag::Lam => {
+                        let binder = *arena.cold_binders.get(hot.c as usize)?;
+                        let bn = copy_name(binder.name, nmap, dst)?;
+                        dst.intern_lam(
+                            bn,
+                            *emap.get(&ExprId(hot.a))?,
+                            *emap.get(&ExprId(hot.b))?,
+                            binder.info,
+                        )
+                    }
+                    ExprTag::ForallE => {
+                        let binder = *arena.cold_binders.get(hot.c as usize)?;
+                        let bn = copy_name(binder.name, nmap, dst)?;
+                        dst.intern_forall(
+                            bn,
+                            *emap.get(&ExprId(hot.a))?,
+                            *emap.get(&ExprId(hot.b))?,
+                            binder.info,
+                        )
+                    }
+                    ExprTag::LetE => dst.intern_let(
+                        NameId::ANONYMOUS,
+                        *emap.get(&ExprId(hot.a))?,
+                        *emap.get(&ExprId(hot.b))?,
+                        *emap.get(&ExprId(hot.c))?,
+                        (hot.flags & flk_ir::types::expr_flags::NON_DEP_LET) != 0,
+                    ),
+                    ExprTag::Proj => {
+                        let sname = copy_name(NameId(hot.a), nmap, dst)?;
+                        dst.intern_proj(sname, hot.b, *emap.get(&ExprId(hot.c))?)
+                    }
+                    ExprTag::MData => dst.intern_mdata(*emap.get(&ExprId(hot.a))?),
+                    ExprTag::BVar
+                    | ExprTag::FVar
+                    | ExprTag::Sort
+                    | ExprTag::Const
+                    | ExprTag::LitNat
+                    | ExprTag::LitStr => *emap.get(&cur)?,
+                };
+                emap.insert(cur, out);
+            }
+        }
+        emap.get(&src_e).copied()
+    };
+
+    let copy_names = |src_ns: &[NameId],
+                      nmap: &mut FxHashMap<NameId, NameId>,
+                      dst: &mut GlobalArena|
+     -> Option<Box<[NameId]>> {
+        let mut out = Vec::with_capacity(src_ns.len());
+        for &n in src_ns {
+            out.push(copy_name(n, nmap, dst)?);
+        }
+        Some(out.into_boxed_slice())
+    };
+
+    let mut emitted_blocks: FxHashSet<usize> = FxHashSet::default();
+    for did in ordered_decls {
+        if let Some(&bidx) = block_of_decl.get(&did) {
+            if !emitted_blocks.insert(bidx) {
+                continue;
+            }
+            let span = arena.inductive_blocks[bidx];
+            let mut types = Vec::with_capacity((span.types_end - span.types_start) as usize);
+            let mut ctors = Vec::with_capacity((span.ctors_end - span.ctors_start) as usize);
+            let mut recs = Vec::with_capacity((span.recs_end - span.recs_start) as usize);
+            for d in span.types_start..span.types_end {
+                let Decl::Inductive(info) = &arena.decls[d as usize] else {
+                    return None;
+                };
+                types.push(InductiveInfo {
+                    name: copy_name(info.name, &mut name_map, &mut dst)?,
+                    level_params: copy_names(&info.level_params, &mut name_map, &mut dst)?,
+                    ty: copy_expr(
+                        info.ty,
+                        &mut expr_map,
+                        &mut level_map,
+                        &mut name_map,
+                        &mut dst,
+                    )?,
+                    num_params: info.num_params,
+                    num_indices: info.num_indices,
+                    all: copy_names(&info.all, &mut name_map, &mut dst)?,
+                    ctors: copy_names(&info.ctors, &mut name_map, &mut dst)?,
+                    num_nested: info.num_nested,
+                    is_rec: info.is_rec,
+                    is_unsafe: info.is_unsafe,
+                    is_reflexive: info.is_reflexive,
+                });
+            }
+            for d in span.ctors_start..span.ctors_end {
+                let Decl::Constructor(info) = &arena.decls[d as usize] else {
+                    return None;
+                };
+                ctors.push(ConstructorInfo {
+                    name: copy_name(info.name, &mut name_map, &mut dst)?,
+                    level_params: copy_names(&info.level_params, &mut name_map, &mut dst)?,
+                    ty: copy_expr(
+                        info.ty,
+                        &mut expr_map,
+                        &mut level_map,
+                        &mut name_map,
+                        &mut dst,
+                    )?,
+                    indep_ind: copy_name(info.indep_ind, &mut name_map, &mut dst)?,
+                    cidx: info.cidx,
+                    num_params: info.num_params,
+                    num_fields: info.num_fields,
+                    is_unsafe: info.is_unsafe,
+                });
+            }
+            for d in span.recs_start..span.recs_end {
+                let Decl::Recursor(info) = &arena.decls[d as usize] else {
+                    return None;
+                };
+                let mut rules = Vec::with_capacity(info.rules.len());
+                for r in info.rules.iter() {
+                    rules.push(RecursorRule {
+                        ctor: copy_name(r.ctor, &mut name_map, &mut dst)?,
+                        nfields: r.nfields,
+                        rhs: copy_expr(
+                            r.rhs,
+                            &mut expr_map,
+                            &mut level_map,
+                            &mut name_map,
+                            &mut dst,
+                        )?,
+                    });
+                }
+                recs.push(RecursorInfo {
+                    name: copy_name(info.name, &mut name_map, &mut dst)?,
+                    level_params: copy_names(&info.level_params, &mut name_map, &mut dst)?,
+                    ty: copy_expr(
+                        info.ty,
+                        &mut expr_map,
+                        &mut level_map,
+                        &mut name_map,
+                        &mut dst,
+                    )?,
+                    all: copy_names(&info.all, &mut name_map, &mut dst)?,
+                    num_params: info.num_params,
+                    num_indices: info.num_indices,
+                    num_motives: info.num_motives,
+                    num_minors: info.num_minors,
+                    rules: rules.into_boxed_slice(),
+                    k: info.k,
+                    is_unsafe: info.is_unsafe,
+                });
+            }
+            dst.push_inductive_block(types, ctors, recs);
+            continue;
+        }
+        let cloned = match &arena.decls[did as usize] {
+            Decl::Axiom {
+                name,
+                level_params,
+                ty,
+                is_unsafe,
+            } => Decl::Axiom {
+                name: copy_name(*name, &mut name_map, &mut dst)?,
+                level_params: copy_names(level_params, &mut name_map, &mut dst)?,
+                ty: copy_expr(*ty, &mut expr_map, &mut level_map, &mut name_map, &mut dst)?,
+                is_unsafe: *is_unsafe,
+            },
+            Decl::Definition {
+                name,
+                level_params,
+                ty,
+                val,
+                hints,
+                safety,
+                all,
+            } => Decl::Definition {
+                name: copy_name(*name, &mut name_map, &mut dst)?,
+                level_params: copy_names(level_params, &mut name_map, &mut dst)?,
+                ty: copy_expr(*ty, &mut expr_map, &mut level_map, &mut name_map, &mut dst)?,
+                val: copy_expr(*val, &mut expr_map, &mut level_map, &mut name_map, &mut dst)?,
+                hints: *hints,
+                safety: *safety,
+                all: copy_names(all, &mut name_map, &mut dst)?,
+            },
+            Decl::Theorem {
+                name,
+                level_params,
+                ty,
+                val,
+                all,
+            } => Decl::Theorem {
+                name: copy_name(*name, &mut name_map, &mut dst)?,
+                level_params: copy_names(level_params, &mut name_map, &mut dst)?,
+                ty: copy_expr(*ty, &mut expr_map, &mut level_map, &mut name_map, &mut dst)?,
+                val: copy_expr(*val, &mut expr_map, &mut level_map, &mut name_map, &mut dst)?,
+                all: copy_names(all, &mut name_map, &mut dst)?,
+            },
+            Decl::Opaque {
+                name,
+                level_params,
+                ty,
+                val,
+                is_unsafe,
+                all,
+            } => Decl::Opaque {
+                name: copy_name(*name, &mut name_map, &mut dst)?,
+                level_params: copy_names(level_params, &mut name_map, &mut dst)?,
+                ty: copy_expr(*ty, &mut expr_map, &mut level_map, &mut name_map, &mut dst)?,
+                val: copy_expr(*val, &mut expr_map, &mut level_map, &mut name_map, &mut dst)?,
+                is_unsafe: *is_unsafe,
+                all: copy_names(all, &mut name_map, &mut dst)?,
+            },
+            Decl::Quot {
+                name,
+                level_params,
+                ty,
+                kind,
+            } => Decl::Quot {
+                name: copy_name(*name, &mut name_map, &mut dst)?,
+                level_params: copy_names(level_params, &mut name_map, &mut dst)?,
+                ty: copy_expr(*ty, &mut expr_map, &mut level_map, &mut name_map, &mut dst)?,
+                kind: *kind,
+            },
+            Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => return None,
+        };
+        dst.push_decl(cloned);
+    }
+    Some(dst)
 }
 
 fn push_decl_exprs_and_names(

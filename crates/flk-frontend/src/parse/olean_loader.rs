@@ -918,6 +918,11 @@ pub struct ModuleClosureSummary {
     /// Distinct declaration names installed in the returned arena.
     pub unique_constants: usize,
     pub expr_nodes: usize,
+    /// Number of cross-module re-export axiom-to-theorem/def upgrades that moved a later
+    /// declaration into an earlier slot during merge (requiring full-closure topo sort).
+    pub cross_module_upgrades: usize,
+    /// True iff every individual module shard was already topologically sorted before merge.
+    pub pre_sorted: bool,
     pub discovery_time: Duration,
     pub loading_time: Duration,
     pub elapsed: Duration,
@@ -1526,6 +1531,8 @@ pub fn load_module_closure(
         constants,
         unique_constants: arena.num_decls(),
         expr_nodes: arena.num_exprs(),
+        cross_module_upgrades: 0,
+        pre_sorted: false,
         discovery_time: loading - start,
         loading_time: end - loading,
         elapsed: end - start,
@@ -2040,15 +2047,16 @@ pub(super) fn merge_reexports_range(
     src_origins: &[(u32, usize)],
     deferred: &mut Vec<DeferredPropCheck>,
     upgraded_from_axiom: &mut Vec<DeferredPropCheck>,
-) -> std::result::Result<(), (usize, KernelError)> {
+) -> std::result::Result<usize, (usize, KernelError)> {
     let end = a.num_decls();
     if (start..end).all(|i| a.get_decl_id(a.decls[i].name()) == Some(DeclId(i as u32))) {
         dst_origins.reserve(src_origins.len());
         for &(off, module) in src_origins {
             dst_origins.push((off + start as u32, module));
         }
-        return Ok(());
+        return Ok(0);
     }
+    let mut cross_module_upgrades = 0usize;
     let mut boundaries = Vec::with_capacity(end - start + 1);
     let mut write = start;
     for read in start..end {
@@ -2065,6 +2073,7 @@ pub(super) fn merge_reexports_range(
             a.decl_by_name.insert(name, DeclId(write as u32));
             write += 1;
         } else if subsumes(a, &a.decls[read], &a.decls[first], read) {
+            cross_module_upgrades += 1;
             if !dst_is_global_prefix
                 && matches!(a.decls[first], Decl::Axiom { .. })
                 && matches!(a.decls[read], Decl::Theorem { .. })
@@ -2148,7 +2157,7 @@ pub(super) fn merge_reexports_range(
             dst_origins.push((new_start, module));
         }
     }
-    Ok(())
+    Ok(cross_module_upgrades)
 }
 
 #[cfg(test)]

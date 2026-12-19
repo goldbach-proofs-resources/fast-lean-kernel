@@ -2005,8 +2005,8 @@ pub(super) fn lower_private_parts(
     if let Some(upgrades) = lower_shared(&public_mod, &private_mod, &mut arena)? {
         return Ok((arena, constants, upgrades));
     }
-    // Distinct wire objects may encode equivalent declarations, public and private
-    // import lists may differ (`private import`), or a block may be one-sided.
+    // Distinct wire objects may encode equivalent declarations, or a mutual inductive
+    // block may be split/one-sided across public and private regions.
     // Preserve the multi-region (`public + server + private`) semantic comparator.
     drop(arena);
     let mut arena = arena_for_module(
@@ -2416,7 +2416,7 @@ fn lower_shared(
     arena: &mut GlobalArena,
 ) -> Result<Option<usize>> {
     let mut l = Lower::new(full, arena, TypedIds::new(full), public.budget);
-    let imports = read_header(&mut l, public)?;
+    let _ = read_header(&mut l, public)?;
     let decls = decode_table(&mut l, public)?;
     let mut pointers: HashMap<_, _> = decls
         .iter()
@@ -2425,9 +2425,9 @@ fn lower_shared(
         .collect();
     append_table(l.arena, decls)?;
     l.remaining = full.budget;
-    if read_header(&mut l, full)? != imports {
-        return Ok(None);
-    }
+    // Validate private imports (including Lean 4.22+ `private import` additions) and
+    // extra constant names without falling back to full double-decode when import lists differ.
+    let _ = read_header(&mut l, full)?;
     let mut seen = HashSet::with_capacity_and_hasher(full.constants.len(), Default::default());
     let mut additional =
         Vec::with_capacity(full.constants.len().saturating_sub(public.constants.len()));
@@ -2550,5 +2550,156 @@ mod tests {
         );
         z[16] = 0;
         assert!(decode(&z, 4096, h).is_err());
+    }
+
+    #[cfg(feature = "native-io")]
+    #[test]
+    fn lower_shared_handles_private_import_without_double_decode() {
+        // Minimal v2 `.olean` + `.olean.private` builder where the private region carries
+        // an extra `private import` and shares the public constant's wire pointer directly.
+        struct SharedWriter {
+            base: u64,
+            bytes: Vec<u8>,
+        }
+        impl SharedWriter {
+            fn new(base: u64) -> Self {
+                let mut bytes = vec![0u8; 96];
+                bytes[..5].copy_from_slice(b"olean");
+                bytes[5] = 2;
+                bytes[6] = 1;
+                bytes[7..11].copy_from_slice(b"4.28");
+                bytes[80..88].copy_from_slice(&base.to_le_bytes());
+                Self { base, bytes }
+            }
+            fn alloc(&mut self, obj: &[u8]) -> u64 {
+                let addr = self.base + self.bytes.len() as u64;
+                self.bytes.extend_from_slice(obj);
+                while !self.bytes.len().is_multiple_of(8) {
+                    self.bytes.push(0);
+                }
+                addr
+            }
+            fn string(&mut self, s: &str) -> u64 {
+                let mut b = Vec::new();
+                b.extend([0, 0, 0, 0, 1, 0, 0, 249]);
+                let n = (s.len() + 1) as u64;
+                b.extend(n.to_le_bytes());
+                b.extend(n.to_le_bytes());
+                b.extend((s.chars().count() as u64).to_le_bytes());
+                b.extend_from_slice(s.as_bytes());
+                b.push(0);
+                self.alloc(&b)
+            }
+            fn ctor(&mut self, tag: u8, fields: &[u64], scalars: &[u8]) -> u64 {
+                let mut b = Vec::new();
+                let cs_sz = (8 + 8 * fields.len() + scalars.len()).next_multiple_of(8) as u16;
+                b.extend([0, 0, 0, 0]);
+                b.extend(cs_sz.to_le_bytes());
+                b.push(fields.len() as u8);
+                b.push(tag);
+                for f in fields {
+                    b.extend(f.to_le_bytes());
+                }
+                b.extend_from_slice(scalars);
+                self.alloc(&b)
+            }
+            fn array(&mut self, items: &[u64]) -> u64 {
+                let mut b = Vec::new();
+                b.extend([0, 0, 0, 0, 1, 0, 0, 246]);
+                let n = items.len() as u64;
+                b.extend(n.to_le_bytes());
+                b.extend(n.to_le_bytes());
+                for x in items {
+                    b.extend(x.to_le_bytes());
+                }
+                self.alloc(&b)
+            }
+            fn name(&mut self, s: &str) -> u64 {
+                let mut cur = 1u64;
+                for seg in s.split('.') {
+                    let sp = self.string(seg);
+                    cur = self.ctor(1, &[cur, sp], &[0; 8]);
+                }
+                cur
+            }
+            fn axiom_decl(&mut self, s: &str) -> (u64, u64) {
+                let name = self.name(s);
+                let prop = self.ctor(3, &[1], &[0; 8]);
+                let common = self.ctor(0, &[name, 1, prop], &[]);
+                let val = self.ctor(0, &[common], &[0]);
+                let info = self.ctor(0, &[val], &[]);
+                (name, info)
+            }
+            fn thm_decl(&mut self, s: &str) -> (u64, u64) {
+                let name = self.name(s);
+                let prop = self.ctor(3, &[1], &[0; 8]);
+                let common = self.ctor(0, &[name, 1, prop], &[]);
+                let all = self.ctor(1, &[name, 1], &[]);
+                let b0 = self.ctor(0, &[1], &[0; 8]);
+                let val = self.ctor(0, &[common, b0, all], &[]);
+                let info = self.ctor(2, &[val], &[]);
+                (name, info)
+            }
+            fn finish(mut self, imports: &[(&str, bool)], entries: &[(u64, u64)]) -> Vec<u8> {
+                let imp_objs: Vec<_> = imports
+                    .iter()
+                    .map(|&(s, exported)| {
+                        let n = self.name(s);
+                        self.ctor(0, &[n], &[0, u8::from(exported), 0])
+                    })
+                    .collect();
+                let imports = self.array(&imp_objs);
+                let names: Vec<_> = entries.iter().map(|&(n, _)| n).collect();
+                let infos: Vec<_> = entries.iter().map(|&(_, c)| c).collect();
+                let names = self.array(&names);
+                let infos = self.array(&infos);
+                let empty = self.array(&[]);
+                let root = self.ctor(0, &[imports, names, infos, empty, empty], &[1]);
+                self.bytes[88..96].copy_from_slice(&root.to_le_bytes());
+                self.bytes
+            }
+        }
+
+        // Public region at 0x10000: 0 imports, `pub_keep` (kept by pointer) + `pub_stub` (upgraded).
+        let mut pw = SharedWriter::new(0x10000);
+        let pub_keep = pw.axiom_decl("pub_keep");
+        let pub_stub = pw.axiom_decl("pub_stub");
+        let pub_bytes = pw.finish(&[], &[pub_keep, pub_stub]);
+
+        // Private region at 0x40000: adds a `private import` ("PrivOnlyDep"), reuses `pub_keep`'s
+        // wire pointer directly, upgrades `pub_stub` to a theorem, and adds `priv_extra`.
+        let mut qw = SharedWriter::new(0x40000);
+        let stub_upg = qw.thm_decl("pub_stub");
+        let priv_extra = qw.axiom_decl("priv_extra");
+        let priv_bytes = qw.finish(&[("PrivOnlyDep", false)], &[pub_keep, stub_upg, priv_extra]);
+
+        let mut regions = Regions::default();
+        let pub_root = regions.push(&pub_bytes).unwrap();
+        let priv_root = regions.push(&priv_bytes).unwrap();
+        regions.release_validation_state();
+        let regions = Arc::new(regions);
+        let public_mod = module_view(Arc::clone(&regions), pub_root, pub_bytes.len()).unwrap();
+        let private_mod = module_view(regions, priv_root, priv_bytes.len()).unwrap();
+
+        let mut arena = GlobalArena::new_uninterned();
+        let res = lower_shared(&public_mod, &private_mod, &mut arena).unwrap();
+        assert_eq!(
+            res,
+            Some(1),
+            "lower_shared must hit directly (not return None) when .olean.private adds private imports"
+        );
+        assert_eq!(arena.num_decls(), 3);
+        let keep_id = arena
+            .get_decl_id(arena.lookup_name_path(&["pub_keep"]).unwrap())
+            .unwrap();
+        let stub_id = arena
+            .get_decl_id(arena.lookup_name_path(&["pub_stub"]).unwrap())
+            .unwrap();
+        let extra_id = arena
+            .get_decl_id(arena.lookup_name_path(&["priv_extra"]).unwrap())
+            .unwrap();
+        assert!(matches!(arena.get_decl(keep_id), Decl::Axiom { .. }));
+        assert!(matches!(arena.get_decl(stub_id), Decl::Theorem { .. }));
+        assert!(matches!(arena.get_decl(extra_id), Decl::Axiom { .. }));
     }
 }

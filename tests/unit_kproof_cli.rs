@@ -4815,7 +4815,7 @@ fn ind202_standalone_kproof_allow_unsafe_declines_compiler_axioms() {
             Some("declined")
         );
 
-        // Non-consuming path (`can_consume == false`: `--kproof --allow-unsafe --verify-builtins --json`)
+        // Consuming path with `--verify-builtins` (`can_consume == true` since #387)
         let out2 = run_bin(
             &[
                 "--kproof",
@@ -4829,7 +4829,7 @@ fn ind202_standalone_kproof_allow_unsafe_declines_compiler_axioms() {
         assert_eq!(
             out2.status.code(),
             Some(2),
-            "standalone --kproof --allow-unsafe --verify-builtins must decline {segs:?} (non-consuming), stdout={} stderr={}",
+            "standalone --kproof --allow-unsafe --verify-builtins must decline {segs:?} (consuming), stdout={} stderr={}",
             String::from_utf8_lossy(&out2.stdout),
             String::from_utf8_lossy(&out2.stderr),
         );
@@ -4838,5 +4838,274 @@ fn ind202_standalone_kproof_allow_unsafe_declines_compiler_axioms() {
             run2.get("outcome").and_then(JsonVal::as_str),
             Some("declined")
         );
+
+        // Non-consuming path (`can_consume == false`: `--kproof --allow-unsafe --verify-builtins`
+        // when the watched-builtins transitive closure exceeds `MAX_AUDIT_SUBSET_DECLS = 16_384`,
+        // forcing fallback to `check_arena_v2` + post-check `enforce_kproof_compiler_axiom_gate`).
+        if label == "trust" {
+            let mut b_nc = KProofBuilder::new();
+            let n_mod_nc = b_nc.name_path(&["CompilerModNonConsuming"]);
+            let n_ax_nc = b_nc.name_path(segs);
+            let e_prop_nc = b_nc.expr_sort(0);
+            let n_h0 = b_nc.name_path(&["H0"]);
+            b_nc.decl_axiom(n_h0, &[], e_prop_nc, false);
+            let e_h0 = b_nc.expr_const(n_h0, &[]);
+            let mut prev = e_h0;
+            for i in 1..=16_390u32 {
+                let ni = b_nc.name_path(&[&format!("H{i}")]);
+                let val_i = b_nc.expr_forall(0, prev, e_h0, 0);
+                b_nc.decl_defn_abbrev(ni, &[], e_prop_nc, val_i);
+                prev = b_nc.expr_const(ni, &[]);
+            }
+            let n_dec = b_nc.name_path(&["Decidable"]);
+            b_nc.decl_defn_abbrev(n_dec, &[], e_prop_nc, prev);
+            b_nc.decl_axiom(n_ax_nc, &[], e_prop_nc, false);
+            let kp_nc = dir.write_file(
+                "trust_non_consuming.kproof",
+                &b_nc.finish(n_mod_nc, &[n_dec, n_ax_nc]),
+            );
+            let out3 = run_bin(
+                &[
+                    "--kproof",
+                    kp_nc.to_str().unwrap(),
+                    "--allow-unsafe",
+                    "--verify-builtins",
+                    "--json",
+                ],
+                None,
+            );
+            assert_eq!(
+                out3.status.code(),
+                Some(2),
+                "standalone --kproof --allow-unsafe --verify-builtins (non-consuming fallback) must decline {segs:?}, stdout={} stderr={}",
+                String::from_utf8_lossy(&out3.stdout),
+                String::from_utf8_lossy(&out3.stderr),
+            );
+            let (_r3, run3) = parse_first_run(&out3);
+            assert_eq!(
+                run3.get("outcome").and_then(JsonVal::as_str),
+                Some("declined")
+            );
+        }
     }
+}
+
+#[test]
+fn issue387_verify_builtins_consuming_mode_preserves_error_precedence() {
+    let dir = TempDir::new("issue387-verify-builtins-precedence");
+    // 1. Valid kernel arena with a forged `Nat` axiom (`Nat : Prop`) MUST be rejected by
+    //    `--verify-builtins` in consuming mode.
+    let mut b_forged = KProofBuilder::new();
+    let n_mod = b_forged.name_path(&["ForgedNatMod"]);
+    let n_nat = b_forged.name_path(&["Nat"]);
+    let e_prop = b_forged.expr_sort(0);
+    b_forged.decl_axiom(n_nat, &[], e_prop, false);
+    let kp_forged = dir.write_file("forged_nat.kproof", &b_forged.finish(n_mod, &[n_nat]));
+    let out_forged = run_bin(
+        &[
+            "--kproof",
+            kp_forged.to_str().unwrap(),
+            "--verify-builtins",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(out_forged.status.code(), Some(1));
+    let (_r_f, run_f) = parse_first_run(&out_forged);
+    assert_eq!(
+        run_f.get("outcome").and_then(JsonVal::as_str),
+        Some("rejected")
+    );
+    let forged_err = run_f.get("error").and_then(JsonVal::as_str).unwrap_or("");
+    assert!(
+        forged_err.contains("BUILTIN") || forged_err.contains("NAT") || forged_err.contains("Nat"),
+        "expected builtin pin rejection error, got {forged_err:?}"
+    );
+
+    // 2. Ill-typed theorem + forged `Nat` axiom: kernel rejection (`TYPE_MISMATCH`) MUST still
+    //    take precedence over `--verify-builtins` in consuming mode.
+    let mut b_both = KProofBuilder::new();
+    let n_mod2 = b_both.name_path(&["BothBadMod"]);
+    let n_nat2 = b_both.name_path(&["Nat"]);
+    let n_bad_thm = b_both.name_path(&["bad_thm"]);
+    let e_prop2 = b_both.expr_sort(0);
+    let e_nat2 = b_both.expr_const(n_nat2, &[]);
+    b_both.decl_axiom(n_nat2, &[], e_prop2, false);
+    // `bad_thm : Nat := Prop` (type mismatch: `Prop : Type 0`, not `Nat`!)
+    b_both.decl_thm(n_bad_thm, &[], e_nat2, e_prop2, &[n_bad_thm]);
+    let kp_both = dir.write_file("both_bad.kproof", &b_both.finish(n_mod2, &[n_bad_thm]));
+    let out_both = run_bin(
+        &[
+            "--kproof",
+            kp_both.to_str().unwrap(),
+            "--verify-builtins",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(out_both.status.code(), Some(1));
+    let (_r_b, run_b) = parse_first_run(&out_both);
+    let both_err = run_b.get("error").and_then(JsonVal::as_str).unwrap_or("");
+    assert!(
+        both_err.contains("TYPE_MISMATCH"),
+        "kernel TYPE_MISMATCH must take precedence over --verify-builtins in consuming mode, got {both_err:?}"
+    );
+
+    // 3. NDJSON consuming-mode `--verify-builtins` with forged `Nat` axiom MUST also reject.
+    let ndjson_forged = dir.write_file(
+        "forged_nat.ndjson",
+        concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Nat\"}}\n",
+            "{\"ie\":0,\"sort\":0}\n",
+            "{\"axiom\":{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}\n",
+        )
+        .as_bytes(),
+    );
+    let out_ndj = run_bin(
+        &[
+            ndjson_forged.to_str().unwrap(),
+            "--strict-arena",
+            "--verify-builtins",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(out_ndj.status.code(), Some(1));
+    let (_r_n, run_n) = parse_first_run(&out_ndj);
+    let ndj_err = run_n.get("error").and_then(JsonVal::as_str).unwrap_or("");
+    assert!(
+        ndj_err.contains("BUILTIN_PIN_VIOLATION"),
+        "NDJSON consuming --verify-builtins must reject forged Nat, got {ndj_err:?}"
+    );
+}
+
+#[test]
+fn issue387_p0_unverified_malicious_nat_add_and_overflow_recursor_rejected_without_hang_or_abort() {
+    let dir = TempDir::new("issue387-p0-unverified-audit");
+
+    // Canonical Nat inductive header prefix in lean4export v3.1.0 NDJSON.
+    let nat_prefix = concat!(
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+        "{\"il\":1,\"succ\":0}\n",
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Nat\"}}\n",
+        "{\"in\":2,\"str\":{\"pre\":1,\"str\":\"zero\"}}\n",
+        "{\"in\":3,\"str\":{\"pre\":1,\"str\":\"succ\"}}\n",
+        "{\"in\":4,\"str\":{\"pre\":1,\"str\":\"rec\"}}\n",
+        "{\"in\":5,\"str\":{\"pre\":1,\"str\":\"add\"}}\n",
+        "{\"in\":6,\"str\":{\"pre\":0,\"str\":\"u\"}}\n",
+        "{\"in\":7,\"str\":{\"pre\":0,\"str\":\"x\"}}\n",
+        "{\"il\":2,\"param\":6}\n",
+        "{\"ie\":0,\"sort\":0}\n",
+        "{\"ie\":1,\"sort\":1}\n",
+        "{\"ie\":2,\"sort\":2}\n",
+        "{\"ie\":3,\"const\":{\"name\":1,\"us\":[]}}\n",
+        "{\"ie\":4,\"forallE\":{\"name\":7,\"type\":3,\"body\":3,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":5,\"forallE\":{\"name\":7,\"type\":3,\"body\":4,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":6,\"bvar\":0}\n",
+        "{\"ie\":7,\"app\":{\"fn\":6,\"arg\":6}}\n",
+        "{\"ie\":8,\"lam\":{\"name\":7,\"type\":3,\"body\":7,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":9,\"app\":{\"fn\":8,\"arg\":8}}\n",
+        "{\"ie\":10,\"lam\":{\"name\":7,\"type\":3,\"body\":9,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":11,\"lam\":{\"name\":7,\"type\":3,\"body\":10,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":12,\"const\":{\"name\":2,\"us\":[]}}\n",
+        "{\"ie\":13,\"const\":{\"name\":3,\"us\":[]}}\n",
+        "{\"ie\":14,\"const\":{\"name\":5,\"us\":[]}}\n",
+        "{\"ie\":15,\"bvar\":1}\n",
+        "{\"ie\":16,\"app\":{\"fn\":13,\"arg\":15}}\n",
+        "{\"ie\":17,\"app\":{\"fn\":14,\"arg\":16}}\n",
+        "{\"ie\":18,\"app\":{\"fn\":17,\"arg\":6}}\n",
+        "{\"ie\":19,\"lam\":{\"name\":7,\"type\":3,\"body\":18,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":20,\"lam\":{\"name\":7,\"type\":3,\"body\":19,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":21,\"forallE\":{\"name\":7,\"type\":3,\"body\":2,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":22,\"app\":{\"fn\":6,\"arg\":12}}\n",
+        "{\"ie\":23,\"bvar\":2}\n",
+        "{\"ie\":24,\"app\":{\"fn\":13,\"arg\":15}}\n",
+        "{\"ie\":25,\"app\":{\"fn\":23,\"arg\":24}}\n",
+        "{\"ie\":26,\"app\":{\"fn\":23,\"arg\":15}}\n",
+        "{\"ie\":27,\"forallE\":{\"name\":7,\"type\":26,\"body\":25,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":28,\"forallE\":{\"name\":7,\"type\":3,\"body\":27,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":29,\"bvar\":3}\n",
+        "{\"ie\":30,\"app\":{\"fn\":29,\"arg\":6}}\n",
+        "{\"ie\":31,\"forallE\":{\"name\":7,\"type\":3,\"body\":30,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":32,\"forallE\":{\"name\":7,\"type\":28,\"body\":31,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":33,\"forallE\":{\"name\":7,\"type\":22,\"body\":32,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":34,\"forallE\":{\"name\":7,\"type\":21,\"body\":33,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":35,\"lam\":{\"name\":7,\"type\":22,\"body\":6,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":36,\"lam\":{\"name\":7,\"type\":21,\"body\":35,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":37,\"lam\":{\"name\":7,\"type\":28,\"body\":15,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":38,\"lam\":{\"name\":7,\"type\":22,\"body\":37,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":39,\"lam\":{\"name\":7,\"type\":21,\"body\":38,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":40,\"bvar\":4}\n",
+        "{\"ie\":41,\"app\":{\"fn\":40,\"arg\":15}}\n",
+        "{\"ie\":42,\"app\":{\"fn\":41,\"arg\":6}}\n",
+        "{\"ie\":43,\"lam\":{\"name\":7,\"type\":3,\"body\":42,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":44,\"lam\":{\"name\":7,\"type\":28,\"body\":43,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":45,\"lam\":{\"name\":7,\"type\":22,\"body\":44,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":46,\"lam\":{\"name\":7,\"type\":21,\"body\":45,\"binderInfo\":\"default\"}}\n",
+        "{\"inductive\":{\"types\":[{\"name\":1,\"levelParams\":[],\"type\":1,\"numParams\":0,\"numIndices\":0,\"all\":[1],\"ctors\":[2,3],\"numNested\":0,\"isRec\":true,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[{\"name\":2,\"levelParams\":[],\"type\":3,\"induct\":1,\"cidx\":0,\"numParams\":0,\"numFields\":0,\"isUnsafe\":false},{\"name\":3,\"levelParams\":[],\"type\":4,\"induct\":1,\"cidx\":1,\"numParams\":0,\"numFields\":1,\"isUnsafe\":false}],\"recs\":[{\"name\":4,\"levelParams\":[6],\"type\":34,\"all\":[1],\"numParams\":0,\"numIndices\":0,\"numMotives\":1,\"numMinors\":2,\"rules\":[{\"ctor\":2,\"nfields\":0,\"rhs\":39},{\"ctor\":3,\"nfields\":1,\"rhs\":46}],\"k\":false,\"isUnsafe\":false}]}}\n",
+    );
+
+    // PoC 1: Ω = (λ x : Nat => x x)(λ x : Nat => x x) inside `Nat.add` must be rejected by the
+    // kernel cleanly (exit 1) without hanging inside `AuditEval`.
+    let poc1 = format!(
+        "{nat_prefix}{{\"def\":{{\"name\":5,\"levelParams\":[],\"type\":5,\"value\":11,\"hints\":{{\"regular\":1}},\"safety\":\"safe\",\"all\":[5]}}}}\n"
+    );
+    let f1 = dir.write_file("poc1_omega_nat_add.ndjson", poc1.as_bytes());
+    let out1 = run_bin(
+        &[f1.to_str().unwrap(), "--strict-arena", "--verify-builtins"],
+        None,
+    );
+    assert_eq!(
+        out1.status.code(),
+        Some(1),
+        "PoC 1 (Ω Nat.add) must cleanly exit 1 without hang: stderr={}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+
+    // PoC 2: Self-recursive `Nat.add x y := Nat.add (Nat.succ x) y` must be rejected by the kernel
+    // cleanly (exit 1) without OOM SIGABRT inside `AuditEval`.
+    let poc2 = format!(
+        "{nat_prefix}{{\"def\":{{\"name\":5,\"levelParams\":[],\"type\":5,\"value\":20,\"hints\":{{\"regular\":1}},\"safety\":\"safe\",\"all\":[5]}}}}\n"
+    );
+    let f2 = dir.write_file("poc2_selfrec_nat_add.ndjson", poc2.as_bytes());
+    let out2 = run_bin(
+        &[f2.to_str().unwrap(), "--strict-arena", "--verify-builtins"],
+        None,
+    );
+    assert_eq!(
+        out2.status.code(),
+        Some(1),
+        "PoC 2 (self-rec Nat.add) must cleanly exit 1 without OOM abort: stderr={}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+
+    // PoC 3: Forged `Recursor` with `num_params = u32::MAX, num_indices = 2` invoked by `Nat.add`
+    // must be rejected cleanly (exit 1) without release wraparound OOB SIGABRT.
+    let poc3 = format!(
+        concat!(
+            "{}",
+            "{{\"in\":8,\"str\":{{\"pre\":0,\"str\":\"Bad\"}}}}\n",
+            "{{\"in\":9,\"str\":{{\"pre\":8,\"str\":\"rec\"}}}}\n",
+            "{{\"ie\":47,\"const\":{{\"name\":9,\"us\":[]}}}}\n",
+            "{{\"ie\":48,\"app\":{{\"fn\":47,\"arg\":12}}}}\n",
+            "{{\"ie\":49,\"app\":{{\"fn\":48,\"arg\":12}}}}\n",
+            "{{\"ie\":50,\"lam\":{{\"name\":7,\"type\":3,\"body\":49,\"binderInfo\":\"default\"}}}}\n",
+            "{{\"ie\":51,\"lam\":{{\"name\":7,\"type\":3,\"body\":50,\"binderInfo\":\"default\"}}}}\n",
+            "{{\"inductive\":{{\"types\":[{{\"name\":8,\"levelParams\":[],\"type\":1,\"numParams\":0,\"numIndices\":0,\"all\":[8],\"ctors\":[],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}}],\"ctors\":[],\"recs\":[{{\"name\":9,\"levelParams\":[],\"type\":5,\"all\":[8],\"numParams\":4294967295,\"numIndices\":2,\"numMotives\":0,\"numMinors\":0,\"rules\":[{{\"ctor\":2,\"nfields\":0,\"rhs\":12}}],\"k\":false,\"isUnsafe\":false}}]}}}}\n",
+            "{{\"def\":{{\"name\":5,\"levelParams\":[],\"type\":5,\"value\":51,\"hints\":{{\"regular\":1}},\"safety\":\"safe\",\"all\":[5]}}}}\n",
+        ),
+        nat_prefix
+    );
+    let f3 = dir.write_file("poc3_overflow_rec_nat_add.ndjson", poc3.as_bytes());
+    let out3 = run_bin(
+        &[f3.to_str().unwrap(), "--strict-arena", "--verify-builtins"],
+        None,
+    );
+    assert_eq!(
+        out3.status.code(),
+        Some(1),
+        "PoC 3 (RecEntry::major overflow) must cleanly exit 1 without SIGABRT: stderr={}",
+        String::from_utf8_lossy(&out3.stderr)
+    );
 }

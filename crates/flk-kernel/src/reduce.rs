@@ -609,13 +609,22 @@ impl Check<'_> {
             return Ok(CoreStep::Done(t));
         };
         let (xs_start, xs_len) = self.arg_span(t);
+        let Some(prefix_len) = pos.checked_sub(r.indices as usize) else {
+            return Ok(CoreStep::Done(t));
+        };
+        let Some(tail_start) = pos.checked_add(1) else {
+            return Ok(CoreStep::Done(t));
+        };
+        let Some(tail_len) = xs_len.checked_sub(tail_start) else {
+            return Ok(CoreStep::Done(t));
+        };
         self.apply_rule_spans(
             rule,
             us,
             d,
-            (xs_start, pos - r.indices as usize),
+            (xs_start, prefix_len),
             (f_start + f_off, rule.fields as usize),
-            (xs_start + pos + 1, xs_len - pos - 1),
+            (xs_start + tail_start, tail_len),
         )
     }
 

@@ -712,6 +712,7 @@ pub(super) struct MergedClosure {
     pub(super) total_bytes: u64,
     pub(super) constants: usize,
     pub(super) upgrades: usize,
+    pub(super) cross_module_upgrades: usize,
     pub(super) private_files: usize,
 }
 
@@ -724,6 +725,7 @@ struct RangeArena {
     bytes: u64,
     constants: usize,
     upgrades: usize,
+    cross_module_upgrades: usize,
     private_files: usize,
 }
 
@@ -743,6 +745,7 @@ impl RangeArena {
             bytes: shard.bytes,
             constants: shard.constants,
             upgrades: shard.upgrades,
+            cross_module_upgrades: 0,
             private_files: usize::from(shard.has_private),
         }
     }
@@ -757,6 +760,7 @@ impl RangeArena {
             bytes: 0,
             constants: 0,
             upgrades: 0,
+            cross_module_upgrades: 0,
             private_files: 0,
         }
     }
@@ -775,6 +779,7 @@ impl RangeArena {
         })?;
         self.constants += src.constants;
         self.upgrades += src.upgrades;
+        self.cross_module_upgrades += src.cross_module_upgrades;
         self.private_files += src.private_files;
 
         if src.arena.num_names() == 1
@@ -861,7 +866,7 @@ impl RangeArena {
             }
         }
 
-        if let Err((m, e)) = merge_reexports_range(
+        match merge_reexports_range(
             &mut self.arena,
             start,
             first_block,
@@ -871,7 +876,12 @@ impl RangeArena {
             &mut self.deferred_prop_checks,
             &mut self.upgraded_from_axiom,
         ) {
-            record_err(&mut earliest_err, m, e);
+            Ok(merged_upgrades) => {
+                self.cross_module_upgrades += merged_upgrades;
+            }
+            Err((m, e)) => {
+                record_err(&mut earliest_err, m, e);
+            }
         }
 
         if let Some(err) = earliest_err {
@@ -974,6 +984,7 @@ pub(super) fn load_and_merge_ranges<J: Send>(
             total_bytes: 0,
             constants: 0,
             upgrades: 0,
+            cross_module_upgrades: 0,
             private_files: 0,
         });
     }
@@ -985,6 +996,7 @@ pub(super) fn load_and_merge_ranges<J: Send>(
             total_bytes: shard.bytes,
             constants: shard.constants,
             upgrades: shard.upgrades,
+            cross_module_upgrades: 0,
             private_files: usize::from(shard.has_private),
         });
     }
@@ -1006,6 +1018,7 @@ pub(super) fn load_and_merge_ranges<J: Send>(
             total_bytes: acc.bytes,
             constants: acc.constants,
             upgrades: acc.upgrades,
+            cross_module_upgrades: acc.cross_module_upgrades,
             private_files: acc.private_files,
         });
     }
@@ -1322,6 +1335,7 @@ pub(super) fn load_and_merge_ranges<J: Send>(
         total_bytes: acc.bytes,
         constants: acc.constants,
         upgrades: acc.upgrades,
+        cross_module_upgrades: acc.cross_module_upgrades,
         private_files: acc.private_files,
     })
 }
@@ -1413,6 +1427,8 @@ pub fn load_module_closure_parallel_with_digests(
         constants: merged.constants,
         unique_constants: merged.arena.num_decls(),
         expr_nodes: merged.arena.num_exprs(),
+        cross_module_upgrades: merged.cross_module_upgrades,
+        pre_sorted: false,
         discovery_time: loading - start,
         loading_time: end - loading,
         elapsed: end - start,

@@ -413,7 +413,10 @@ pub(crate) struct RecEntry {
 impl RecEntry {
     #[inline(always)]
     pub(crate) fn major(&self) -> usize {
-        (self.params + self.motives + self.minors + self.indices) as usize
+        (self.params as usize)
+            .saturating_add(self.motives as usize)
+            .saturating_add(self.minors as usize)
+            .saturating_add(self.indices as usize)
     }
 }
 
