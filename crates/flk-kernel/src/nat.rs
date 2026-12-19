@@ -7,7 +7,6 @@
 
 use num_bigint::BigUint;
 use num_traits::ToPrimitive;
-use rustc_hash::FxHashMap as Map;
 
 use super::source::{
     DeclKind, List, Name, ProgramView, SrcExpr, E, TAG_APP, TAG_BVAR, TAG_CONST, TAG_PI, TAG_SORT,
@@ -96,37 +95,94 @@ pub(crate) struct Primitives {
     pub(crate) bool_canonical: bool,
     pub(crate) min_op: Name,
     pub(crate) max_op: Name,
-    pub(crate) ops: Map<Name, NatOp>,
+    pub(crate) ops_bloom: u64,
+    pub(crate) ops_len: u8,
+    pub(crate) ops_names: [Name; 16],
+    pub(crate) ops_vals: [NatOp; 16],
+    pub(crate) ops_overflow: Vec<(Name, NatOp)>,
 }
 
 impl Primitives {
+    #[inline(always)]
+    fn op_bloom_mask(n: Name) -> u64 {
+        let h = n.wrapping_mul(0x9e37_79b1);
+        (1u64 << (h >> 26)) | (1u64 << ((h >> 20) & 63))
+    }
+
     #[inline(always)]
     pub(crate) fn nat_op(&self, n: Name) -> Option<NatOp> {
         if n < self.min_op || n > self.max_op {
             return None;
         }
-        self.ops.get(&n).copied()
+        let m = Self::op_bloom_mask(n);
+        if (self.ops_bloom & m) != m {
+            return None;
+        }
+        self.nat_op_lookup(n)
+    }
+
+    #[inline]
+    fn nat_op_lookup(&self, n: Name) -> Option<NatOp> {
+        let len = self.ops_len as usize;
+        for i in 0..len {
+            if self.ops_names[i] == n {
+                return Some(self.ops_vals[i]);
+            }
+        }
+        if !self.ops_overflow.is_empty() {
+            for &(k, v) in &self.ops_overflow {
+                if k == n {
+                    return Some(v);
+                }
+            }
+        }
+        None
     }
 
     pub(crate) fn clear_ops(&mut self) {
-        self.ops.clear();
         self.min_op = u32::MAX;
         self.max_op = 0;
+        self.ops_bloom = 0;
+        self.ops_len = 0;
+        self.ops_overflow.clear();
     }
 
     pub(crate) fn insert_op(&mut self, n: Name, op: NatOp) {
-        self.ops.insert(n, op);
         self.min_op = self.min_op.min(n);
         self.max_op = self.max_op.max(n);
+        self.ops_bloom |= Self::op_bloom_mask(n);
+        let len = self.ops_len as usize;
+        for i in 0..len {
+            if self.ops_names[i] == n {
+                self.ops_vals[i] = op;
+                return;
+            }
+        }
+        if len < self.ops_names.len() {
+            self.ops_names[len] = n;
+            self.ops_vals[len] = op;
+            self.ops_len = (len + 1) as u8;
+            return;
+        }
+        for (k, v) in &mut self.ops_overflow {
+            if *k == n {
+                *v = op;
+                return;
+            }
+        }
+        self.ops_overflow.push((n, op));
     }
 
     pub(crate) fn new(p: &ProgramView<'_>) -> Self {
         let wk = &p.well_known;
         let id = |opt: Option<crate::types::NameId>| opt.map_or(0, |n| n.0);
 
-        let mut ops = Map::default();
         let mut min_op = u32::MAX;
         let mut max_op = 0u32;
+        let mut ops_bloom = 0u64;
+        let mut ops_len = 0u8;
+        let mut ops_names = [0u32; 16];
+        let mut ops_vals = [NatOp::Add; 16];
         let pairs = [
             (wk.nat_add, NatOp::Add),
             (wk.nat_sub, NatOp::Sub),
@@ -145,9 +201,23 @@ impl Primitives {
         ];
         for (opt, op) in pairs {
             if let Some(n) = opt {
-                ops.insert(n.0, op);
-                min_op = min_op.min(n.0);
-                max_op = max_op.max(n.0);
+                let id = n.0;
+                min_op = min_op.min(id);
+                max_op = max_op.max(id);
+                ops_bloom |= Self::op_bloom_mask(id);
+                let mut found = false;
+                for i in 0..ops_len as usize {
+                    if ops_names[i] == id {
+                        ops_vals[i] = op;
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    ops_names[ops_len as usize] = id;
+                    ops_vals[ops_len as usize] = op;
+                    ops_len += 1;
+                }
             }
         }
 
@@ -306,7 +376,11 @@ impl Primitives {
             bool_canonical,
             min_op,
             max_op,
-            ops,
+            ops_bloom,
+            ops_len,
+            ops_names,
+            ops_vals,
+            ops_overflow: Vec::new(),
         }
     }
 }
