@@ -128,6 +128,7 @@ fn check_parses_arbitrary_order_and_all_options() {
         CheckRequest {
             id: Some("job".into()),
             kproof: "/tmp/Task.kproof".into(),
+            kproof_bytes: None,
             allowed_axioms: Some(vec![
                 "propext".into(),
                 "Classical.choice".into(),

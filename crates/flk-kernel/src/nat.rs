@@ -71,7 +71,7 @@ pub enum NatOp {
     Shr,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Primitives {
     pub(crate) nat: Name,
     pub(crate) zero: Name,
@@ -107,6 +107,35 @@ impl Primitives {
     fn op_bloom_mask(n: Name) -> u64 {
         let h = n.wrapping_mul(0x9e37_79b1);
         (1u64 << (h >> 26)) | (1u64 << ((h >> 20) & 63))
+    }
+
+    /// True if `n` matches any canonical Lean 4 built-in, literal companion, or native `Nat`
+    /// primitive tracked by `Primitives` (used by `V2Transaction` to invalidate memoized
+    /// literal/primitive validations whenever a built-in name is declared in a delta).
+    #[inline]
+    pub(crate) fn tracks_name(&self, n: Name) -> bool {
+        if n == 0 {
+            return false;
+        }
+        n == self.nat
+            || n == self.zero
+            || n == self.succ
+            || n == self.string
+            || n == self.char_ty
+            || n == self.char_of_nat
+            || n == self.list
+            || n == self.list_nil
+            || n == self.list_cons
+            || n == self.string_mk
+            || n == self.string_of_list
+            || n == self.string_of_byte_array
+            || n == self.byte_array
+            || n == self.is_valid_utf8
+            || n == self.bool_ty
+            || n == self.yes
+            || n == self.no
+            || n == self.eq_refl
+            || self.nat_op(n).is_some()
     }
 
     #[inline(always)]

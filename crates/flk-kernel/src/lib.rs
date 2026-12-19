@@ -119,7 +119,7 @@ use self::index::{fold, mix, DenseIndex, EqCache, Index, ValueCache};
 use self::level::{Levels, U};
 use self::locals::{absent, mark, merge};
 use self::nat::Primitives;
-use self::readback::format_name;
+use self::readback::{format_name, ReadbackScratch};
 use self::source::{
     DeclEntry, DeclKind, List, Name, OwnedFullCheckpoint, OwnedProgram, ProgramView, BVAR_MASK, E,
     NAT_COLD_BIG, NAT_INLINE_U32, NAT_TABLE_U64, PARTIAL_BIT, SKIPPED_UNSAFE, TAG_APP, TAG_BVAR,
@@ -515,6 +515,7 @@ pub(crate) struct Heap {
     /// Cold lazy binder source map (`Val` -> enclosing `Lam`/`Pi` `ExprId`, `u32::MAX` if absent),
     /// kept out of hot `Memo` cache lines and only grown on `Lam`/`Pi` evaluation.
     pub(crate) memo_src: Vec<E>,
+    pub(crate) clear_count: u64,
     deep_eval: EvalScratch,
 }
 
@@ -544,6 +545,7 @@ impl Heap {
             levels: Levels::new(),
             unique: 0,
             memo_src: Vec::new(),
+            clear_count: 0,
             deep_eval: EvalScratch::default(),
         };
         s.init();
@@ -624,19 +626,24 @@ impl Heap {
     }
 
     pub(crate) fn clear(&mut self) {
+        let next_clear = self.clear_count.wrapping_add(1);
         if self.val.len() > 700_000 || self.env.len() > 1_048_576 {
             *self = Self::new();
+            self.clear_count = next_clear;
             return;
         }
         self.clear_tables(1_048_576, 1_048_576);
+        self.clear_count = next_clear;
         self.init();
     }
 
     /// Clear all worker state including `SrcExpr`-keyed capture masks when a `Heap`
     /// may be reused against a mutated or rolled-back arena (`V2Transaction`).
     pub(crate) fn clear_for_new_program(&mut self) {
+        let next_clear = self.clear_count.wrapping_add(1);
         if self.val.len() > 700_000 || self.env.len() > 1_048_576 {
             *self = Self::new();
+            self.clear_count = next_clear;
             return;
         }
         self.clear_tables(1_048_576, 1_048_576);
@@ -644,6 +651,7 @@ impl Heap {
             self.env.shrink_to(65_536);
         }
         self.captures.clear_all();
+        self.clear_count = next_clear;
         self.init();
     }
 
@@ -651,8 +659,16 @@ impl Heap {
     /// capacities (~6 MiB total per worker) so large proof-wave spikes do not stay pinned in RSS
     /// or inflate per-wave table clearing overhead.
     pub(crate) fn clear_for_wave_reuse(&mut self) {
+        self.clear_for_reuse();
+    }
+
+    /// Compact reset for `V2Session` reusable daemon/batch worker heaps: keeps warm backing
+    /// allocations (especially the 4 MiB `ValueCache`) while shrinking large spikes.
+    pub(crate) fn clear_for_reuse(&mut self) {
+        let next_clear = self.clear_count.wrapping_add(1);
         if self.val.len() > 700_000 || self.env.len() > 1_048_576 {
             *self = Self::new();
+            self.clear_count = next_clear;
             return;
         }
         self.clear_tables(131_072, 131_072);
@@ -675,6 +691,7 @@ impl Heap {
             self.checked_binders = Map::default();
         }
         self.captures.clear_all();
+        self.clear_count = next_clear;
         self.init();
     }
 
@@ -4332,6 +4349,8 @@ pub struct V2Session {
     decl_unit_start: Vec<u32>,
     synced_decl_index_len: usize,
     synced_decl_blocks_len: usize,
+    tx_cache: Option<Box<TxQueryCache>>,
+    reusable_heaps: Vec<Option<Heap>>,
     arena_id: Option<u64>,
     verified_decl_len: usize,
     waves_verified: usize,
@@ -4355,6 +4374,8 @@ impl V2Session {
             decl_unit_start: Vec::new(),
             synced_decl_index_len: 0,
             synced_decl_blocks_len: 0,
+            tx_cache: None,
+            reusable_heaps: Vec::new(),
             arena_id: None,
             verified_decl_len: 0,
             waves_verified: 0,
@@ -4435,6 +4456,8 @@ impl V2Session {
                     decl_unit_start: Vec::new(),
                     synced_decl_index_len: 0,
                     synced_decl_blocks_len: 0,
+                    tx_cache: None,
+                    reusable_heaps: Vec::new(),
                     arena_id: Some(arena.arena_id()),
                     verified_decl_len: arena.decls.len(),
                     waves_verified: 0,
@@ -4517,6 +4540,8 @@ impl V2Session {
             decl_unit_start: Vec::new(),
             synced_decl_index_len: 0,
             synced_decl_blocks_len: 0,
+            tx_cache: None,
+            reusable_heaps: Vec::new(),
             arena_id: Some(arena.arena_id()),
             verified_decl_len: arena.decls.len(),
             waves_verified: 0,
@@ -4568,6 +4593,9 @@ impl V2Session {
         self.elided_proof_deps.rollback(ckpt.elided_deps);
         self.mark_worker_slots_dirty();
         self.invalidate_decl_index();
+        if let Some(cache) = self.tx_cache.as_mut() {
+            cache.invalidate();
+        }
         self.verified_decl_len = ckpt.verified_decl_len;
         self.waves_verified = ckpt.waves_verified;
         self.stats = ckpt.stats;
@@ -4651,6 +4679,18 @@ impl V2Session {
         let expected_arena_epoch = arena.mutation_epoch();
         let arena_ckpt = arena.checkpoint();
         let v2_ckpt = self.checkpoint(arena);
+        let mut query_cache = self.tx_cache.take().map(|b| *b).unwrap_or_default();
+        if let Some((cached_len, cached_epoch, _)) = query_cache.prim.as_ref() {
+            if *cached_len != self.owned.decls.len() || *cached_epoch != expected_arena_epoch {
+                query_cache.invalidate();
+            }
+        } else if query_cache.local_ctx.is_some() {
+            query_cache.invalidate();
+        }
+        if query_cache.transparency != TransparencyMode::All {
+            query_cache.invalidate_heap_and_ctx();
+            query_cache.transparency = TransparencyMode::All;
+        }
         V2Transaction {
             session: self,
             arena,
@@ -4667,7 +4707,7 @@ impl V2Session {
             committed: false,
             transparency: TransparencyMode::All,
             step_budget: u64::MAX,
-            query_cache: TxQueryCache::default(),
+            query_cache,
         }
     }
 
@@ -4721,6 +4761,46 @@ impl V2Session {
         upgraded_indices: &[usize],
         wave_policy: CheckPolicy,
     ) -> (KernelOutcome, CheckStats) {
+        self.check_delta_with_policy_impl(
+            arena,
+            num_threads,
+            extra_theorems,
+            upgraded_indices,
+            wave_policy,
+            true,
+        )
+    }
+
+    /// Ephemeral daemon variant of [`Self::check_delta_with_policy`] for callers that always
+    /// immediately invoke [`Self::rollback_delta`] (such as `--serve-kproof`): skips recording
+    /// `ElidedProofDepGraph` theorem val dependencies that would be immediately discarded on rollback.
+    pub fn check_delta_ephemeral_with_policy(
+        &mut self,
+        arena: &GlobalArena,
+        num_threads: usize,
+        extra_theorems: &[Decl],
+        upgraded_indices: &[usize],
+        wave_policy: CheckPolicy,
+    ) -> (KernelOutcome, CheckStats) {
+        self.check_delta_with_policy_impl(
+            arena,
+            num_threads,
+            extra_theorems,
+            upgraded_indices,
+            wave_policy,
+            false,
+        )
+    }
+
+    fn check_delta_with_policy_impl(
+        &mut self,
+        arena: &GlobalArena,
+        num_threads: usize,
+        extra_theorems: &[Decl],
+        upgraded_indices: &[usize],
+        wave_policy: CheckPolicy,
+        record_elided_deps: bool,
+    ) -> (KernelOutcome, CheckStats) {
         if self.failed {
             return (
                 KernelOutcome::Rejected(KernelError::new(
@@ -4735,6 +4815,9 @@ impl V2Session {
         }
         let wave_decl_start = self.verified_decl_len;
         let base_ckpt = self.checkpoint(arena);
+        if let Some(cache) = self.tx_cache.as_mut() {
+            cache.invalidate();
+        }
         let mut by_name_undo: Vec<(u32, u32)> = Vec::new();
         let mut decl_upgrade_undo: Vec<(usize, DeclEntry)> = Vec::new();
 
@@ -4748,6 +4831,7 @@ impl V2Session {
             Some(&mut by_name_undo),
             Some(&mut decl_upgrade_undo),
             false,
+            record_elided_deps,
         );
 
         // Always stash undo state so `rollback_delta()` restores the base identically whether
@@ -4758,6 +4842,220 @@ impl V2Session {
             decl_upgrade_undo,
         }));
         (outcome, delta_stats)
+    }
+
+    /// Verify a batch of independent candidate `Decl::Theorem` proofs staged above the base
+    /// checkpoint in `arena` in parallel across `num_threads` workers over one shared read-only
+    /// `ProgramView`.
+    ///
+    /// Every candidate runs with `checker.limit = base_decls_len` and `allow_partials = false`
+    /// without mutating `by_name` or `base_decls`, guaranteeing mathematical cross-candidate
+    /// isolation even when multiple candidates share the same theorem name or contain malformed
+    /// proofs. Unconditionally rolls back ephemeral expressions before returning.
+    pub fn check_batch_theorems_parallel(
+        &mut self,
+        arena: &GlobalArena,
+        candidate_theorems: &[Decl],
+        num_threads: usize,
+    ) -> Vec<KernelOutcome> {
+        let count = candidate_theorems.len();
+        if count == 0 {
+            return Vec::new();
+        }
+        if self.failed {
+            return vec![
+                KernelOutcome::Rejected(KernelError::new(
+                    "SESSION_FAILED",
+                    "streaming v2 session already aborted after a prior error",
+                ));
+                count
+            ];
+        }
+        if self.pending_delta.is_some() {
+            return vec![
+                KernelOutcome::Rejected(KernelError::new(
+                    "PENDING_DELTA",
+                    "cannot check batch while session has an uncommitted pending delta; call rollback_delta() first",
+                ));
+                count
+            ];
+        }
+        let was_failed = self.failed;
+        if let Err(outcome) = self.check_arena_identity(arena) {
+            self.failed = was_failed;
+            return vec![outcome; count];
+        }
+        if self.verified_decl_len != arena.decls.len() {
+            return vec![
+                KernelOutcome::Rejected(KernelError::new(
+                    "INVALID_WAVE_RANGE",
+                    format!(
+                        "batch theorem check requires verified_decl_len ({}) == arena.decls.len() ({})",
+                        self.verified_decl_len,
+                        arena.decls.len()
+                    ),
+                ));
+                count
+            ];
+        }
+
+        let ckpt = self.owned.checkpoint();
+        if let Err(err) = self.owned.sync_exprs(arena) {
+            self.owned.rollback_ephemeral(ckpt);
+            return vec![err.into_outcome(); count];
+        }
+        self.owned.refresh_well_known(arena);
+
+        let mut outcomes: Vec<Option<KernelOutcome>> = vec![None; count];
+        let mut valid_tasks: Vec<(usize, DeclEntry)> = Vec::with_capacity(count);
+        for (idx, decl) in candidate_theorems.iter().enumerate() {
+            match self.owned.translate_theorem_decl(arena, decl) {
+                Ok(entry) => valid_tasks.push((idx, entry)),
+                Err(err) => {
+                    let name = format_name(arena, decl.name());
+                    outcomes[idx] = Some(err.at(&name).into_outcome());
+                }
+            }
+        }
+
+        if !valid_tasks.is_empty() {
+            let workers = resolve_threads(num_threads).min(valid_tasks.len()).max(1);
+            if self.reusable_heaps.len() < workers {
+                self.reusable_heaps.resize_with(workers, || None);
+            }
+            let program = self.owned.view(arena);
+            let prim = Primitives::new(&program);
+
+            #[cfg(feature = "native-io")]
+            let use_parallel = workers > 1;
+            #[cfg(not(feature = "native-io"))]
+            let use_parallel = false;
+
+            if !use_parallel {
+                let heap = self.reusable_heaps[0].take().unwrap_or_default();
+                let mut checker = Check::with_heap(&program, prim, &self.naturals, heap, None);
+                for &(orig_idx, entry) in &valid_tasks {
+                    match checker.check_extra_theorem(entry) {
+                        Ok(()) => {
+                            outcomes[orig_idx] = Some(KernelOutcome::Accepted);
+                            if checker.h.val.len() > 32_768 || checker.h.env.len() > 32_768 {
+                                checker.h.clear_for_reuse();
+                            }
+                        }
+                        Err(err) => {
+                            outcomes[orig_idx] = Some(err.into_outcome());
+                            // Clear worker heap on any failure so a failed/malicious candidate can
+                            // never pollute caches for subsequent candidates on this worker.
+                            checker.h.clear_for_reuse();
+                        }
+                    }
+                }
+                checker.h.clear_for_reuse();
+                self.reusable_heaps[0] = Some(checker.h);
+            } else {
+                #[cfg(feature = "native-io")]
+                {
+                    const WORKER_STACK: usize = 8 * 1024 * 1024;
+                    let next = AtomicUsize::new(0);
+                    let worker_results: Vec<Vec<(usize, KernelOutcome)>> =
+                        std::thread::scope(|scope| {
+                            let mut joins = Vec::with_capacity(workers);
+                            for (worker_id, heap_slot) in
+                                self.reusable_heaps[..workers].iter_mut().enumerate()
+                            {
+                                let next = &next;
+                                let valid_tasks = &valid_tasks;
+                                let program = &program;
+                                let prim = prim.clone();
+                                let naturals = &self.naturals;
+                                let join = std::thread::Builder::new()
+                                    .name(format!("kernel-v2-b-{worker_id}"))
+                                    .stack_size(WORKER_STACK)
+                                    .spawn_scoped(scope, move || -> Vec<(usize, KernelOutcome)> {
+                                        let heap = heap_slot.take().unwrap_or_default();
+                                        let mut checker =
+                                            Check::with_heap(program, prim, naturals, heap, None);
+                                        let mut local_out = Vec::new();
+                                        loop {
+                                            let i = next.fetch_add(1, Ordering::Relaxed);
+                                            let Some(&(orig_idx, entry)) = valid_tasks.get(i)
+                                            else {
+                                                break;
+                                            };
+                                            match checker.check_extra_theorem(entry) {
+                                                Ok(()) => {
+                                                    local_out
+                                                        .push((orig_idx, KernelOutcome::Accepted));
+                                                    if checker.h.val.len() > 32_768
+                                                        || checker.h.env.len() > 32_768
+                                                    {
+                                                        checker.h.clear_for_reuse();
+                                                    }
+                                                }
+                                                Err(err) => {
+                                                    local_out.push((orig_idx, err.into_outcome()));
+                                                    checker.h.clear_for_reuse();
+                                                }
+                                            }
+                                        }
+                                        checker.h.clear_for_reuse();
+                                        *heap_slot = Some(checker.h);
+                                        local_out
+                                    });
+                                match join {
+                                    Ok(h) => joins.push(h),
+                                    Err(_) => break,
+                                }
+                            }
+                            let mut all = Vec::with_capacity(joins.len().max(1));
+                            if joins.is_empty() {
+                                // Fallback if OS refused to spawn any worker thread: never skip
+                                // verification of remaining tasks.
+                                let mut checker = Check::new(&program, prim, &self.naturals);
+                                let mut local_out = Vec::new();
+                                loop {
+                                    let i = next.fetch_add(1, Ordering::Relaxed);
+                                    let Some(&(orig_idx, entry)) = valid_tasks.get(i) else {
+                                        break;
+                                    };
+                                    match checker.check_extra_theorem(entry) {
+                                        Ok(()) => {
+                                            local_out.push((orig_idx, KernelOutcome::Accepted))
+                                        }
+                                        Err(err) => {
+                                            local_out.push((orig_idx, err.into_outcome()));
+                                            checker.h.clear_for_reuse();
+                                        }
+                                    }
+                                }
+                                all.push(local_out);
+                            } else {
+                                for j in joins {
+                                    if let Ok(part) = j.join() {
+                                        all.push(part);
+                                    }
+                                }
+                            }
+                            all
+                        });
+                    for part in worker_results {
+                        for (orig_idx, outcome) in part {
+                            outcomes[orig_idx] = Some(outcome);
+                        }
+                    }
+                }
+            }
+        }
+
+        self.owned.rollback_ephemeral(ckpt);
+        outcomes
+            .into_iter()
+            .map(|opt| {
+                opt.unwrap_or_else(|| {
+                    KernelOutcome::Declined("kernel_v2 worker thread panicked".to_string())
+                })
+            })
+            .collect()
     }
 
     /// Roll back the most recent `check_delta_with_policy()` call in O(delta) time,
@@ -4858,6 +5156,9 @@ impl V2Session {
         }
 
         let base_ckpt = self.checkpoint(arena);
+        if let Some(cache) = self.tx_cache.as_mut() {
+            cache.invalidate();
+        }
         let mut by_name_undo: Vec<(u32, u32)> = Vec::new();
         let rollback_wave = |session: &mut Self, mut by_name_undo: Vec<(u32, u32)>| {
             for decl in &arena.decls[wave_decl_start..] {
@@ -4974,6 +5275,9 @@ impl V2Session {
                 "PENDING_DELTA",
                 "cannot verify wave theorems while session has an uncommitted pending delta; call rollback_delta() first",
             ));
+        }
+        if let Some(cache) = self.tx_cache.as_mut() {
+            cache.invalidate();
         }
         if let Err(outcome) = self.check_arena_identity(arena) {
             return outcome;
@@ -5287,6 +5591,7 @@ impl V2Session {
             None,
             None,
             true,
+            true,
         );
         outcome
     }
@@ -5303,6 +5608,7 @@ impl V2Session {
         by_name_undo: Option<&mut Vec<(u32, u32)>>,
         mut decl_upgrade_undo: Option<&mut Vec<(usize, DeclEntry)>>,
         poison_on_error: bool,
+        record_elided_deps: bool,
     ) -> (KernelOutcome, CheckStats) {
         let mut delta_stats = CheckStats::default();
         if self.failed {
@@ -5320,6 +5626,9 @@ impl V2Session {
                 self.failed = was_failed;
             }
             return (outcome, delta_stats);
+        }
+        if let Some(cache) = self.tx_cache.as_mut() {
+            cache.invalidate();
         }
         if wave_decl_start != self.verified_decl_len || wave_decl_start > arena.decls.len() {
             if poison_on_error {
@@ -5661,13 +5970,32 @@ impl V2Session {
             if !need_level_sched {
                 let program = self.owned.view(arena);
                 let prim = Primitives::new(&program);
-                checked += run_groups(
-                    &program,
-                    &program.groups[delta.groups_start..],
-                    &prim,
-                    &self.naturals,
-                    workers,
-                )?;
+                let groups = &program.groups[delta.groups_start..];
+                if workers.min(groups.len()) <= 1 {
+                    let heap = self
+                        .reusable_heaps
+                        .iter_mut()
+                        .find_map(Option::take)
+                        .filter(|h| !h.val.is_empty())
+                        .unwrap_or_default();
+                    let mut checker = Check::with_heap(&program, prim, &self.naturals, heap, None);
+                    let res = (|| -> R<usize> {
+                        let mut n = 0usize;
+                        for &g in groups {
+                            n += checker.check_group(g)?;
+                        }
+                        Ok(n)
+                    })();
+                    checker.h.clear_for_reuse();
+                    if let Some(slot) = self.reusable_heaps.iter_mut().find(|s| s.is_none()) {
+                        *slot = Some(checker.h);
+                    } else {
+                        self.reusable_heaps.push(Some(checker.h));
+                    }
+                    checked += res?;
+                } else {
+                    checked += run_groups(&program, groups, &prim, &self.naturals, workers)?;
+                }
             } else {
                 for level in levels {
                     let mut lvl_groups: Vec<source::Group> = Vec::new();
@@ -5768,11 +6096,13 @@ impl V2Session {
                     );
                 }
                 self.verified_decl_len = arena.decls.len();
-                self.elided_proof_deps.record_theorem_vals(
-                    arena,
-                    materialized_theorem_slots,
-                    extra_theorems,
-                );
+                if record_elided_deps {
+                    self.elided_proof_deps.record_theorem_vals(
+                        arena,
+                        materialized_theorem_slots,
+                        extra_theorems,
+                    );
+                }
                 self.waves_verified += 1;
                 (KernelOutcome::Accepted, delta_stats)
             }
@@ -5929,6 +6259,7 @@ fn validate_tx_expr(arena: &GlobalArena, expr: ExprId) -> R<()> {
 struct CachedLocalCtx {
     decls: Vec<LocalDecl>,
     level_params: Vec<NameId>,
+    params_list: List,
     root_env: Env,
     fvar_vals: Map<u32, V>,
     local_to_fvar: Map<u32, FVarId>,
@@ -5938,8 +6269,10 @@ struct CachedLocalCtx {
 struct TxQueryCache {
     heap: Option<Heap>,
     compute: Option<ComputeScratch>,
+    readback: ReadbackScratch,
     prim: Option<(usize, u64, Primitives)>,
     local_ctx: Option<CachedLocalCtx>,
+    transparency: TransparencyMode,
 }
 
 impl TxQueryCache {
@@ -5948,6 +6281,7 @@ impl TxQueryCache {
             h.clear_for_new_program();
         }
         self.compute = None;
+        self.readback.prepare();
         self.prim = None;
         self.local_ctx = None;
     }
@@ -5994,6 +6328,7 @@ impl Check<'_> {
             *cached_slot = Some(CachedLocalCtx {
                 decls: Vec::with_capacity(ctx.len()),
                 level_params: level_params.to_vec(),
+                params_list,
                 root_env,
                 fvar_vals: Map::default(),
                 local_to_fvar: Map::default(),
@@ -6171,7 +6506,7 @@ impl<'a> V2Transaction<'a> {
         &mut self,
         ctx: &LocalCtx,
         level_params: &[NameId],
-        f: impl FnOnce(&mut Check<'_>, Env, &Map<u32, FVarId>) -> R<T>,
+        f: impl FnOnce(&mut Check<'_>, Env, &Map<u32, FVarId>, &mut ReadbackScratch) -> R<T>,
     ) -> Result<T, KernelError> {
         self.ensure_tx_ready()?;
         let expr_ckpt = self.session.owned.checkpoint();
@@ -6180,21 +6515,32 @@ impl<'a> V2Transaction<'a> {
             self.query_cache.invalidate();
             return Err(err.into_kernel_error());
         }
-        let params_list = self.intern_query_level_params(level_params)?;
+        // Keep `OwnedProgram`'s cached `WellKnownNames` / type annotations synchronized
+        // before constructing `ProgramView`, preventing ~24 hash rescans per query when
+        // new names were interned into `arena`.
+        self.session.owned.refresh_well_known(self.arena);
 
         let decl_len = self.session.owned.decls.len();
         let arena_epoch = self.arena.mutation_epoch();
+        let prim_valid = matches!(
+            self.query_cache.prim.as_ref(),
+            Some((cached_len, cached_epoch, _))
+                if *cached_len == decl_len && *cached_epoch == arena_epoch
+        );
+        if !prim_valid {
+            self.query_cache.invalidate_heap_and_ctx();
+            self.query_cache.prim = None;
+        }
+
+        let params_list = match self.query_cache.local_ctx.as_ref() {
+            Some(c) if c.level_params.as_slice() == level_params => c.params_list,
+            _ => self.intern_query_level_params(level_params)?,
+        };
+
         let program = self.session.owned.view(self.arena);
         let prim = match self.query_cache.prim.take() {
-            Some((cached_len, cached_epoch, p))
-                if cached_len == decl_len && cached_epoch == arena_epoch =>
-            {
-                p
-            }
-            _ => {
-                self.query_cache.invalidate_heap_and_ctx();
-                Primitives::new(&program)
-            }
+            Some((_, _, p)) => p,
+            None => Primitives::new(&program),
         };
 
         let mut heap = self.query_cache.heap.take().unwrap_or_default();
@@ -6213,14 +6559,18 @@ impl<'a> V2Transaction<'a> {
         checker.in_speculate = false;
 
         let mut cached_ctx = self.query_cache.local_ctx.take();
+        let readback_scratch = &mut self.query_cache.readback;
         let res = match checker.sync_local_ctx(ctx, level_params, params_list, &mut cached_ctx) {
             Ok(root_env) => {
+                let clears_after_sync = checker.h.clear_count;
                 let local_to_fvar = &cached_ctx
                     .as_ref()
                     .expect("cached local ctx populated")
                     .local_to_fvar;
-                let out = f(&mut checker, root_env, local_to_fvar);
-                if let Some(c) = cached_ctx.as_mut() {
+                let out = f(&mut checker, root_env, local_to_fvar, readback_scratch);
+                if checker.h.clear_count != clears_after_sync {
+                    cached_ctx = None;
+                } else if let Some(c) = cached_ctx.as_mut() {
                     c.fvar_vals = checker.fvar_vals.take().unwrap_or_default();
                 }
                 out
@@ -6234,6 +6584,7 @@ impl<'a> V2Transaction<'a> {
             Ok(_) => false,
         };
         self.query_cache.prim = Some((decl_len, arena_epoch, checker.prim));
+        self.query_cache.transparency = self.transparency;
         if reset_heap {
             checker.h.clear();
             self.query_cache.heap = Some(checker.h);
@@ -6346,22 +6697,40 @@ impl<'a> V2Transaction<'a> {
         if level_params.is_empty() {
             return Ok(0);
         }
-        let mut seen: Set<NameId> = Set::default();
-        let mut raw = Vec::with_capacity(level_params.len());
-        for &n in level_params {
-            if (n.0 as usize) >= self.arena.names.len() {
-                return Err(KernelError::new(
-                    "INVALID_LEVEL_PARAM",
-                    format!("level parameter name {} out of bounds", n.0),
-                ));
+        let mut raw = SmallArgs::new();
+        if level_params.len() <= 16 {
+            for (i, &n) in level_params.iter().enumerate() {
+                if (n.0 as usize) >= self.arena.names.len() {
+                    return Err(KernelError::new(
+                        "INVALID_LEVEL_PARAM",
+                        format!("level parameter name {} out of bounds", n.0),
+                    ));
+                }
+                if level_params[..i].contains(&n) {
+                    return Err(KernelError::new(
+                        "DUPLICATE_LEVEL_PARAM",
+                        format!("duplicate level parameter {}", format_name(self.arena, n)),
+                    ));
+                }
+                raw.push(n.0);
             }
-            if !seen.insert(n) {
-                return Err(KernelError::new(
-                    "DUPLICATE_LEVEL_PARAM",
-                    format!("duplicate level parameter {}", format_name(self.arena, n)),
-                ));
+        } else {
+            let mut seen: Set<NameId> = Set::default();
+            for &n in level_params {
+                if (n.0 as usize) >= self.arena.names.len() {
+                    return Err(KernelError::new(
+                        "INVALID_LEVEL_PARAM",
+                        format!("level parameter name {} out of bounds", n.0),
+                    ));
+                }
+                if !seen.insert(n) {
+                    return Err(KernelError::new(
+                        "DUPLICATE_LEVEL_PARAM",
+                        format!("duplicate level parameter {}", format_name(self.arena, n)),
+                    ));
+                }
+                raw.push(n.0);
             }
-            raw.push(n.0);
         }
         Ok(self.session.owned.lists.intern(&raw))
     }
@@ -6375,12 +6744,15 @@ impl<'a> V2Transaction<'a> {
         level_params: &[NameId],
     ) -> Result<ExprId, KernelError> {
         validate_tx_expr(self.arena, expr).map_err(V2Error::into_kernel_error)?;
-        let readback =
-            self.run_tx_query(ctx, level_params, |checker, root_env, local_to_fvar| {
+        let readback = self.run_tx_query(
+            ctx,
+            level_params,
+            |checker, root_env, local_to_fvar, rb_scratch| {
                 let v = checker.eval(expr.0, root_env)?;
                 let ty = checker.infer(v)?;
-                checker.readback_val(ty, level_params, local_to_fvar)
-            })?;
+                checker.readback_val_with_scratch(ty, level_params, local_to_fvar, rb_scratch)
+            },
+        )?;
         Ok(readback.intern_into(self.arena))
     }
 
@@ -6395,7 +6767,7 @@ impl<'a> V2Transaction<'a> {
     ) -> Result<(), KernelError> {
         validate_tx_expr(self.arena, expected_ty).map_err(V2Error::into_kernel_error)?;
         validate_tx_expr(self.arena, expr).map_err(V2Error::into_kernel_error)?;
-        self.run_tx_query(ctx, level_params, |checker, root_env, _| {
+        self.run_tx_query(ctx, level_params, |checker, root_env, _, _| {
             let exp_v = checker.eval(expected_ty.0, root_env)?;
             let _ = checker.sort(exp_v)?;
             let v = checker.eval(expr.0, root_env)?;
@@ -6413,7 +6785,7 @@ impl<'a> V2Transaction<'a> {
     ) -> Result<bool, KernelError> {
         validate_tx_expr(self.arena, lhs).map_err(V2Error::into_kernel_error)?;
         validate_tx_expr(self.arena, rhs).map_err(V2Error::into_kernel_error)?;
-        self.run_tx_query(ctx, level_params, |checker, root_env, _| {
+        self.run_tx_query(ctx, level_params, |checker, root_env, _, _| {
             let lv = checker.eval(lhs.0, root_env)?;
             let rv = checker.eval(rhs.0, root_env)?;
             checker.eq(lv, rv)
@@ -6429,12 +6801,15 @@ impl<'a> V2Transaction<'a> {
         level_params: &[NameId],
     ) -> Result<ExprId, KernelError> {
         validate_tx_expr(self.arena, expr).map_err(V2Error::into_kernel_error)?;
-        let readback =
-            self.run_tx_query(ctx, level_params, |checker, root_env, local_to_fvar| {
+        let readback = self.run_tx_query(
+            ctx,
+            level_params,
+            |checker, root_env, local_to_fvar, rb_scratch| {
                 let v = checker.eval(expr.0, root_env)?;
                 let w = checker.whnf(v)?;
-                checker.readback_val(w, level_params, local_to_fvar)
-            })?;
+                checker.readback_val_with_scratch(w, level_params, local_to_fvar, rb_scratch)
+            },
+        )?;
         Ok(readback.intern_into(self.arena))
     }
 
@@ -6447,8 +6822,8 @@ impl<'a> V2Transaction<'a> {
         sub_by_name_len: usize,
         sub_stats: CheckStats,
     ) -> Result<(), KernelError> {
-        self.invalidate_query_cache();
         let policy = self.session.config.policy;
+        let tx_transparency = self.transparency;
         let res: Result<(), KernelError> = (|| {
             self.session
                 .owned
@@ -6465,31 +6840,99 @@ impl<'a> V2Transaction<'a> {
                     None,
                 )
                 .map_err(V2Error::into_kernel_error)?;
-            let checked = {
+
+            let arena_epoch = self.arena.mutation_epoch();
+            let (checked, new_prim, out_heap, out_compute, cleared_after) = {
                 let program = self.session.owned.view(self.arena);
-                let prim = Primitives::new(&program);
-                let mut checker = Check::new(&program, prim, &self.session.naturals);
+                let new_prim = Primitives::new(&program);
+                let prim_or_epoch_changed = match self.query_cache.prim.as_ref() {
+                    Some((_, cached_epoch, old)) => {
+                        *old != new_prim || *cached_epoch != arena_epoch
+                    }
+                    None => true,
+                };
+                let delta_touches_prim = self.arena.decls[decl_start..]
+                    .iter()
+                    .any(|d| new_prim.tracks_name(d.name().0));
+
+                let mut heap = self.query_cache.heap.take().unwrap_or_default();
+                let mut compute = self.query_cache.compute.take();
+                // Kernel declaration checking ALWAYS runs in `TransparencyMode::All`.
+                // - Clear `heap`, `compute`, and `local_ctx` whenever transparency differs, the
+                //   cached `Primitives` / arena epoch changed, any newly appended declaration
+                //   touches a built-in/literal companion (preventing stale `memo[v_str].ty` from
+                //   bypassing `validate_string()` after e.g. a later `Char.ofNat`), or heap size
+                //   exceeds the warm threshold.
+                // - Otherwise retain warm base evaluations while clearing `heap.eval` and
+                //   `heap.equal` in O(1) so `Env = 0` query `FVar` evaluations and pre-definition
+                //   negative `EqCache` entries cannot leak across `add_decl`.
+                if tx_transparency != TransparencyMode::All
+                    || prim_or_epoch_changed
+                    || delta_touches_prim
+                    || heap.val.len() > 262_144
+                    || heap.env.len() > 262_144
+                    || heap.big_bytes > (16 << 20)
+                {
+                    heap.clear();
+                    compute = None;
+                    self.query_cache.local_ctx = None;
+                } else {
+                    heap.eval.clear();
+                    heap.equal.clear();
+                }
+                let mut checker = Check::with_heap(
+                    &program,
+                    new_prim.clone(),
+                    &self.session.naturals,
+                    heap,
+                    compute,
+                );
+                let clears_before = checker.h.clear_count;
                 let mut n = 0usize;
-                for &g in &program.groups[delta.groups_start..] {
-                    n += checker.check_group(g).map_err(V2Error::into_kernel_error)?;
-                }
-                if program.first_decline.is_none() {
-                    let partials = &program.compiler_partials[delta.partials_start..];
-                    for &d in partials {
-                        checker
-                            .check_partial_type(d)
-                            .map_err(V2Error::into_kernel_error)?;
+                let check_res: Result<(), KernelError> = (|| {
+                    for &g in &program.groups[delta.groups_start..] {
+                        n += checker.check_group(g).map_err(V2Error::into_kernel_error)?;
                     }
-                    for &d in partials {
-                        checker
-                            .check_partial_body(d)
-                            .map_err(V2Error::into_kernel_error)?;
+                    if program.first_decline.is_none() {
+                        let partials = &program.compiler_partials[delta.partials_start..];
+                        for &d in partials {
+                            checker
+                                .check_partial_type(d)
+                                .map_err(V2Error::into_kernel_error)?;
+                        }
+                        for &d in partials {
+                            checker
+                                .check_partial_body(d)
+                                .map_err(V2Error::into_kernel_error)?;
+                        }
+                        n += partials.len();
                     }
-                    n += partials.len();
+                    Ok(())
+                })();
+                let has_partials = program.first_decline.is_none()
+                    && delta.partials_start < program.compiler_partials.len();
+                if let Err(err) = check_res {
+                    checker.h.clear_for_new_program();
+                    self.query_cache.heap = Some(checker.h);
+                    return Err(err);
                 }
-                n
+                // Clear cached evaluations after `allow_partials = true` OR if the transaction's
+                // active transparency mode is stricter than `TransparencyMode::All`.
+                // Also detect any `Heap::maybe_clear()` inside `check_group` so `CachedLocalCtx`
+                // never retains dangling `Env` / `V` handles pointing into a cleared heap!
+                let need_clear_after = has_partials || tx_transparency != TransparencyMode::All;
+                if need_clear_after {
+                    checker.h.clear();
+                    checker.compute = None;
+                }
+                let heap_was_cleared = need_clear_after || checker.h.clear_count != clears_before;
+                (n, new_prim, checker.h, checker.compute, heap_was_cleared)
             };
+
             if let Some(decline_name) = self.session.owned.first_decline {
+                let mut h = out_heap;
+                h.clear_for_new_program();
+                self.query_cache.heap = Some(h);
                 return Err(KernelError::new(
                     "DECLINED",
                     format!(
@@ -6504,6 +6947,17 @@ impl<'a> V2Transaction<'a> {
             self.session.stats.trust_axioms += delta.trust_axioms;
             self.session.stats.inductive_blocks += delta.inductive_blocks;
             self.session.verified_decl_len = self.arena.decls.len();
+
+            self.query_cache.heap = Some(out_heap);
+            self.query_cache.compute = out_compute;
+            self.query_cache.prim = Some((
+                self.session.owned.decls.len(),
+                self.arena.mutation_epoch(),
+                new_prim,
+            ));
+            if cleared_after {
+                self.query_cache.local_ctx = None;
+            }
             Ok(())
         })();
 
@@ -6523,6 +6977,7 @@ impl<'a> V2Transaction<'a> {
             self.session.verified_decl_len = decl_start;
             self.arena.rollback(sub_arena_ckpt);
             self.expected_arena_epoch = self.arena.mutation_epoch();
+            self.query_cache.invalidate();
         }
         res
     }
@@ -6706,6 +7161,9 @@ impl<'a> V2Transaction<'a> {
         self.session.pending_delta = None;
         self.by_name_undo.clear();
         self.decl_upgrade_undo.clear();
+        self.query_cache.transparency = self.transparency;
+        let cache = std::mem::take(&mut self.query_cache);
+        self.session.tx_cache = Some(Box::new(cache));
         self.committed = true;
         Ok(())
     }
@@ -6761,6 +7219,9 @@ impl Drop for V2Transaction<'_> {
                 return;
             }
             self.arena.rollback(self.arena_ckpt);
+            self.query_cache.invalidate();
+            let cache = std::mem::take(&mut self.query_cache);
+            self.session.tx_cache = Some(Box::new(cache));
         }
     }
 }
@@ -9064,5 +9525,1014 @@ mod eval_workspace_tests {
             2,
             "v(Val::Sort(0)) must hit existing ids entry instead of allocating duplicate V=2"
         );
+    }
+
+    #[test]
+    fn issue390_v2tx_monotonic_add_decl_preserves_cache_and_rollback_invalidates() {
+        use crate::types::{BinderInfo, DefinitionSafety, LevelId, ReducibilityHints};
+
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let l1 = arena.intern_level(crate::types::LevelNode::Succ(LevelId::ZERO));
+        let type0 = arena.intern_sort(l1);
+        let b0 = arena.intern_bvar(0);
+        let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+        let n_p = arena.intern_name_str(NameId::ANONYMOUS, "P");
+
+        let n_a = arena.intern_name_str(NameId::ANONYMOUS, "BaseProp");
+        arena.push_decl(Decl::Axiom {
+            name: n_a,
+            level_params: Box::default(),
+            ty: prop,
+            is_unsafe: false,
+        });
+        let e_a = arena.intern_const(n_a, &[]);
+        // Regular (non-reducible) definition: `def RegDef : Prop := BaseProp`
+        let n_reg = arena.intern_name_str(NameId::ANONYMOUS, "RegDef");
+        arena.push_decl(Decl::Definition {
+            name: n_reg,
+            level_params: Box::default(),
+            ty: prop,
+            val: e_a,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: vec![n_reg].into(),
+        });
+        // Abbrev (reducible) definition: `abbrev AbbrDef : Prop := BaseProp`
+        let n_abbr = arena.intern_name_str(NameId::ANONYMOUS, "AbbrDef");
+        arena.push_decl(Decl::Definition {
+            name: n_abbr,
+            level_params: Box::default(),
+            ty: prop,
+            val: e_a,
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: vec![n_abbr].into(),
+        });
+        // Opaque definition: `opaque OpaqueDef : Prop := BaseProp`
+        let n_op = arena.intern_name_str(NameId::ANONYMOUS, "OpaqueDef");
+        arena.push_decl(Decl::Opaque {
+            name: n_op,
+            level_params: Box::default(),
+            ty: prop,
+            val: e_a,
+            is_unsafe: false,
+            all: vec![n_op].into(),
+        });
+
+        let (session_res, _) = V2Session::from_arena(
+            &arena,
+            CheckConfig {
+                num_threads: 1,
+                policy: CheckPolicy::StrictArena,
+                ..CheckConfig::default()
+            },
+        );
+        let mut session = session_res.expect("base session");
+
+        let e_reg = arena.intern_const(n_reg, &[]);
+        let e_abbr = arena.intern_const(n_abbr, &[]);
+        let e_op = arena.intern_const(n_op, &[]);
+
+        // Tx 1: Warm query cache with FVar local context, then monotonic `add_decl`, verify
+        // warm heap reuse, FVar non-leakage on Env=0, and TransparencyMode differential parity.
+        {
+            let mut tx = session.begin_tx(&mut arena);
+            let mut lctx = LocalCtx::new();
+            let fv = FVarId(1);
+            lctx.push_local(fv, n_x, prop).expect("push local");
+            let e_fv = tx.arena_mut().intern_fvar(fv);
+
+            // Warm query in `All` mode (also evaluates `FVar` on `Env = 0`).
+            let fv_ty = tx.infer_expr(&lctx, e_fv, &[]).expect("infer fvar");
+            assert_eq!(fv_ty, prop);
+            assert!(tx
+                .is_def_eq(&lctx, e_reg, e_a, &[])
+                .expect("reg == a in All"));
+            assert!(tx
+                .is_def_eq(&lctx, e_abbr, e_a, &[])
+                .expect("abbr == a in All"));
+            assert!(!tx.is_def_eq(&lctx, e_op, e_a, &[]).expect("opaque != a"));
+            let vals_before_add = tx
+                .query_cache
+                .heap
+                .as_ref()
+                .map(|h| h.val.len())
+                .unwrap_or(0);
+            assert!(vals_before_add > 2, "heap should be warm before add_decl");
+
+            // Monotonic `add_decl` in `TransparencyMode::All` must preserve warm `Heap` while
+            // NOT leaking `FVar`s from `Env = 0`!
+            let n_id_thm = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "IdThm");
+            let id_ty = tx
+                .arena_mut()
+                .intern_forall(n_p, e_a, e_a, BinderInfo::Default);
+            let id_val = tx.arena_mut().intern_lam(n_p, e_a, b0, BinderInfo::Default);
+            tx.add_decl(Decl::Theorem {
+                name: n_id_thm,
+                level_params: Box::default(),
+                ty: id_ty,
+                val: id_val,
+                all: vec![n_id_thm].into(),
+            })
+            .expect("monotonic add_decl succeeds");
+            let vals_after_add = tx
+                .query_cache
+                .heap
+                .as_ref()
+                .map(|h| h.val.len())
+                .unwrap_or(0);
+            assert!(
+                vals_after_add >= vals_before_add,
+                "monotonic add_decl in All mode must preserve warm Heap: before={vals_before_add}, after={vals_after_add}"
+            );
+
+            // Adding an ill-typed decl mentioning `FVar` must still fail cleanly and roll back
+            // ONLY that decl while leaving the transaction usable.
+            let n_bad_fv = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "BadFv");
+            let bad_res = tx.add_decl(Decl::Theorem {
+                name: n_bad_fv,
+                level_params: Box::default(),
+                ty: prop,
+                val: e_fv,
+                all: vec![n_bad_fv].into(),
+            });
+            assert!(bad_res.is_err(), "FVar in closed decl must be rejected");
+
+            // Switch to `Reducible` mode: `RegDef` must NOT unfold, `AbbrDef` MUST unfold,
+            // AND adding a theorem whose proof relies on `RegDef == BaseProp` must still succeed
+            // (declaration checking always uses `TransparencyMode::All`, then clears the heap so
+            // `All` reductions never leak back into `Reducible` queries!).
+            tx.set_transparency(TransparencyMode::Reducible);
+            assert!(
+                !tx.is_def_eq(&lctx, e_reg, e_a, &[])
+                    .expect("reg != a in Reducible"),
+                "RegDef must stay opaque in Reducible mode"
+            );
+            assert!(
+                tx.is_def_eq(&lctx, e_abbr, e_a, &[])
+                    .expect("abbr == a in Reducible"),
+                "AbbrDef must unfold in Reducible mode"
+            );
+
+            let n_reg_thm = tx
+                .arena_mut()
+                .intern_name_str(NameId::ANONYMOUS, "RegEqThm");
+            let reg_to_a = tx
+                .arena_mut()
+                .intern_forall(n_x, e_reg, e_a, BinderInfo::Default);
+            let lam_reg = tx
+                .arena_mut()
+                .intern_lam(n_x, e_reg, b0, BinderInfo::Default);
+            tx.add_decl(Decl::Theorem {
+                name: n_reg_thm,
+                level_params: Box::default(),
+                ty: reg_to_a,
+                val: lam_reg,
+                all: vec![n_reg_thm].into(),
+            })
+            .expect("decl check in Reducible tx still uses All transparency");
+
+            // After `add_decl` in `Reducible` mode, `RegDef` must STILL NOT unfold in queries!
+            assert!(
+                !tx.is_def_eq(&lctx, e_reg, e_a, &[])
+                    .expect("reg != a after add_decl in Reducible"),
+                "All-mode decl checking must NEVER leak into Reducible query cache"
+            );
+            assert_eq!(
+                tx.whnf(&lctx, e_reg, &[]).expect("whnf reg in Reducible"),
+                e_reg
+            );
+            assert_eq!(
+                tx.whnf(&lctx, e_abbr, &[]).expect("whnf abbr in Reducible"),
+                e_a
+            );
+
+            // Switch back to `All` and commit: warm cache must return to `V2Session`!
+            tx.set_transparency(TransparencyMode::All);
+            assert_eq!(tx.whnf(&lctx, e_reg, &[]).expect("whnf reg in All"), e_a);
+            tx.try_commit().expect("commit tx 1");
+        }
+        assert!(
+            session.tx_cache.is_some(),
+            "committed tx must return warm tx_cache to V2Session"
+        );
+
+        // Tx 2: Add a new definition `TempDef : Type := Prop`, query it, then ROLLBACK (drop).
+        let n_temp = arena.intern_name_str(NameId::ANONYMOUS, "TempDef");
+        {
+            let mut tx = session.begin_tx(&mut arena);
+            tx.add_decl(Decl::Definition {
+                name: n_temp,
+                level_params: Box::default(),
+                ty: type0,
+                val: prop,
+                hints: ReducibilityHints::Abbrev,
+                safety: DefinitionSafety::Safe,
+                all: vec![n_temp].into(),
+            })
+            .expect("add TempDef");
+            let e_t = tx.arena_mut().intern_const(n_temp, &[]);
+            assert_eq!(
+                tx.whnf(&LocalCtx::new(), e_t, &[]).expect("whnf TempDef"),
+                prop
+            );
+            tx.rollback();
+        }
+        // After rollback, `TempDef` must no longer exist in `session` or `arena`!
+        let n_temp_again = arena.intern_name_str(NameId::ANONYMOUS, "TempDef");
+        let e_temp = arena.intern_const(n_temp_again, &[]);
+        {
+            let mut tx = session.begin_tx(&mut arena);
+            assert!(
+                tx.infer_expr(&LocalCtx::new(), e_temp, &[]).is_err(),
+                "rolled-back TempDef must not remain visible in next tx"
+            );
+            // Existing committed `RegEqThm` MUST still be visible and match fresh cold check.
+            let n_reg_thm = tx
+                .arena()
+                .lookup_name_path(&["RegEqThm"])
+                .expect("committed RegEqThm");
+            let e_reg_thm = tx.arena_mut().intern_const(n_reg_thm, &[]);
+            assert!(
+                tx.infer_expr(&LocalCtx::new(), e_reg_thm, &[]).is_ok(),
+                "committed RegEqThm must remain typeable"
+            );
+            tx.try_commit().expect("commit tx 2");
+        }
+    }
+
+    #[test]
+    fn issue390_p0_well_known_rollback_prevents_name_aliasing_and_trust_compiler_bypass() {
+        use crate::types::{
+            BinderInfo, DefinitionSafety, LevelId, LevelNode, RecursorRule, ReducibilityHints,
+        };
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = arena.intern_sort(l1);
+        let u_name = arena.intern_name_str(NameId::ANONYMOUS, "u");
+        let l_u = arena.intern_level(LevelNode::Param(u_name));
+        let sort_u = arena.intern_sort(l_u);
+        let b0 = arena.intern_bvar(0);
+        let b1 = arena.intern_bvar(1);
+        let b2 = arena.intern_bvar(2);
+        let b3 = arena.intern_bvar(3);
+
+        // Minimal canonical Nat + Eq base (intentionally WITHOUT `Nat.add` or `Lean.trustCompiler`).
+        let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let n_zero = arena.intern_name_str(n_nat, "zero");
+        let n_succ = arena.intern_name_str(n_nat, "succ");
+        let n_nat_rec = arena.intern_name_str(n_nat, "rec");
+        let e_nat = arena.intern_const(n_nat, &[]);
+        let e_zero = arena.intern_const(n_zero, &[]);
+        let e_succ = arena.intern_const(n_succ, &[]);
+        let nat_to_nat = arena.intern_forall(NameId::ANONYMOUS, e_nat, e_nat, BinderInfo::Default);
+        let mot_ty = arena.intern_forall(NameId::ANONYMOUS, e_nat, sort_u, BinderInfo::Default);
+        // Nat.rec.{u} : (motive : Nat -> Sort u) -> motive 0 -> ((n : Nat) -> motive n -> motive (succ n)) -> (t : Nat) -> motive t
+        let m_zero = arena.intern_app(b0, e_zero);
+        let m_b0 = arena.intern_app(b2, b0);
+        let succ_b1 = arena.intern_app(e_succ, b1);
+        let m_succ_b1 = arena.intern_app(b3, succ_b1);
+        let step_body =
+            arena.intern_forall(NameId::ANONYMOUS, m_b0, m_succ_b1, BinderInfo::Default);
+        let step_ty = arena.intern_forall(NameId::ANONYMOUS, e_nat, step_body, BinderInfo::Default);
+        let m_t = arena.intern_app(b3, b0);
+        let t_ty = arena.intern_forall(NameId::ANONYMOUS, e_nat, m_t, BinderInfo::Default);
+        let rec_ty_2 = arena.intern_forall(NameId::ANONYMOUS, step_ty, t_ty, BinderInfo::Default);
+        let rec_ty_1 =
+            arena.intern_forall(NameId::ANONYMOUS, m_zero, rec_ty_2, BinderInfo::Default);
+        let rec_ty = arena.intern_forall(NameId::ANONYMOUS, mot_ty, rec_ty_1, BinderInfo::Default);
+        let rz_2 = arena.intern_lam(NameId::ANONYMOUS, step_ty, b1, BinderInfo::Default);
+        let rz_1 = arena.intern_lam(NameId::ANONYMOUS, m_zero, rz_2, BinderInfo::Default);
+        let rule_zero_rhs = arena.intern_lam(NameId::ANONYMOUS, mot_ty, rz_1, BinderInfo::Default);
+        // rule_succ_rhs: fun motive z s n => s n (Nat.rec.{u} motive z s n)
+        let e_nat_rec_u = arena.intern_const(n_nat_rec, &[l_u]);
+        let r1 = arena.intern_app(e_nat_rec_u, b3);
+        let r2 = arena.intern_app(r1, b2);
+        let r3 = arena.intern_app(r2, b1);
+        let rec_app = arena.intern_app(r3, b0);
+        let s_n = arena.intern_app(b1, b0);
+        let s_n_rec = arena.intern_app(s_n, rec_app);
+        let rs_3 = arena.intern_lam(NameId::ANONYMOUS, e_nat, s_n_rec, BinderInfo::Default);
+        let rs_2 = arena.intern_lam(NameId::ANONYMOUS, step_ty, rs_3, BinderInfo::Default);
+        let rs_1 = arena.intern_lam(NameId::ANONYMOUS, m_zero, rs_2, BinderInfo::Default);
+        let rule_succ_rhs = arena.intern_lam(NameId::ANONYMOUS, mot_ty, rs_1, BinderInfo::Default);
+        arena.push_inductive_block(
+            vec![InductiveInfo {
+                name: n_nat,
+                level_params: Box::default(),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([n_nat]),
+                ctors: Box::new([n_zero, n_succ]),
+                num_nested: 0,
+                is_rec: true,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![
+                ConstructorInfo {
+                    name: n_zero,
+                    level_params: Box::default(),
+                    ty: e_nat,
+                    indep_ind: n_nat,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+                ConstructorInfo {
+                    name: n_succ,
+                    level_params: Box::default(),
+                    ty: nat_to_nat,
+                    indep_ind: n_nat,
+                    cidx: 1,
+                    num_params: 0,
+                    num_fields: 1,
+                    is_unsafe: false,
+                },
+            ],
+            vec![RecursorInfo {
+                name: n_nat_rec,
+                level_params: Box::new([u_name]),
+                ty: rec_ty,
+                all: Box::new([n_nat]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
+                rules: Box::new([
+                    RecursorRule {
+                        ctor: n_zero,
+                        nfields: 0,
+                        rhs: rule_zero_rhs,
+                    },
+                    RecursorRule {
+                        ctor: n_succ,
+                        nfields: 1,
+                        rhs: rule_succ_rhs,
+                    },
+                ]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        let (session, _) = V2Session::from_arena(
+            &arena,
+            CheckConfig {
+                num_threads: 1,
+                policy: CheckPolicy::StrictArena,
+                ..CheckConfig::default()
+            },
+        );
+        let mut session = session.expect("canonical Nat base accepted");
+        let base_ckpt = arena.checkpoint();
+
+        // Step 1 (batch request): intern `"Nat.add"` ONLY as an ephemeral name (not a decl) so
+        // `refresh_well_known` caches `nat_add = Some(NameId(N))`, then roll back!
+        let n_nat_add_ephem = arena.intern_name_str(n_nat, "add");
+        let n_ok = arena.intern_name_str(NameId::ANONYMOUS, "OkThm");
+        // `∀ (P : Prop), P → P` lives in `Prop` (impredicative!), with `"Nat.add"` as binder name.
+        let p_imp_p = arena.intern_forall(n_nat_add_ephem, b0, b1, BinderInfo::Default);
+        let thm_ty = arena.intern_forall(n_nat_add_ephem, prop, p_imp_p, BinderInfo::Default);
+        let lam_inner = arena.intern_lam(n_nat_add_ephem, b0, b0, BinderInfo::Default);
+        let id_prop = arena.intern_lam(n_nat_add_ephem, prop, lam_inner, BinderInfo::Default);
+        let ok_thm = Decl::Theorem {
+            name: n_ok,
+            level_params: Box::default(),
+            ty: thm_ty,
+            val: id_prop,
+            all: Box::new([n_ok]),
+        };
+        let outs = session.check_batch_theorems_parallel(&arena, &[ok_thm], 1);
+        assert!(
+            matches!(outs.as_slice(), [KernelOutcome::Accepted]),
+            "expected Accepted, got {outs:?}"
+        );
+        arena.rollback(base_ckpt);
+
+        // Step 2 (subsequent tx): intern `"Evil"` occupying the EXACT SAME `NameId(N)` as
+        // ephemeral `"Nat.add"`, define `def Evil (_ _ : Nat) : Nat := 0`, and check whether
+        // `Evil 1 1` is falsely reduced via `NatOp::Add` to `2`!
+        let n_evil = arena.intern_name_str(NameId::ANONYMOUS, "Evil");
+        assert_eq!(
+            n_evil, n_nat_add_ephem,
+            "rolled-back slot must be reused by Evil to exercise NameId aliasing"
+        );
+        let nat_bin_inner =
+            arena.intern_forall(NameId::ANONYMOUS, e_nat, e_nat, BinderInfo::Default);
+        let nat_bin_ty =
+            arena.intern_forall(NameId::ANONYMOUS, e_nat, nat_bin_inner, BinderInfo::Default);
+        let evil_inner = arena.intern_lam(NameId::ANONYMOUS, e_nat, e_zero, BinderInfo::Default);
+        let evil_val = arena.intern_lam(NameId::ANONYMOUS, e_nat, evil_inner, BinderInfo::Default);
+        {
+            let mut tx = session.begin_tx(&mut arena);
+            tx.add_decl(Decl::Definition {
+                name: n_evil,
+                level_params: Box::default(),
+                ty: nat_bin_ty,
+                val: evil_val,
+                hints: ReducibilityHints::Regular(1),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_evil]),
+            })
+            .expect("Evil definition is well-typed");
+            let e_evil = tx.arena_mut().intern_const(n_evil, &[]);
+            let lit1 = tx.arena_mut().intern_nat_u64(1);
+            let lit2 = tx.arena_mut().intern_nat_u64(2);
+            let evil_1_1 = tx.arena_mut().intern_app(e_evil, lit1);
+            let evil_1_1 = tx.arena_mut().intern_app(evil_1_1, lit1);
+            assert!(
+                !tx.is_def_eq(&LocalCtx::new(), evil_1_1, lit2, &[])
+                    .expect("is_def_eq"),
+                "Evil 1 1 must NEVER alias Nat.add and reduce to 2 after rollback!"
+            );
+            assert!(
+                tx.is_def_eq(&LocalCtx::new(), evil_1_1, e_zero, &[])
+                    .expect("is_def_eq zero"),
+                "Evil 1 1 must reduce by its actual definition to 0"
+            );
+            tx.rollback();
+        }
+
+        // Step 3 (compiler axiom bypass test): intern `Lean.trustCompiler` in a rolled-back
+        // transaction, then declare `axiom Lean.trustCompiler : Prop` at a shifted NameId and
+        // verify StrictArena STILL declines it!
+        {
+            let mut tx = session.begin_tx(&mut arena);
+            let n_lean = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "Lean");
+            let _n_tc = tx.arena_mut().intern_name_str(n_lean, "trustCompiler");
+            let _ = tx.infer_expr(&LocalCtx::new(), prop, &[]).expect("query");
+            tx.rollback();
+        }
+        {
+            let mut tx = session.begin_tx(&mut arena);
+            let _pad1 = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "Pad1");
+            let _pad2 = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "Pad2");
+            let n_lean = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "Lean");
+            let n_tc = tx.arena_mut().intern_name_str(n_lean, "trustCompiler");
+            let err = tx
+                .add_decl(Decl::Axiom {
+                    name: n_tc,
+                    level_params: Box::default(),
+                    ty: prop,
+                    is_unsafe: false,
+                })
+                .expect_err("Lean.trustCompiler must still be declined after prior rollback");
+            assert_eq!(err.code, "DECLINED");
+            tx.rollback();
+        }
+    }
+
+    #[test]
+    fn issue390_p0_tx_add_decl_heap_maybe_clear_invalidates_cached_local_ctx() {
+        use crate::types::{BinderInfo, LevelId};
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let n_p = arena.intern_name_str(NameId::ANONYMOUS, "P");
+        let n_u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+        let e_p = arena.intern_const(n_p, &[]);
+        arena.push_decl(Decl::Axiom {
+            name: n_p,
+            level_params: Box::default(),
+            ty: prop,
+            is_unsafe: false,
+        });
+        let (session, _) = V2Session::from_arena(&arena, CheckConfig::default());
+        let mut session = session.expect("base ok");
+        let mut tx = session.begin_tx(&mut arena);
+
+        let mut lctx = LocalCtx::new();
+        let fv = FVarId(1);
+        lctx.push_local(fv, n_p, e_p).expect("push local");
+        let e_fv = tx.arena_mut().intern_fvar(fv);
+
+        // Prime `query_cache.local_ctx` with universe parameter `u` (so `root_env == Env(1)`).
+        assert_eq!(
+            tx.infer_expr(&lctx, e_fv, &[n_u]).expect("primed infer"),
+            e_p
+        );
+        assert!(tx.query_cache.local_ctx.is_some());
+
+        // Prime `query_cache.heap` right below `verify_appended_tx_slice`'s pre-check threshold
+        // (`val.len() <= 262_144`), then type-check a shallow balanced theorem allocating ~102k
+        // distinct `Val`s so `check_group` crosses `Heap::maybe_clear()`'s `350_000` trigger.
+        let n_f2 = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "f2");
+        let p_to_p = tx
+            .arena_mut()
+            .intern_forall(NameId::ANONYMOUS, e_p, e_p, BinderInfo::Default);
+        let p_to_p_to_p =
+            tx.arena_mut()
+                .intern_forall(NameId::ANONYMOUS, e_p, p_to_p, BinderInfo::Default);
+        tx.add_decl(Decl::Axiom {
+            name: n_f2,
+            level_params: Box::default(),
+            ty: p_to_p_to_p,
+            is_unsafe: false,
+        })
+        .expect("add f2");
+        let mut leaves = Vec::with_capacity(320);
+        for i in 0..320u32 {
+            let ni = tx
+                .arena_mut()
+                .intern_name_str(NameId::ANONYMOUS, &format!("h{i}"));
+            tx.add_decl(Decl::Axiom {
+                name: ni,
+                level_params: Box::default(),
+                ty: e_p,
+                is_unsafe: false,
+            })
+            .expect("add hi");
+            leaves.push(tx.arena_mut().intern_const(ni, &[]));
+        }
+        // Re-prime `local_ctx` after adding `f2` and `h0..h319`.
+        assert_eq!(
+            tx.infer_expr(&lctx, e_fv, &[n_u]).expect("re-prime infer"),
+            e_p
+        );
+        // Pre-fill `heap.val` to 260_000 (< 262_144 pre-check cap) and build a shallow (depth <= 18)
+        // balanced tree over 102,400 distinct `f2 h_i h_j` pairs so `check_group` crosses 350_000
+        // vals and fires `Heap::maybe_clear()` well within recursion depth limits.
+        let h = tx.query_cache.heap.as_mut().expect("warm heap");
+        let target_pre = 260_000usize;
+        if h.val.len() < target_pre {
+            h.val.resize(target_pre, Val::Sort(0));
+            h.memo.resize(target_pre, Memo::default());
+        }
+        let clears_before = h.clear_count;
+        let e_f2 = tx.arena_mut().intern_const(n_f2, &[]);
+        let mut layer: Vec<ExprId> = Vec::with_capacity(320 * 320);
+        for &a in &leaves {
+            let fa = tx.arena_mut().intern_app(e_f2, a);
+            for &b in &leaves {
+                layer.push(tx.arena_mut().intern_app(fa, b));
+            }
+        }
+        while layer.len() > 1 {
+            let mut next = Vec::with_capacity(layer.len().div_ceil(2));
+            let mut it = layer.into_iter();
+            while let Some(a) = it.next() {
+                if let Some(b) = it.next() {
+                    let fa = tx.arena_mut().intern_app(e_f2, a);
+                    next.push(tx.arena_mut().intern_app(fa, b));
+                } else {
+                    next.push(a);
+                }
+            }
+            layer = next;
+        }
+        let proof = layer[0];
+        let n_heavy = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "Heavy");
+        tx.add_decl(Decl::Theorem {
+            name: n_heavy,
+            level_params: Box::default(),
+            ty: e_p,
+            val: proof,
+            all: Box::new([n_heavy]),
+        })
+        .expect("heavy theorem accepted");
+        assert!(
+            tx.query_cache.heap.as_ref().unwrap().clear_count > clears_before,
+            "heavy add_decl must have triggered Heap::maybe_clear() inside check_group"
+        );
+        assert!(
+            tx.query_cache.local_ctx.is_none(),
+            "CachedLocalCtx must be invalidated when check_group triggers Heap::maybe_clear()"
+        );
+        // Subsequent query with the same `lctx` and `level_params = &[n_u]` must NOT panic OOB
+        // or confuse FVar types!
+        assert_eq!(
+            tx.infer_expr(&lctx, e_fv, &[n_u])
+                .expect("post-clear infer must succeed cleanly"),
+            e_p
+        );
+        tx.rollback();
+    }
+
+    #[test]
+    fn issue390_p1_heap_clear_for_reuse_preserves_canonical_sort0() {
+        let a = GlobalArena::new();
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).expect("empty arena");
+        let program = owned.view(&a);
+        let prim = Primitives::new(&program);
+        let naturals = SharedNaturals::default();
+        let mut heap = Heap::new();
+        for i in 0..70_000u32 {
+            heap.val.push(Val::Sort(i));
+            heap.memo.push(Memo::default());
+        }
+        let prev_clears = heap.clear_count;
+        heap.clear_for_reuse();
+        assert_eq!(heap.clear_count, prev_clears + 1);
+        let mut checker = Check::with_heap(&program, prim, &naturals, heap, None);
+        assert_eq!(checker.h.val.len(), 2);
+        assert_eq!(
+            checker.v(Val::Sort(0)),
+            1,
+            "canonical Val::Sort(0) must remain V=1 after clear_for_reuse"
+        );
+        assert_eq!(checker.h.val.len(), 2);
+    }
+
+    #[test]
+    fn issue390_r2_p0_tx_add_decl_invalid_char_of_nat_invalidates_cached_string_memo() {
+        use crate::types::{
+            BinderInfo, ConstructorInfo, DefinitionSafety, InductiveInfo, LevelId, LevelNode,
+            RecursorInfo, RecursorRule, ReducibilityHints,
+        };
+
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = arena.intern_sort(l1);
+        let l_u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+        let lvl_u = arena.intern_level(LevelNode::Param(l_u));
+        let lvl_u_succ = arena.intern_level(LevelNode::Succ(lvl_u));
+        let sort_u = arena.intern_sort(lvl_u);
+        let sort_u_succ = arena.intern_sort(lvl_u_succ);
+
+        // Minimal canonical `Nat`, `Char`, `List`, and `String` (with `String.mk : List Char -> String`)
+        // WITHOUT declaring `Char.ofNat`.
+        let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let n_char = arena.intern_name_str(NameId::ANONYMOUS, "Char");
+        let n_list = arena.intern_name_str(NameId::ANONYMOUS, "List");
+        let n_str = arena.intern_name_str(NameId::ANONYMOUS, "String");
+        let n_str_mk = arena.intern_name_str(n_str, "mk");
+        let n_str_rec = arena.intern_name_str(n_str, "rec");
+        arena.push_decl(Decl::Axiom {
+            name: n_nat,
+            level_params: Box::default(),
+            ty: type0,
+            is_unsafe: false,
+        });
+        arena.push_decl(Decl::Axiom {
+            name: n_char,
+            level_params: Box::default(),
+            ty: type0,
+            is_unsafe: false,
+        });
+        let list_ty = arena.intern_forall(
+            NameId::ANONYMOUS,
+            sort_u_succ,
+            sort_u_succ,
+            BinderInfo::Default,
+        );
+        arena.push_decl(Decl::Axiom {
+            name: n_list,
+            level_params: Box::new([l_u]),
+            ty: list_ty,
+            is_unsafe: false,
+        });
+        let e_char = arena.intern_const(n_char, &[]);
+        let e_list_char = {
+            let l_c = arena.intern_const(n_list, &[LevelId::ZERO]);
+            arena.intern_app(l_c, e_char)
+        };
+        let e_str = arena.intern_const(n_str, &[]);
+        let mk_ty = arena.intern_forall(NameId::ANONYMOUS, e_list_char, e_str, BinderInfo::Default);
+        // String.rec.{u} : {motive : String -> Sort u} ->
+        //   ((data : List Char) -> motive (String.mk data)) -> (t : String) -> motive t
+        let b0 = arena.intern_bvar(0);
+        let b1 = arena.intern_bvar(1);
+        let motive_ty = arena.intern_forall(NameId::ANONYMOUS, e_str, sort_u, BinderInfo::Default);
+        let e_str_mk = arena.intern_const(n_str_mk, &[]);
+        let mk_b0 = arena.intern_app(e_str_mk, b0);
+        let motive_mk_b0 = arena.intern_app(b1, mk_b0);
+        let minor_ty = arena.intern_forall(
+            NameId::ANONYMOUS,
+            e_list_char,
+            motive_mk_b0,
+            BinderInfo::Default,
+        );
+        let b2 = arena.intern_bvar(2);
+        let motive_t = arena.intern_app(b2, b0);
+        let step_t = arena.intern_forall(NameId::ANONYMOUS, e_str, motive_t, BinderInfo::Default);
+        let step_minor =
+            arena.intern_forall(NameId::ANONYMOUS, minor_ty, step_t, BinderInfo::Default);
+        let rec_ty = arena.intern_forall(
+            NameId::ANONYMOUS,
+            motive_ty,
+            step_minor,
+            BinderInfo::Implicit,
+        );
+        let rhs_body = arena.intern_app(b1, b0);
+        let rhs_l1 = arena.intern_lam(
+            NameId::ANONYMOUS,
+            e_list_char,
+            rhs_body,
+            BinderInfo::Default,
+        );
+        let rhs_l2 = arena.intern_lam(NameId::ANONYMOUS, minor_ty, rhs_l1, BinderInfo::Default);
+        let rec_rhs = arena.intern_lam(NameId::ANONYMOUS, motive_ty, rhs_l2, BinderInfo::Implicit);
+        let _ = sort_u_succ;
+
+        let block_start = arena.decls.len() as u32;
+        arena.push_decl(Decl::Inductive(InductiveInfo {
+            name: n_str,
+            level_params: Box::default(),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([n_str]),
+            ctors: Box::new([n_str_mk]),
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+            num_nested: 0,
+        }));
+        arena.push_decl(Decl::Constructor(ConstructorInfo {
+            name: n_str_mk,
+            level_params: Box::default(),
+            ty: mk_ty,
+            indep_ind: n_str,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 1,
+            is_unsafe: false,
+        }));
+        arena.push_decl(Decl::Recursor(RecursorInfo {
+            name: n_str_rec,
+            level_params: Box::new([l_u]),
+            ty: rec_ty,
+            all: Box::new([n_str]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: n_str_mk,
+                nfields: 1,
+                rhs: rec_rhs,
+            }]),
+            k: false,
+            is_unsafe: false,
+        }));
+        arena.inductive_blocks.push(InductiveBlockSpan {
+            types_start: block_start,
+            types_end: block_start + 1,
+            ctors_start: block_start + 1,
+            ctors_end: block_start + 2,
+            recs_start: block_start + 2,
+            recs_end: block_start + 3,
+        });
+
+        let (sess_res, _) = V2Session::from_arena(
+            &arena,
+            CheckConfig {
+                num_threads: 1,
+                policy: CheckPolicy::StrictArena,
+                ..CheckConfig::default()
+            },
+        );
+        let mut sess = sess_res.expect("base String env accepted");
+
+        let mut tx = sess.begin_tx(&mut arena);
+        let lit_str = tx.arena_mut().intern_expr(ExprInput::LitStr("hello"));
+        // 1. Before `Char.ofNat` exists, `infer_expr("hello")` succeeds and caches `memo[v_str].ty`.
+        assert_eq!(
+            tx.infer_expr(&LocalCtx::new(), lit_str, &[])
+                .expect("LitStr valid before invalid Char.ofNat"),
+            e_str
+        );
+        // 2. Declare an ill-typed `axiom Char.ofNat : Prop` via `tx.add_decl`.
+        let n_char_of_nat = tx.arena_mut().intern_name_str(n_char, "ofNat");
+        tx.add_decl(Decl::Axiom {
+            name: n_char_of_nat,
+            level_params: Box::default(),
+            ty: prop,
+            is_unsafe: false,
+        })
+        .expect("ill-typed Char.ofNat axiom itself is a valid Prop axiom");
+        // 3. Subsequent `BadStr := "hello"` AND `infer_expr("hello")` MUST NOT hit stale
+        //    `memo[v_str].ty` and MUST reject with `INVALID_STRING`!
+        let n_bad_str = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "BadStr");
+        let bad_err = tx
+            .add_decl(Decl::Definition {
+                name: n_bad_str,
+                level_params: Box::default(),
+                ty: e_str,
+                val: lit_str,
+                hints: ReducibilityHints::Opaque,
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_bad_str]),
+            })
+            .expect_err("BadStr must be rejected after invalid Char.ofNat");
+        assert_eq!(bad_err.code, "INVALID_STRING");
+        let infer_err = tx
+            .infer_expr(&LocalCtx::new(), lit_str, &[])
+            .expect_err("infer_expr(LitStr) must also reject after invalid Char.ofNat");
+        assert_eq!(infer_err.code, "INVALID_STRING");
+        tx.rollback();
+    }
+
+    #[test]
+    fn issue390_r2_p1_tx_add_decl_clears_stale_eq_cache_for_new_def() {
+        use crate::types::{BinderInfo, DefinitionSafety, LevelId, LevelNode, ReducibilityHints};
+
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = arena.intern_sort(l1);
+        let l_u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+        let lvl_u = arena.intern_level(LevelNode::Param(l_u));
+        let sort_u = arena.intern_sort(lvl_u);
+        let b0 = arena.intern_bvar(0);
+        let b1 = arena.intern_bvar(1);
+        let b2 = arena.intern_bvar(2);
+
+        let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let n_eq = arena.intern_name_str(NameId::ANONYMOUS, "Eq");
+        let n_eq_refl = arena.intern_name_str(n_eq, "refl");
+        arena.push_decl(Decl::Axiom {
+            name: n_nat,
+            level_params: Box::default(),
+            ty: type0,
+            is_unsafe: false,
+        });
+        let eq_ty = {
+            let p2 = arena.intern_forall(NameId::ANONYMOUS, b1, prop, BinderInfo::Default);
+            let p1 = arena.intern_forall(NameId::ANONYMOUS, b0, p2, BinderInfo::Default);
+            arena.intern_forall(NameId::ANONYMOUS, sort_u, p1, BinderInfo::Implicit)
+        };
+        arena.push_decl(Decl::Axiom {
+            name: n_eq,
+            level_params: Box::new([l_u]),
+            ty: eq_ty,
+            is_unsafe: false,
+        });
+        let refl_ty = {
+            let eq_u = arena.intern_const(n_eq, &[lvl_u]);
+            let a1 = arena.intern_app(eq_u, b1);
+            let a2 = arena.intern_app(a1, b0);
+            let a3 = arena.intern_app(a2, b0);
+            let p1 = arena.intern_forall(NameId::ANONYMOUS, b0, a3, BinderInfo::Default);
+            arena.intern_forall(NameId::ANONYMOUS, sort_u, p1, BinderInfo::Implicit)
+        };
+        let _ = b2;
+        arena.push_decl(Decl::Axiom {
+            name: n_eq_refl,
+            level_params: Box::new([l_u]),
+            ty: refl_ty,
+            is_unsafe: false,
+        });
+        // Two distinct base axioms `AxA`, `AxB` to populate `heap.equal` before `add_decl`,
+        // plus `Foo` name interned ahead of declaration.
+        let n_axa = arena.intern_name_str(NameId::ANONYMOUS, "AxA");
+        let n_axb = arena.intern_name_str(NameId::ANONYMOUS, "AxB");
+        let e_nat = arena.intern_const(n_nat, &[]);
+        arena.push_decl(Decl::Axiom {
+            name: n_axa,
+            level_params: Box::default(),
+            ty: e_nat,
+            is_unsafe: false,
+        });
+        arena.push_decl(Decl::Axiom {
+            name: n_axb,
+            level_params: Box::default(),
+            ty: e_nat,
+            is_unsafe: false,
+        });
+        let e_axa = arena.intern_const(n_axa, &[]);
+        let e_axb = arena.intern_const(n_axb, &[]);
+        let n_foo = arena.intern_name_str(NameId::ANONYMOUS, "Foo");
+        let e_foo = arena.intern_const(n_foo, &[]);
+
+        let (sess_res, _) = V2Session::from_arena(
+            &arena,
+            CheckConfig {
+                num_threads: 1,
+                policy: CheckPolicy::StrictArena,
+                ..CheckConfig::default()
+            },
+        );
+        let mut sess = sess_res.expect("base Nat+Eq accepted");
+
+        let mut tx = sess.begin_tx(&mut arena);
+        // 1. Populate `EqCache` with `(v_axa, v_axb) -> false` (and verify the entry is cached).
+        assert!(
+            !tx.is_def_eq(&LocalCtx::new(), e_axa, e_axb, &[])
+                .expect("is_def_eq(AxA, AxB) succeeds with false"),
+            "distinct axioms AxA and AxB must not be def-eq"
+        );
+        let (v_axa, v_axb) = {
+            let h = tx.query_cache.heap.as_ref().expect("warm heap");
+            let va = h
+                .val
+                .iter()
+                .position(|v| matches!(v, Val::Const(n, 0) if *n == n_axa.0))
+                .expect("AxA interned in heap") as V;
+            let vb = h
+                .val
+                .iter()
+                .position(|v| matches!(v, Val::Const(n, 0) if *n == n_axb.0))
+                .expect("AxB interned in heap") as V;
+            assert_eq!(
+                h.equal.get(va, vb),
+                Some(false),
+                "EqCache must hold (AxA, AxB) -> false before add_decl"
+            );
+            (va, vb)
+        };
+        // 2. Declare unrelated `def Foo : Nat := AxA` on the warm-heap fast path.
+        tx.add_decl(Decl::Definition {
+            name: n_foo,
+            level_params: Box::default(),
+            ty: e_nat,
+            val: e_axa,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_foo]),
+        })
+        .expect("def Foo : Nat := AxA accepted");
+        assert_eq!(
+            tx.query_cache
+                .heap
+                .as_ref()
+                .expect("warm heap")
+                .equal
+                .get(v_axa, v_axb),
+            None,
+            "verify_appended_tx_slice must clear EqCache in O(1) across add_decl"
+        );
+        // 3. `is_def_eq(Foo, AxA)` returns `Ok(true)` and `FooEqAxA` is accepted!
+        assert!(
+            tx.is_def_eq(&LocalCtx::new(), e_foo, e_axa, &[])
+                .expect("post-def is_def_eq succeeds"),
+            "Foo ≡ AxA must hold after add_decl"
+        );
+        let eq_nat_foo_zero = {
+            let eq0 = tx.arena_mut().intern_const(n_eq, &[l1]);
+            let a1 = tx.arena_mut().intern_app(eq0, e_nat);
+            let a2 = tx.arena_mut().intern_app(a1, e_foo);
+            tx.arena_mut().intern_app(a2, e_axa)
+        };
+        let refl_nat_zero = {
+            let r0 = tx.arena_mut().intern_const(n_eq_refl, &[l1]);
+            let a1 = tx.arena_mut().intern_app(r0, e_nat);
+            tx.arena_mut().intern_app(a1, e_axa)
+        };
+        let n_thm = tx
+            .arena_mut()
+            .intern_name_str(NameId::ANONYMOUS, "FooEqZero");
+        tx.add_decl(Decl::Theorem {
+            name: n_thm,
+            level_params: Box::default(),
+            ty: eq_nat_foo_zero,
+            val: refl_nat_zero,
+            all: Box::new([n_thm]),
+        })
+        .expect("FooEqZero theorem must be accepted without stale EqCache TYPE_MISMATCH");
+        tx.rollback();
+    }
+
+    #[test]
+    fn issue390_r2_p1_tx_query_rejects_oob_level_param_after_external_arena_rollback() {
+        use crate::types::LevelId;
+
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let n_p = arena.intern_name_str(NameId::ANONYMOUS, "P");
+        arena.push_decl(Decl::Axiom {
+            name: n_p,
+            level_params: Box::default(),
+            ty: prop,
+            is_unsafe: false,
+        });
+        let (sess_res, _) = V2Session::from_arena(
+            &arena,
+            CheckConfig {
+                num_threads: 1,
+                policy: CheckPolicy::StrictArena,
+                ..CheckConfig::default()
+            },
+        );
+        let mut sess = sess_res.expect("base session");
+        let base_ckpt = arena.checkpoint();
+
+        // tx1 interns `u` at `NameId(N)`, caches `local_ctx.params_list`, and commits.
+        let n_u = {
+            let mut tx1 = sess.begin_tx(&mut arena);
+            let u = tx1.arena_mut().intern_name_str(NameId::ANONYMOUS, "u");
+            tx1.infer_expr(&LocalCtx::new(), prop, &[u])
+                .expect("tx1 infer with valid level param");
+            tx1.try_commit().expect("tx1 commit");
+            u
+        };
+
+        // External caller rolls back `arena` to `base_ckpt` (truncating `names.len()` back below
+        // `n_u` and bumping `mutation_epoch` while leaving `decls` unchanged).
+        arena.rollback(base_ckpt);
+        assert!((n_u.0 as usize) >= arena.names.len());
+
+        // tx2 MUST invalidate stale `local_ctx` BEFORE reading `params_list` and reject `n_u`!
+        let mut tx2 = sess.begin_tx(&mut arena);
+        let err = tx2
+            .infer_expr(&LocalCtx::new(), prop, &[n_u])
+            .expect_err("OOB level param after external arena rollback must be rejected");
+        assert_eq!(err.code, "INVALID_LEVEL_PARAM");
+        tx2.rollback();
     }
 }

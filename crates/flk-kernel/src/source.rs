@@ -447,6 +447,9 @@ pub(crate) struct OwnedCheckpoint {
     projs_len: usize,
     nat64s_len: usize,
     lists: ListsCheckpoint,
+    cached_well_known: WellKnownNames,
+    cached_type_anns: [Option<Name>; 4],
+    cached_wk_names_len: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2380,9 +2383,12 @@ impl OwnedProgram {
                 ),
             ));
         };
-        check_dup_level_params(arena, *name, level_params)?;
-        let ty_src = check_decl_root_expr(arena, *name, level_params, *ty)?;
-        let val_src = check_decl_root_expr(arena, *name, level_params, *val)?;
+        check_dup_level_params(arena, *name, level_params)
+            .map_err(|e| e.at(&format_name(arena, *name)))?;
+        let ty_src = check_decl_root_expr(arena, *name, level_params, *ty)
+            .map_err(|e| e.at(&format_name(arena, *name)))?;
+        let val_src = check_decl_root_expr(arena, *name, level_params, *val)
+            .map_err(|e| e.at(&format_name(arena, *name)))?;
         let mut lvl_buf: Vec<u32> = Vec::with_capacity(level_params.len());
         let params = intern_name_list(&mut self.lists, &mut lvl_buf, level_params);
         Ok(DeclEntry {
@@ -2401,6 +2407,9 @@ impl OwnedProgram {
             projs_len: self.projs.len(),
             nat64s_len: self.nat64s.len(),
             lists: self.lists.checkpoint(),
+            cached_well_known: self.cached_well_known,
+            cached_type_anns: self.cached_type_anns,
+            cached_wk_names_len: self.cached_wk_names_len,
         }
     }
 
@@ -2450,6 +2459,9 @@ impl OwnedProgram {
         self.has_any_mdata = !self.mdata_target.is_empty();
         self.lists.rollback(ckpt.lists);
         self.synced_exprs = ckpt.exprs_len;
+        self.cached_well_known = ckpt.cached_well_known;
+        self.cached_type_anns = ckpt.cached_type_anns;
+        self.cached_wk_names_len = ckpt.cached_wk_names_len;
     }
 
     pub(crate) fn full_checkpoint(&self) -> OwnedFullCheckpoint {

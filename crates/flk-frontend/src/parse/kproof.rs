@@ -343,6 +343,65 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// Reusable scratch buffers for decoding repeated `.kproof` payloads in a long-lived
+/// `--serve-kproof` daemon without per-request heap allocation churn.
+#[derive(Default)]
+pub struct KProofParseScratch {
+    names: Vec<NameId>,
+    levels: Vec<LevelId>,
+    exprs: Vec<ExprId>,
+    levels_scratch: Vec<LevelId>,
+    names_scratch: Vec<NameId>,
+    decls: Vec<Decl>,
+    seen_names: FxHashSet<NameId>,
+    rules_scratch: Vec<RecursorRule>,
+}
+
+impl KProofParseScratch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear_and_cap(&mut self) {
+        const MAX_TABLE_CAP: usize = 65_536;
+        const MAX_DECL_CAP: usize = 4_096;
+        const MAX_SMALL_CAP: usize = 1_024;
+
+        self.names.clear();
+        if self.names.capacity() > MAX_TABLE_CAP {
+            self.names.shrink_to(MAX_TABLE_CAP);
+        }
+        self.levels.clear();
+        if self.levels.capacity() > MAX_TABLE_CAP {
+            self.levels.shrink_to(MAX_TABLE_CAP);
+        }
+        self.exprs.clear();
+        if self.exprs.capacity() > MAX_TABLE_CAP {
+            self.exprs.shrink_to(MAX_TABLE_CAP);
+        }
+        self.levels_scratch.clear();
+        if self.levels_scratch.capacity() > MAX_SMALL_CAP {
+            self.levels_scratch.shrink_to(MAX_SMALL_CAP);
+        }
+        self.names_scratch.clear();
+        if self.names_scratch.capacity() > MAX_SMALL_CAP {
+            self.names_scratch.shrink_to(MAX_SMALL_CAP);
+        }
+        self.decls.clear();
+        if self.decls.capacity() > MAX_DECL_CAP {
+            self.decls.shrink_to(MAX_DECL_CAP);
+        }
+        self.seen_names.clear();
+        if self.seen_names.capacity() > MAX_DECL_CAP {
+            self.seen_names.shrink_to(MAX_DECL_CAP);
+        }
+        self.rules_scratch.clear();
+        if self.rules_scratch.capacity() > MAX_SMALL_CAP {
+            self.rules_scratch.shrink_to(MAX_SMALL_CAP);
+        }
+    }
+}
+
 #[derive(Default)]
 struct InductiveBlockAcc {
     types: Vec<InductiveInfo>,
@@ -434,7 +493,26 @@ pub fn load_kproof_overlay_daemon_bytes(
     arena: &mut GlobalArena,
     root_names: &mut Vec<NameId>,
 ) -> Result<(KProofStats, ReexportMergeDelta), KernelError> {
-    load_kproof_overlay_daemon_with_demoted_bytes(bytes, arena, root_names, None)
+    let mut scratch = KProofParseScratch::default();
+    load_kproof_overlay_daemon_with_demoted_bytes_with_scratch(
+        bytes,
+        arena,
+        root_names,
+        None,
+        &mut scratch,
+    )
+}
+
+/// Reusable-scratch variant of [`load_kproof_overlay_daemon_bytes`] for `--serve-kproof` daemons.
+pub fn load_kproof_overlay_daemon_bytes_with_scratch(
+    bytes: &[u8],
+    arena: &mut GlobalArena,
+    root_names: &mut Vec<NameId>,
+    scratch: &mut KProofParseScratch,
+) -> Result<(KProofStats, ReexportMergeDelta), KernelError> {
+    load_kproof_overlay_daemon_with_demoted_bytes_with_scratch(
+        bytes, arena, root_names, None, scratch,
+    )
 }
 
 /// Like `load_kproof_overlay_daemon_bytes`, passing `demoted_theorem_slots` from `--lazy-proofs`
@@ -446,11 +524,29 @@ pub fn load_kproof_overlay_daemon_with_demoted_bytes(
     root_names: &mut Vec<NameId>,
     demoted_theorem_slots: Option<&rustc_hash::FxHashSet<usize>>,
 ) -> Result<(KProofStats, ReexportMergeDelta), KernelError> {
+    let mut scratch = KProofParseScratch::default();
+    load_kproof_overlay_daemon_with_demoted_bytes_with_scratch(
+        bytes,
+        arena,
+        root_names,
+        demoted_theorem_slots,
+        &mut scratch,
+    )
+}
+
+/// Reusable-scratch variant of [`load_kproof_overlay_daemon_with_demoted_bytes`].
+pub fn load_kproof_overlay_daemon_with_demoted_bytes_with_scratch(
+    bytes: &[u8],
+    arena: &mut GlobalArena,
+    root_names: &mut Vec<NameId>,
+    demoted_theorem_slots: Option<&rustc_hash::FxHashSet<usize>>,
+    scratch: &mut KProofParseScratch,
+) -> Result<(KProofStats, ReexportMergeDelta), KernelError> {
     let ckpt = arena.checkpoint();
     let root_names_before = root_names.len();
     let before = arena.num_decls();
     let first_block = arena.inductive_blocks.len();
-    let stats = match load_kproof_bytes(bytes, arena) {
+    let stats = match load_kproof_bytes_with_scratch(bytes, arena, scratch) {
         Ok(stats) => stats,
         Err(err) => {
             arena.rollback(ckpt);
@@ -510,7 +606,11 @@ pub fn load_kproof_bytes(
     bytes: &[u8],
     arena: &mut GlobalArena,
 ) -> Result<KProofStats, KernelError> {
-    let start = ParseClock::now();
+    let mut scratch = KProofParseScratch::default();
+    load_kproof_bytes_with_scratch(bytes, arena, &mut scratch)
+}
+
+fn init_kproof_cursor(bytes: &[u8]) -> Result<(Cursor<'_>, usize), KernelError> {
     if bytes.len() < KPROOF_MAGIC.len() || &bytes[..KPROOF_MAGIC.len()] != KPROOF_MAGIC {
         return Err(KernelError::new(
             "kproof_magic",
@@ -526,6 +626,18 @@ pub fn load_kproof_bytes(
             "kproof name table must include anonymous root",
         ));
     }
+    Ok((cursor, n_names))
+}
+
+/// Reusable-scratch variant of [`load_kproof_bytes`] that preserves scratch capacities across
+/// repeated `.kproof` decodes while capping retained buffers after each call.
+pub fn load_kproof_bytes_with_scratch(
+    bytes: &[u8],
+    arena: &mut GlobalArena,
+    scratch: &mut KProofParseScratch,
+) -> Result<KProofStats, KernelError> {
+    let start = ParseClock::now();
+    let (mut cursor, n_names) = init_kproof_cursor(bytes)?;
 
     let is_fresh_arena = arena.num_names() == 1
         && arena.num_levels() == 1
@@ -543,13 +655,24 @@ pub fn load_kproof_bytes(
             GlobalArena::with_capacity(est_names, est_levels, est_exprs, est_decls)
         };
         staged.copy_arena_id_from(arena);
-        let stats = load_kproof_into(&mut cursor, n_names, bytes.len(), &mut staged, start)?;
+        let res = load_kproof_into(
+            &mut cursor,
+            n_names,
+            bytes.len(),
+            &mut staged,
+            scratch,
+            start,
+        );
+        scratch.clear_and_cap();
+        let stats = res?;
         staged.format_version = arena.format_version.take();
         *arena = staged;
         Ok(stats)
     } else {
         let ckpt = arena.checkpoint();
-        match load_kproof_into(&mut cursor, n_names, bytes.len(), arena, start) {
+        let res = load_kproof_into(&mut cursor, n_names, bytes.len(), arena, scratch, start);
+        scratch.clear_and_cap();
+        match res {
             Ok(stats) => Ok(stats),
             Err(err) => {
                 arena.rollback(ckpt);
@@ -559,13 +682,70 @@ pub fn load_kproof_bytes(
     }
 }
 
+/// Decode a `"KPRF\x01"` bundle's `Name`/`Level`/`Expr` tables into `arena` and return its
+/// parsed declarations **detached** without pushing them into `arena.decls` or
+/// `arena.inductive_blocks`.
+///
+/// Used by `--serve-kproof` `check_batch` to stage multiple independent base-only candidate
+/// theorems into a shared `GlobalArena` overlay while keeping `arena.decls` immutable at the
+/// verified base length. On any parse error, `arena` is atomically rolled back to its entry
+/// checkpoint.
+pub fn decode_kproof_decls_detached_with_scratch(
+    bytes: &[u8],
+    arena: &mut GlobalArena,
+    scratch: &mut KProofParseScratch,
+) -> Result<(KProofStats, Vec<Decl>, bool), KernelError> {
+    let start = ParseClock::now();
+    let (mut cursor, n_names) = init_kproof_cursor(bytes)?;
+    let ckpt = arena.checkpoint();
+    let res = decode_kproof_into_scratch(&mut cursor, n_names, bytes.len(), arena, scratch, start);
+    match res {
+        Ok((stats, has_inductive_decls)) => {
+            let decls = std::mem::take(&mut scratch.decls);
+            scratch.clear_and_cap();
+            Ok((stats, decls, has_inductive_decls))
+        }
+        Err(err) => {
+            scratch.clear_and_cap();
+            arena.rollback(ckpt);
+            Err(err)
+        }
+    }
+}
+
 fn load_kproof_into(
     cursor: &mut Cursor<'_>,
     n_names: usize,
     total_bytes: usize,
     arena: &mut GlobalArena,
+    scratch: &mut KProofParseScratch,
     start: ParseClock,
 ) -> Result<KProofStats, KernelError> {
+    let (mut stats, has_inductive_decls) =
+        decode_kproof_into_scratch(cursor, n_names, total_bytes, arena, scratch, start)?;
+    let blocks_before = arena.inductive_blocks.len();
+    if has_inductive_decls {
+        append_decls_with_inductive_blocks(arena, &mut scratch.decls)?;
+    } else {
+        arena.decls.reserve(scratch.decls.len());
+        arena.decl_meta.reserve(scratch.decls.len());
+        for decl in scratch.decls.drain(..) {
+            arena.push_decl(decl);
+        }
+    }
+    stats.inductive_blocks = arena.inductive_blocks.len() - blocks_before;
+    stats.parse_ms = start.elapsed_ms();
+    Ok(stats)
+}
+
+fn decode_kproof_into_scratch(
+    cursor: &mut Cursor<'_>,
+    n_names: usize,
+    total_bytes: usize,
+    arena: &mut GlobalArena,
+    scratch: &mut KProofParseScratch,
+    start: ParseClock,
+) -> Result<(KProofStats, bool), KernelError> {
     if arena
         .num_names()
         .checked_add(n_names)
@@ -575,11 +755,16 @@ fn load_kproof_into(
     }
 
     // 1. Name DAG table (index 0 is always Anonymous).
-    let mut names = Vec::with_capacity(cursor.capped_prealloc(n_names, 2).max(1));
+    let names = &mut scratch.names;
+    names.clear();
+    let names_pre = cursor.capped_prealloc(n_names, 2).max(1);
+    if names.capacity() < names_pre {
+        names.reserve(names_pre - names.capacity());
+    }
     names.push(NameId::ANONYMOUS);
     for _ in 1..n_names {
         let tag = cursor.read_byte()?;
-        let parent = cursor.read_name_idx(&names, "name parent")?;
+        let parent = cursor.read_name_idx(names, "name parent")?;
         let nid = match tag {
             1 => {
                 let s = cursor.read_str()?;
@@ -608,23 +793,28 @@ fn load_kproof_into(
     {
         return Err(cursor.err("kproof_limit", "GlobalArena LevelId space exhausted"));
     }
-    let mut levels = Vec::with_capacity(cursor.capped_prealloc(n_levels, 2).max(1));
+    let levels = &mut scratch.levels;
+    levels.clear();
+    let levels_pre = cursor.capped_prealloc(n_levels, 2).max(1);
+    if levels.capacity() < levels_pre {
+        levels.reserve(levels_pre - levels.capacity());
+    }
     levels.push(LevelId::ZERO);
     for _ in 1..n_levels {
         let tag = cursor.read_byte()?;
         let node = match tag {
-            1 => LevelNode::Succ(cursor.read_level_idx(&levels, "level")?),
+            1 => LevelNode::Succ(cursor.read_level_idx(levels, "level")?),
             2 => {
-                let u = cursor.read_level_idx(&levels, "level")?;
-                let v = cursor.read_level_idx(&levels, "level")?;
+                let u = cursor.read_level_idx(levels, "level")?;
+                let v = cursor.read_level_idx(levels, "level")?;
                 LevelNode::Max(u, v)
             }
             3 => {
-                let u = cursor.read_level_idx(&levels, "level")?;
-                let v = cursor.read_level_idx(&levels, "level")?;
+                let u = cursor.read_level_idx(levels, "level")?;
+                let v = cursor.read_level_idx(levels, "level")?;
                 LevelNode::IMax(u, v)
             }
-            4 => LevelNode::Param(cursor.read_name_idx(&names, "level param name")?),
+            4 => LevelNode::Param(cursor.read_name_idx(names, "level param name")?),
             _ => {
                 return Err(cursor.err("kproof_format", format!("invalid level tag {tag}")));
             }
@@ -641,8 +831,14 @@ fn load_kproof_into(
     {
         return Err(cursor.err("kproof_limit", "GlobalArena ExprId space exhausted"));
     }
-    let mut exprs = Vec::with_capacity(cursor.capped_prealloc(n_exprs, 2));
-    let mut levels_scratch: Vec<LevelId> = Vec::with_capacity(16);
+    let exprs = &mut scratch.exprs;
+    exprs.clear();
+    let exprs_pre = cursor.capped_prealloc(n_exprs, 2);
+    if exprs.capacity() < exprs_pre {
+        exprs.reserve(exprs_pre - exprs.capacity());
+    }
+    let levels_scratch = &mut scratch.levels_scratch;
+    levels_scratch.clear();
     let uninterned = arena.is_uninterned_exprs();
     for _ in 0..n_exprs {
         let tag = cursor.read_byte()?;
@@ -656,7 +852,7 @@ fn load_kproof_into(
                 }
             }
             1 => {
-                let lv = cursor.read_level_idx(&levels, "sort level")?;
+                let lv = cursor.read_level_idx(levels, "sort level")?;
                 if uninterned {
                     arena.push_uninterned_sort(lv)
                 } else {
@@ -664,17 +860,17 @@ fn load_kproof_into(
                 }
             }
             2 => {
-                let nm = cursor.read_name_idx(&names, "const name")?;
-                cursor.read_indexed_list(&levels, "const level", &mut levels_scratch)?;
+                let nm = cursor.read_name_idx(names, "const name")?;
+                cursor.read_indexed_list(levels, "const level", levels_scratch)?;
                 if uninterned {
-                    arena.push_uninterned_const(nm, &levels_scratch)
+                    arena.push_uninterned_const(nm, levels_scratch)
                 } else {
-                    arena.intern_const(nm, &levels_scratch)
+                    arena.intern_const(nm, levels_scratch)
                 }
             }
             3 => {
-                let f = cursor.read_expr_idx(&exprs, "app fn")?;
-                let a = cursor.read_expr_idx(&exprs, "app arg")?;
+                let f = cursor.read_expr_idx(exprs, "app fn")?;
+                let a = cursor.read_expr_idx(exprs, "app arg")?;
                 if uninterned {
                     arena.push_uninterned_app(f, a)
                 } else {
@@ -682,9 +878,9 @@ fn load_kproof_into(
                 }
             }
             4 => {
-                let nm = cursor.read_name_idx(&names, "lam binder")?;
-                let ty = cursor.read_expr_idx(&exprs, "lam type")?;
-                let bd = cursor.read_expr_idx(&exprs, "lam body")?;
+                let nm = cursor.read_name_idx(names, "lam binder")?;
+                let ty = cursor.read_expr_idx(exprs, "lam type")?;
+                let bd = cursor.read_expr_idx(exprs, "lam body")?;
                 let bi = cursor.read_binder_info()?;
                 if uninterned {
                     arena.push_uninterned_lam(nm, ty, bd, bi)
@@ -693,9 +889,9 @@ fn load_kproof_into(
                 }
             }
             5 => {
-                let nm = cursor.read_name_idx(&names, "forall binder")?;
-                let ty = cursor.read_expr_idx(&exprs, "forall type")?;
-                let bd = cursor.read_expr_idx(&exprs, "forall body")?;
+                let nm = cursor.read_name_idx(names, "forall binder")?;
+                let ty = cursor.read_expr_idx(exprs, "forall type")?;
+                let bd = cursor.read_expr_idx(exprs, "forall body")?;
                 let bi = cursor.read_binder_info()?;
                 if uninterned {
                     arena.push_uninterned_forall(nm, ty, bd, bi)
@@ -704,10 +900,10 @@ fn load_kproof_into(
                 }
             }
             6 => {
-                let nm = cursor.read_name_idx(&names, "let binder")?;
-                let ty = cursor.read_expr_idx(&exprs, "let type")?;
-                let vl = cursor.read_expr_idx(&exprs, "let val")?;
-                let bd = cursor.read_expr_idx(&exprs, "let body")?;
+                let nm = cursor.read_name_idx(names, "let binder")?;
+                let ty = cursor.read_expr_idx(exprs, "let type")?;
+                let vl = cursor.read_expr_idx(exprs, "let val")?;
+                let bd = cursor.read_expr_idx(exprs, "let body")?;
                 let nd = cursor.read_bool()?;
                 if uninterned {
                     arena.push_uninterned_let(nm, ty, vl, bd, nd)
@@ -740,9 +936,9 @@ fn load_kproof_into(
                 }
             }
             9 => {
-                let tn = cursor.read_name_idx(&names, "proj type")?;
+                let tn = cursor.read_name_idx(names, "proj type")?;
                 let idx = cursor.read_var_u32()?;
-                let st = cursor.read_expr_idx(&exprs, "proj struct")?;
+                let st = cursor.read_expr_idx(exprs, "proj struct")?;
                 if uninterned {
                     arena.push_uninterned_proj(tn, idx, st)
                 } else {
@@ -760,9 +956,10 @@ fn load_kproof_into(
     }
 
     // 4. Module metadata.
-    let module = cursor.read_name_idx(&names, "module name")?;
-    let mut names_scratch: Vec<NameId> = Vec::with_capacity(16);
-    cursor.read_indexed_list(&names, "module extra", &mut names_scratch)?;
+    let module = cursor.read_name_idx(names, "module name")?;
+    let names_scratch = &mut scratch.names_scratch;
+    names_scratch.clear();
+    cursor.read_indexed_list(names, "module extra", names_scratch)?;
     let extras = names_scratch.clone();
 
     // 5. Constant declarations.
@@ -776,28 +973,37 @@ fn load_kproof_into(
     }
 
     let decl_pre = cursor.capped_prealloc(n_consts, 5);
-    let mut decls = Vec::with_capacity(decl_pre);
-    let mut seen_names = FxHashSet::with_capacity_and_hasher(decl_pre, Default::default());
+    let decls = &mut scratch.decls;
+    decls.clear();
+    if decls.capacity() < decl_pre {
+        decls.reserve(decl_pre - decls.capacity());
+    }
+    let seen_names = &mut scratch.seen_names;
+    seen_names.clear();
+    if seen_names.capacity() < decl_pre {
+        seen_names.reserve(decl_pre - seen_names.capacity());
+    }
     let mut has_inductive_decls = false;
-    let mut rules_scratch: Vec<RecursorRule> = Vec::new();
+    let rules_scratch = &mut scratch.rules_scratch;
+    rules_scratch.clear();
 
     for _ in 0..n_consts {
         let ctag = cursor.read_byte()?;
-        let c_name = cursor.read_name_idx(&names, "decl name")?;
+        let c_name = cursor.read_name_idx(names, "decl name")?;
         if !seen_names.insert(c_name) {
             return Err(cursor.err(
                 "kproof_format",
                 format!("duplicate module constant {}", arena.format_name(c_name)),
             ));
         }
-        cursor.read_indexed_list(&names, "level param", &mut names_scratch)?;
+        cursor.read_indexed_list(names, "level param", names_scratch)?;
         let level_params: Box<[NameId]> = names_scratch.as_slice().into();
-        let ty = cursor.read_expr_idx(&exprs, "decl type")?;
+        let ty = cursor.read_expr_idx(exprs, "decl type")?;
 
         let decl = match ctag {
             0 => {
-                let val = cursor.read_expr_idx(&exprs, "thm value")?;
-                cursor.read_indexed_list(&names, "thm all", &mut names_scratch)?;
+                let val = cursor.read_expr_idx(exprs, "thm value")?;
+                cursor.read_indexed_list(names, "thm all", names_scratch)?;
                 Decl::Theorem {
                     name: c_name,
                     level_params,
@@ -807,7 +1013,7 @@ fn load_kproof_into(
                 }
             }
             1 => {
-                let val = cursor.read_expr_idx(&exprs, "defn value")?;
+                let val = cursor.read_expr_idx(exprs, "defn value")?;
                 let htag = cursor.read_byte()?;
                 let hval = cursor.read_var_u64()?;
                 let hints = match htag {
@@ -837,7 +1043,7 @@ fn load_kproof_into(
                         );
                     }
                 };
-                cursor.read_indexed_list(&names, "defn all", &mut names_scratch)?;
+                cursor.read_indexed_list(names, "defn all", names_scratch)?;
                 Decl::Definition {
                     name: c_name,
                     level_params,
@@ -849,9 +1055,9 @@ fn load_kproof_into(
                 }
             }
             2 => {
-                let val = cursor.read_expr_idx(&exprs, "opaque value")?;
+                let val = cursor.read_expr_idx(exprs, "opaque value")?;
                 let is_unsafe = cursor.read_bool()?;
-                cursor.read_indexed_list(&names, "opaque all", &mut names_scratch)?;
+                cursor.read_indexed_list(names, "opaque all", names_scratch)?;
                 Decl::Opaque {
                     name: c_name,
                     level_params,
@@ -874,9 +1080,9 @@ fn load_kproof_into(
                 has_inductive_decls = true;
                 let num_params = cursor.read_var_u32()?;
                 let num_indices = cursor.read_var_u32()?;
-                cursor.read_indexed_list(&names, "induct all", &mut names_scratch)?;
+                cursor.read_indexed_list(names, "induct all", names_scratch)?;
                 let all: Box<[NameId]> = names_scratch.as_slice().into();
-                cursor.read_indexed_list(&names, "induct ctors", &mut names_scratch)?;
+                cursor.read_indexed_list(names, "induct ctors", names_scratch)?;
                 let ctors: Box<[NameId]> = names_scratch.as_slice().into();
                 let num_nested = cursor.read_var_u32()?;
                 let is_rec = cursor.read_bool()?;
@@ -898,7 +1104,7 @@ fn load_kproof_into(
             }
             5 => {
                 has_inductive_decls = true;
-                let indep_ind = cursor.read_name_idx(&names, "ctor induct")?;
+                let indep_ind = cursor.read_name_idx(names, "ctor induct")?;
                 let cidx = cursor.read_var_u32()?;
                 let num_params = cursor.read_var_u32()?;
                 let num_fields = cursor.read_var_u32()?;
@@ -916,7 +1122,7 @@ fn load_kproof_into(
             }
             6 => {
                 has_inductive_decls = true;
-                cursor.read_indexed_list(&names, "rec all", &mut names_scratch)?;
+                cursor.read_indexed_list(names, "rec all", names_scratch)?;
                 let all: Box<[NameId]> = names_scratch.as_slice().into();
                 let num_params = cursor.read_var_u32()?;
                 let num_indices = cursor.read_var_u32()?;
@@ -929,9 +1135,9 @@ fn load_kproof_into(
                     rules_scratch.reserve(pre - rules_scratch.capacity());
                 }
                 for _ in 0..n_rules {
-                    let ctor = cursor.read_name_idx(&names, "rec rule ctor")?;
+                    let ctor = cursor.read_name_idx(names, "rec rule ctor")?;
                     let nfields = cursor.read_var_u32()?;
-                    let rhs = cursor.read_expr_idx(&exprs, "rec rule rhs")?;
+                    let rhs = cursor.read_expr_idx(exprs, "rec rule rhs")?;
                     rules_scratch.push(RecursorRule { ctor, nfields, rhs });
                 }
                 let k = cursor.read_bool()?;
@@ -976,45 +1182,36 @@ fn load_kproof_into(
         ));
     }
 
-    let blocks_before = arena.inductive_blocks.len();
-    if has_inductive_decls {
-        append_decls_with_inductive_blocks(arena, decls)?;
-    } else {
-        arena.decls.reserve(decls.len());
-        arena.decl_meta.reserve(decls.len());
-        for decl in decls {
-            arena.push_decl(decl);
-        }
-    }
-    let inductive_blocks = arena.inductive_blocks.len() - blocks_before;
-
     let module_name = arena.format_name(module);
     let parse_ms = start.elapsed_ms();
-    Ok(KProofStats {
-        header: KProofHeader {
-            version: KPROOF_MAGIC[4],
-            module,
-            module_name,
-            extras,
+    Ok((
+        KProofStats {
+            header: KProofHeader {
+                version: KPROOF_MAGIC[4],
+                module,
+                module_name,
+                extras,
+            },
+            names: n_names,
+            levels: n_levels,
+            exprs: n_exprs,
+            constants: n_consts,
+            inductive_blocks: 0,
+            bytes: total_bytes,
+            parse_ms,
         },
-        names: n_names,
-        levels: n_levels,
-        exprs: n_exprs,
-        constants: n_consts,
-        inductive_blocks,
-        bytes: total_bytes,
-        parse_ms,
-    })
+        has_inductive_decls,
+    ))
 }
 
 /// Group inductive/constructor/recursor declarations (whether consecutive or in Lean `SMap`
 /// hash-bucket order) into atomic `InductiveBlockSpan` entries in `arena`.
 fn append_decls_with_inductive_blocks(
     arena: &mut GlobalArena,
-    decls: Vec<Decl>,
+    decls: &mut Vec<Decl>,
 ) -> Result<(), KernelError> {
     let mut owners: FxHashMap<NameId, NameId> = FxHashMap::default();
-    for decl in &decls {
+    for decl in decls.iter() {
         if let Decl::Inductive(ind) = decl {
             let first = *ind.all.first().ok_or_else(|| {
                 KernelError::new(
@@ -1049,7 +1246,7 @@ fn append_decls_with_inductive_blocks(
     let mut order: Vec<Result<Decl, NameId>> = Vec::with_capacity(decls.len());
     let mut blocks: FxHashMap<NameId, InductiveBlockAcc> = FxHashMap::default();
 
-    for decl in decls {
+    for decl in decls.drain(..) {
         let member = match &decl {
             Decl::Inductive(ind) => ind.name,
             Decl::Constructor(ctor) => ctor.indep_ind,

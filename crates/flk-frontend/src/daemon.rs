@@ -14,10 +14,15 @@ pub const MAX_REQUEST_LINE_BYTES: usize = 1024 * 1024;
 /// CPU DoS on unbounded no-newline streams while still draining multi-MiB frames).
 pub const MAX_OVERSIZED_LINE_DISCARD_BYTES: usize = 8 * MAX_REQUEST_LINE_BYTES;
 
+/// Maximum number of sub-requests allowed in a single `check_batch` JSONL frame.
+pub const MAX_BATCH_REQUESTS: usize = 4096;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckRequest {
     pub id: Option<String>,
     pub kproof: String,
+    /// Optional inline raw `"KPRF\x01"` bytes decoded from v2 `"kproof_b64"`.
+    pub kproof_bytes: Option<Vec<u8>>,
     pub allowed_axioms: Option<Vec<String>>,
     pub roots: Option<Vec<String>>,
     pub threads: Option<usize>,
@@ -77,8 +82,12 @@ impl CheckResponse {
     }
 
     fn write_json(&self, id: Option<&str>, output: &mut String) {
-        use std::fmt::Write as _;
         output.clear();
+        self.append_json(id, output);
+    }
+
+    fn append_json(&self, id: Option<&str>, output: &mut String) {
+        use std::fmt::Write as _;
         let _ = write!(
             output,
             "{{\"ok\":{},\"outcome\":\"{}\",\"exit_code\":{},\"decls\":{},\"elapsed_ms\":{},\"parse_ms\":{},\"used_axioms\":",
@@ -109,6 +118,23 @@ impl CheckResponse {
 pub trait DaemonBackend {
     fn check_kproof(&mut self, req: &CheckRequest) -> CheckResponse;
     fn rollback_after_check(&mut self);
+
+    /// Verify a batch of check requests in request order. Implementations may
+    /// verify independent requests in parallel against an immutable base while
+    /// preserving strict per-request error isolation and rolling back before returning.
+    fn check_kproof_batch(
+        &mut self,
+        reqs: &[CheckRequest],
+        _batch_threads: Option<usize>,
+    ) -> Vec<CheckResponse> {
+        let mut results = Vec::with_capacity(reqs.len());
+        for req in reqs {
+            let response = self.check_kproof(req);
+            self.rollback_after_check();
+            results.push(response);
+        }
+        results
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -127,6 +153,72 @@ enum Request {
     Stats(Option<String>),
     Shutdown(Option<String>),
     Check(CheckRequest),
+    CheckBatch {
+        id: Option<String>,
+        requests: Vec<CheckRequest>,
+        threads: Option<usize>,
+    },
+}
+
+/// Strict RFC 4648 standard base64 decoder (zero unsafe, rejects non-canonical padding bits).
+pub fn decode_base64_strict(input: &str) -> Result<Vec<u8>, &'static str> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return Err("invalid base64 length");
+    }
+    #[inline]
+    fn decode_char(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let pad = if bytes.ends_with(b"==") {
+        2
+    } else if bytes.ends_with(b"=") {
+        1
+    } else {
+        0
+    };
+    let out_len = (bytes.len() / 4) * 3 - pad;
+    let mut out = Vec::with_capacity(out_len);
+    let last_chunk = bytes.len() - 4;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b0 = bytes[i];
+        let b1 = bytes[i + 1];
+        let b2 = bytes[i + 2];
+        let b3 = bytes[i + 3];
+        let v0 = decode_char(b0).ok_or("invalid base64 character")?;
+        let v1 = decode_char(b1).ok_or("invalid base64 character")?;
+        if i == last_chunk && pad > 0 {
+            if pad == 2 {
+                if (v1 & 0x0f) != 0 {
+                    return Err("non-canonical base64 padding");
+                }
+                out.push((v0 << 2) | (v1 >> 4));
+            } else {
+                let v2 = decode_char(b2).ok_or("invalid base64 character")?;
+                if (v2 & 0x03) != 0 {
+                    return Err("non-canonical base64 padding");
+                }
+                out.push((v0 << 2) | (v1 >> 4));
+                out.push((v1 << 4) | (v2 >> 2));
+            }
+        } else {
+            let v2 = decode_char(b2).ok_or("invalid base64 character")?;
+            let v3 = decode_char(b3).ok_or("invalid base64 character")?;
+            out.push((v0 << 2) | (v1 >> 4));
+            out.push((v1 << 4) | (v2 >> 2));
+            out.push((v2 << 6) | v3);
+        }
+        i += 4;
+    }
+    Ok(out)
 }
 
 fn append_id(output: &mut String, id: Option<&str>) {
@@ -328,16 +420,18 @@ impl<'a> Parser<'a> {
         Ok(value)
     }
 
-    fn request(mut self) -> ParseResult<Request> {
+    fn check_item_object(&mut self) -> ParseResult<CheckRequest> {
         self.expect(b'{')?;
-        let mut cmd = None;
+        let mut cmd: Option<String> = None;
         let mut request = CheckRequest {
             id: None,
             kproof: String::new(),
+            kproof_bytes: None,
             allowed_axioms: None,
             roots: None,
             threads: None,
         };
+        let mut kproof_b64: Option<String> = None;
         let mut seen = 0u8;
         if !self.consume(b'}') {
             loop {
@@ -350,6 +444,123 @@ impl<'a> Parser<'a> {
                     "allowed_axioms" => 8,
                     "roots" => 16,
                     "threads" => 32,
+                    "kproof_b64" => 64,
+                    _ => return Err("unknown batch item field"),
+                };
+                if seen & bit != 0 {
+                    return Err("duplicate batch item field");
+                }
+                seen |= bit;
+                match key.as_str() {
+                    "cmd" => cmd = Some(self.string()?),
+                    "id" => request.id = Some(self.string()?),
+                    "kproof" => request.kproof = self.string()?,
+                    "kproof_b64" => {
+                        if !self.consume_null() {
+                            kproof_b64 = Some(self.string()?);
+                        }
+                    }
+                    "allowed_axioms" => {
+                        if !self.consume_null() {
+                            request.allowed_axioms = Some(self.strings()?);
+                        }
+                    }
+                    "roots" => {
+                        if !self.consume_null() {
+                            request.roots = Some(self.strings()?);
+                        }
+                    }
+                    "threads" => {
+                        if !self.consume_null() {
+                            request.threads = Some(self.threads()?);
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                if self.consume(b'}') {
+                    break;
+                }
+                self.expect(b',')?;
+            }
+        }
+        if !matches!(cmd.as_deref(), None | Some("check")) {
+            return Err("batch item cmd must be check");
+        }
+        Self::finalize_check_payload(&mut request, (seen & 4) != 0, kproof_b64)?;
+        Ok(request)
+    }
+
+    fn batch_requests(&mut self) -> ParseResult<Vec<CheckRequest>> {
+        self.expect(b'[')?;
+        let mut items = Vec::new();
+        if self.consume(b']') {
+            return Ok(items);
+        }
+        loop {
+            if items.len() >= MAX_BATCH_REQUESTS {
+                return Err("check_batch exceeds maximum request count");
+            }
+            items.push(self.check_item_object()?);
+            if self.consume(b']') {
+                return Ok(items);
+            }
+            self.expect(b',')?;
+        }
+    }
+
+    fn finalize_check_payload(
+        request: &mut CheckRequest,
+        has_kproof_field: bool,
+        kproof_b64: Option<String>,
+    ) -> ParseResult<()> {
+        match (has_kproof_field, kproof_b64) {
+            (true, Some(_)) => Err("check cannot specify both kproof and kproof_b64"),
+            (true, None) => {
+                if request.kproof.is_empty() {
+                    Err("check requires nonempty kproof")
+                } else {
+                    Ok(())
+                }
+            }
+            (false, None) => Err("check requires nonempty kproof"),
+            (false, Some(b64)) => {
+                if b64.is_empty() {
+                    return Err("check requires nonempty kproof");
+                }
+                let decoded = decode_base64_strict(&b64)?;
+                request.kproof_bytes = Some(decoded);
+                Ok(())
+            }
+        }
+    }
+
+    fn request(mut self) -> ParseResult<Request> {
+        self.expect(b'{')?;
+        let mut cmd = None;
+        let mut request = CheckRequest {
+            id: None,
+            kproof: String::new(),
+            kproof_bytes: None,
+            allowed_axioms: None,
+            roots: None,
+            threads: None,
+        };
+        let mut kproof_b64: Option<String> = None;
+        let mut batch_reqs: Option<Vec<CheckRequest>> = None;
+        let mut seen = 0u16;
+        if !self.consume(b'}') {
+            loop {
+                let key = self.string()?;
+                self.expect(b':')?;
+                let bit = match key.as_str() {
+                    "cmd" => 1u16,
+                    "id" => 2,
+                    "kproof" => 4,
+                    "allowed_axioms" => 8,
+                    "roots" => 16,
+                    "threads" => 32,
+                    "kproof_b64" => 64,
+                    "requests" => 128,
                     _ => return Err("unknown request field"),
                 };
                 if seen & bit != 0 {
@@ -360,6 +571,14 @@ impl<'a> Parser<'a> {
                     "cmd" => cmd = Some(self.string()?),
                     "id" => request.id = Some(self.string()?),
                     "kproof" => request.kproof = self.string()?,
+                    "kproof_b64" => {
+                        if !self.consume_null() {
+                            kproof_b64 = Some(self.string()?);
+                        }
+                    }
+                    "requests" => {
+                        batch_reqs = Some(self.batch_requests()?);
+                    }
                     "allowed_axioms" => {
                         if !self.consume_null() {
                             request.allowed_axioms = Some(self.strings()?);
@@ -387,7 +606,9 @@ impl<'a> Parser<'a> {
         if self.offset != self.input.len() {
             return Err("trailing JSON data");
         }
-        const CONTROL_ALLOWED_FIELDS: u8 = 1 | 2; // "cmd" | "id"
+        const CONTROL_ALLOWED_FIELDS: u16 = 1 | 2; // "cmd" | "id"
+        const CHECK_ALLOWED_FIELDS: u16 = 1 | 2 | 4 | 8 | 16 | 32 | 64;
+        const BATCH_ALLOWED_FIELDS: u16 = 1 | 2 | 32 | 128; // "cmd" | "id" | "threads" | "requests"
         match cmd.as_deref() {
             Some("ping") => {
                 if seen & !CONTROL_ALLOWED_FIELDS != 0 {
@@ -416,12 +637,36 @@ impl<'a> Parser<'a> {
                 }
                 Ok(Request::Shutdown(request.id))
             }
-            Some("check") | None => {
-                if request.kproof.is_empty() {
+            Some("check_batch") => {
+                if seen & !BATCH_ALLOWED_FIELDS != 0 {
                     return Ok(Request::Invalid(
                         request.id,
-                        "check requires nonempty kproof",
+                        "unexpected field for check_batch command",
                     ));
+                }
+                let Some(requests) = batch_reqs else {
+                    return Ok(Request::Invalid(
+                        request.id,
+                        "check_batch requires requests array",
+                    ));
+                };
+                Ok(Request::CheckBatch {
+                    id: request.id,
+                    requests,
+                    threads: request.threads,
+                })
+            }
+            Some("check") | None => {
+                if seen & !CHECK_ALLOWED_FIELDS != 0 {
+                    return Ok(Request::Invalid(
+                        request.id,
+                        "unexpected field for check command",
+                    ));
+                }
+                if let Err(err) =
+                    Self::finalize_check_payload(&mut request, (seen & 4) != 0, kproof_b64)
+                {
+                    return Ok(Request::Invalid(request.id, err));
                 }
                 Ok(Request::Check(request))
             }
@@ -509,6 +754,38 @@ pub fn serve_stdio<R: BufRead, W: Write, B: DaemonBackend>(
                     CheckOutcome::Error => summary.errors += 1,
                 }
                 response.write_json(request.id.as_deref(), &mut out_buf);
+            }
+            Ok(Request::CheckBatch {
+                id,
+                requests,
+                threads,
+            }) => {
+                let responses = backend.check_kproof_batch(&requests, threads);
+                out_buf.clear();
+                out_buf.push_str("{\"ok\":true,\"cmd\":\"check_batch\",\"results\":[");
+                for (idx, req) in requests.iter().enumerate() {
+                    if idx > 0 {
+                        out_buf.push(',');
+                    }
+                    let fallback;
+                    let response = match responses.get(idx) {
+                        Some(r) => r,
+                        None => {
+                            fallback = CheckResponse::error("backend omitted batch response");
+                            &fallback
+                        }
+                    };
+                    match response.outcome {
+                        CheckOutcome::Accepted => summary.accepted += 1,
+                        CheckOutcome::Rejected => summary.rejected += 1,
+                        CheckOutcome::Declined => summary.declined += 1,
+                        CheckOutcome::Error => summary.errors += 1,
+                    }
+                    response.append_json(req.id.as_deref(), &mut out_buf);
+                }
+                out_buf.push(']');
+                append_id(&mut out_buf, id.as_deref());
+                out_buf.push('}');
             }
             Ok(Request::Ping(id)) => {
                 out_buf.clear();
@@ -618,6 +895,7 @@ mod tests {
             CheckRequest {
                 id: Some("n1".into()),
                 kproof: "ok.kproof".into(),
+                kproof_bytes: None,
                 allowed_axioms: None,
                 roots: None,
                 threads: None,
@@ -723,5 +1001,74 @@ mod tests {
         .expect("serve bad");
         assert_eq!(bad.errors, 1);
         assert!(dummy.seen.is_empty());
+    }
+
+    #[test]
+    fn v2_inline_kproof_b64_and_check_batch_protocol() {
+        // 1. Valid inline base64 ("KPRF\x01" -> "S1BSRgE=").
+        let input = concat!(
+            "{\"id\":\"b1\",\"kproof_b64\":\"S1BSRgE=\"}\n",
+            "{\"cmd\":\"check_batch\",\"id\":\"batch1\",\"threads\":2,\"requests\":[",
+            "{\"id\":\"i1\",\"kproof\":\"a.kproof\"},",
+            "{\"id\":\"i2\",\"kproof_b64\":\"S1BSRgE=\",\"allowed_axioms\":[\"propext\"]}",
+            "]}\n",
+            "{\"cmd\":\"ping\"}\n"
+        );
+        let mut out = Vec::new();
+        let mut backend = DummyBackend::default();
+        let summary = serve_stdio(Cursor::new(input.as_bytes()), &mut out, &mut backend).unwrap();
+        assert_eq!(
+            (summary.requests, summary.accepted, summary.errors),
+            (3, 3, 0)
+        );
+        assert_eq!(backend.seen.len(), 3);
+        assert_eq!(
+            backend.seen[0].kproof_bytes.as_deref(),
+            Some(&b"KPRF\x01"[..])
+        );
+        assert_eq!(backend.seen[1].kproof, "a.kproof");
+        assert_eq!(backend.seen[1].kproof_bytes, None);
+        assert_eq!(
+            backend.seen[2].kproof_bytes.as_deref(),
+            Some(&b"KPRF\x01"[..])
+        );
+        assert_eq!(
+            backend.seen[2].allowed_axioms.as_deref(),
+            Some(&["propext".to_string()][..])
+        );
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[1].starts_with("{\"ok\":true,\"cmd\":\"check_batch\",\"results\":["));
+        assert!(lines[1].contains("\"id\":\"i1\""));
+        assert!(lines[1].contains("\"id\":\"i2\""));
+        assert!(lines[1].ends_with(",\"id\":\"batch1\"}"));
+        assert_eq!(
+            lines[2],
+            "{\"ok\":true,\"cmd\":\"ping\",\"version\":\"kproof-daemon-v1\"}"
+        );
+
+        // 2. Mutual exclusion, invalid/non-canonical base64, and control-command rejection.
+        for bad in [
+            "{\"id\":\"e1\",\"kproof\":\"a.kproof\",\"kproof_b64\":\"S1BSRgE=\"}",
+            "{\"id\":\"e2\",\"kproof\":\"\",\"kproof_b64\":\"S1BSRgE=\"}",
+            "{\"id\":\"e3\",\"kproof_b64\":\"not-base64!\"}",
+            "{\"id\":\"e4\",\"kproof_b64\":\"AB==\"}", // non-zero padding bits (B = 1)
+            "{\"id\":\"e5\",\"kproof_b64\":\"\"}",
+            "{\"cmd\":\"ping\",\"kproof_b64\":\"S1BSRgE=\"}",
+            "{\"cmd\":\"stats\",\"requests\":[]}",
+            "{\"cmd\":\"check_batch\",\"id\":\"e6\"}",
+            "{\"cmd\":\"check_batch\",\"requests\":[],\"kproof\":\"a.kproof\"}",
+            "{\"cmd\":\"check\",\"kproof\":\"a.kproof\",\"requests\":[]}",
+        ] {
+            let mut out_bad = Vec::new();
+            let mut dummy = DummyBackend::default();
+            let s = serve_stdio(Cursor::new(bad.as_bytes()), &mut out_bad, &mut dummy).unwrap();
+            assert_eq!(s.errors, 1, "expected error for {bad}");
+            assert!(
+                dummy.seen.is_empty(),
+                "backend must not be called for {bad}"
+            );
+        }
     }
 }
