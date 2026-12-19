@@ -75,6 +75,85 @@ struct DecideScratch {
     branches: usize,
 }
 
+/// Compact 32 KiB direct-mapped generation-tagged cache for `Levels::leq(a, b) -> bool`.
+/// Avoids hashbrown `reserve_rehash` churn and gives O(1) generation-bump `clear()`.
+struct LevelLeqCache {
+    slots: Vec<u64>,
+    gen_tag: u64,
+    dirty: bool,
+}
+
+impl Default for LevelLeqCache {
+    fn default() -> Self {
+        Self {
+            slots: Vec::new(),
+            gen_tag: Self::GEN_STEP,
+            dirty: false,
+        }
+    }
+}
+
+impl LevelLeqCache {
+    const BITS: u32 = 12;
+    const SLOTS: usize = 1 << Self::BITS;
+    const GEN_SHIFT: u32 = 53;
+    const GEN_STEP: u64 = 1u64 << Self::GEN_SHIFT;
+    const MAX_U: u32 = 1 << 26;
+    const OOB_MASK: u32 = !(Self::MAX_U - 1);
+
+    #[inline(always)]
+    fn pos(key_bits: u64) -> usize {
+        ((key_bits ^ (key_bits >> 26)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - Self::BITS))
+            as usize
+    }
+
+    #[cold]
+    fn allocate(&mut self) {
+        self.slots = vec![0u64; Self::SLOTS];
+    }
+
+    #[inline(always)]
+    fn get(&self, a: U, b: U) -> Option<bool> {
+        if self.slots.is_empty() || ((a | b) & Self::OOB_MASK) != 0 {
+            return None;
+        }
+        let key_bits = (u64::from(a) << 27) | (u64::from(b) << 1);
+        let tag = self.gen_tag | key_bits;
+        let slot = self.slots[Self::pos(key_bits)];
+        if (slot & !1) == tag {
+            Some((slot & 1) != 0)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    fn put(&mut self, a: U, b: U, res: bool) {
+        if ((a | b) & Self::OOB_MASK) != 0 {
+            return;
+        }
+        if self.slots.is_empty() {
+            self.allocate();
+        }
+        self.dirty = true;
+        let key_bits = (u64::from(a) << 27) | (u64::from(b) << 1);
+        self.slots[Self::pos(key_bits)] = self.gen_tag | key_bits | u64::from(res);
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        self.gen_tag = self.gen_tag.wrapping_add(Self::GEN_STEP);
+        if self.gen_tag == 0 {
+            self.slots.fill(0);
+            self.gen_tag = Self::GEN_STEP;
+        }
+    }
+}
+
 pub struct Levels {
     nodes: Vec<KLevel>,
     depth: Vec<u16>,
@@ -85,7 +164,8 @@ pub struct Levels {
     subs_map: Map<(List, List), u32>,
     done: Map<(U, u32), U>,
     lists_done: Map<(List, u32), List>,
-    le: Map<(U, U), bool>,
+    le: LevelLeqCache,
+    scratch: DecideScratch,
 }
 
 impl Default for Levels {
@@ -106,7 +186,8 @@ impl Levels {
             subs_map: Map::default(),
             done: Map::default(),
             lists_done: Map::default(),
-            le: Map::default(),
+            le: LevelLeqCache::default(),
+            scratch: DecideScratch::default(),
         };
         s.intern(KLevel::Zero, false); // 0 = Zero
         s.succ(0); // 1 = Succ(Zero)
@@ -118,32 +199,41 @@ impl Levels {
         self.nodes.clear();
         self.depth.clear();
         self.nz.clear();
-        if self.ids.capacity() > 4_096 {
+        if self.ids.capacity() > 65_536 {
             self.ids = Map::default();
         } else {
             self.ids.clear();
         }
         self.lists.clear();
         self.subs.clear();
-        if self.subs_map.capacity() > 4_096 {
+        if self.subs_map.capacity() > 65_536 {
             self.subs_map = Map::default();
         } else {
             self.subs_map.clear();
         }
-        if self.done.capacity() > 4_096 {
+        if self.done.capacity() > 65_536 {
             self.done = Map::default();
         } else {
             self.done.clear();
         }
-        if self.lists_done.capacity() > 4_096 {
+        if self.lists_done.capacity() > 65_536 {
             self.lists_done = Map::default();
         } else {
             self.lists_done.clear();
         }
-        if self.le.capacity() > 4_096 {
-            self.le = Map::default();
+        self.le.clear();
+        if self.scratch.seen.capacity() > 1_024
+            || self.scratch.known.capacity() > 256
+            || self.scratch.left.args.capacity() > 256
+            || self.scratch.right.args.capacity() > 256
+        {
+            self.scratch = DecideScratch::default();
         } else {
-            self.le.clear();
+            self.scratch.known.clear();
+            self.scratch.left.clear();
+            self.scratch.right.clear();
+            self.scratch.seen.clear();
+            self.scratch.branches = 0;
         }
         self.intern(KLevel::Zero, false); // 0 = Zero
         self.succ(0); // 1 = Succ(Zero)
@@ -447,7 +537,7 @@ impl Levels {
                 _ => break,
             }
         }
-        if let Some(&r) = self.le.get(&(a, b)) {
+        if let Some(r) = self.le.get(a, b) {
             return Ok(r);
         }
         if self.depth[a as usize].max(self.depth[b as usize]) > MAX_LEVEL_DEPTH {
@@ -463,9 +553,15 @@ impl Levels {
                 | KLevel::Max(..)
                 | KLevel::IMax(..)
                 | KLevel::Param(_),
-            ) => self.leq_non_max(a, b, &mut DecideScratch::default())?,
+            ) => {
+                let mut scratch = std::mem::take(&mut self.scratch);
+                scratch.branches = 0;
+                let res = self.leq_non_max(a, b, &mut scratch);
+                self.scratch = scratch;
+                res?
+            }
         };
-        self.le.insert((a, b), r);
+        self.le.put(a, b, r);
         Ok(r)
     }
 
@@ -494,7 +590,7 @@ impl Levels {
         // ancestor of the failing obligation, so all of them are provably false.
         for &(pa, pb, is_post) in stack {
             if is_post {
-                self.le.insert((pa, pb), false);
+                self.le.put(pa, pb, false);
             }
         }
     }
@@ -505,57 +601,62 @@ impl Levels {
             (y, root_b, false),
             (x, root_b, false),
         ];
-        let mut scratch = DecideScratch::default();
-        while let Some((mut a, mut b, post)) = stack.pop() {
-            if post {
-                self.le.insert((a, b), true);
-                continue;
-            }
-            let mut done_true = false;
-            loop {
-                if a == b || a == 0 {
-                    done_true = true;
-                    break;
+        let mut scratch = std::mem::take(&mut self.scratch);
+        scratch.branches = 0;
+        let res = (|| {
+            while let Some((mut a, mut b, post)) = stack.pop() {
+                if post {
+                    self.le.put(a, b, true);
+                    continue;
                 }
-                if b == 0 {
+                let mut done_true = false;
+                loop {
+                    if a == b || a == 0 {
+                        done_true = true;
+                        break;
+                    }
+                    if b == 0 {
+                        self.cache_open_leq_false(&stack);
+                        return Ok(false);
+                    }
+                    match (self.nodes[a as usize], self.nodes[b as usize]) {
+                        (KLevel::Succ(sx), KLevel::Succ(sy)) => {
+                            a = sx;
+                            b = sy;
+                        }
+                        _ => break,
+                    }
+                }
+                if done_true {
+                    continue;
+                }
+                if let Some(r) = self.le.get(a, b) {
+                    if r {
+                        continue;
+                    }
                     self.cache_open_leq_false(&stack);
                     return Ok(false);
                 }
-                match (self.nodes[a as usize], self.nodes[b as usize]) {
-                    (KLevel::Succ(sx), KLevel::Succ(sy)) => {
-                        a = sx;
-                        b = sy;
-                    }
-                    _ => break,
+                if self.depth[a as usize].max(self.depth[b as usize]) > MAX_LEVEL_DEPTH {
+                    return Err(V2Error::declined("universe comparison depth limit"));
                 }
-            }
-            if done_true {
-                continue;
-            }
-            if let Some(&r) = self.le.get(&(a, b)) {
-                if r {
+                if let KLevel::Max(mx, my) = self.nodes[a as usize] {
+                    stack.push((a, b, true));
+                    stack.push((my, b, false));
+                    stack.push((mx, b, false));
                     continue;
                 }
-                self.cache_open_leq_false(&stack);
-                return Ok(false);
+                let r = self.leq_non_max(a, b, &mut scratch)?;
+                self.le.put(a, b, r);
+                if !r {
+                    self.cache_open_leq_false(&stack);
+                    return Ok(false);
+                }
             }
-            if self.depth[a as usize].max(self.depth[b as usize]) > MAX_LEVEL_DEPTH {
-                return Err(V2Error::declined("universe comparison depth limit"));
-            }
-            if let KLevel::Max(mx, my) = self.nodes[a as usize] {
-                stack.push((a, b, true));
-                stack.push((my, b, false));
-                stack.push((mx, b, false));
-                continue;
-            }
-            let r = self.leq_non_max(a, b, &mut scratch)?;
-            self.le.insert((a, b), r);
-            if !r {
-                self.cache_open_leq_false(&stack);
-                return Ok(false);
-            }
-        }
-        Ok(true)
+            Ok(true)
+        })();
+        self.scratch = scratch;
+        res
     }
 
     fn decide(&self, a: U, b: U, scratch: &mut DecideScratch) -> R<bool> {

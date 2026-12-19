@@ -137,7 +137,7 @@ impl Check<'_> {
     /// Weak-head reduction without delta unfolding (`beta`, `zeta`, `proj`, `iota`, `quot`).
     /// Tail-peels `Let`, `Proj`, `beta`, `iota`, and `Quot` chains iteratively in O(1) OS stack.
     pub(crate) fn core(&mut self, root: V) -> R<V> {
-        let cached = self.h.memo[root as usize].core;
+        let cached = self.h.memo[root as usize].core(root);
         if cached != 0 {
             return Ok(cached);
         }
@@ -156,7 +156,7 @@ impl Check<'_> {
             | Val::Small(_)
             | Val::Big(_)
             | Val::Str(_) => {
-                self.h.memo[root as usize].core = root;
+                self.h.memo[root as usize].set_core(root);
                 Ok(root)
             }
         }
@@ -174,7 +174,7 @@ impl Check<'_> {
     fn core_inner(&mut self, root: V) -> R<V> {
         let mut t = root;
         let v = loop {
-            let c = self.h.memo[t as usize].core;
+            let c = self.h.memo[t as usize].core(t);
             if c != 0 {
                 break c;
             }
@@ -241,9 +241,9 @@ impl Check<'_> {
                 | Val::Str(_) => break t,
             }
         };
-        self.h.memo[root as usize].core = v;
-        if t != root && self.h.memo[t as usize].core == 0 {
-            self.h.memo[t as usize].core = v;
+        self.h.memo[root as usize].set_core(v);
+        if t != root && self.h.memo[t as usize].core(t) == 0 {
+            self.h.memo[t as usize].set_core(v);
         }
         Ok(v)
     }
@@ -492,7 +492,7 @@ impl Check<'_> {
     }
 
     pub(crate) fn delta(&mut self, t: V) -> R<V> {
-        let cached = self.h.memo[t as usize].delta;
+        let cached = self.h.memo[t as usize].delta();
         if cached != 0 {
             return Ok(cached);
         }
@@ -500,16 +500,18 @@ impl Check<'_> {
             return Ok(t);
         };
         let d = self.decl(n)?;
-        if !self.can_unfold_kind(d.kind) {
-            self.h.memo[t as usize].delta = t;
-            return Ok(t);
-        }
         match d.kind {
             DeclKind::Def { rhs, .. } | DeclKind::Thm(rhs) => {
+                // Only Def/Thm-headed values have `core(t) == t` identically, so only
+                // these variants may write the `ABS`-tagged `delta` slot in `Memo::step`.
+                if !self.can_unfold_kind(d.kind) {
+                    self.h.memo[t as usize].set_delta(t);
+                    return Ok(t);
+                }
                 let root = self.root(d.params, us);
                 let (args_start, args_len) = self.arg_span(t);
                 let r = self.apply_source_span(rhs, root, args_start, args_len)?;
-                self.h.memo[t as usize].delta = r;
+                self.h.memo[t as usize].set_delta(r);
                 Ok(r)
             }
             DeclKind::Axiom
@@ -732,9 +734,9 @@ impl Check<'_> {
                     mut cur,
                 } => {
                     result = loop {
-                        let c = self.h.memo[cur as usize].core;
+                        let c = self.h.memo[cur as usize].core(cur);
                         if c != 0 {
-                            self.h.memo[croot as usize].core = c;
+                            self.h.memo[croot as usize].set_core(c);
                             break c;
                         }
                         match self.node(cur) {
@@ -766,9 +768,9 @@ impl Check<'_> {
                                                 let pos = r.major();
                                                 let (xs_start, xs_len) = self.arg_span(cur);
                                                 if pos >= xs_len {
-                                                    self.h.memo[croot as usize].core = cur;
+                                                    self.h.memo[croot as usize].set_core(cur);
                                                     if cur != croot {
-                                                        self.h.memo[cur as usize].core = cur;
+                                                        self.h.memo[cur as usize].set_core(cur);
                                                     }
                                                     break cur;
                                                 }
@@ -809,11 +811,11 @@ impl Check<'_> {
                                                                             CoreStep::Done(res) => {
                                                                                 self.h.memo[croot
                                                                                     as usize]
-                                                                                    .core = res;
+                                                                                    .set_core(res);
                                                                                 if cur != croot {
                                                                                     self.h.memo
                                                                                         [cur as usize]
-                                                                                        .core = res;
+                                                                                        .set_core(res);
                                                                                 }
                                                                                 break res;
                                                                             }
@@ -889,9 +891,9 @@ impl Check<'_> {
                                                 let (xs_start, xs_len) = self.arg_span(cur);
                                                 let pos = if qk == QuotKind::Lift { 5 } else { 4 };
                                                 if xs_len <= pos {
-                                                    self.h.memo[croot as usize].core = cur;
+                                                    self.h.memo[croot as usize].set_core(cur);
                                                     if cur != croot {
-                                                        self.h.memo[cur as usize].core = cur;
+                                                        self.h.memo[cur as usize].set_core(cur);
                                                     }
                                                     break cur;
                                                 }
@@ -911,9 +913,9 @@ impl Check<'_> {
                                             | DeclKind::Quot(QuotKind::Type | QuotKind::Ctor)
                                             | DeclKind::Ind(_)
                                             | DeclKind::Ctor(_) => {
-                                                self.h.memo[croot as usize].core = cur;
+                                                self.h.memo[croot as usize].set_core(cur);
                                                 if cur != croot {
-                                                    self.h.memo[cur as usize].core = cur;
+                                                    self.h.memo[cur as usize].set_core(cur);
                                                 }
                                                 break cur;
                                             }
@@ -938,9 +940,9 @@ impl Check<'_> {
                                     | Val::Small(_)
                                     | Val::Big(_)
                                     | Val::Str(_) => {
-                                        self.h.memo[croot as usize].core = cur;
+                                        self.h.memo[croot as usize].set_core(cur);
                                         if cur != croot {
-                                            self.h.memo[cur as usize].core = cur;
+                                            self.h.memo[cur as usize].set_core(cur);
                                         }
                                         break cur;
                                     }
@@ -954,9 +956,9 @@ impl Check<'_> {
                             | Val::Small(_)
                             | Val::Big(_)
                             | Val::Str(_) => {
-                                self.h.memo[croot as usize].core = cur;
+                                self.h.memo[croot as usize].set_core(cur);
                                 if cur != croot {
-                                    self.h.memo[cur as usize].core = cur;
+                                    self.h.memo[cur as usize].set_core(cur);
                                 }
                                 break cur;
                             }
@@ -1049,9 +1051,9 @@ impl Check<'_> {
                                 continue 'dispatch;
                             }
                         }
-                        self.h.memo[croot as usize].core = cur;
+                        self.h.memo[croot as usize].set_core(cur);
                         if cur != croot {
-                            self.h.memo[cur as usize].core = cur;
+                            self.h.memo[cur as usize].set_core(cur);
                         }
                         result = cur;
                     }
@@ -1081,9 +1083,9 @@ impl Check<'_> {
                                 }
                             }
                         }
-                        self.h.memo[croot as usize].core = cur;
+                        self.h.memo[croot as usize].set_core(cur);
                         if cur != croot {
-                            self.h.memo[cur as usize].core = cur;
+                            self.h.memo[cur as usize].set_core(cur);
                         }
                         result = cur;
                     }
@@ -1144,9 +1146,9 @@ impl Check<'_> {
                             | Val::Str(_) => {
                                 let r = self.apps_from_span(result, xs_start + idx, xs_len - idx);
                                 if r == cur {
-                                    self.h.memo[croot as usize].core = cur;
+                                    self.h.memo[croot as usize].set_core(cur);
                                     if cur != croot {
-                                        self.h.memo[cur as usize].core = cur;
+                                        self.h.memo[cur as usize].set_core(cur);
                                     }
                                     result = cur;
                                 } else {
@@ -1199,9 +1201,9 @@ impl Check<'_> {
                         }
                         match self.finish_iota(cur, d, r, us, pos, major)? {
                             CoreStep::Done(res) => {
-                                self.h.memo[croot as usize].core = res;
+                                self.h.memo[croot as usize].set_core(res);
                                 if cur != croot {
-                                    self.h.memo[cur as usize].core = res;
+                                    self.h.memo[cur as usize].set_core(res);
                                 }
                                 result = res;
                             }
@@ -1254,9 +1256,9 @@ impl Check<'_> {
                         let r = &self.p.recs[rec_idx as usize];
                         match self.finish_iota(cur, d, r, us, pos, major)? {
                             CoreStep::Done(res) => {
-                                self.h.memo[croot as usize].core = res;
+                                self.h.memo[croot as usize].set_core(res);
                                 if cur != croot {
-                                    self.h.memo[cur as usize].core = res;
+                                    self.h.memo[cur as usize].set_core(res);
                                 }
                                 result = res;
                             }
@@ -1317,9 +1319,9 @@ impl Check<'_> {
                         let r = &self.p.recs[rec_idx as usize];
                         match self.finish_iota(cur, d, r, us, pos, major)? {
                             CoreStep::Done(res) => {
-                                self.h.memo[croot as usize].core = res;
+                                self.h.memo[croot as usize].set_core(res);
                                 if cur != croot {
-                                    self.h.memo[cur as usize].core = res;
+                                    self.h.memo[cur as usize].set_core(res);
                                 }
                                 result = res;
                             }
@@ -1344,9 +1346,9 @@ impl Check<'_> {
                         let r = &self.p.recs[rec_idx as usize];
                         match self.finish_iota(cur, d, r, us, pos, result)? {
                             CoreStep::Done(res) => {
-                                self.h.memo[croot as usize].core = res;
+                                self.h.memo[croot as usize].set_core(res);
                                 if cur != croot {
-                                    self.h.memo[cur as usize].core = res;
+                                    self.h.memo[cur as usize].set_core(res);
                                 }
                                 result = res;
                             }
@@ -1404,5 +1406,128 @@ mod tests {
         c.budget = u64::MAX;
         assert_eq!(c.core(app).unwrap(), prop);
         assert_eq!(c.depth, 0);
+    }
+
+    #[test]
+    fn memo_16b_core_and_delta_do_not_clobber_rec_or_def() {
+        use crate::types::{
+            BinderInfo, ConstructorInfo, Decl, DefinitionSafety, InductiveInfo, LevelId, NameId,
+            RecursorInfo, RecursorRule, ReducibilityHints,
+        };
+        assert_eq!(std::mem::size_of::<crate::Memo>(), 16);
+
+        let mut a = GlobalArena::new();
+        let prop = a.intern_sort(LevelId::ZERO);
+        let l1 = a.intern_level(crate::types::LevelNode::Succ(LevelId::ZERO));
+        let type0 = a.intern_sort(l1);
+
+        // Simple 0-param, 0-field inductive `MyUnit : Type`, ctor `MyUnit.mk`, rec `MyUnit.rec`.
+        let n_unit = a.intern_name_str(NameId::ANONYMOUS, "MyUnit");
+        let n_mk = a.intern_name_str(n_unit, "mk");
+        let n_rec = a.intern_name_str(n_unit, "rec");
+        let n_motive = a.intern_name_str(NameId::ANONYMOUS, "motive");
+        let n_minor = a.intern_name_str(NameId::ANONYMOUS, "h");
+        let n_t = a.intern_name_str(NameId::ANONYMOUS, "t");
+        let e_unit = a.intern_const(n_unit, &[]);
+        let e_mk = a.intern_const(n_mk, &[]);
+        let b0 = a.intern_bvar(0);
+        let b1 = a.intern_bvar(1);
+        let motive_ty = a.intern_forall(n_t, e_unit, type0, BinderInfo::Default);
+        let minor_ty = a.intern_app(b0, e_mk);
+        let b2 = a.intern_bvar(2);
+        let res_ty = a.intern_app(b2, b0);
+        let rec_ty_2 = a.intern_forall(n_t, e_unit, res_ty, BinderInfo::Default);
+        let rec_ty_1 = a.intern_forall(n_minor, minor_ty, rec_ty_2, BinderInfo::Default);
+        let rec_ty = a.intern_forall(n_motive, motive_ty, rec_ty_1, BinderInfo::Default);
+        // rhs = λ motive h => h
+        let rhs_inner = a.intern_lam(n_minor, minor_ty, b0, BinderInfo::Default);
+        let rhs = a.intern_lam(n_motive, motive_ty, rhs_inner, BinderInfo::Default);
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: n_unit,
+                level_params: Box::new([]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([n_unit]),
+                ctors: Box::new([n_mk]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: n_mk,
+                level_params: Box::new([]),
+                ty: e_unit,
+                indep_ind: n_unit,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: n_rec,
+                level_params: Box::new([]),
+                ty: rec_ty,
+                all: Box::new([n_unit]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: n_mk,
+                    nfields: 0,
+                    rhs,
+                }]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+        // Def `d : Type := Prop`
+        let n_def = a.intern_name_str(NameId::ANONYMOUS, "d");
+        a.push_decl(Decl::Definition {
+            name: n_def,
+            level_params: Box::new([]),
+            ty: type0,
+            val: prop,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_def]),
+        });
+        let _ = b1;
+        a.finalize_readonly();
+
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut c = Check::new(&view, prim, &nats);
+        c.limit = view.decls.len() as u32;
+
+        // 1. Def: delta then core, and core then delta, both preserve exact values in 16B Memo.
+        let v_def = c.v(Val::Const(n_def.0, 0));
+        let v_prop = c.v(Val::Sort(0));
+        assert_eq!(c.core(v_def).unwrap(), v_def);
+        assert_eq!(c.delta(v_def).unwrap(), v_prop);
+        assert_eq!(c.core(v_def).unwrap(), v_def);
+        assert_eq!(c.delta(v_def).unwrap(), v_prop);
+
+        // 2. Rec application: calling `delta(rec_app)` BEFORE `core(rec_app)` MUST NOT write
+        //    an `ABS` delta sentinel that blocks subsequent iota reduction in `core(rec_app)`!
+        let v_rec = c.v(Val::Const(n_rec.0, 0));
+        let v_unit = c.v(Val::Const(n_unit.0, 0));
+        let v_mk = c.v(Val::Const(n_mk.0, 0));
+        let l1 = c.h.levels.succ(0);
+        let v_type0 = c.v(Val::Sort(l1));
+        let loc_u = c.local(v_unit);
+        let v_motive = c.v(Val::Lam(v_unit, Scope(ABS | loc_u, v_type0)));
+        let rec_app = c.apps(v_rec, &[v_motive, v_prop, v_mk]);
+        assert_eq!(c.delta(rec_app).unwrap(), rec_app);
+        assert_eq!(
+            c.core(rec_app).unwrap(),
+            v_prop,
+            "delta() on Rec must never clobber Memo::step and prevent iota reduction"
+        );
     }
 }

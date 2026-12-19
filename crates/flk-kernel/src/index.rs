@@ -375,6 +375,101 @@ impl ValueCache {
     }
 }
 
+/// Fixed-size direct-mapped definitional-equality cache `(a, b) -> bool`.
+///
+/// Layout: `262_144` slots (`1 << 18`) × 8 bytes = 2 MiB fixed, allocated lazily on
+/// first `put` so short-lived or fresh `Heap` instances pay 0 bytes.
+///
+/// Each 64-bit slot packs:
+/// - bits `53..64` (11 bits): non-zero generation tag (`1..=2047`) for O(1) `clear()`
+/// - bits `27..53` (26 bits): `lo = min(a, b)` (`< 1 << 26 = 67M`, > 4× `MAX_HEAP_VALS`)
+/// - bits `1..27`  (26 bits): `hi = max(a, b)`
+/// - bit  `0`      (1 bit):   cached `bool` result
+pub(crate) struct EqCache {
+    slots: Vec<u64>,
+    gen_tag: u64,
+    dirty: bool,
+}
+
+impl Default for EqCache {
+    fn default() -> Self {
+        Self {
+            slots: Vec::new(),
+            gen_tag: Self::GEN_STEP,
+            dirty: false,
+        }
+    }
+}
+
+impl EqCache {
+    const BITS: u32 = 18;
+    const SLOTS: usize = 1 << Self::BITS;
+    const GEN_SHIFT: u32 = 53;
+    const GEN_STEP: u64 = 1u64 << Self::GEN_SHIFT;
+    pub(crate) const MAX_VAL: u32 = 1 << 26;
+    const VAL_OOB_MASK: u32 = !(Self::MAX_VAL - 1);
+
+    #[inline(always)]
+    fn pos(key_bits: u64) -> usize {
+        ((key_bits ^ (key_bits >> 26)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - Self::BITS))
+            as usize
+    }
+
+    #[cold]
+    fn allocate(&mut self) {
+        self.slots = vec![0u64; Self::SLOTS];
+    }
+
+    #[inline(always)]
+    pub(crate) fn get(&self, a: V, b: V) -> Option<bool> {
+        if self.slots.is_empty() || ((a | b) & Self::VAL_OOB_MASK) != 0 {
+            return None;
+        }
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        let key_bits = (u64::from(lo) << 27) | (u64::from(hi) << 1);
+        let tag = self.gen_tag | key_bits;
+        let slot = self.slots[Self::pos(key_bits)];
+        if (slot & !1) == tag {
+            Some((slot & 1) != 0)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn put(&mut self, a: V, b: V, res: bool) {
+        if ((a | b) & Self::VAL_OOB_MASK) != 0 {
+            return;
+        }
+        if self.slots.is_empty() {
+            self.allocate();
+        }
+        self.dirty = true;
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        let key_bits = (u64::from(lo) << 27) | (u64::from(hi) << 1);
+        let entry = self.gen_tag | key_bits | u64::from(res);
+        self.slots[Self::pos(key_bits)] = entry;
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        self.gen_tag = self.gen_tag.wrapping_add(Self::GEN_STEP);
+        if self.gen_tag == 0 {
+            self.slots.fill(0);
+            self.gen_tag = Self::GEN_STEP;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity_slots(&self) -> usize {
+        self.slots.capacity()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -439,5 +534,65 @@ mod tests {
         cache.clear();
         assert_eq!(cache.len(), 0);
         assert_eq!(cache.get(9, 10), 0);
+    }
+
+    #[test]
+    fn eq_cache_lazy_4way_eviction_gen_clear_wraparound_and_val_bound() {
+        let mut cache = EqCache::default();
+        // 1. Lazy allocation: fresh cache holds 0 bytes and empty clear does not allocate or bump gen.
+        assert_eq!(cache.capacity_slots(), 0);
+        assert_eq!(cache.get(1, 2), None);
+        let gen0 = cache.gen_tag;
+        cache.clear();
+        assert_eq!(cache.capacity_slots(), 0);
+        assert_eq!(cache.gen_tag, gen0);
+
+        // 2. Symmetric lookup and in-place overwrite.
+        cache.put(10, 3, true);
+        assert_eq!(cache.capacity_slots(), EqCache::SLOTS);
+        assert_eq!(cache.get(10, 3), Some(true));
+        assert_eq!(cache.get(3, 10), Some(true));
+        cache.put(3, 10, false);
+        assert_eq!(cache.get(10, 3), Some(false));
+
+        // 3. Direct-mapped collision replaces old entry without corrupting result bits.
+        let target_key_bits = (u64::from(1u32) << 27) | (u64::from(2u32) << 1);
+        let target_slot = EqCache::pos(target_key_bits);
+        let mut colliding = Vec::new();
+        for hi in 2u32..2_000_000 {
+            let kb = (u64::from(1u32) << 27) | (u64::from(hi) << 1);
+            if EqCache::pos(kb) == target_slot {
+                colliding.push((1u32, hi));
+                if colliding.len() == 2 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            colliding.len(),
+            2,
+            "must find 2 colliding pairs in one slot"
+        );
+        cache.put(colliding[0].0, colliding[0].1, true);
+        assert_eq!(cache.get(colliding[0].0, colliding[0].1), Some(true));
+        cache.put(colliding[1].0, colliding[1].1, false);
+        assert_eq!(cache.get(colliding[0].0, colliding[0].1), None);
+        assert_eq!(cache.get(colliding[1].0, colliding[1].1), Some(false));
+
+        // 4. O(1) generation clear + full 11-bit generation wraparound zeroing (2047 cycles + wrap).
+        cache.clear();
+        assert_eq!(cache.get(colliding[1].0, colliding[1].1), None);
+        for i in 1u32..=2050 {
+            cache.put(7, 8 + (i & 3), i % 2 == 0);
+            assert_eq!(cache.get(7, 8 + (i & 3)), Some(i % 2 == 0));
+            cache.clear();
+            assert_eq!(cache.get(7, 8 + (i & 3)), None);
+        }
+
+        // 5. Out-of-range value IDs (>= 1 << 26) safely bypass caching.
+        cache.put(EqCache::MAX_VAL, 1, true);
+        assert_eq!(cache.get(EqCache::MAX_VAL, 1), None);
+        cache.put(1, EqCache::MAX_VAL + 5, false);
+        assert_eq!(cache.get(1, EqCache::MAX_VAL + 5), None);
     }
 }

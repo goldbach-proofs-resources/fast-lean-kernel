@@ -204,8 +204,54 @@ impl Check<'_> {
 
     #[inline]
     pub(crate) fn prop(&mut self, t: V) -> R<bool> {
-        if matches!(self.node(t), Val::Sort(_)) {
-            return Ok(false);
+        match self.node(t) {
+            Val::Sort(_) => return Ok(false),
+            Val::Const(n, us) => {
+                if let Ok(d) = self.decl(n) {
+                    if let DeclKind::Ind(idx) = d.kind {
+                        let ind = &self.p.inds[idx as usize];
+                        if ind.params == 0
+                            && ind.indices == 0
+                            && self.p.lists.get(d.params).len() == self.h.levels.lists.get(us).len()
+                        {
+                            if ind.returns_prop {
+                                return Ok(true);
+                            }
+                            if ind.returns_type {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                }
+            }
+            Val::App(f, _, arity) => {
+                if let Val::Const(n, us) = self.node(f) {
+                    if let Ok(d) = self.decl(n) {
+                        if let DeclKind::Ind(idx) = d.kind {
+                            let ind = &self.p.inds[idx as usize];
+                            if ind.params.checked_add(ind.indices) == Some(arity)
+                                && self.p.lists.get(d.params).len()
+                                    == self.h.levels.lists.get(us).len()
+                            {
+                                if ind.returns_prop {
+                                    return Ok(true);
+                                }
+                                if ind.returns_type {
+                                    return Ok(false);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Val::Local(..)
+            | Val::Pi(..)
+            | Val::Lam(..)
+            | Val::Let(..)
+            | Val::Proj(..)
+            | Val::Small(_)
+            | Val::Big(_)
+            | Val::Str(_) => {}
         }
         Ok(self.known_sort(t)? == 0)
     }
@@ -1432,5 +1478,121 @@ mod tests {
             c.infer(bad).is_err(),
             "known_type ABS tag must not bypass infer"
         );
+    }
+
+    #[test]
+    fn prop_fast_path_matches_known_sort_across_prop_type_poly_and_arity() {
+        use crate::types::{BinderInfo, InductiveInfo, LevelId, LevelNode, NameId};
+
+        let mut a = GlobalArena::new();
+        let prop = a.intern_sort(LevelId::ZERO);
+        let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = a.intern_sort(l1);
+        let nu = a.intern_name_str(NameId::ANONYMOUS, "u");
+        let lu = a.intern_level(LevelNode::Param(nu));
+        let lsu = a.intern_level(LevelNode::Succ(lu));
+        let sort_u = a.intern_sort(lu);
+        let type_u = a.intern_sort(lsu);
+        let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let na = a.intern_name_str(NameId::ANONYMOUS, "A");
+        let b0 = a.intern_bvar(0);
+
+        let n_p0 = a.intern_name_str(NameId::ANONYMOUS, "P0");
+        let n_p2 = a.intern_name_str(NameId::ANONYMOUS, "P2");
+        let n_t0 = a.intern_name_str(NameId::ANONYMOUS, "T0");
+        let n_t1 = a.intern_name_str(NameId::ANONYMOUS, "T1");
+        let n_poly = a.intern_name_str(NameId::ANONYMOUS, "Poly");
+
+        // P2 : (A : Type) -> A -> Prop (1 param, 1 index)
+        let p2_inner = a.intern_forall(nx, b0, prop, BinderInfo::Default);
+        let p2_ty = a.intern_forall(na, type0, p2_inner, BinderInfo::Default);
+        // T1.{u} : Type u -> Type u (1 param, 0 indices)
+        let t1_ty = a.intern_forall(na, type_u, type_u, BinderInfo::Default);
+
+        for (name, lps, ty, params, indices) in [
+            (n_p0, &[][..], prop, 0u32, 0u32),
+            (n_p2, &[][..], p2_ty, 1, 1),
+            (n_t0, &[][..], type0, 0, 0),
+            (n_t1, &[nu][..], t1_ty, 1, 0),
+            (n_poly, &[nu][..], sort_u, 0, 0),
+        ] {
+            a.push_inductive_block(
+                vec![InductiveInfo {
+                    name,
+                    level_params: lps.into(),
+                    ty,
+                    num_params: params,
+                    num_indices: indices,
+                    all: Box::new([name]),
+                    ctors: Box::new([]),
+                    num_nested: 0,
+                    is_rec: false,
+                    is_unsafe: false,
+                    is_reflexive: false,
+                }],
+                vec![],
+                vec![],
+            );
+        }
+        a.finalize_readonly();
+
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        assert!(view.ind(n_p0.0).unwrap().returns_prop);
+        assert!(!view.ind(n_p0.0).unwrap().returns_type);
+        assert!(view.ind(n_p2.0).unwrap().returns_prop);
+        assert!(!view.ind(n_p2.0).unwrap().returns_type);
+        assert!(!view.ind(n_t0.0).unwrap().returns_prop);
+        assert!(view.ind(n_t0.0).unwrap().returns_type);
+        assert!(!view.ind(n_t1.0).unwrap().returns_prop);
+        assert!(view.ind(n_t1.0).unwrap().returns_type);
+        assert!(!view.ind(n_poly.0).unwrap().returns_prop);
+        assert!(!view.ind(n_poly.0).unwrap().returns_type);
+
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut c = Check::new(&view, prim, &nats);
+        c.limit = view.decls.len() as u32;
+
+        let v_p0 = c.v(Val::Const(n_p0.0, 0));
+        let v_t0 = c.v(Val::Const(n_t0.0, 0));
+        let v_p2 = c.v(Val::Const(n_p2.0, 0));
+        let v_p2_sat = c.apps(v_p2, &[v_t0, v_p0]);
+        let v_p2_unsat = c.app(v_p2, v_t0);
+        let v_p2_over = c.apps(v_p2, &[v_t0, v_p0, v_p0]);
+        let l_zero_list = c.h.levels.lists.intern(&[0]);
+        let l_one = c.h.levels.succ(0);
+        let l_one_list = c.h.levels.lists.intern(&[l_one]);
+        let v_t1 = c.v(Val::Const(n_t1.0, l_zero_list));
+        let v_t1_sat = c.app(v_t1, v_t0);
+        let v_poly_0 = c.v(Val::Const(n_poly.0, l_zero_list));
+        let v_poly_1 = c.v(Val::Const(n_poly.0, l_one_list));
+
+        assert_eq!(c.prop(v_p0).unwrap(), c.known_sort(v_p0).unwrap() == 0);
+        assert!(c.prop(v_p0).unwrap());
+        assert_eq!(
+            c.prop(v_p2_sat).unwrap(),
+            c.known_sort(v_p2_sat).unwrap() == 0
+        );
+        assert!(c.prop(v_p2_sat).unwrap());
+        assert_eq!(c.prop(v_t0).unwrap(), c.known_sort(v_t0).unwrap() == 0);
+        assert!(!c.prop(v_t0).unwrap());
+        assert_eq!(
+            c.prop(v_t1_sat).unwrap(),
+            c.known_sort(v_t1_sat).unwrap() == 0
+        );
+        assert!(!c.prop(v_t1_sat).unwrap());
+        assert!(c.prop(v_poly_0).unwrap());
+        assert!(!c.prop(v_poly_1).unwrap());
+
+        // Unsaturated and over-applied inductives must fall through and error identically.
+        assert!(c.prop(v_p2).is_err());
+        assert!(c.prop(v_p2_unsat).is_err());
+        assert!(c.prop(v_p2_over).is_err());
+
+        // Out-of-scope declaration (`limit = 0` on fresh heap) must still reject via `known_sort`.
+        let mut c_out = Check::new(&view, Primitives::new(&view), &nats);
+        let v_p0_out = c_out.v(Val::Const(n_p0.0, 0));
+        assert!(c_out.prop(v_p0_out).is_err());
     }
 }
