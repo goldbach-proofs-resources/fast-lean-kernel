@@ -110,7 +110,46 @@ impl WordMask {
 const FREE_TABLE_LEN: usize = 1 << 15;
 const FREE_TABLE_MASK: u32 = (FREE_TABLE_LEN - 1) as u32;
 const FREE_DEPTH_LIMIT: u16 = 192;
+#[cfg(not(feature = "force-iter"))]
+pub(crate) const FREE_NATIVE_DEPTH: u16 = if cfg!(debug_assertions) {
+    24
+} else if cfg!(target_arch = "wasm32") {
+    48
+} else {
+    64
+};
 const FREE_BUDGET_LIMIT: u32 = 4096;
+
+/// Packed 24-byte direct-mapped free-bvar entry (`(u64, u64, u32)` avoids the 12-byte
+/// `align_of::<u128>() == 16` padding wasted by `(E, u128)`, shrinking the 32K table
+/// from 1 MiB to 768 KiB).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FreeSlot {
+    lo: u64,
+    hi: u64,
+    /// `0` means empty; occupied slots store `e + 1`.
+    key: E,
+}
+
+const _: () = assert!(std::mem::size_of::<FreeSlot>() == 24);
+
+impl FreeSlot {
+    #[inline(always)]
+    fn get(self, e: E) -> Option<u128> {
+        if self.key == e + 1 {
+            Some(u128::from(self.lo) | (u128::from(self.hi) << 64))
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    fn set(&mut self, e: E, mask: u128) {
+        self.key = e + 1;
+        self.lo = mask as u64;
+        self.hi = (mask >> 64) as u64;
+    }
+}
 
 #[derive(Clone, Copy)]
 struct FreeFrame {
@@ -124,13 +163,12 @@ struct FreeFrame {
 
 #[derive(Default)]
 pub(crate) struct Captures {
-    // Lazily allocated single-cache-line direct-mapped free-bvar bitset table for depths < 126
-    // (zero bytes until first HIGH_USE encounter).
+    // Lazily allocated 24B-slot direct-mapped free-bvar bitset table for depths < 126
+    // (zero bytes until first HIGH_USE encounter; 768 KiB when allocated).
     // Free slots depend solely on immutable `SrcExpr`, so this survives `Heap::clear()`
     // within one immutable `ProgramView` and is explicitly dropped by `clear_all()` when
     // a `V2Transaction` invalidates or rolls back the underlying arena.
-    // Tag `0` means empty; occupied slots store `e + 1`.
-    pub(crate) free: Vec<(E, u128)>,
+    pub(crate) free: Vec<FreeSlot>,
     free_stack: Vec<FreeFrame>,
     // Sparse-word fallback for rare terms with binder depth >= 126.
     masks: Map<E, u32>,
@@ -155,14 +193,14 @@ impl Captures {
     #[cold]
     #[inline(never)]
     fn init_free_table(&mut self) {
-        self.free = vec![(0, 0); FREE_TABLE_LEN];
+        self.free = vec![FreeSlot::default(); FREE_TABLE_LEN];
     }
 
     /// Bounds the rare `>= 126`-depth sparse fallback tables and scratch stacks across
     /// `Heap::clear()` while keeping the direct-mapped `free` table and moderate-sized
     /// `masks`/`wide` warm within one immutable `ProgramView`.
     pub(crate) fn clear_sparse(&mut self) {
-        if self.masks.len() > 4_096 || self.wide.len() > 1_024 {
+        if self.masks.len() > 32_768 || self.wide.len() > 8_192 {
             self.masks = Map::default();
             self.wide = Vec::new();
         }
@@ -311,7 +349,7 @@ impl Check<'_> {
     #[inline(always)]
     fn free_step(
         p: &ProgramView<'_>,
-        free: &mut [(E, u128)],
+        free: &mut [FreeSlot],
         e: E,
         depth: u16,
         budget: &mut u32,
@@ -320,21 +358,20 @@ impl Check<'_> {
         if (small & HIGH_USE) == 0 {
             return Ok(u128::from(small));
         }
+        let bucket = (e & FREE_TABLE_MASK) as usize;
+        if let Some(cached) = free[bucket].get(e) {
+            return Ok(cached);
+        }
         if depth == 0 || *budget == 0 {
             return Ok(MASK_RETAIN_ENV);
         }
         *budget -= 1;
-        let bucket = (e & FREE_TABLE_MASK) as usize;
-        let (prior, cached) = free[bucket];
-        if prior == e + 1 {
-            return Ok(cached);
-        }
         let node = p.expr(e);
         let (a, b) = (node.a(), node.b());
         match node.tag() {
             TAG_BVAR => {
                 let m = if b < 126 { 1u128 << b } else { MASK_WIDE_BVAR };
-                free[bucket] = (e + 1, m);
+                free[bucket].set(e, m);
                 Ok(m)
             }
             TAG_APP => Err(FreeFrame {
@@ -373,22 +410,26 @@ impl Check<'_> {
                 })
             }
             _ => {
-                free[bucket] = (e + 1, 0);
+                free[bucket].set(e, 0);
                 Ok(0)
             }
         }
     }
 
     /// Iterative explicit-stack free-variable bitmask computation (O(1) OS stack),
-    /// eliminating any recursive stack growth when `capture()` is entered near
-    /// `NATIVE_DEPTH_LIMIT`.
+    /// invoked directly under `force-iter` or seamlessly when native recursion hits
+    /// `FREE_NATIVE_DEPTH` (24 in debug, 48 on wasm32, 64 in 64-bit release).
+    #[cfg_attr(not(feature = "force-iter"), cold)]
     #[inline(never)]
-    fn free_mask_iter(&mut self, root: E) -> u128 {
-        let mut budget = FREE_BUDGET_LIMIT;
-        let p = self.p;
-        let captures = &mut self.h.captures;
+    fn free_mask_iter_inner(
+        p: &ProgramView<'_>,
+        captures: &mut Captures,
+        root: E,
+        max_depth: u16,
+        budget: &mut u32,
+    ) -> u128 {
         let free = &mut captures.free;
-        let first = match Self::free_step(p, free, root, FREE_DEPTH_LIMIT, &mut budget) {
+        let first = match Self::free_step(p, free, root, max_depth, budget) {
             Ok(m) => return m,
             Err(frame) => frame,
         };
@@ -401,7 +442,7 @@ impl Check<'_> {
                 frame.next_child += 1;
                 let (child, bind) = frame.children[idx];
                 let child_depth = frame.depth - 1;
-                match Self::free_step(p, free, child, child_depth, &mut budget) {
+                match Self::free_step(p, free, child, child_depth, budget) {
                     Ok(m) => {
                         frame.acc |= if bind { shift_under_binder(m) } else { m };
                         if (frame.acc & MASK_RETAIN_ENV) != 0 {
@@ -418,7 +459,7 @@ impl Check<'_> {
                 let m = done.acc;
                 if (m & MASK_RETAIN_ENV) == 0 {
                     let bucket = (done.e & FREE_TABLE_MASK) as usize;
-                    free[bucket] = (done.e + 1, m);
+                    free[bucket].set(done.e, m);
                 }
                 if let Some(parent) = stack.last_mut() {
                     let bind = parent.children[(parent.next_child - 1) as usize].1;
@@ -433,6 +474,179 @@ impl Check<'_> {
             }
         }
         MASK_RETAIN_ENV
+    }
+
+    /// Bounded native recursion (`<= FREE_NATIVE_DEPTH`: 24 debug / 48 wasm32 / 64 release) with
+    /// left-spine `TAG_APP` / `TAG_PROJ` tail-looping (zero stack frames per left-leaning spine),
+    /// seamlessly falling back to `free_mask_iter_inner` on deeper trees so 1 MiB stacks
+    /// remain overflow-proof even when entered near `NATIVE_DEPTH_LIMIT`.
+    #[cfg(not(feature = "force-iter"))]
+    fn free_mask_rec(
+        p: &ProgramView<'_>,
+        captures: &mut Captures,
+        mut e: E,
+        mut rem_native: u16,
+        budget: &mut u32,
+    ) -> u128 {
+        let mut spine_acc = 0u128;
+        let orig_e = e;
+        let mut used_spine_loop = false;
+        let m = loop {
+            let small = p.uses[e as usize] & BVAR_MASK;
+            if (small & HIGH_USE) == 0 {
+                break spine_acc | u128::from(small);
+            }
+            let bucket = (e & FREE_TABLE_MASK) as usize;
+            if let Some(cached) = captures.free[bucket].get(e) {
+                break spine_acc | cached;
+            }
+            if *budget == 0 {
+                return MASK_RETAIN_ENV;
+            }
+            if rem_native == 0 {
+                let tail = Self::free_mask_iter_inner(
+                    p,
+                    captures,
+                    e,
+                    FREE_DEPTH_LIMIT - FREE_NATIVE_DEPTH,
+                    budget,
+                );
+                break spine_acc | tail;
+            }
+            *budget -= 1;
+            let node = p.expr(e);
+            let (a, b) = (node.a(), node.b());
+            match node.tag() {
+                TAG_BVAR => {
+                    let v = if b < 126 { 1u128 << b } else { MASK_WIDE_BVAR };
+                    captures.free[bucket].set(e, v);
+                    break spine_acc | v;
+                }
+                TAG_APP => {
+                    // Tail-loop left-leaning `TAG_APP` spines without growing the native stack
+                    // whenever the right argument `b` is `!HIGH_USE` (or cached).
+                    let small_b = p.uses[b as usize] & BVAR_MASK;
+                    if (small_b & HIGH_USE) == 0 {
+                        spine_acc |= u128::from(small_b);
+                        e = a;
+                        used_spine_loop = true;
+                        rem_native -= 1;
+                        continue;
+                    }
+                    let next_rem = rem_native - 1;
+                    let mb = Self::free_mask_rec(p, captures, b, next_rem, budget);
+                    if (mb & MASK_RETAIN_ENV) != 0 {
+                        return MASK_RETAIN_ENV;
+                    }
+                    spine_acc |= mb;
+                    e = a;
+                    used_spine_loop = true;
+                    rem_native = next_rem;
+                    continue;
+                }
+                TAG_PROJ => {
+                    e = b;
+                    used_spine_loop = true;
+                    rem_native -= 1;
+                    continue;
+                }
+                TAG_PI | TAG_LAM => {
+                    let next_rem = rem_native - 1;
+                    let ma = Self::free_mask_rec(p, captures, a, next_rem, budget);
+                    if (ma & MASK_RETAIN_ENV) != 0 {
+                        return MASK_RETAIN_ENV;
+                    }
+                    let mb = Self::free_mask_rec(p, captures, b, next_rem, budget);
+                    let v = ma | shift_under_binder(mb);
+                    if (v & MASK_RETAIN_ENV) == 0 {
+                        captures.free[bucket].set(e, v);
+                    }
+                    break spine_acc | v;
+                }
+                TAG_LET => {
+                    let next_rem = rem_native - 1;
+                    let (t, x) = p.lets[a as usize];
+                    let mt = Self::free_mask_rec(p, captures, t, next_rem, budget);
+                    if (mt & MASK_RETAIN_ENV) != 0 {
+                        return MASK_RETAIN_ENV;
+                    }
+                    let mx = Self::free_mask_rec(p, captures, x, next_rem, budget);
+                    if (mx & MASK_RETAIN_ENV) != 0 {
+                        return MASK_RETAIN_ENV;
+                    }
+                    let mb = Self::free_mask_rec(p, captures, b, next_rem, budget);
+                    let v = mt | mx | shift_under_binder(mb);
+                    if (v & MASK_RETAIN_ENV) == 0 {
+                        captures.free[bucket].set(e, v);
+                    }
+                    break spine_acc | v;
+                }
+                _ => {
+                    captures.free[bucket].set(e, 0);
+                    break spine_acc;
+                }
+            }
+        };
+        if used_spine_loop && (m & MASK_RETAIN_ENV) == 0 {
+            let orig_bucket = (orig_e & FREE_TABLE_MASK) as usize;
+            captures.free[orig_bucket].set(orig_e, m);
+        }
+        m
+    }
+
+    #[inline(never)]
+    fn free_mask(&mut self, root: E) -> u128 {
+        let mut budget = FREE_BUDGET_LIMIT;
+        #[cfg(feature = "force-iter")]
+        let mask = Self::free_mask_iter_inner(
+            self.p,
+            &mut self.h.captures,
+            root,
+            FREE_DEPTH_LIMIT,
+            &mut budget,
+        );
+        #[cfg(not(feature = "force-iter"))]
+        let mask = Self::free_mask_rec(
+            self.p,
+            &mut self.h.captures,
+            root,
+            FREE_NATIVE_DEPTH,
+            &mut budget,
+        );
+        // Soundness: if `root` itself exhausted the full `(FREE_DEPTH_LIMIT, FREE_BUDGET_LIMIT)`
+        // cap, memoize `MASK_RETAIN_ENV` for `root` (conservatively retaining `env` is always
+        // sound) so repeated `capture(root, env)` calls return in O(1) instead of re-burning
+        // 4,096 tree visits on every miss!
+        if (mask & MASK_RETAIN_ENV) != 0 {
+            let bucket = (root & FREE_TABLE_MASK) as usize;
+            self.h.captures.free[bucket].set(root, MASK_RETAIN_ENV);
+        }
+        mask
+    }
+
+    #[cfg(test)]
+    pub(crate) fn free_mask_for_test(&mut self, root: E) -> u128 {
+        if self.h.captures.free.is_empty() {
+            self.h.captures.init_free_table();
+        }
+        self.h.captures.free.fill(FreeSlot::default());
+        self.free_mask(root)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn free_mask_iter_for_test(&mut self, root: E) -> u128 {
+        if self.h.captures.free.is_empty() {
+            self.h.captures.init_free_table();
+        }
+        self.h.captures.free.fill(FreeSlot::default());
+        let mut budget = FREE_BUDGET_LIMIT;
+        Self::free_mask_iter_inner(
+            self.p,
+            &mut self.h.captures,
+            root,
+            FREE_DEPTH_LIMIT,
+            &mut budget,
+        )
     }
 
     #[inline]
@@ -452,26 +666,28 @@ impl Check<'_> {
             return Ok(Scope(e, root));
         }
         if (needs & HIGH_USE) == 0 {
-            return self.capture_mask::<13>(e, env, root, u128::from((needs & BVAR_MASK) >> 1));
+            return self.capture_mask_u32::<13>(e, env, root, u32::from((needs & BVAR_MASK) >> 1));
         }
         if self.h.captures.free.is_empty() {
             self.h.captures.init_free_table();
         }
         let bucket = (e & FREE_TABLE_MASK) as usize;
-        let (prior, cached) = self.h.captures.free[bucket];
-        let mask = if prior == e + 1 {
-            cached
-        } else {
-            self.free_mask_iter(e)
+        let mask = match self.h.captures.free[bucket].get(e) {
+            Some(cached) => cached,
+            None => self.free_mask(e),
         };
         if (mask & MASK_RETAIN_ENV) != 0 {
             return Ok(Scope(e, env));
         }
         if (mask & MASK_WIDE_BVAR) == 0 {
-            if mask < u128::from(HIGH_USE) {
-                return self.capture_mask::<13>(e, env, root, mask >> 1);
+            let shifted = mask >> 1;
+            if shifted < (1u128 << 13) {
+                return self.capture_mask_u32::<13>(e, env, root, shifted as u32);
             }
-            return self.capture_mask::<126>(e, env, root, mask >> 1);
+            if shifted <= u128::from(u32::MAX) {
+                return self.capture_mask_u32::<32>(e, env, root, shifted as u32);
+            }
+            return self.capture_mask_u128::<126>(e, env, root, shifted);
         }
         self.capture_wide_fallback(e, env, root)
     }
@@ -490,10 +706,50 @@ impl Check<'_> {
         if (code & SPARSE) != 0 {
             return self.capture_sparse(e, env, root, code);
         }
-        self.capture_mask::<31>(e, env, root, u128::from(code >> 1))
+        self.capture_mask_u32::<31>(e, env, root, code >> 1)
     }
 
-    fn capture_mask<const N: usize>(
+    #[inline]
+    fn capture_mask_u32<const N: usize>(
+        &mut self,
+        e: E,
+        env: Env,
+        root: Env,
+        mut fields: u32,
+    ) -> R<Scope> {
+        let mut scope = root;
+        let mut old = env;
+        let mut xs = [0u32; N];
+        let mut len = 0usize;
+        let mut last = 0usize;
+        while fields != 0 {
+            let row = self.h.env[old as usize];
+            if row.slot == 0 {
+                return Err(V2Error::invalid("LOOSE_BVAR", "escaping bound variable"));
+            }
+            let slot = if (fields & 1) == 0 { 1 } else { row.slot };
+            xs[len] = slot;
+            len += 1;
+            if slot != row.slot {
+                last = len;
+                scope = row.parent();
+            }
+            old = row.parent();
+            fields >>= 1;
+        }
+        if old != root {
+            last = len;
+            scope = root;
+        } else if last == 0 {
+            return Ok(Scope(e, env));
+        }
+        for &slot in xs[..last].iter().rev() {
+            scope = self.push(scope, slot);
+        }
+        Ok(Scope(e, scope))
+    }
+
+    fn capture_mask_u128<const N: usize>(
         &mut self,
         e: E,
         env: Env,
